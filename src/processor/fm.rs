@@ -1463,22 +1463,27 @@ impl ProcessorUi for FmUi {
                 .collect();
 
             use egui_plot::{Line, Plot, Points};
-            Plot::new("iq_scatter")
-                .allow_axis_zoom_drag(false)
-                .allow_boxed_zoom(false)
-                .allow_double_click_reset(false)
-                .allow_drag(false)
-                .allow_scroll(false)
-                .allow_zoom(false)
-                .show_axes(false)
-                .width(200.0)
-                .height(200.0)
-                .auto_bounds(false)
-                .default_x_bounds(-animated_max_val as f64, animated_max_val as f64)
-                .default_y_bounds(-animated_max_val as f64, animated_max_val as f64)
-                .show(ui, |plot_ui| {
-                    plot_ui.points(Points::new("iq", iq_points).radius(2.0));
-                });
+            if iq_points.is_empty() {
+                ui.label("(no IQ samples in this chunk)");
+            } else {
+                let plot_max = animated_max_val.max(1e-6) as f64;
+                Plot::new("iq_scatter")
+                    .allow_axis_zoom_drag(false)
+                    .allow_boxed_zoom(false)
+                    .allow_double_click_reset(false)
+                    .allow_drag(false)
+                    .allow_scroll(false)
+                    .allow_zoom(false)
+                    .show_axes(false)
+                    .width(200.0)
+                    .height(200.0)
+                    .auto_bounds(false)
+                    .default_x_bounds(-plot_max, plot_max)
+                    .default_y_bounds(-plot_max, plot_max)
+                    .show(ui, |plot_ui| {
+                        plot_ui.points(Points::new("iq", iq_points).radius(2.0));
+                    });
+            }
 
             ui.separator();
 
@@ -1497,23 +1502,27 @@ impl ProcessorUi for FmUi {
                 .map(|(i, &sample)| [i as f64, sample as f64])
                 .collect();
 
-            Plot::new("audio_waveform")
-                .allow_axis_zoom_drag(false)
-                .allow_boxed_zoom(false)
-                .allow_double_click_reset(false)
-                .allow_drag(false)
-                .allow_scroll(false)
-                .allow_zoom(false)
-                .show_axes(false)
-                .width(plot_width)
-                .height(plot_height)
-                .auto_bounds(false)
-                .default_x_bounds(0., audio_points.len() as f64)
-                .default_y_bounds(-1., 1.)
-                .show_grid(false)
-                .show(ui, |plot_ui| {
-                    plot_ui.line(Line::new("audio", audio_points));
-                });
+            if audio_points.is_empty() {
+                ui.label("(no audio samples in this chunk)");
+            } else {
+                Plot::new("audio_waveform")
+                    .allow_axis_zoom_drag(false)
+                    .allow_boxed_zoom(false)
+                    .allow_double_click_reset(false)
+                    .allow_drag(false)
+                    .allow_scroll(false)
+                    .allow_zoom(false)
+                    .show_axes(false)
+                    .width(plot_width)
+                    .height(plot_height)
+                    .auto_bounds(false)
+                    .default_x_bounds(0., audio_points.len() as f64)
+                    .default_y_bounds(-1., 1.)
+                    .show_grid(false)
+                    .show(ui, |plot_ui| {
+                        plot_ui.line(Line::new("audio", audio_points));
+                    });
+            }
 
             // Handle audio playback
             let time = inspector.time;
