@@ -8,7 +8,7 @@ dependencies: the FFT planning and shaders live in this crate.
 ```toml
 [dependencies]
 wgpu-sdr = "0.1"
-wgpu = "31"
+wgpu = "30"
 ```
 
 ## What's included
@@ -23,6 +23,8 @@ wgpu = "31"
 | `RealIstft` | one-sided spectra | real `f32` samples |
 | `Resampler` / `RealResampler` | complex or real `f32` | the same stream at a new sample rate |
 | `RowPowerSum` | a block of complex `f32` | one real power value per row |
+| `SpectrumAverager` | real `f32` rows | group-averaged real `f32` rows |
+| `RowQuantiles` | real `f32` power rows | low/high dB levels per row |
 | `FmDemodulator` | complex `f32` baseband | real frequency-deviation samples |
 
 Each processor's module documentation contains an overview, a complete example,
@@ -159,7 +161,7 @@ consecutive calls continue a stream seamlessly. Query size helpers such as
 ## Requirements
 
 - Rust 1.85 or newer (edition 2024).
-- `wgpu` 31 with any WebGPU backend: Vulkan, Metal, DX12, or OpenGL.
+- `wgpu` 30 with any WebGPU backend: Vulkan, Metal, DX12, or OpenGL.
 - `wasm32-unknown-unknown` for browser builds.
 
 ## Testing

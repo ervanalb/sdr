@@ -2,9 +2,10 @@
 //!
 //! The included processors are [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
-//! [`Resampler`], [`RealResampler`], [`RowPowerSum`], and [`FmDemodulator`].
-//! They share FFT stage rendering, input readers, buffer validation, and other
-//! low-level plumbing through the private helpers in this module.
+//! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
+//! [`RowQuantiles`], and [`FmDemodulator`]. They share FFT stage rendering,
+//! input readers, buffer validation, and other low-level plumbing through the
+//! private helpers in this module.
 //!
 //! A processor owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
@@ -23,6 +24,8 @@
 //! | [`Resampler`]            | complex `f32`                  | complex `f32` at a new rate       |
 //! | [`RealResampler`]        | real `f32`                     | real `f32` at a new rate          |
 //! | [`RowPowerSum`]          | complex `f32` block            | one real power per row            |
+//! | [`SpectrumAverager`]     | real `f32` rows                | group-averaged real `f32` rows    |
+//! | [`RowQuantiles`]         | real `f32` power rows          | low/high dB levels per row        |
 //! | [`FmDemodulator`]        | complex `f32` baseband         | real frequency deviation          |
 //!
 //! Each processor's module documentation has an overview, an example, and its
@@ -89,8 +92,10 @@ pub mod real_stft;
 pub mod reassigned;
 pub mod resampler;
 pub mod row_power;
+pub mod row_quantiles;
 mod shared;
 pub mod spectrogram;
+pub mod spectrum_average;
 pub mod stft;
 
 pub use fm::FmDemodulator;
@@ -100,5 +105,7 @@ pub use real_stft::RealStft;
 pub use reassigned::ReassignedSpectrogram;
 pub use resampler::{RealResampler, Resampler};
 pub use row_power::RowPowerSum;
+pub use row_quantiles::RowQuantiles;
 pub use spectrogram::Spectrogram;
+pub use spectrum_average::SpectrumAverager;
 pub use stft::Stft;
