@@ -3,6 +3,10 @@ name = "sdr"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+# The crate has no doc examples; skip the doctest harness.
+doctest = false
+
 [[bin]]
 name = "sdr-gui"
 path = "src/bin/main.rs"
@@ -37,7 +41,5 @@ dirs = "5.0"
 [dev-dependencies]
 pollster = "1.0"
 
-# Signal processing runs on the GPU, so the CPU paths do not need aggressive
-# optimization. Level 1 keeps dev builds responsive and light on the compiler.
 [profile.dev]
-opt-level = 1
+opt-level = 3
