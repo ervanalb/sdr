@@ -254,3 +254,31 @@ pub struct DrawCall {
     pub vertices_range: Range<u32>,
     pub bind_group: wgpu::BindGroup,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_pipeline_builds() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = match pollster::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                eprintln!("no GPU adapter, skipping waterfall render test: {error}");
+                return;
+            }
+        };
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("sdr waterfall render test"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .expect("device");
+        let _renderer = WaterfallRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    }
+}
