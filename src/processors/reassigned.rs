@@ -4,8 +4,8 @@
 //! input normalization as [`Stft`](super::Stft), but computes two extra
 //! transforms per frame so that every time-frequency cell can be moved to the
 //! energy's actual location. Instead of a dense complex spectrum, each cell
-//! becomes one quantized point `[x, y, power, confidence]`, so the result is a
-//! point cloud that can be rendered or reduced directly.
+//! becomes one point `[x, y, power, confidence]`, so the result is a point
+//! cloud that can be rendered or reduced directly.
 //!
 //! # Example
 //!
@@ -89,23 +89,23 @@
 //! [`Stft`](super::Stft) output. When a cell's windowed component is zero, its
 //! adjustments are defined to be zero.
 //!
-//! # Point encoding
+//! # Point layout
 //!
-//! Every cell is written as four little-endian `u16` values, in order:
+//! Every cell is written as four `f32` values, in order:
 //!
-//! | entry | meaning | encoding |
-//! |-------|---------|----------|
-//! | `0` (`x`) | reassigned frequency | `fract((m + frequency) / N)`, mapped to `[0, 65535]` |
-//! | `1` (`y`) | reassigned time | `clamp((f + time / (N/2)) / frames, 0, 1)`, mapped to `[0, 65535]` |
-//! | `2` | power | `10 log10(power)` over `[-120, 0]` dBFS, mapped to `[0, 65535]` |
-//! | `3` | confidence | posterior probability `[0, 1]`, mapped to `[0, 65535]` |
+//! | entry | meaning | value |
+//! |-------|---------|-------|
+//! | `0` (`x`) | reassigned frequency | `m + frequency`, in bins |
+//! | `1` (`y`) | reassigned time | `f + time / (N/2)`, in frames |
+//! | `2` | power | `abs(X_w)^2 / N^2` |
+//! | `3` | confidence | posterior probability in `[0, 1]` |
 //!
-//! `x` is a cyclic normalized frequency: DC is at `0.5` and both `0` and `1`
-//! are Nyquist. `y` is the absolute reassigned time normalized over the frames
-//! produced by this call, so `y = 0.5` is the middle of the point list. The
-//! power encoding is linear in dBFS: `0` is silence or anything at or below
-//! `-120` dBFS, and `65535` is `0` dBFS or louder. One step is about
-//! `0.0018` dB.
+//! `x` and `y` are plain reassigned coordinates: `x` is the shifted bin index
+//! plus the frequency adjustment, and `y` is the frame index plus the time
+//! adjustment expressed in frame steps (one step is `N/2` samples). Neither is
+//! wrapped, clamped, or normalized, so `x` may leave `[0, N)` and `y` may fall
+//! outside the frames produced by the call. Power is the raw linear power, with
+//! the same `1 / N` scaling as [`Stft`](super::Stft); no logarithm is applied.
 //!
 //! # Confidence
 //!
@@ -136,8 +136,9 @@
 //!    variance grows the posterior tends to `p0`; a precise, consistent fit
 //!    drives it toward one and an inconsistent cell drives it toward zero.
 //!
-//! Time offsets are normalized to frame steps and frequency offsets to bins
-//! before fitting. The fixed constants are: ridge `1e-3`, prior offset
+//! The fit works in frame steps for time and bins for frequency; this scaling
+//! is internal to the confidence and does not change the emitted coordinates.
+//! The fixed constants are: ridge `1e-3`, prior offset
 //! variance `0.25` with weight `2`, incoherence variance `L = 0.25`, and base
 //! rate `p0 = 0.5`. The residual degrees of freedom are the number of usable
 //! neighbors minus three. A cell with zero power has no reassigned position
@@ -154,15 +155,15 @@
 //!
 //! Scratch consists of five distinct buffers: two FFT work buffers, the
 //! windowed and time-ramped auxiliary spectra, and one buffer holding the
-//! unquantized `[power, time, frequency]` cells read by the confidence pass.
-//! The first four are spectrum-sized and the fifth is cell-sized. Scratch is
-//! dead after a call.
+//! `[power, time, frequency]` cells read by the confidence pass. The first
+//! four are spectrum-sized and the fifth is cell-sized. Scratch is dead after
+//! a call.
 //!
 //! # Output layout
 //!
 //! Output frames are packed back-to-back as `chunk_size` points, each four
-//! `u16` values. Frame `f`, bin `m` therefore lives at
-//! `(f * chunk_size + m) * 4` `u16`s into the output slice. The output slice
+//! `f32` values. Frame `f`, bin `m` therefore lives at
+//! `(f * chunk_size + m) * 4` `f32`s into the output slice. The output slice
 //! is shaped `[2 * chunks, chunk_size, 4]`.
 //!
 //! # Buffer contract
@@ -173,7 +174,7 @@
 //! | buffer      | shape                    | bytes                                          |
 //! |-------------|--------------------------|------------------------------------------------|
 //! | input       | `[n, chunk_size, 1]`     | `n * chunk_size * sample_bytes`                |
-//! | output      | `[2 * n, chunk_size, 4]` | `2 * n * chunk_size * 8`                       |
+//! | output      | `[2 * n, chunk_size, 4]` | `2 * n * chunk_size * 16`                      |
 //! | `scratch[0..4]` | four distinct buffers | each [`ReassignedSpectrogram::scratch_size`]`(n)` |
 //! | `scratch[4]`    | one cell buffer       | [`ReassignedSpectrogram::cell_scratch_size`]`(n)` |
 //!
@@ -188,10 +189,10 @@ use crate::error::{Error, Result};
 use crate::kernels::{PLAIN_STORE, PLAIN_STORE_FN};
 use crate::slice::{TypedBufferSlice, TypedElement};
 
-use super::shared::{self, COMPLEX_F32_BYTES, InputKind, WORKGROUP_SIZE, quantize_definitions};
+use super::shared::{self, COMPLEX_F32_BYTES, InputKind, WORKGROUP_SIZE};
 
-/// Bytes per output point: four `u16` values.
-const REASSIGNED_POINT_BYTES: u64 = 4 * <u16 as TypedElement>::BYTE_SIZE;
+/// Bytes per output point: four `f32` values.
+const REASSIGNED_POINT_BYTES: u64 = 4 * 4;
 
 /// Ridge added to the plane-fit normal equations.
 const PLANE_RIDGE: f64 = 1.0e-3;
@@ -208,7 +209,7 @@ const INCOHERENCE_VARIANCE: f64 = 0.25;
 /// Base rate of a coherent cell, used as the posterior prior.
 const PRIOR_PROBABILITY: f64 = 0.5;
 
-/// WGSL fragment that combines the three spectra into one unquantized cell.
+/// WGSL fragment that combines the three spectra into one cell.
 ///
 /// Bindings 5 and 6 hold the windowed and time-ramped spectra written by the
 /// previous two FFT chains. The derivative-window spectrum arrives as the
@@ -252,7 +253,7 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 /// A reassigned spectrogram processor.
 ///
 /// `T` is the input scalar type: `f32` or `i8`. Input buffers hold
-/// [`Complex<T>`] samples; output buffers hold four `u16` values per point. Use
+/// [`Complex<T>`] samples; output buffers hold four `f32` values per point. Use
 /// `ReassignedSpectrogram::<f32>::new` or
 /// `ReassignedSpectrogram::<i8>::new`.
 ///
@@ -459,8 +460,8 @@ impl<T> ReassignedSpectrogram<T> {
 
     /// Scratch bytes required for the fifth scratch buffer.
     ///
-    /// This buffer holds the unquantized `[power, time, frequency]` cells that
-    /// the confidence pass reads, so it is three `f32`s per cell. It must be
+    /// This buffer holds the `[power, time, frequency]` cells that the
+    /// confidence pass reads, so it is three `f32`s per cell. It must be
     /// distinct from the four spectrum buffers.
     pub fn cell_scratch_size(&self, input_chunks: u64) -> u64 {
         cell_bytes(input_chunks, u64::from(self.chunk_size))
@@ -479,8 +480,8 @@ impl<T> ReassignedSpectrogram<T> {
     ///
     /// `input` is a typed slice of complex samples in the processor's input
     /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
-    /// `u16` values shaped `[2 * chunks, chunk_size, 4]`, four per point (see
-    /// the [module documentation](self) for the point encoding). `scratch`
+    /// `f32` values shaped `[2 * chunks, chunk_size, 4]`, four per point (see
+    /// the [module documentation](self) for the point layout). `scratch`
     /// holds five distinct raw slices: two FFT work buffers, the windowed and
     /// time-ramped auxiliary spectra, then the cell buffer. The first four
     /// must be at least [`Self::scratch_size`] bytes and the last at least
@@ -507,7 +508,7 @@ impl<T> ReassignedSpectrogram<T> {
         &mut self,
         device: &wgpu::Device,
         input: TypedBufferSlice<'_, Complex<T>>,
-        output: TypedBufferSlice<'_, u16>,
+        output: TypedBufferSlice<'_, f32>,
         scratch: [wgpu::BufferSlice<'_>; 5],
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()>
@@ -603,8 +604,9 @@ impl<T> ReassignedSpectrogram<T> {
             }
         }
 
-        // The cell buffer has the largest scalar index: three floats per cell.
-        let max_index = cells.checked_mul(3).ok_or(Error::AddressOverflow {
+        // The output point list has the largest scalar index: four floats per
+        // cell, versus three in the cell scratch buffer.
+        let max_index = cells.checked_mul(4).ok_or(Error::AddressOverflow {
             what: "sample index",
         })?;
         if max_index > u64::from(u32::MAX) {
@@ -665,7 +667,7 @@ impl<T> ReassignedSpectrogram<T> {
             );
 
             // Derivative-window spectrum, combined with the two above as its
-            // last stage writes unquantized cells.
+            // last stage writes the cells.
             self.dispatch_combine(
                 &mut pass,
                 device,
@@ -904,7 +906,7 @@ fn spectrum_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
         .saturating_mul(COMPLEX_F32_BYTES)
 }
 
-/// Bytes in the unquantized cell buffer of `input_chunks` chunks.
+/// Bytes in the cell buffer of `input_chunks` chunks.
 fn cell_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
     input_chunks
         .saturating_mul(2)
@@ -912,17 +914,17 @@ fn cell_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
         .saturating_mul(3 * 4)
 }
 
-/// WGSL that quantizes the reassigned cells into points and computes the
+/// WGSL that writes the reassigned cells into points and computes the
 /// neighborhood confidence.
 ///
-/// The first binding holds `[power, time, frequency]` per cell; the second is
-/// the `u16` point list seen as 32-bit words. One invocation owns one cell and
-/// its two output words, so no read-modify-write races occur.
+/// The first binding holds `[power, time, frequency]` per cell; the second
+/// holds `[x, y, power, confidence]` per point. One invocation owns one cell,
+/// so no read-modify-write races occur.
 fn confidence_shader(chunk_size: u32) -> String {
     format!(
         r#"
 @group(0) @binding(0) var<storage, read> cells: array<f32>;
-@group(0) @binding(1) var<storage, read_write> points: array<u32>;
+@group(0) @binding(1) var<storage, read_write> points: array<f32>;
 
 const N: u32 = {chunk_size}u;
 const RIDGE: f32 = {ridge}f;
@@ -931,8 +933,6 @@ const PRIOR_WEIGHT: f32 = {prior_weight}f;
 const INCOHERENCE_VARIANCE: f32 = {incoherence}f;
 const PRIOR_PROBABILITY: f32 = {prior_probability}f;
 const MIN_WEIGHT: f32 = 1.0e-30;
-
-{quantize}
 
 @compute @workgroup_size({workgroup_size}, 1, 1)
 fn main(
@@ -1002,7 +1002,7 @@ fn main(
     }}
 
     let center_power = cells[index * 3u];
-    var confidence = quantize_unit(PRIOR_PROBABILITY);
+    var confidence = PRIOR_PROBABILITY;
     if (count > 0u && sum_w > MIN_WEIGHT) {{
         if (center_power > 0.0) {{
             let inv_w = 1.0 / sum_w;
@@ -1088,18 +1088,17 @@ fn main(
             );
             let logit = log(PRIOR_PROBABILITY / (1.0 - PRIOR_PROBABILITY)) + log_ratio;
             let posterior = 1.0 / (1.0 + exp(-clamp(logit, -60.0, 60.0)));
-            confidence = quantize_unit(posterior);
+            confidence = posterior;
         }} else {{
-            confidence = 0u;
+            confidence = 0.0;
         }}
     }}
 
-    let frequency = cells[index * 3u + 2u];
-    let x = fract((f32(col) + frequency) / f32(N));
-    let y = clamp((f32(row) + cells[index * 3u + 1u] * time_scale) / f32(frames), 0.0, 1.0);
-    let word = index * 2u;
-    points[word] = quantize_unit(x) | (quantize_unit(y) << 16u);
-    points[word + 1u] = quantize_power(center_power) | (confidence << 16u);
+    let base = index * 4u;
+    points[base] = f32(col) + cells[index * 3u + 2u];
+    points[base + 1u] = f32(row) + cells[index * 3u + 1u] * time_scale;
+    points[base + 2u] = center_power;
+    points[base + 3u] = confidence;
 }}
 "#,
         chunk_size = chunk_size,
@@ -1108,7 +1107,6 @@ fn main(
         prior_weight = PRIOR_WEIGHT,
         incoherence = INCOHERENCE_VARIANCE,
         prior_probability = PRIOR_PROBABILITY,
-        quantize = quantize_definitions(),
         workgroup_size = WORKGROUP_SIZE,
     )
 }

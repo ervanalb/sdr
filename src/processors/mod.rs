@@ -15,7 +15,7 @@
 //! | processor                | input                          | output                            |
 //! |--------------------------|--------------------------------|-----------------------------------|
 //! | [`Stft`]                 | complex `i8` or `f32`          | DC-centered complex spectra       |
-//! | [`Spectrogram`]          | complex `i8` or `f32`          | fixed-point power levels (`u16`)  |
+//! | [`Spectrogram`]          | complex `i8` or `f32`          | real power per cell (`f32`)       |
 //! | [`ReassignedSpectrogram`]| complex `i8` or `f32`          | `[x, y, power, confidence]` points |
 //! | [`Istft`]                | DC-centered complex spectra    | complex time samples              |
 //! | [`RealStft`]             | real `f32`                     | one-sided complex spectra         |

@@ -16,7 +16,7 @@ wgpu = "31"
 | Processor | Turns | Into |
 |-----------|-------|------|
 | `Stft<T>` | complex `i8` or `f32` samples | overlapping, windowed, DC-centered spectra |
-| `Spectrogram<T>` | complex `i8` or `f32` samples | fixed-point dBFS power levels |
+| `Spectrogram<T>` | complex `i8` or `f32` samples | windowed power spectra |
 | `ReassignedSpectrogram<T>` | complex `i8` or `f32` samples | reassigned `[x, y, power, confidence]` points |
 | `Istft` | DC-centered spectra | complex time samples at a new rate |
 | `RealStft` | real `f32` samples | one-sided complex spectra |
@@ -44,9 +44,9 @@ fn spectrogram(
     let mut spectrogram = Spectrogram::<f32>::new(device, 1024)?;
     let chunks = samples.size() / spectrogram.chunk_bytes();
 
-    // `u16` levels, linear in dBFS over a fixed -120..0 dB range.
-    let levels = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("levels"),
+    // One `f32` power per time-frequency cell.
+    let powers = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("powers"),
         size: spectrogram.output_size(chunks),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
@@ -67,7 +67,7 @@ fn spectrogram(
     spectrogram.encode(
         device,
         TypedBufferSlice::new(samples.slice(..), [chunks, 1024, 1])?,
-        TypedBufferSlice::new(levels.slice(..), [2 * chunks, 1024, 1])?,
+        TypedBufferSlice::new(powers.slice(..), [2 * chunks, 1024, 1])?,
         [scratch[0].slice(..), scratch[1].slice(..)],
         &mut encoder,
     )?;

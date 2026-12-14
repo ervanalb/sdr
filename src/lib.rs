@@ -96,8 +96,8 @@
 //! Ten processors are included. The complex [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering, input
 //! readers, and GPU plumbing. The spectrogram reduces each spectral sample to
-//! a fixed-point dB level; the reassigned variant computes two extra FFTs and
-//! emits quantized `[x, y, power, confidence]` points, where the confidence
+//! its raw power; the reassigned variant computes two extra FFTs and emits
+//! `[x, y, power, confidence]` points, where the confidence
 //! comes from a weighted plane fit over each cell's neighborhood; the inverse
 //! STFT selects a bin range, inverse-transforms it with an arbitrary-length
 //! Bluestein FFT, overlap-adds the rows, and repacks the result into fixed-size

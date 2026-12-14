@@ -55,7 +55,7 @@ fn run<T>(
     chunk: usize,
     chunks: usize,
     samples: &[u8],
-) -> Vec<[u16; 4]>
+) -> Vec<[f32; 4]>
 where
     Complex<T>: TypedElement,
 {
@@ -84,7 +84,7 @@ where
             device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
                 .expect("input shape"),
-            TypedBufferSlice::<u16>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 4])
+            TypedBufferSlice::<f32>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 4])
                 .expect("output shape"),
             scratch_slices(&scratch),
             &mut encoder,
@@ -146,22 +146,21 @@ fn tone_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: u
         let base = frame * chunk;
         let point = (0..chunk)
             .map(|bin| points[base + bin])
-            .max_by_key(|point| point[2])
+            .max_by(|a, b| a[2].total_cmp(&b[2]))
             .unwrap();
         let [x, y, _power, _confidence] = point;
 
-        let decoded = (f64::from(x) / 65535.0) * chunk as f64;
-        let distance = (decoded - expected).rem_euclid(chunk as f64);
+        let distance = (f64::from(x) - expected).rem_euclid(chunk as f64);
         let distance = distance.min(chunk as f64 - distance);
         assert!(
             distance < 0.02,
-            "chunk {chunk}, frame {frame}: tone at {f0} reassigned to {decoded}, \
+            "chunk {chunk}, frame {frame}: tone at {f0} reassigned to {x}, \
              expected {expected}"
         );
 
-        let time = (f64::from(y) / 65535.0 * frames as f64 - frame as f64) * half as f64;
+        let time = (f64::from(y) - frame as f64) * half as f64;
         assert!(
-            time.abs() < 0.1,
+            time.abs() < 0.05,
             "chunk {chunk}, frame {frame}: steady tone has time adjustment {time}"
         );
     }
@@ -247,7 +246,7 @@ fn state_continuation<T>(
                     [count as u64, chunk as u64, 1],
                 )
                 .unwrap(),
-                TypedBufferSlice::<u16>::new(output.slice(..), [2 * count as u64, chunk as u64, 4])
+                TypedBufferSlice::<f32>::new(output.slice(..), [2 * count as u64, chunk as u64, 4])
                     .unwrap(),
                 scratch_slices(&scratch),
                 &mut encoder,
@@ -262,48 +261,36 @@ fn state_continuation<T>(
 
     let reference = reference_reassigned_points(stream, chunk);
     let frames_first = 2 * split;
-    let frames_second = 2 * (chunks - split);
     assert_eq!(first.len(), frames_first * chunk);
-    assert_eq!(second.len(), frames_second * chunk);
+    assert_eq!(second.len(), 2 * (chunks - split) * chunk);
 
-    // Each call normalizes `y` over its own frames, so convert both parts back
-    // to an absolute frame position before comparing with the single-call
-    // reference.
-    let total = (frames_first + frames_second) as f64;
     let frame_peak = |frame: usize| {
         reference[frame * chunk..(frame + 1) * chunk]
             .iter()
             .map(|point| point[2])
-            .max()
-            .unwrap_or(0)
+            .fold(0.0f32, f32::max)
     };
     for (index, point) in first.iter().enumerate() {
-        let mut adjusted = *point;
-        let absolute = f64::from(point[1]) / 65535.0 * frames_first as f64;
-        adjusted[1] = quantize_unit_host(absolute / total);
         let frame = index / chunk;
         // Confidence reads the next row, which this call does not produce.
         let check_confidence = frame + 1 < frames_first;
-        let y_saturated = point[1] == 0 || point[1] == 65535;
         assert_time_power_close(
-            &adjusted,
+            point,
             &reference[index],
             index,
             chunk,
             frame_peak(frame),
             check_confidence,
-            y_saturated,
         );
     }
     for (index, point) in second.iter().enumerate() {
         let global = index + frames_first * chunk;
-        let mut adjusted = *point;
-        let absolute = f64::from(point[1]) / 65535.0 * frames_second as f64;
-        adjusted[1] = quantize_unit_host((frames_first as f64 + absolute) / total);
         let frame = frames_first + index / chunk;
+        // `y` is an absolute frame position, so shift the second call's rows.
+        let mut adjusted = *point;
+        adjusted[1] += frames_first as f32;
         // Confidence reads the previous row, which this call does not produce.
         let check_confidence = index / chunk > 0;
-        let y_saturated = point[1] == 0 || point[1] == 65535;
         assert_time_power_close(
             &adjusted,
             &reference[global],
@@ -311,51 +298,43 @@ fn state_continuation<T>(
             chunk,
             frame_peak(frame),
             check_confidence,
-            y_saturated,
         );
     }
 }
 
 fn assert_time_power_close(
-    actual: &[u16; 4],
-    reference: &[u16; 4],
+    actual: &[f32; 4],
+    reference: &[f32; 4],
     index: usize,
     chunk: usize,
-    frame_peak: u16,
+    frame_peak: f32,
     check_confidence: bool,
-    y_saturated: bool,
 ) {
     let [ax, ay, ap, ac] = *actual;
     let [rx, ry, rp, rc] = *reference;
-    let reliable = rp > 0 && i32::from(frame_peak) - i32::from(rp) <= RELIABLE_LEVEL_DROP;
+    let reliable = rp > 0.0 && rp > frame_peak * 1.0e-4;
     if reliable {
-        let mut dx = i32::from(ax) - i32::from(rx);
-        if dx > 32767 {
-            dx -= 65535;
-        } else if dx < -32767 {
-            dx += 65535;
-        }
-        assert!(dx.abs() <= 4, "cell {index}: x {ax} vs {rx}");
-        // A reassigned time outside the call's frame span is clamped to the
-        // ends of `[0, 1]`, so split calls can lose it; skip saturated `y`.
-        if !y_saturated {
-            assert!(
-                (i32::from(ay) - i32::from(ry)).abs() <= 8,
-                "cell {index} (frame {}, bin {}): y {ay} vs {ry}",
-                index / chunk,
-                index % chunk
-            );
-        }
+        assert!(
+            (f64::from(ax) - f64::from(rx)).abs() <= 1.0e-2 + 5.0e-3 * f64::from(rx).abs(),
+            "cell {index} (frame {}, bin {}): x {ax} vs {rx}",
+            index / chunk,
+            index % chunk
+        );
+        assert!(
+            (f64::from(ay) - f64::from(ry)).abs() <= 1.0e-2 + 5.0e-3 * f64::from(ry).abs(),
+            "cell {index} (frame {}, bin {}): y {ay} vs {ry}",
+            index / chunk,
+            index % chunk
+        );
     }
     assert!(
-        (i32::from(ap) - i32::from(rp)).abs() <= 3,
-        "cell {index}: power level {ap} vs {rp}"
+        (f64::from(ap) - f64::from(rp)).abs() <= 1.0e-5 + 1.0e-2 * f64::from(rp).abs(),
+        "cell {index}: power {ap:e} vs {rp:e}"
     );
     if check_confidence {
-        let dc = (i32::from(ac) - i32::from(rc)).abs();
-        let saturated = |v: u16| v <= 256 || v >= 65535 - 256;
+        let saturated = |value: f32| value <= 0.01 || value >= 0.99;
         assert!(
-            dc <= 128 || (saturated(ac) && saturated(rc)),
+            (ac - rc).abs() <= 0.01 || (saturated(ac) && saturated(rc)),
             "cell {index}: confidence {ac} vs {rc}"
         );
     }
@@ -398,7 +377,7 @@ fn reassigned_reset_state_starts_a_new_stream() {
             .encode(
                 &device,
                 TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
-                TypedBufferSlice::<u16>::new(
+                TypedBufferSlice::<f32>::new(
                     output.slice(..),
                     [2 * chunks as u64, chunk as u64, 4],
                 )
@@ -443,7 +422,7 @@ fn reassigned_does_not_mutate_the_input() {
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
-            TypedBufferSlice::<u16>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 4])
+            TypedBufferSlice::<f32>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 4])
                 .unwrap(),
             scratch_slices(&scratch),
             &mut encoder,
@@ -478,7 +457,7 @@ fn reassigned_validates_slices() {
     let output_shape = [2, 64, 4];
 
     let mut encode = |input: TypedBufferSlice<'_, Complex<f32>>,
-                      output: TypedBufferSlice<'_, u16>,
+                      output: TypedBufferSlice<'_, f32>,
                       scratch: [wgpu::BufferSlice<'_>; 5]| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
@@ -508,7 +487,7 @@ fn reassigned_validates_slices() {
 
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), [2, 64, 1]).unwrap(),
+        TypedBufferSlice::new(output.slice(..), [2, 64, 1]).unwrap(),
         scratch_slices(&scratch),
     )
     .unwrap_err();
@@ -519,7 +498,7 @@ fn reassigned_validates_slices() {
 
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         [
             scratch[0].slice(0..spectrum_size - 4),
             scratch[1].slice(..),
@@ -542,7 +521,7 @@ fn reassigned_validates_slices() {
 
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         [
             scratch[0].slice(..),
             scratch[1].slice(..),
@@ -583,7 +562,7 @@ fn reassigned_validates_slices() {
     });
     let err = encode(
         TypedBufferSlice::new(unstorable.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         scratch_slices(&scratch),
     )
     .unwrap_err();
@@ -595,7 +574,7 @@ fn reassigned_validates_slices() {
     // Scratch buffers must be distinct.
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         [
             scratch[0].slice(..),
             scratch[0].slice(..),
@@ -621,7 +600,6 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
     };
     let chunk = 64usize;
     let chunks = 4usize;
-    let frames = 2 * chunks;
 
     for position in [5usize, 17, 67, 130, 200] {
         let mut samples = vec![0.0f32; chunks * chunk * 2];
@@ -638,13 +616,12 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
         );
 
         for (cell, point) in points.iter().enumerate() {
-            if point[2] == 0 {
+            if point[2] == 0.0 {
                 continue;
             }
-            let reassigned_time =
-                f64::from(point[1]) / 65535.0 * frames as f64 * chunk as f64 / 2.0;
+            let reassigned_time = f64::from(point[1]) * chunk as f64 / 2.0;
             assert!(
-                (reassigned_time - position as f64).abs() < 0.02,
+                (reassigned_time - position as f64).abs() < 1e-2,
                 "impulse at {position}, frame {}, bin {}: reassigned to {reassigned_time}",
                 cell / chunk,
                 cell % chunk
@@ -654,7 +631,7 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
 }
 
 /// The power entry is defined to be the squared magnitude of the STFT output,
-/// so the spectrogram's level and the reassigned point power must agree.
+/// so the two processors must agree on it.
 #[test]
 fn reassigned_power_matches_stft() {
     let Some((device, queue)) = setup() else {
@@ -706,10 +683,9 @@ fn reassigned_power_matches_stft() {
 
     for (cell, point) in points.iter().enumerate() {
         let power = f64::from(spectra[2 * cell]).powi(2) + f64::from(spectra[2 * cell + 1]).powi(2);
-        let expected = quantize_power_host(power);
         assert!(
-            (i32::from(point[2]) - i32::from(expected)).abs() <= 2,
-            "cell {cell}: level {} vs STFT magnitude squared level {expected}",
+            (f64::from(point[2]) - power).abs() <= 1e-6 + 1e-4 * power.abs(),
+            "cell {cell}: power {:e} vs STFT magnitude squared {power:e}",
             point[2]
         );
     }
@@ -744,20 +720,16 @@ fn reassigned_confidence_exceeds_base_rate_on_a_tone() {
         bytemuck::cast_slice(&samples),
     );
 
-    let base_rate = quantize_unit_host(0.5);
-    let mut checked = 0;
     for frame in 1..frames {
         let base = frame * chunk;
-        let (_, peak) = (0..chunk)
-            .map(|bin| (bin, points[base + bin]))
-            .max_by_key(|(_, point)| point[2])
+        let peak = (0..chunk)
+            .map(|bin| points[base + bin])
+            .max_by(|a, b| a[2].total_cmp(&b[2]))
             .unwrap();
         assert!(
-            peak[3] >= base_rate,
-            "frame {frame}: peak confidence {} is below the base rate {base_rate}",
+            peak[3] >= 0.5,
+            "frame {frame}: peak confidence {} is below the base rate",
             peak[3]
         );
-        checked += 1;
     }
-    assert!(checked > 0);
 }

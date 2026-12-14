@@ -1,11 +1,10 @@
-//! Fixed-point spectrogram processor.
+//! Power spectrogram processor.
 //!
 //! [`Spectrogram`] turns a stream of complex samples into overlapping,
-//! windowed power spectra, quantized to `u16`. Its framing, input
-//! normalization, overlap state, windowing, and FFT are identical to
-//! [`Stft`](super::Stft); the difference is that each complex spectral sample
-//! is reduced to its squared magnitude, converted to dBFS, and stored as a
-//! fixed-point level.
+//! windowed power spectra. Its framing, input normalization, overlap state,
+//! windowing, and FFT are identical to [`Stft`](super::Stft); the difference is
+//! that each complex spectral sample is reduced to its squared magnitude, so
+//! the output is a dense array of real powers instead of complex spectra.
 //!
 //! Complex `i8` input is divided by 128, so it is normalized to `[-1, 1)`;
 //! complex `f32` input passes through unchanged.
@@ -59,14 +58,10 @@
 //!
 //! ```text
 //! power = abs(X_w[k])^2
-//! db    = 10 log10(power)
-//! level = clamp((db + 120) / 120, 0, 1)
 //! ```
 //!
-//! and the stored `u16` is `round(level * 65535)`. The encoding is therefore
-//! linear in dBFS over a fixed `[-120, 0]` dB range: `0` is silence (or any
-//! power at or below `-120` dBFS) and `65535` is `0` dBFS (or any larger
-//! power). One step is about `0.0018` dB.
+//! The output is plain `f32`: no logarithm, fixed-point encoding, or clamping
+//! is applied.
 //!
 //! # Frames and state
 //!
@@ -77,9 +72,9 @@
 //!
 //! # Output layout
 //!
-//! Output frames are packed back-to-back, each `chunk_size` `u16` levels in
-//! the same DC-centered bin order as [`Stft`](super::Stft). Frame `f`, bin `m`
-//! therefore lives at `f * chunk_size + m` `u16`s into the output slice.
+//! Output frames are packed back-to-back, each `chunk_size` powers in the same
+//! DC-centered bin order as [`Stft`](super::Stft). Frame `f`, bin `m` therefore
+//! lives at `f * chunk_size + m` `f32`s into the output slice.
 //!
 //! # Buffer contract
 //!
@@ -89,11 +84,13 @@
 //! | buffer  | shape                    | bytes                                   |
 //! |---------|--------------------------|-----------------------------------------|
 //! | input   | `[n, chunk_size, 1]`     | `n * chunk_size * sample_bytes`         |
-//! | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 2`                |
+//! | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 4`                |
 //! | scratch | two distinct buffers     | each [`Spectrogram::scratch_size`]`(n)` |
 //!
 //! All underlying buffers need [`STORAGE`](wgpu::BufferUsages::STORAGE)
-//! usage. The two scratch buffers must not alias one another.
+//! usage. The two scratch buffers must not alias one another. Only stages
+//! before the last write to scratch, so a single-stage plan (chunk sizes 2 and
+//! 4) leaves it unused.
 
 use std::marker::PhantomData;
 
@@ -102,19 +99,18 @@ use num_complex::Complex;
 use crate::error::{Error, Result};
 use crate::slice::{TypedBufferSlice, TypedElement};
 
-use super::shared::{self, COMPLEX_F32_BYTES, InputKind, WORKGROUP_SIZE, quantize_definitions};
+use super::shared::{self, COMPLEX_F32_BYTES, InputKind, WORKGROUP_SIZE};
 
-/// Bytes per `u16` output level.
-const LEVEL_BYTES: u64 = <u16 as TypedElement>::BYTE_SIZE;
+/// Bytes per `f32` output cell.
+const POWER_BYTES: u64 = core::mem::size_of::<f32>() as u64;
 
-/// WGSL fragment that reduces an FFT output sample to its linear power and
-/// writes it in the DC-centered bin layout.
+/// WGSL fragment that reduces an FFT output sample to its squared magnitude
+/// and writes it in the DC-centered bin layout.
 ///
 /// The FFT's unscaled output is scaled by `1 / N` here, matching the
-/// [`Stft`](super::Stft) store. Only one `f32` is written per cell, so the last
-/// stage's destination is a power array rather than a complex spectrum.
+/// [`Stft`](super::Stft) store.
 const POWER_STORE_DEFINITION: &str = r#"
-fn store_level(frame: u32, index: u32, value: vec2<f32>) {
+fn store_power(frame: u32, index: u32, value: vec2<f32>) {
     let shifted = (index + (N >> 1u)) & (N - 1u);
     let base = frame * N + shifted;
     let inverse_n = 1.0 / f32(N);
@@ -123,16 +119,16 @@ fn store_level(frame: u32, index: u32, value: vec2<f32>) {
 "#;
 
 /// The name of the power store function.
-const POWER_STORE_FN: &str = "store_level";
+const POWER_STORE_FN: &str = "store_power";
 
-/// A fixed-point spectrogram processor.
+/// A power spectrogram processor.
 ///
 /// `T` is the input scalar type: `f32` or `i8`. Input buffers hold
-/// [`Complex<T>`] samples; output buffers hold `u16` levels. Use
+/// [`Complex<T>`] samples; output buffers hold `f32` powers. Use
 /// `Spectrogram::<f32>::new` or `Spectrogram::<i8>::new`.
 ///
-/// See the [module documentation](self) for the level encoding, an example,
-/// and the buffer contract, and the
+/// See the [module documentation](self) for the definition, an example, and
+/// the buffer contract, and the
 /// [processor conventions](crate::processors) for the shared API shape.
 #[derive(Debug)]
 pub struct Spectrogram<T> {
@@ -143,8 +139,6 @@ pub struct Spectrogram<T> {
     state: wgpu::Buffer,
     bind_group_layout: wgpu::BindGroupLayout,
     stages: Vec<shared::StagePipeline>,
-    pack_layout: wgpu::BindGroupLayout,
-    pack_pipeline: wgpu::ComputePipeline,
     state_pipeline: wgpu::ComputePipeline,
     /// Workgroups in the state-update dispatch (fixed by the chunk size).
     state_workgroups: u32,
@@ -205,23 +199,6 @@ impl<T> Spectrogram<T> {
             "wgpu-sdr spectrogram",
         );
 
-        let pack_layout = shared::create_bind_group_layout(
-            device,
-            "wgpu-sdr spectrogram pack bind group layout",
-            &[read, write],
-        );
-        let pack_pipeline_layout = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr spectrogram pack pipeline layout",
-            &pack_layout,
-        );
-        let pack_pipeline = shared::create_pipeline(
-            device,
-            &pack_pipeline_layout,
-            &pack_shader(),
-            "wgpu-sdr spectrogram pack",
-        );
-
         let state_pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
@@ -237,8 +214,6 @@ impl<T> Spectrogram<T> {
             state: state_buffer,
             bind_group_layout,
             stages,
-            pack_layout,
-            pack_pipeline,
             state_pipeline,
             state_workgroups: limits.state_workgroups,
             buffer_alignment: limits.buffer_alignment,
@@ -258,15 +233,16 @@ impl<T> Spectrogram<T> {
         input_chunks
             .saturating_mul(2)
             .saturating_mul(u64::from(self.chunk_size))
-            .saturating_mul(LEVEL_BYTES)
+            .saturating_mul(POWER_BYTES)
     }
 
     /// Scratch bytes required for **each** of the two scratch buffers.
     ///
-    /// The FFT stages ping-pong between the two buffers, so they must be
-    /// distinct. A single-stage plan (chunk sizes 2 and 4) writes only the
-    /// first; both are still required so the call shape is uniform. Scratch is
-    /// never read before being written and is dead after a call.
+    /// FFT stages before the last ping-pong between the two buffers, so they
+    /// must be distinct. The last stage writes directly to the caller's
+    /// output; a single-stage plan (chunk sizes 2 and 4) leaves scratch
+    /// unused. Scratch is never read before being written and is dead after a
+    /// call.
     pub fn scratch_size(&self, input_chunks: u64) -> u64 {
         spectrum_bytes(input_chunks, u64::from(self.chunk_size))
     }
@@ -284,8 +260,8 @@ impl<T> Spectrogram<T> {
     ///
     /// `input` is a typed slice of complex samples in the processor's input
     /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
-    /// `u16` levels, shaped `[2 * chunks, chunk_size, 1]` (see the
-    /// [module documentation](self) for the level encoding). `scratch` holds
+    /// `f32` powers, shaped `[2 * chunks, chunk_size, 1]` (see the
+    /// [module documentation](self) for the power definition). `scratch` holds
     /// two distinct raw slices of FFT work buffers, each at least
     /// [`Self::scratch_size`] bytes. All underlying buffers must be created
     /// with [`wgpu::BufferUsages::STORAGE`].
@@ -310,7 +286,7 @@ impl<T> Spectrogram<T> {
         &mut self,
         device: &wgpu::Device,
         input: TypedBufferSlice<'_, Complex<T>>,
-        output: TypedBufferSlice<'_, u16>,
+        output: TypedBufferSlice<'_, f32>,
         scratch: [wgpu::BufferSlice<'_>; 2],
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()>
@@ -354,9 +330,6 @@ impl<T> Spectrogram<T> {
         let cells = frames
             .checked_mul(chunk_samples)
             .ok_or(Error::AddressOverflow { what: "cell count" })?;
-        if !cells.is_multiple_of(2) {
-            return Err(Error::AddressOverflow { what: "cell count" });
-        }
 
         let input_bytes = chunks
             .checked_mul(self.chunk_bytes)
@@ -369,11 +342,8 @@ impl<T> Spectrogram<T> {
                 .ok_or(Error::AddressOverflow {
                     what: "spectrum byte length",
                 })?;
-        let power_bytes = cells.checked_mul(4).ok_or(Error::AddressOverflow {
-            what: "power byte length",
-        })?;
         let output_bytes = cells
-            .checked_mul(LEVEL_BYTES)
+            .checked_mul(POWER_BYTES)
             .ok_or(Error::AddressOverflow {
                 what: "output byte length",
             })?;
@@ -398,8 +368,7 @@ impl<T> Spectrogram<T> {
             }
         }
 
-        // Intermediate stage stores index complex `f32`s up to twice the cell
-        // count; the pack pass indexes power and word arrays below that.
+        // The intermediate complex stages index up to twice the cell count.
         let max_index = cells.checked_mul(2).ok_or(Error::AddressOverflow {
             what: "sample index",
         })?;
@@ -416,26 +385,18 @@ impl<T> Spectrogram<T> {
             shared::bind_slice(&scratch[1], spectrum_bytes),
         ];
 
+        let last = self.stages.len() - 1;
         let mut bind_groups = Vec::with_capacity(self.stages.len());
         let mut source = input_binding.clone();
         for (index, _stage) in self.stages.iter().enumerate() {
-            let destination = work[index % 2].clone();
+            let destination = if index == last {
+                output_binding.clone()
+            } else {
+                work[index % 2].clone()
+            };
             bind_groups.push(self.create_bind_group(device, source.clone(), destination.clone()));
             source = destination;
         }
-
-        let result = (self.stages.len() - 1) % 2;
-        let power_binding = shared::bind_slice(&scratch[result], power_bytes);
-        let pack_bind_group = shared::create_bind_group(
-            device,
-            &self.pack_layout,
-            "wgpu-sdr spectrogram pack bind group",
-            &[
-                wgpu::BindingResource::Buffer(power_binding),
-                wgpu::BindingResource::Buffer(output_binding),
-            ],
-        );
-        let (pack_x, pack_y) = shared::split_dispatch(cells / 2, self.max_frames)?;
 
         let state_bind_group = self.create_bind_group(device, input_binding, work[0].clone());
 
@@ -449,10 +410,6 @@ impl<T> Spectrogram<T> {
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.dispatch_workgroups(stage.workgroups, frames as u32, 1);
             }
-
-            pass.set_pipeline(&self.pack_pipeline);
-            pass.set_bind_group(0, &pack_bind_group, &[]);
-            pass.dispatch_workgroups(pack_x, pack_y, 1);
 
             // Save the second half of the last chunk for the next call.
             pass.set_pipeline(&self.state_pipeline);
@@ -539,41 +496,6 @@ fn spectrum_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
         .saturating_mul(COMPLEX_F32_BYTES)
 }
 
-/// WGSL that packs two adjacent linear-power cells into one `u32`.
-///
-/// The output region is `u16` cells, but WGSL storage arrays are 32-bit, so
-/// each word holds the lower-index cell in its low half and the next cell in
-/// its high half. Every invocation owns one word, so no read-modify-write
-/// races occur.
-fn pack_shader() -> String {
-    format!(
-        r#"
-@group(0) @binding(0) var<storage, read> power: array<f32>;
-@group(0) @binding(1) var<storage, read_write> packed: array<u32>;
-
-{quantize}
-
-@compute @workgroup_size({workgroup_size}, 1, 1)
-fn main(
-    @builtin(workgroup_id) workgroup: vec3<u32>,
-    @builtin(num_workgroups) groups: vec3<u32>,
-    @builtin(local_invocation_index) local_index: u32,
-) {{
-    let words = arrayLength(&packed);
-    let word = (workgroup.y * groups.x + workgroup.x) * {workgroup_size}u + local_index;
-    if (word >= words) {{
-        return;
-    }}
-    let low = quantize_power(power[word * 2u]);
-    let high = quantize_power(power[word * 2u + 1u]);
-    packed[word] = low | (high << 16u);
-}}
-"#,
-        quantize = quantize_definitions(),
-        workgroup_size = WORKGROUP_SIZE,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +542,5 @@ mod tests {
                 }
             }
         }
-        validate(&pack_shader());
     }
 }

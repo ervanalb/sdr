@@ -35,12 +35,6 @@ impl TypedElement for [f32; 3] {
     const BYTE_SIZE: u64 = 3 * core::mem::size_of::<f32>() as u64;
 }
 
-impl TypedElement for u16 {
-    /// One fixed-point scalar: a spectrogram level, a normalized coordinate,
-    /// or a confidence.
-    const BYTE_SIZE: u64 = core::mem::size_of::<u16>() as u64;
-}
-
 /// A [`wgpu::BufferSlice`] of `T` with a three-dimensional shape.
 ///
 /// The shape is `[rows, columns, channels]`; the number of elements is the

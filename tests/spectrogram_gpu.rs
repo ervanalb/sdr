@@ -1,5 +1,4 @@
-//! End-to-end fixed-point spectrogram tests on a real (or software) wgpu
-//! adapter.
+//! End-to-end spectrogram tests on a real (or software) wgpu adapter.
 //!
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
@@ -71,10 +70,10 @@ fn spectrogram_complex_i8_all_chunk_sizes() {
     }
 }
 
-fn read_levels(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u16> {
+fn read_powers(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<f32> {
     read(device, queue, buffer)
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
         .collect()
 }
 
@@ -142,14 +141,14 @@ fn state_continuation<T>(
                     [count as u64, chunk as u64, 1],
                 )
                 .unwrap(),
-                TypedBufferSlice::<u16>::new(output.slice(..), [2 * count as u64, chunk as u64, 1])
+                TypedBufferSlice::<f32>::new(output.slice(..), [2 * count as u64, chunk as u64, 1])
                     .unwrap(),
                 [scratch[0].slice(..), scratch[1].slice(..)],
                 &mut encoder,
             )
             .unwrap();
         submit(device, queue, encoder);
-        read_levels(device, queue, &output)
+        read_powers(device, queue, &output)
     };
 
     let mut actual = part(0, split);
@@ -159,8 +158,8 @@ fn state_continuation<T>(
     assert_eq!(actual.len(), reference.len());
     for (index, (&a, &r)) in actual.iter().zip(&reference).enumerate() {
         assert!(
-            (i32::from(a) - i32::from(r)).abs() <= 3,
-            "frame {}, bin {}: level {a} vs {r}",
+            (f64::from(a) - f64::from(r)).abs() <= 1.0e-5 + 1.0e-3 * f64::from(r).abs(),
+            "frame {}, bin {}: power {a:e} vs {r:e}",
             index / chunk,
             index % chunk
         );
@@ -199,7 +198,7 @@ fn spectrogram_reset_state_starts_a_new_stream() {
             .encode(
                 &device,
                 TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
-                TypedBufferSlice::<u16>::new(
+                TypedBufferSlice::<f32>::new(
                     output.slice(..),
                     [2 * chunks as u64, chunk as u64, 1],
                 )
@@ -211,12 +210,12 @@ fn spectrogram_reset_state_starts_a_new_stream() {
         submit(&device, &queue, encoder);
     }
 
-    let actual = read_levels(&device, &queue, &output);
+    let actual = read_powers(&device, &queue, &output);
     let reference = reference_spectrogram(&stream, chunk);
     for (index, (&a, &r)) in actual.iter().zip(&reference).enumerate() {
         assert!(
-            (i32::from(a) - i32::from(r)).abs() <= 3,
-            "frame {}, bin {}: level {a} vs {r}",
+            (f64::from(a) - f64::from(r)).abs() <= 1.0e-5 + 1.0e-3 * f64::from(r).abs(),
+            "frame {}, bin {}: power {a:e} vs {r:e}",
             index / chunk,
             index % chunk
         );
@@ -246,7 +245,7 @@ fn spectrogram_does_not_mutate_the_input() {
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
-            TypedBufferSlice::<u16>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
+            TypedBufferSlice::<f32>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
                 .unwrap(),
             [scratch[0].slice(..), scratch[1].slice(..)],
             &mut encoder,
@@ -280,7 +279,7 @@ fn spectrogram_validates_slices() {
     let output_shape = [2, 64, 1];
 
     let mut encode = |input: TypedBufferSlice<'_, Complex<f32>>,
-                      output: TypedBufferSlice<'_, u16>,
+                      output: TypedBufferSlice<'_, f32>,
                       scratch: [wgpu::BufferSlice<'_>; 2]| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
@@ -298,7 +297,7 @@ fn spectrogram_validates_slices() {
 
     let err = encode(
         TypedBufferSlice::new(input.slice(..), [chunk_bytes / 8, 1, 1]).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         [scratch[0].slice(..), scratch[1].slice(..)],
     )
     .unwrap_err();
@@ -320,7 +319,7 @@ fn spectrogram_validates_slices() {
 
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         [scratch[0].slice(0..scratch_size - 4), scratch[1].slice(..)],
     )
     .unwrap_err();
@@ -354,7 +353,7 @@ fn spectrogram_validates_slices() {
     });
     let err = encode(
         TypedBufferSlice::new(unstorable.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         [scratch[0].slice(..), scratch[1].slice(..)],
     )
     .unwrap_err();
@@ -365,7 +364,7 @@ fn spectrogram_validates_slices() {
 
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
-        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
         [scratch[0].slice(..), scratch[0].slice(..)],
     )
     .unwrap_err();
@@ -375,10 +374,10 @@ fn spectrogram_validates_slices() {
     );
 }
 
-/// A full-scale complex tone at an integer bin should land near 0 dBFS minus
-/// the Hann window's coherent gain (about -6 dB).
+/// A full-scale complex tone at an integer bin lands at the Hann window's
+/// coherent gain squared, about `0.25`.
 #[test]
-fn spectrogram_tone_level_is_in_the_expected_range() {
+fn spectrogram_tone_power_is_in_the_expected_range() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -410,7 +409,7 @@ fn spectrogram_tone_level_is_in_the_expected_range() {
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
-            TypedBufferSlice::<u16>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
+            TypedBufferSlice::<f32>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
                 .unwrap(),
             [scratch[0].slice(..), scratch[1].slice(..)],
             &mut encoder,
@@ -418,16 +417,15 @@ fn spectrogram_tone_level_is_in_the_expected_range() {
         .unwrap();
     submit(&device, &queue, encoder);
 
-    let levels = read_levels(&device, &queue, &output);
+    let powers = read_powers(&device, &queue, &output);
     let expected = reference_spectrogram(&stream, chunk);
-    assert_eq!(levels.len(), expected.len());
-    // Frame 0 is half silence by construction, so its peak is 6 dB lower.
-    for (frame, window) in levels.chunks(chunk).enumerate().skip(1) {
-        let peak = *window.iter().max().unwrap();
-        let db = level_db(peak);
+    assert_eq!(powers.len(), expected.len());
+    // Frame 0 is half silence by construction, so its peak is a quarter.
+    for (frame, window) in powers.chunks(chunk).enumerate().skip(1) {
+        let peak = window.iter().copied().fold(0.0f32, f32::max);
         assert!(
-            (-9.0..=-4.0).contains(&db),
-            "frame {frame}: peak level {db} dBFS is outside the expected window"
+            (0.2..=0.3).contains(&peak),
+            "frame {frame}: peak power {peak} is outside the expected window"
         );
     }
 }
