@@ -10,6 +10,7 @@ use sdr::hardware::{Hardware, HardwareParams};
 use sdr::processor::ProcessorParameters;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::ui::Viewport;
+use sdr::ui_glyphs;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -485,7 +486,10 @@ impl eframe::App for SdrApp {
                 });
 
                 ui.add_enabled_ui(!is_recording, |ui| {
-                    if ui.add_sized(button_size, egui::Button::new("⏮")).clicked() {
+                    if ui
+                        .add_sized(button_size, egui::Button::new(ui_glyphs::PREVIOUS))
+                        .clicked()
+                    {
                         // Seek to beginning: find earliest clip start time
                         if let Some(time) = self.document.document.earliest_time() {
                             self.playhead = time;
@@ -493,7 +497,10 @@ impl eframe::App for SdrApp {
                         }
                     }
 
-                    if ui.add_sized(button_size, egui::Button::new("⏭")).clicked() {
+                    if ui
+                        .add_sized(button_size, egui::Button::new(ui_glyphs::NEXT))
+                        .clicked()
+                    {
                         // Seek to end: find latest clip end time
                         if let Some(time) = self.document.document.latest_time() {
                             self.playhead = time;
@@ -502,7 +509,7 @@ impl eframe::App for SdrApp {
                     }
                 });
 
-                let record_button = egui::Button::new("⏺").fill(if is_recording {
+                let record_button = egui::Button::new(ui_glyphs::RECORD).fill(if is_recording {
                     ui.visuals().selection.bg_fill
                 } else {
                     ui.visuals().widgets.inactive.weak_bg_fill
@@ -546,7 +553,10 @@ impl eframe::App for SdrApp {
                     };
                 }
 
-                if ui.add_sized(button_size, egui::Button::new("⏹")).clicked() {
+                if ui
+                    .add_sized(button_size, egui::Button::new(ui_glyphs::STOP))
+                    .clicked()
+                {
                     // Stop
                     self.loop_enabled = false;
                     self.playback_state = None;
@@ -559,7 +569,7 @@ impl eframe::App for SdrApp {
                     )
                 });
 
-                let play_button = egui::Button::new("▶").fill(if is_playing {
+                let play_button = egui::Button::new(ui_glyphs::PLAY).fill(if is_playing {
                     ui.visuals().selection.bg_fill
                 } else {
                     ui.visuals().widgets.inactive.weak_bg_fill
@@ -600,11 +610,12 @@ impl eframe::App for SdrApp {
                 }
 
                 ui.add_enabled_ui(self.playback_state.is_none(), |ui| {
-                    let loop_button = egui::Button::new("🔁").fill(if self.loop_enabled {
-                        ui.visuals().selection.bg_fill
-                    } else {
-                        ui.visuals().widgets.inactive.weak_bg_fill
-                    });
+                    let loop_button =
+                        egui::Button::new(ui_glyphs::LOOP).fill(if self.loop_enabled {
+                            ui.visuals().selection.bg_fill
+                        } else {
+                            ui.visuals().widgets.inactive.weak_bg_fill
+                        });
 
                     if ui.add_sized(button_size, loop_button).clicked() {
                         // Toggle loop (only when not playing/recording)

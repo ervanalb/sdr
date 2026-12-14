@@ -21,6 +21,7 @@ use crate::{
         PlayState, StreamTransmissionResponse, TransmissionInspectorState, Viewport,
         stream_transmission_ui,
     },
+    ui_glyphs,
 };
 use std::any::Any;
 
@@ -1331,13 +1332,13 @@ impl ProcessorUi for FmUi {
             // Playback controls
             ui.horizontal(|ui| {
                 let (enabled, play_text) = match inspector.play_state {
-                    PlayState::PlayTemp { .. } => (false, "⏸"),
-                    PlayState::Play => (true, "⏸"),
-                    PlayState::Paused => (true, "▶"),
+                    PlayState::PlayTemp { .. } => (false, ui_glyphs::PAUSE),
+                    PlayState::Play => (true, ui_glyphs::PAUSE),
+                    PlayState::Paused => (true, ui_glyphs::PLAY),
                 };
 
                 // Seek backwards button
-                let prev_button = ui.add_enabled(enabled, egui::Button::new("⏮"));
+                let prev_button = ui.add_enabled(enabled, egui::Button::new(ui_glyphs::PREVIOUS));
                 if prev_button.double_clicked() {
                     // Double-click: go to previous transmission if it exists
                     if inspector.transmission_id > 0 {
@@ -1374,7 +1375,7 @@ impl ProcessorUi for FmUi {
                 }
 
                 // Seek forward button
-                let next_button = ui.add_enabled(enabled, egui::Button::new("⏭"));
+                let next_button = ui.add_enabled(enabled, egui::Button::new(ui_glyphs::NEXT));
                 if next_button.clicked() {
                     if let Some(transmission) =
                         fm_history.transmissions.get(&inspector.transmission_id)
@@ -1399,7 +1400,7 @@ impl ProcessorUi for FmUi {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    if ui.button("✖").clicked() {
+                    if ui.button(ui_glyphs::CLOSE).clicked() {
                         close_inspector = true;
                     }
                 });

@@ -3,6 +3,7 @@ use crate::{
     document::ClipId,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
     ui::Viewport,
+    ui_glyphs,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,7 +43,7 @@ impl ProcessorGraphics {
             ui.heading("Processors");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("➕", |ui| {
+                let add_response = ui.menu_button(ui_glyphs::ADD, |ui| {
                     for (type_name, create_fn) in SpecificProcessorParameters::available_types() {
                         if ui.button(type_name).clicked() {
                             // Find the next available processor ID
@@ -90,6 +91,7 @@ impl ProcessorGraphics {
                         }
                     }
                 });
+                add_response.response.on_hover_text("Add processor");
 
                 // Search textbox
                 ui.add(
@@ -232,7 +234,7 @@ impl ProcessorGraphics {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.button("🗑").clicked() {
+                                            if ui.button(ui_glyphs::DELETE).clicked() {
                                                 *delete_confirmation_processor =
                                                     Some((*processor_id, parameters.name.clone()));
                                             }

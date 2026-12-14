@@ -21,7 +21,7 @@ eframe = { version = "0.38.0", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-egui = "0.38.0"
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 egui-wgpu = { version = "0.38.0", features = ["winit"] }
 wgpu = { version = "30.0.1", features = ["vulkan", "dx12", "metal"] }
 bytemuck = { version = "1.14", features = ["derive"] }
