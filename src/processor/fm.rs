@@ -14,6 +14,7 @@ use crate::{
     audio::{self, AudioBuffer, AudioOutput, FeedResult},
     chunked_deque::ChunkedDeque,
     document::{ClipDescriptor, ClipId},
+    fm_perf::{self, Counter, Field},
     hardware::RawIqSamples,
     id_factory::IdFactory,
     processor::{Processor, ProcessorHistory, ProcessorUi},
@@ -198,13 +199,16 @@ impl Processor for FmProcessor {
     fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
         match self.clips.entry(clip_id) {
             Entry::Vacant(e) => {
-                if let Some(processor) = ClipProcessor::new(
+                let created = fm_perf::span();
+                let processor = ClipProcessor::new(
                     &self.device,
                     &self.queue,
                     clip_id,
                     descriptor,
                     &self.parameters,
-                ) {
+                );
+                fm_perf::add(Field::ProcessorNew, created);
+                if let Some(processor) = processor {
                     e.insert(processor);
                 }
             }
@@ -536,6 +540,7 @@ impl ClipProcessor {
         sender: &mut Sender<FmMessage>,
         transmission_id_factory: &mut IdFactory,
     ) {
+        let _prof = fm_perf::Guard::new(Field::ProcessChunk);
         let (bytes, format) = match data {
             RawIqSamples::CS8(samples) => (bytemuck::cast_slice(samples), SampleFormat::I8),
             RawIqSamples::CF32(samples) => (bytemuck::cast_slice(samples), SampleFormat::F32),
@@ -550,7 +555,10 @@ impl ClipProcessor {
             }
             None => {
                 self.format = Some(format);
-                match StftKind::new(&self.device, self.fft_size, format) {
+                let created = fm_perf::span();
+                let result = StftKind::new(&self.device, self.fft_size, format);
+                fm_perf::add(Field::StftCreate, created);
+                match result {
                     Ok(stft) => self.stft = Some(stft),
                     Err(error) => {
                         log::error!(
@@ -580,11 +588,15 @@ impl ClipProcessor {
     }
 
     fn flush(&mut self, sender: &mut Sender<FmMessage>, transmission_id_factory: &mut IdFactory) {
+        let _prof = fm_perf::Guard::new(Field::Flush);
+        fm_perf::bump(Counter::Flushes);
         while let Some(pending) = self.pending.pop_front() {
             self.process_pending(pending, sender, transmission_id_factory);
         }
         if self.raw_consumed > 0 {
+            let drain = fm_perf::span();
             self.raw.drain(..self.raw_consumed);
+            fm_perf::add(Field::DrainRaw, drain);
             self.raw_consumed = 0;
         }
         self.assigned_fft_chunks = 0;
@@ -603,6 +615,7 @@ impl ClipProcessor {
         sender: &mut Sender<FmMessage>,
         transmission_id_factory: &mut IdFactory,
     ) {
+        fm_perf::bump(Counter::PendingChunks);
         let chunks = pending.fft_chunks;
         if chunks == 0 {
             self.update_transmission(
@@ -623,11 +636,13 @@ impl ClipProcessor {
         let frame_bytes = self.fft_size * format.bytes_per_sample();
         let byte_count = chunks * frame_bytes;
         debug_assert!(byte_count <= self.raw.len() - self.raw_consumed);
+        let write = fm_perf::span();
         self.queue.write_buffer(
             &self.input_buffer,
             0,
             &self.raw[self.raw_consumed..self.raw_consumed + byte_count],
         );
+        fm_perf::add(Field::WriteBuffer, write);
         self.raw_consumed += byte_count;
 
         let mut encoder = self
@@ -639,7 +654,8 @@ impl ClipProcessor {
         let chunks_u64 = chunks as u64;
         let frames = 2 * chunks_u64;
         let scratch_bytes = stft.scratch_size(chunks_u64);
-        if let Err(error) = stft.encode(
+        let encode_start = fm_perf::span();
+        let stft_result = stft.encode(
             &self.device,
             self.fft_size as u64,
             &self.input_buffer,
@@ -647,7 +663,9 @@ impl ClipProcessor {
             &self.stft_output,
             self.stft_scratch.slice(0..scratch_bytes),
             &mut encoder,
-        ) {
+        );
+        fm_perf::add(Field::EncodeStft, encode_start);
+        if let Err(error) = stft_result {
             log::error!("FM STFT encode failed: {error}");
             self.update_transmission(
                 0.0,
@@ -662,7 +680,8 @@ impl ClipProcessor {
 
         let istft_rows = self.istft.output_chunks(frames);
         let istft_output_bytes = istft_rows * self.demod_chunk as u64 * 8;
-        if let Err(error) = self.istft.encode(
+        let encode_start = fm_perf::span();
+        let istft_result = self.istft.encode(
             &self.device,
             TypedBufferSlice::new(
                 self.stft_output.slice(0..frames * self.fft_size as u64 * 8),
@@ -679,7 +698,9 @@ impl ClipProcessor {
                 self.istft_scratch[1].slice(..),
             ],
             &mut encoder,
-        ) {
+        );
+        fm_perf::add(Field::EncodeIstft, encode_start);
+        if let Err(error) = istft_result {
             log::error!("FM ISTFT encode failed: {error}");
             self.update_transmission(
                 0.0,
@@ -708,18 +729,22 @@ impl ClipProcessor {
         )
         .unwrap();
 
-        if let Err(error) = self.row_power.encode(
+        let encode_start = fm_perf::span();
+        let power_result = self.row_power.encode(
             &self.device,
             iq_binding,
             TypedBufferSlice::new(self.power_output.slice(0..power_bytes), [rows_u64, 1, 1])
                 .unwrap(),
             &mut encoder,
-        ) {
+        );
+        fm_perf::add(Field::EncodeRowPower, encode_start);
+        if let Err(error) = power_result {
             log::error!("FM row power encode failed: {error}");
         }
 
         let demod_bytes = rows_u64 * row_samples * 4;
-        if let Err(error) = self.fm_demod.encode(
+        let encode_start = fm_perf::span();
+        let demod_result = self.fm_demod.encode(
             &self.device,
             TypedBufferSlice::new(
                 self.istft_output.slice(0..iq_bytes),
@@ -732,7 +757,9 @@ impl ClipProcessor {
             )
             .unwrap(),
             &mut encoder,
-        ) {
+        );
+        fm_perf::add(Field::EncodeDemod, encode_start);
+        if let Err(error) = demod_result {
             log::error!("FM demodulator encode failed: {error}");
             self.update_transmission(
                 0.0,
@@ -749,7 +776,8 @@ impl ClipProcessor {
         let real_bins = self.demod_chunk as u64 / 2 + 1;
         let real_stft_bytes = real_frames * real_bins * 8;
         let real_scratch_bytes = self.real_stft.scratch_size(rows_u64);
-        if let Err(error) = self.real_stft.encode(
+        let encode_start = fm_perf::span();
+        let real_stft_result = self.real_stft.encode(
             &self.device,
             TypedBufferSlice::new(
                 self.demod_output.slice(0..demod_bytes),
@@ -763,7 +791,9 @@ impl ClipProcessor {
             .unwrap(),
             self.real_stft_scratch.slice(0..real_scratch_bytes),
             &mut encoder,
-        ) {
+        );
+        fm_perf::add(Field::EncodeRealStft, encode_start);
+        if let Err(error) = real_stft_result {
             log::error!("FM audio STFT encode failed: {error}");
             self.update_transmission(
                 0.0,
@@ -779,7 +809,8 @@ impl ClipProcessor {
         let audio_rows = self.real_istft.output_chunks(real_frames);
         let audio_samples = audio_rows * self.audio_chunk as u64;
         let audio_bytes = audio_samples * 4;
-        if let Err(error) = self.real_istft.encode(
+        let encode_start = fm_perf::span();
+        let real_istft_result = self.real_istft.encode(
             &self.device,
             TypedBufferSlice::new(
                 self.real_stft_output.slice(0..real_stft_bytes),
@@ -796,7 +827,9 @@ impl ClipProcessor {
                 self.real_istft_scratch[1].slice(..),
             ],
             &mut encoder,
-        ) {
+        );
+        fm_perf::add(Field::EncodeRealIstft, encode_start);
+        if let Err(error) = real_istft_result {
             log::error!("FM audio ISTFT encode failed: {error}");
             self.update_transmission(
                 0.0,
@@ -816,7 +849,8 @@ impl ClipProcessor {
         };
         let resampled_bytes = resampled_len * 4;
         if audio_rows > 0 {
-            if let Err(error) = self.resampler.encode(
+            let encode_start = fm_perf::span();
+            let resampler_result = self.resampler.encode(
                 &self.device,
                 TypedBufferSlice::new(
                     self.real_istft_output.slice(0..audio_bytes),
@@ -829,11 +863,14 @@ impl ClipProcessor {
                 )
                 .unwrap(),
                 &mut encoder,
-            ) {
+            );
+            fm_perf::add(Field::EncodeResampler, encode_start);
+            if let Err(error) = resampler_result {
                 log::error!("FM resampler encode failed: {error}");
             }
         }
 
+        let copy_start = fm_perf::span();
         if iq_bytes > 0 {
             encoder.copy_buffer_to_buffer(&self.istft_output, 0, &self.iq_staging, 0, iq_bytes);
         }
@@ -855,24 +892,47 @@ impl ClipProcessor {
                 resampled_bytes,
             );
         }
+        fm_perf::add(Field::CopyToStaging, copy_start);
+        let submit_start = fm_perf::span();
         self.queue.submit([encoder.finish()]);
+        fm_perf::add(Field::Submit, submit_start);
+        fm_perf::bump(Counter::Submissions);
+        fm_perf::add_to(Counter::FftChunks, chunks_u64);
+        fm_perf::add_to(Counter::InputBytes, byte_count as u64);
+        fm_perf::max_of(Counter::MaxFftChunksPerSubmission, chunks_u64);
 
+        let mut first_readback = true;
         let iq = if iq_bytes > 0 {
-            read_back(&self.device, &self.iq_staging, iq_bytes)
+            let data = read_back(&self.device, &self.iq_staging, iq_bytes, first_readback);
+            first_readback = false;
+            data
         } else {
             Vec::new()
         };
         let audio = if resampled_bytes > 0 {
-            read_back(&self.device, &self.audio_staging, resampled_bytes)
+            let data = read_back(
+                &self.device,
+                &self.audio_staging,
+                resampled_bytes,
+                first_readback,
+            );
+            first_readback = false;
+            data
         } else {
             Vec::new()
         };
         let power = if power_bytes > 0 {
-            read_back(&self.device, &self.power_staging, power_bytes)
+            read_back(
+                &self.device,
+                &self.power_staging,
+                power_bytes,
+                first_readback,
+            )
         } else {
             Vec::new()
         };
 
+        let parse_start = fm_perf::span();
         let energy = if power.is_empty() {
             0.0
         } else {
@@ -896,7 +956,9 @@ impl ClipProcessor {
             .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        fm_perf::add(Field::Parse, parse_start);
 
+        let send_start = fm_perf::span();
         self.update_transmission(
             energy,
             pending.chunk_index,
@@ -905,6 +967,7 @@ impl ClipProcessor {
             sender,
             transmission_id_factory,
         );
+        fm_perf::add(Field::ChannelSend, send_start);
     }
 
     fn update_transmission(
@@ -941,6 +1004,7 @@ impl ClipProcessor {
                             iq_sample_rate: self.output_sample_rate,
                         })
                         .ok();
+                    fm_perf::bump(Counter::StartTransmissions);
                     Some(transmission_id)
                 } else {
                     None
@@ -956,21 +1020,49 @@ impl ClipProcessor {
                     audio_data,
                 })
                 .ok();
+            fm_perf::bump(Counter::PushChunks);
         }
     }
 }
 
-fn read_back(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
+fn read_back(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    bytes: u64,
+    first_poll: bool,
+) -> Vec<u8> {
     let slice = buffer.slice(0..bytes);
     let (sender, receiver) = std::sync::mpsc::channel();
+    let map_start = fm_perf::span();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         sender.send(result).ok();
     });
+    fm_perf::add(Field::ReadbackMapAsync, map_start);
+    let poll_start = fm_perf::span();
     if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
+        fm_perf::add(
+            if first_poll {
+                Field::ReadbackPollFirst
+            } else {
+                Field::ReadbackPollOther
+            },
+            poll_start,
+        );
         log::error!("FM readback poll failed: {error}");
         return Vec::new();
     }
-    match receiver.recv() {
+    fm_perf::add(
+        if first_poll {
+            Field::ReadbackPollFirst
+        } else {
+            Field::ReadbackPollOther
+        },
+        poll_start,
+    );
+    fm_perf::bump(Counter::Readbacks);
+    fm_perf::add_to(Counter::ReadbackBytes, bytes);
+    let copy_start = fm_perf::span();
+    let result = match receiver.recv() {
         Ok(Ok(())) => {
             let view = slice
                 .get_mapped_range()
@@ -988,7 +1080,9 @@ fn read_back(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<u8
             log::error!("FM readback callback dropped: {error}");
             Vec::new()
         }
-    }
+    };
+    fm_perf::add(Field::ReadbackCopy, copy_start);
+    result
 }
 
 pub enum FmMessage {
@@ -1620,6 +1714,7 @@ impl FmHistory {
 
 impl ProcessorHistory for FmHistory {
     fn update(&mut self) {
+        let _prof = fm_perf::Guard::new(Field::HistoryUpdate);
         for msg in self.receiver.try_iter() {
             match msg {
                 FmMessage::Reset => {
@@ -1898,5 +1993,103 @@ mod tests {
                 .any(|message| matches!(message, FmMessage::StartTransmission { .. })),
             "squelch should open for the tone"
         );
+    }
+
+    /// Deterministic IQ with enough structure to exercise every stage.
+    fn test_chunk(chunk_size: usize, seed: u32) -> RawIqSamples {
+        let samples = (0..chunk_size)
+            .map(|index| {
+                let n = (index as u32).wrapping_mul(1_664_525).wrapping_add(seed);
+                let noise = (n.rotate_left(9) as f32 / u32::MAX as f32 - 0.5) * 0.05;
+                let phase = std::f32::consts::TAU * 2_000.0 * index as f32 / 2.4e6;
+                Complex::new(0.4 * phase.cos() + noise, 0.4 * phase.sin() - noise)
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        RawIqSamples::CF32(samples)
+    }
+
+    /// Flush the same input at 5, 15, and 30 ms cadences; the outputs must be
+    /// identical because the cadence only groups queued submissions.
+    fn run_with_cadence(
+        chunks: &[RawIqSamples],
+        cadence: usize,
+    ) -> Vec<(Vec<Complex<f32>>, Vec<f32>)> {
+        let Some((device, queue)) = gpu() else {
+            return Vec::new();
+        };
+        let descriptor = ClipDescriptor {
+            name: "Cadence".into(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 0.0,
+            chunk_size: 12_000,
+        };
+        let parameters = FmProcessorParameters {
+            frequency: 100e6,
+            bandwidth: 200e3,
+            squelch_db: -200.0,
+            squelch_hysteresis_db: 0.0,
+        };
+        let mut clip = ClipProcessor::new(&device, &queue, 1, &descriptor, &parameters)
+            .expect("clip processor");
+        let (mut sender, receiver) = channel();
+        let mut factory = IdFactory::default();
+
+        for (index, chunk) in chunks.iter().enumerate() {
+            clip.process_chunk(index as isize, chunk, &mut sender, &mut factory);
+            if (index + 1) % cadence == 0 || index + 1 == chunks.len() {
+                clip.flush(&mut sender, &mut factory);
+            }
+        }
+
+        let mut output = Vec::new();
+        for message in receiver.try_iter() {
+            if let FmMessage::PushChunk {
+                iq_data,
+                audio_data,
+                ..
+            } = message
+            {
+                output.push((iq_data.to_vec(), audio_data.to_vec()));
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn fm_chain_output_is_invariant_to_flush_cadence() {
+        if gpu().is_none() {
+            eprintln!("no GPU adapter, skipping FM cadence invariance test");
+            return;
+        }
+        let chunks: Vec<_> = (0..6)
+            .map(|index| test_chunk(12_000, 0x9e37_79b9u32.wrapping_mul(index as u32 + 1)))
+            .collect();
+        let every_5ms = run_with_cadence(&chunks, 1);
+        let every_15ms = run_with_cadence(&chunks, 3);
+        let every_30ms = run_with_cadence(&chunks, 6);
+
+        assert!(!every_5ms.is_empty(), "expected output chunks");
+        assert_eq!(every_5ms.len(), every_15ms.len());
+        assert_eq!(every_5ms.len(), every_30ms.len());
+        for (five_ms, fifteen_ms, thirty_ms) in every_5ms
+            .iter()
+            .zip(every_15ms.iter())
+            .zip(every_30ms.iter())
+            .map(|((five, fifteen), thirty)| (five, fifteen, thirty))
+        {
+            let (iq_5, audio_5) = five_ms;
+            let (iq_15, audio_15) = fifteen_ms;
+            let (iq_30, audio_30) = thirty_ms;
+            assert_eq!(iq_5.len(), iq_15.len());
+            assert_eq!(iq_5.len(), iq_30.len());
+            assert_eq!(audio_5.len(), audio_15.len());
+            assert_eq!(audio_5.len(), audio_30.len());
+            assert_eq!(iq_5, iq_15, "IQ differs at 15ms cadence");
+            assert_eq!(iq_5, iq_30, "IQ differs at 30ms cadence");
+            assert_eq!(audio_5, audio_15, "audio differs at 15ms cadence");
+            assert_eq!(audio_5, audio_30, "audio differs at 30ms cadence");
+        }
     }
 }
