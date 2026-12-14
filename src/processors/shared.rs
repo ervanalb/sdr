@@ -25,6 +25,42 @@ pub(crate) const COMPLEX_F32_BYTES: u64 = <Complex<f32> as TypedElement>::BYTE_S
 /// Default compute workgroup size.
 pub(crate) const WORKGROUP_SIZE: u32 = 64;
 
+/// Lowest power represented by the fixed-point spectrogram levels.
+///
+/// Levels are linear in `dBFS`: `POWER_FLOOR_DB` maps to `0` and
+/// `POWER_FLOOR_DB + POWER_SPAN_DB` (0 dBFS) maps to `65535`.
+pub(crate) const POWER_FLOOR_DB: f64 = 120.0;
+
+/// Span in dB between the lowest and highest fixed-point power level.
+pub(crate) const POWER_SPAN_DB: f64 = 120.0;
+
+/// WGSL for the fixed-point encodings shared by the spectrogram processors.
+///
+/// `quantize_unit` maps `[0, 1]` to `u16` (stored in the low half of a `u32`),
+/// and `quantize_power` maps the linear power `|x|^2` to a level that is linear
+/// in dBFS.
+pub(crate) fn quantize_definitions() -> String {
+    format!(
+        r#"
+fn quantize_unit(value: f32) -> u32 {{
+    return u32(round(clamp(value, 0.0, 1.0) * 65535.0));
+}}
+
+fn quantize_power(power: f32) -> u32 {{
+    if (power <= 0.0) {{
+        return 0u;
+    }}
+    // 10 * log10(power), evaluated from log2 so the shader needs no log10.
+    let db = 3.0102999566398120 * log2(power);
+    let level = clamp((db + {floor}) / {span}, 0.0, 1.0);
+    return quantize_unit(level);
+}}
+"#,
+        floor = POWER_FLOOR_DB,
+        span = POWER_SPAN_DB,
+    )
+}
+
 /// WGSL and layout details for one input sample format.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InputKind {

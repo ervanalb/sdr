@@ -8,9 +8,7 @@
 #![allow(dead_code)]
 
 use pollster::block_on;
-use wgpu_sdr::{
-    Complex, ReassignedBin, ReassignedSpectrogram, Stft, TypedBufferSlice, TypedElement,
-};
+use wgpu_sdr::{Complex, ReassignedSpectrogram, Spectrogram, Stft, TypedBufferSlice, TypedElement};
 
 /// Try to create a device and queue. Returns `None` when no adapter is
 /// available, which makes tests skip rather than fail.
@@ -59,9 +57,30 @@ pub fn scratch_buffers(
         .collect()
 }
 
-/// Full slices of the four scratch buffers expected by `ReassignedSpectrogram`.
-pub fn scratch_slices(scratch: &[wgpu::Buffer]) -> [wgpu::BufferSlice<'_>; 4] {
+/// Allocate the five scratch buffers expected by `ReassignedSpectrogram`.
+///
+/// The first four are spectrum-sized and the fifth holds unquantized cells.
+pub fn reassigned_scratch(
+    device: &wgpu::Device,
+    spectrum_size: u64,
+    cell_size: u64,
+    label: &str,
+) -> Vec<wgpu::Buffer> {
+    let mut buffers: Vec<wgpu::Buffer> = (0..4)
+        .map(|index| storage_buffer(device, spectrum_size, &format!("{label} {index}")))
+        .collect();
+    buffers.push(storage_buffer(device, cell_size, &format!("{label} 4")));
+    buffers
+}
+
+/// Full slices of the five scratch buffers expected by `ReassignedSpectrogram`.
+pub fn scratch_slices(scratch: &[wgpu::Buffer]) -> [wgpu::BufferSlice<'_>; 5] {
     std::array::from_fn(|index| scratch[index].slice(..))
+}
+
+/// Allocate the two scratch buffers expected by `Spectrogram`.
+pub fn spectrogram_scratch(device: &wgpu::Device, size: u64, label: &str) -> Vec<wgpu::Buffer> {
+    scratch_buffers(device, size, 2, label)
 }
 
 pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u8> {
@@ -234,6 +253,239 @@ pub fn reference_reassigned(stream: &[(f64, f64)], chunk: usize) -> Vec<[f64; 3]
     out
 }
 
+/// Lowest power level, in dBFS, stored by the fixed-point processors.
+pub const POWER_FLOOR_DB: f64 = 120.0;
+/// Span in dB between the lowest and highest stored level.
+pub const POWER_SPAN_DB: f64 = 120.0;
+
+/// Level drop, in fixed-point steps, below a frame's peak at which a cell is
+/// considered too close to a spectral null for stable reassignment.
+pub const RELIABLE_LEVEL_DROP: i32 = (40.0 / POWER_SPAN_DB * 65535.0) as i32;
+
+/// Quantize a linear power to the processors' fixed-point level.
+pub fn quantize_power_host(power: f64) -> u16 {
+    if power <= 0.0 {
+        return 0;
+    }
+    let db = 10.0 * power.log10();
+    let level = ((db + POWER_FLOOR_DB) / POWER_SPAN_DB).clamp(0.0, 1.0);
+    (level * 65535.0).round() as u16
+}
+
+/// Quantize a `[0, 1]` value to a `u16`.
+pub fn quantize_unit_host(value: f64) -> u16 {
+    (value.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+/// Host-side fixed-point spectrogram levels.
+pub fn reference_spectrogram(stream: &[(f64, f64)], chunk: usize) -> Vec<u16> {
+    reference_stft(stream, chunk)
+        .iter()
+        .map(|&(re, im)| quantize_power_host(re * re + im * im))
+        .collect()
+}
+
+/// Decode a `u16` fixed-point level back to its dBFS value.
+pub fn level_db(level: u16) -> f64 {
+    (f64::from(level) / 65535.0) * POWER_SPAN_DB - POWER_FLOOR_DB
+}
+
+/// Host plane-fit confidence for one reassigned cell.
+///
+/// Mirrors the GPU confidence kernel in `f64`; `cells` holds
+/// `[power, time adjustment, frequency adjustment]` in the shifted cell order.
+pub fn reference_confidence(
+    cells: &[[f64; 3]],
+    row: usize,
+    col: usize,
+    chunk: usize,
+    frames: usize,
+) -> f64 {
+    const RIDGE: f64 = 1.0e-3;
+    const PRIOR_VARIANCE: f64 = 0.25;
+    const PRIOR_WEIGHT: f64 = 2.0;
+    const INCOHERENCE: f64 = 0.25;
+    const PRIOR: f64 = 0.5;
+
+    let center_power = cells[row * chunk + col][0];
+    let time_scale = 2.0 / chunk as f64;
+
+    let mut sum_w = 0.0;
+    let mut count = 0usize;
+    let mut s_u = 0.0;
+    let mut s_v = 0.0;
+    let mut s_uu = 0.0;
+    let mut s_uv = 0.0;
+    let mut s_vv = 0.0;
+    let mut b_t0 = 0.0;
+    let mut b_t1 = 0.0;
+    let mut b_t2 = 0.0;
+    let mut b_f0 = 0.0;
+    let mut b_f1 = 0.0;
+    let mut b_f2 = 0.0;
+
+    for dr in -1i32..=1 {
+        for dc in -1i32..=1 {
+            if dr == 0 && dc == 0 {
+                continue;
+            }
+            let nr = row as i32 + dr;
+            let nc = col as i32 + dc;
+            if nr < 0 || nr >= frames as i32 || nc < 0 || nc >= chunk as i32 {
+                continue;
+            }
+            let neighbor = nr as usize * chunk + nc as usize;
+            let weight = cells[neighbor][0];
+            if weight <= 0.0 {
+                continue;
+            }
+            let u = f64::from(dr);
+            let v = f64::from(dc);
+            let t = cells[neighbor][1] * time_scale;
+            let f = cells[neighbor][2];
+            sum_w += weight;
+            count += 1;
+            s_u += weight * u;
+            s_v += weight * v;
+            s_uu += weight * u * u;
+            s_uv += weight * u * v;
+            s_vv += weight * v * v;
+            b_t0 += weight * t;
+            b_t1 += weight * u * t;
+            b_t2 += weight * v * t;
+            b_f0 += weight * f;
+            b_f1 += weight * u * f;
+            b_f2 += weight * v * f;
+        }
+    }
+
+    if count == 0 || sum_w <= 1.0e-30 {
+        return PRIOR;
+    }
+    if center_power <= 0.0 {
+        return 0.0;
+    }
+
+    let inv_w = 1.0 / sum_w;
+    let a00 = 1.0 + RIDGE;
+    let a01 = s_u * inv_w;
+    let a02 = s_v * inv_w;
+    let a11 = s_uu * inv_w + RIDGE;
+    let a12 = s_uv * inv_w;
+    let a22 = s_vv * inv_w + RIDGE;
+
+    let c00 = a11 * a22 - a12 * a12;
+    let c01 = a02 * a12 - a01 * a22;
+    let c02 = a01 * a12 - a02 * a11;
+    let c11 = a00 * a22 - a02 * a02;
+    let c12 = a01 * a02 - a00 * a12;
+    let c22 = a00 * a11 - a01 * a01;
+    let det = a00 * c00 + a01 * c01 + a02 * c02;
+    let inv_det = 1.0 / det;
+
+    let bt0 = b_t0 * inv_w;
+    let bt1 = b_t1 * inv_w;
+    let bt2 = b_t2 * inv_w;
+    let bf0 = b_f0 * inv_w;
+    let bf1 = b_f1 * inv_w;
+    let bf2 = b_f2 * inv_w;
+
+    let beta_t0 = (c00 * bt0 + c01 * bt1 + c02 * bt2) * inv_det;
+    let beta_t1 = (c01 * bt0 + c11 * bt1 + c12 * bt2) * inv_det;
+    let beta_t2 = (c02 * bt0 + c12 * bt1 + c22 * bt2) * inv_det;
+    let beta_f0 = (c00 * bf0 + c01 * bf1 + c02 * bf2) * inv_det;
+    let beta_f1 = (c01 * bf0 + c11 * bf1 + c12 * bf2) * inv_det;
+    let beta_f2 = (c02 * bf0 + c12 * bf1 + c22 * bf2) * inv_det;
+    let inv00 = c00 * inv_det;
+
+    let mut ss_t = 0.0;
+    let mut ss_f = 0.0;
+    for dr in -1i32..=1 {
+        for dc in -1i32..=1 {
+            if dr == 0 && dc == 0 {
+                continue;
+            }
+            let nr = row as i32 + dr;
+            let nc = col as i32 + dc;
+            if nr < 0 || nr >= frames as i32 || nc < 0 || nc >= chunk as i32 {
+                continue;
+            }
+            let neighbor = nr as usize * chunk + nc as usize;
+            let weight = cells[neighbor][0];
+            if weight <= 0.0 {
+                continue;
+            }
+            let u = f64::from(dr);
+            let v = f64::from(dc);
+            let q = weight * inv_w;
+            let rt = cells[neighbor][1] * time_scale - (beta_t0 + beta_t1 * u + beta_t2 * v);
+            let rf = cells[neighbor][2] - (beta_f0 + beta_f1 * u + beta_f2 * v);
+            ss_t += q * rt * rt;
+            ss_f += q * rf * rf;
+        }
+    }
+
+    let dof = (count as f64 - 3.0).max(0.0);
+    let sigma_t = (ss_t + PRIOR_WEIGHT * PRIOR_VARIANCE) / (dof + PRIOR_WEIGHT);
+    let sigma_f = (ss_f + PRIOR_WEIGHT * PRIOR_VARIANCE) / (dof + PRIOR_WEIGHT);
+    let variance_t = (sigma_t * inv00).max(1.0e-12);
+    let variance_f = (sigma_f * inv00).max(1.0e-12);
+
+    let center_t = cells[row * chunk + col][1] * time_scale;
+    let center_f = cells[row * chunk + col][2];
+    let residual_t = center_t - beta_t0;
+    let residual_f = center_f - beta_f0;
+
+    let log_ratio = 0.5
+        * ((variance_t + INCOHERENCE) * (variance_f + INCOHERENCE) / (variance_t * variance_f))
+            .ln()
+        - 0.5
+            * (residual_t * residual_t * (1.0 / variance_t - 1.0 / (variance_t + INCOHERENCE))
+                + residual_f * residual_f * (1.0 / variance_f - 1.0 / (variance_f + INCOHERENCE)));
+    let logit = (PRIOR / (1.0 - PRIOR)).ln() + log_ratio;
+    let clamped = logit.clamp(-60.0, 60.0);
+    1.0 / (1.0 + (-clamped).exp())
+}
+
+/// Host reference point list for the reassigned spectrogram.
+pub fn reference_reassigned_points(stream: &[(f64, f64)], chunk: usize) -> Vec<[u16; 4]> {
+    let cells = reference_reassigned(stream, chunk);
+    let frames = cells.len() / chunk;
+    let half = chunk as f64 / 2.0;
+    let mut points = vec![[0u16; 4]; cells.len()];
+    for index in 0..cells.len() {
+        let row = index / chunk;
+        let col = index % chunk;
+        let [power, time, frequency] = cells[index];
+        let x = ((col as f64 + frequency) / chunk as f64).rem_euclid(1.0);
+        let y = ((row as f64 + time / half) / frames as f64).clamp(0.0, 1.0);
+        let confidence = reference_confidence(&cells, row, col, chunk, frames);
+        points[index] = [
+            quantize_unit_host(x),
+            quantize_unit_host(y),
+            quantize_power_host(power),
+            quantize_unit_host(confidence),
+        ];
+    }
+    points
+}
+
+/// Read the point list produced by a `ReassignedSpectrogram` call.
+pub fn read_points(bytes: &[u8]) -> Vec<[u16; 4]> {
+    assert_eq!(bytes.len() % 8, 0);
+    bytes
+        .chunks_exact(8)
+        .map(|chunk| {
+            [
+                u16::from_le_bytes([chunk[0], chunk[1]]),
+                u16::from_le_bytes([chunk[2], chunk[3]]),
+                u16::from_le_bytes([chunk[4], chunk[5]]),
+                u16::from_le_bytes([chunk[6], chunk[7]]),
+            ]
+        })
+        .collect()
+}
+
 /// Run a reassigned spectrogram end-to-end in one call and compare it against
 /// the host reference.
 pub fn check_reassigned<T>(
@@ -259,10 +511,10 @@ pub fn check_reassigned<T>(
         processor.output_size(chunks as u64),
         "reassigned output",
     );
-    let scratch = scratch_buffers(
+    let scratch = reassigned_scratch(
         device,
         processor.scratch_size(chunks as u64),
-        4,
+        processor.cell_scratch_size(chunks as u64),
         "reassigned scratch",
     );
 
@@ -274,69 +526,141 @@ pub fn check_reassigned<T>(
             device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
                 .expect("input shape"),
-            TypedBufferSlice::<ReassignedBin>::new(
-                output.slice(..),
-                [2 * chunks as u64, chunk as u64, 1],
-            )
-            .expect("output shape"),
+            TypedBufferSlice::<u16>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 4])
+                .expect("output shape"),
             scratch_slices(&scratch),
             &mut encoder,
         )
         .expect("encode");
     submit(device, queue, encoder);
 
-    let actual: Vec<f32> = bytemuck::cast_slice(&read(device, queue, &output)).to_vec();
-    let reference = reference_reassigned(stream, chunk);
-    assert_reassigned_close(&actual, &reference, chunk, chunks);
+    let actual = read_points(&read(device, queue, &output));
+    let reference = reference_reassigned_points(stream, chunk);
+    assert_points_close(&actual, &reference, chunk, chunks);
 }
 
-pub fn assert_reassigned_close(
-    actual: &[f32],
-    reference: &[[f64; 3]],
+/// Compare two reassigned point lists within fixed-point quantization
+/// tolerance.
+pub fn assert_points_close(
+    actual: &[[u16; 4]],
+    reference: &[[u16; 4]],
     chunk: usize,
     chunks: usize,
 ) {
-    assert_eq!(actual.len(), reference.len() * 3);
-    let frames = chunks * 2;
-    for frame in 0..frames {
-        let base = frame * chunk;
-        let max_power = (0..chunk)
-            .map(|bin| reference[base + bin][0])
-            .fold(0.0f64, f64::max);
-        for bin in 0..chunk {
-            let cell = base + bin;
-            let expected = reference[cell];
-            let power = actual[cell * 3] as f64;
-            let power_error = (power - expected[0]).abs();
-            assert!(
-                power_error <= 1e-5 + 1e-2 * expected[0].abs(),
-                "chunk {chunk}, frame {frame}, bin {bin}: power {power:e} vs {:e}, error {power_error:e}",
-                expected[0]
-            );
+    assert_eq!(actual.len(), reference.len());
+    let _ = chunks;
+    for index in 0..reference.len() {
+        let frame = index / chunk;
+        let bin = index % chunk;
+        let [ax, ay, ap, ac] = actual[index];
+        let [rx, ry, rp, rc] = reference[index];
 
-            // Reassignment divides by the windowed component, so cells at
-            // (near) spectral nulls are numerically unstable and not useful to
-            // compare between f32 and f64.
-            if max_power > 0.0 && expected[0] > max_power * 1e-4 {
-                let time_adjustment = actual[cell * 3 + 1] as f64;
-                let time_error = (time_adjustment - expected[1]).abs();
-                assert!(
-                    time_error <= 1e-2 + 5e-3 * expected[1].abs(),
-                    "chunk {chunk}, frame {frame}, bin {bin}: time adjustment {time_adjustment:e} \
-                     vs {:e}, error {time_error:e}",
-                    expected[1]
-                );
+        // Reassignment divides by the windowed component, so cells far below
+        // their frame's peak are numerically unstable and not useful to
+        // compare between f32 and f64.
+        let frame_peak = reference[frame * chunk..(frame + 1) * chunk]
+            .iter()
+            .map(|point| point[2])
+            .max()
+            .unwrap_or(0);
+        let reliable = rp > 0 && i32::from(frame_peak) - i32::from(rp) <= RELIABLE_LEVEL_DROP;
 
-                let frequency_adjustment = actual[cell * 3 + 2] as f64;
-                let frequency_error = (frequency_adjustment - expected[2]).abs();
-                assert!(
-                    frequency_error <= 1e-2 + 5e-3 * expected[2].abs(),
-                    "chunk {chunk}, frame {frame}, bin {bin}: frequency adjustment \
-                     {frequency_adjustment:e} vs {:e}, error {frequency_error:e}",
-                    expected[2]
-                );
+        if reliable {
+            // x is cyclic; compare on the circle.
+            let mut dx = i32::from(ax) - i32::from(rx);
+            if dx > 32767 {
+                dx -= 65535;
+            } else if dx < -32767 {
+                dx += 65535;
             }
+            assert!(
+                dx.abs() <= 4,
+                "chunk {chunk}, frame {frame}, bin {bin}: x {ax} vs {rx}"
+            );
+            assert!(
+                (i32::from(ay) - i32::from(ry)).abs() <= 4,
+                "chunk {chunk}, frame {frame}, bin {bin}: y {ay} vs {ry}"
+            );
         }
+
+        assert!(
+            (i32::from(ap) - i32::from(rp)).abs() <= 3,
+            "chunk {chunk}, frame {frame}, bin {bin}: power level {ap} vs {rp}"
+        );
+
+        let dc = (i32::from(ac) - i32::from(rc)).abs();
+        let saturated = |v: u16| v <= 256 || v >= 65535 - 256;
+        assert!(
+            dc <= 128 || (saturated(ac) && saturated(rc)),
+            "chunk {chunk}, frame {frame}, bin {bin}: confidence {ac} vs {rc}"
+        );
+    }
+}
+
+/// Run a spectrogram end-to-end in one call and compare it against the host
+/// reference.
+pub fn check_spectrogram<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    processor: &mut Spectrogram<T>,
+    chunk: usize,
+    chunks: usize,
+    samples: &[u8],
+    stream: &[(f64, f64)],
+) where
+    Complex<T>: TypedElement,
+{
+    let chunk_bytes = processor.chunk_bytes();
+    let input_size = chunks as u64 * chunk_bytes;
+    assert_eq!(samples.len() as u64, input_size);
+
+    let input = storage_buffer(device, input_size, "input");
+    queue.write_buffer(&input, 0, samples);
+
+    let output = storage_buffer(
+        device,
+        processor.output_size(chunks as u64),
+        "spectrogram output",
+    );
+    let scratch = spectrogram_scratch(
+        device,
+        processor.scratch_size(chunks as u64),
+        "spectrogram scratch",
+    );
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("spectrogram"),
+    });
+    processor
+        .encode(
+            device,
+            TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
+                .expect("input shape"),
+            TypedBufferSlice::<u16>::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
+                .expect("output shape"),
+            [scratch[0].slice(..), scratch[1].slice(..)],
+            &mut encoder,
+        )
+        .expect("encode");
+    submit(device, queue, encoder);
+
+    let bytes = read(device, queue, &output);
+    let actual: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let reference: Vec<u16> = reference_stft(stream, chunk)
+        .iter()
+        .map(|&(re, im)| quantize_power_host(re * re + im * im))
+        .collect();
+    assert_eq!(actual.len(), reference.len());
+    for (index, (&a, &r)) in actual.iter().zip(&reference).enumerate() {
+        assert!(
+            (i32::from(a) - i32::from(r)).abs() <= 3,
+            "chunk {chunk}, frame {}, bin {}: level {a} vs {r}",
+            index / chunk,
+            index % chunk
+        );
     }
 }
 

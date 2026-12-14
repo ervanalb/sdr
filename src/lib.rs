@@ -93,14 +93,16 @@
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
 //! by the processor and is not part of the `encode` signature.
 //!
-//! Nine processors are included. The complex [`Stft`],
-//! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering,
-//! input readers, and GPU plumbing. The reassigned variant computes two extra
-//! FFTs and emits `[power, time adjustment, frequency adjustment]` cells; the
-//! inverse STFT selects a bin range, inverse-transforms it with an
-//! arbitrary-length Bluestein FFT, overlap-adds the rows, and repacks the
-//! result into fixed-size output chunks; it can also apply an optional
-//! construction-time frequency shift while producing the output.
+//! Ten processors are included. The complex [`Stft`], [`Spectrogram`],
+//! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering, input
+//! readers, and GPU plumbing. The spectrogram reduces each spectral sample to
+//! a fixed-point dB level; the reassigned variant computes two extra FFTs and
+//! emits quantized `[x, y, power, confidence]` points, where the confidence
+//! comes from a weighted plane fit over each cell's neighborhood; the inverse
+//! STFT selects a bin range, inverse-transforms it with an arbitrary-length
+//! Bluestein FFT, overlap-adds the rows, and repacks the result into fixed-size
+//! output chunks; it can also apply an optional construction-time frequency
+//! shift while producing the output.
 //!
 //! [`RealStft`] and [`RealIstft`] are the real-signal counterparts: the
 //! former turns real samples into natural-order, one-sided complex spectra and
@@ -129,7 +131,7 @@ pub mod slice;
 pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
-    FmDemodulator, Istft, RealIstft, RealResampler, RealStft, ReassignedBin, ReassignedSpectrogram,
-    Resampler, RowPowerSum, Stft,
+    FmDemodulator, Istft, RealIstft, RealResampler, RealStft, ReassignedSpectrogram, Resampler,
+    RowPowerSum, Spectrogram, Stft,
 };
 pub use slice::{TypedBufferSlice, TypedElement};

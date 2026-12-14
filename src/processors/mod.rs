@@ -1,10 +1,10 @@
 //! High-level GPU processors.
 //!
-//! The included processors are [`Stft`], [`ReassignedSpectrogram`],
-//! [`Istft`], [`RealStft`], [`RealIstft`], [`Resampler`], [`RealResampler`],
-//! [`RowPowerSum`], and [`FmDemodulator`]. They share FFT stage rendering,
-//! input readers, buffer validation, and other low-level plumbing through the
-//! private helpers in this module.
+//! The included processors are [`Stft`], [`Spectrogram`],
+//! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
+//! [`Resampler`], [`RealResampler`], [`RowPowerSum`], and [`FmDemodulator`].
+//! They share FFT stage rendering, input readers, buffer validation, and other
+//! low-level plumbing through the private helpers in this module.
 //!
 //! A processor owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
@@ -15,7 +15,8 @@
 //! | processor                | input                          | output                            |
 //! |--------------------------|--------------------------------|-----------------------------------|
 //! | [`Stft`]                 | complex `i8` or `f32`          | DC-centered complex spectra       |
-//! | [`ReassignedSpectrogram`]| complex `i8` or `f32`          | `[power, time, frequency]` cells  |
+//! | [`Spectrogram`]          | complex `i8` or `f32`          | fixed-point power levels (`u16`)  |
+//! | [`ReassignedSpectrogram`]| complex `i8` or `f32`          | `[x, y, power, confidence]` points |
 //! | [`Istft`]                | DC-centered complex spectra    | complex time samples              |
 //! | [`RealStft`]             | real `f32`                     | one-sided complex spectra         |
 //! | [`RealIstft`]            | one-sided complex spectra      | real `f32` time samples           |
@@ -89,13 +90,15 @@ pub mod reassigned;
 pub mod resampler;
 pub mod row_power;
 mod shared;
+pub mod spectrogram;
 pub mod stft;
 
 pub use fm::FmDemodulator;
 pub use istft::Istft;
 pub use real_istft::RealIstft;
 pub use real_stft::RealStft;
-pub use reassigned::{ReassignedBin, ReassignedSpectrogram};
+pub use reassigned::ReassignedSpectrogram;
 pub use resampler::{RealResampler, Resampler};
 pub use row_power::RowPowerSum;
+pub use spectrogram::Spectrogram;
 pub use stft::Stft;

@@ -3,13 +3,14 @@
 //! [`ReassignedSpectrogram`] uses the same framing, overlap, windowing, and
 //! input normalization as [`Stft`](super::Stft), but computes two extra
 //! transforms per frame so that every time-frequency cell can be moved to the
-//! energy's actual location. This sharpens a spectrogram without changing its
-//! framing.
+//! energy's actual location. Instead of a dense complex spectrum, each cell
+//! becomes one quantized point `[x, y, power, confidence]`, so the result is a
+//! point cloud that can be rendered or reduced directly.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{ReassignedBin, ReassignedSpectrogram, TypedBufferSlice};
+//! use wgpu_sdr::{ReassignedSpectrogram, TypedBufferSlice};
 //!
 //! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
 //! let mut processor = ReassignedSpectrogram::<f32>::new(device, 1024)?;
@@ -22,13 +23,14 @@
 //!     mapped_at_creation: false,
 //! });
 //! // Reassignment interleaves three FFTs, so it needs four distinct
-//! // scratch buffers of one spectrum each.
-//! let scratch_size = processor.scratch_size(chunks);
-//! let scratch: Vec<wgpu::Buffer> = (0..4)
-//!     .map(|_| {
+//! // spectrum-sized scratch buffers plus one cell-sized buffer.
+//! let spectrum_size = processor.scratch_size(chunks);
+//! let cell_size = processor.cell_scratch_size(chunks);
+//! let scratch: Vec<wgpu::Buffer> = (0..5)
+//!     .map(|index| {
 //!         device.create_buffer(&wgpu::BufferDescriptor {
 //!             label: Some("reassigned scratch"),
-//!             size: scratch_size,
+//!             size: if index < 4 { spectrum_size } else { cell_size },
 //!             usage: wgpu::BufferUsages::STORAGE,
 //!             mapped_at_creation: false,
 //!         })
@@ -39,12 +41,13 @@
 //! processor.encode(
 //!     device,
 //!     TypedBufferSlice::new(input.slice(..), [chunks, 1024, 1])?,
-//!     TypedBufferSlice::<ReassignedBin>::new(output.slice(..), [2 * chunks, 1024, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [2 * chunks, 1024, 4])?,
 //!     [
 //!         scratch[0].slice(..),
 //!         scratch[1].slice(..),
 //!         scratch[2].slice(..),
 //!         scratch[3].slice(..),
+//!         scratch[4].slice(..),
 //!     ],
 //!     &mut encoder,
 //! )?;
@@ -68,27 +71,79 @@
 //!
 //! with the analytic window derivative
 //! `w'(n) = (pi / N) sin(2 pi n / N)`. For each pre-shift bin `k` the processor
-//! writes one cell at the shifted bin `m = (k + N/2) mod N`, matching the STFT
-//! output layout:
+//! produces one cell at the shifted bin `m = (k + N/2) mod N`, matching the
+//! STFT output layout:
 //!
-//! | entry | value | units |
-//! |-------|-------|-------|
-//! | `0` | `power = abs(X_w[k])^2 / N^2` | signal power |
-//! | `1` | `Re(X_nw[k] / X_w[k])` | samples relative to the frame's nominal time |
-//! | `2` | `-(N / 2 pi) Im(X_dw[k] / X_w[k])` | bins relative to the bin's nominal frequency |
+//! | quantity | value | units |
+//! |----------|-------|-------|
+//! | `power` | `abs(X_w[k])^2 / N^2` | signal power |
+//! | `time` | `Re(X_nw[k] / X_w[k])` | samples relative to the frame's nominal time |
+//! | `frequency` | `-(N / 2 pi) Im(X_dw[k] / X_w[k])` | bins relative to the bin's frequency |
 //!
 //! Frame `f` is centered at input sample `f * chunk_size / 2`; shifted bin `m`
 //! has nominal frequency `(m - chunk_size / 2) * 2 pi / chunk_size` radians
-//! per sample. Add the adjustments to those nominal coordinates to obtain the
-//! reassigned location. Power matches the squared magnitude of the
-//! corresponding [`Stft`](super::Stft) output. When a cell's windowed
-//! component is zero, its adjustments are defined to be zero.
+//! per sample. The two adjustments are the standard reassignment operators for
+//! a short-time Fourier transform: the time shift is the reassigned group
+//! delay and the frequency shift is the reassigned instantaneous frequency.
+//! Power matches the squared magnitude of the corresponding
+//! [`Stft`](super::Stft) output. When a cell's windowed component is zero, its
+//! adjustments are defined to be zero.
 //!
-//! The two adjustments are the standard reassignment operators for a
-//! short-time Fourier transform: the time shift is the reassigned group delay
-//! and the frequency shift is the reassigned instantaneous frequency. As with
-//! any discrete reassignment estimate they are approximate for a non-Gaussian
-//! window, but they locate steady tones and impulses accurately.
+//! # Point encoding
+//!
+//! Every cell is written as four little-endian `u16` values, in order:
+//!
+//! | entry | meaning | encoding |
+//! |-------|---------|----------|
+//! | `0` (`x`) | reassigned frequency | `fract((m + frequency) / N)`, mapped to `[0, 65535]` |
+//! | `1` (`y`) | reassigned time | `clamp((f + time / (N/2)) / frames, 0, 1)`, mapped to `[0, 65535]` |
+//! | `2` | power | `10 log10(power)` over `[-120, 0]` dBFS, mapped to `[0, 65535]` |
+//! | `3` | confidence | posterior probability `[0, 1]`, mapped to `[0, 65535]` |
+//!
+//! `x` is a cyclic normalized frequency: DC is at `0.5` and both `0` and `1`
+//! are Nyquist. `y` is the absolute reassigned time normalized over the frames
+//! produced by this call, so `y = 0.5` is the middle of the point list. The
+//! power encoding is linear in dBFS: `0` is silence or anything at or below
+//! `-120` dBFS, and `65535` is `0` dBFS or louder. One step is about
+//! `0.0018` dB.
+//!
+//! # Confidence
+//!
+//! The confidence at a cell measures whether that cell's reassigned offsets
+//! agree with the eight cells around it. It is a weighted plane fit over the
+//! neighboring cells, computed independently for the time and frequency
+//! offsets:
+//!
+//! 1. The eight neighbors are collected. A neighbor with zero power is
+//!    missing data: it is omitted from the fit rather than treated as an
+//!    observation of zero. Rows and columns outside the grid of frames
+//!    produced by the call are missing too; frequency neighbors do not wrap
+//!    around Nyquist.
+//! 2. Each neighbor is weighted by its power, normalized so the weights sum to
+//!    one. There is no power threshold.
+//! 3. The plane `y = b0 + b1 dr + b2 dc` is fitted by weighted least squares,
+//!    where `dr` and `dc` are the row and column offsets. The symmetric 3x3
+//!    normal equations are solved through the adjugate, with a small ridge
+//!    (`1e-3`) added to the diagonal.
+//! 4. The cell's own offsets are compared with the fitted intercept `b0`. The
+//!    predictive variance at the center is `sigma^2 * (A^-1)[0][0]`, where
+//!    `sigma^2` is the weighted residual variance with three parameters
+//!    removed, shrunk toward a prior variance when the residual degrees of
+//!    freedom are small.
+//! 5. A two-hypothesis posterior turns the residual into a probability:
+//!    *coherent* assumes the residual is `N(0, V)` and *incoherent* assumes
+//!    `N(0, V + L)`, with prior `p0` as the base rate. As the predictive
+//!    variance grows the posterior tends to `p0`; a precise, consistent fit
+//!    drives it toward one and an inconsistent cell drives it toward zero.
+//!
+//! Time offsets are normalized to frame steps and frequency offsets to bins
+//! before fitting. The fixed constants are: ridge `1e-3`, prior offset
+//! variance `0.25` with weight `2`, incoherence variance `L = 0.25`, and base
+//! rate `p0 = 0.5`. The residual degrees of freedom are the number of usable
+//! neighbors minus three. A cell with zero power has no reassigned position
+//! and reports confidence zero; a cell with no usable neighbors reports the
+//! base rate. The time and frequency residuals are combined as a diagonal
+//! two-dimensional Gaussian likelihood.
 //!
 //! # Frames, state, and scratch
 //!
@@ -97,32 +152,33 @@
 //! is retained for the next call. Call
 //! [`ReassignedSpectrogram::reset_state`] to start a new stream.
 //!
-//! Scratch consists of four spectrum-sized buffers: two FFT work buffers and
-//! the windowed and time-ramped auxiliary spectra read by the combine pass.
-//! All four must be distinct; the caller's output buffer is written only by
-//! the combine pass. Scratch is therefore always non-zero, even
-//! for a single-stage transform, and is dead after a call.
+//! Scratch consists of five distinct buffers: two FFT work buffers, the
+//! windowed and time-ramped auxiliary spectra, and one buffer holding the
+//! unquantized `[power, time, frequency]` cells read by the confidence pass.
+//! The first four are spectrum-sized and the fifth is cell-sized. Scratch is
+//! dead after a call.
 //!
 //! # Output layout
 //!
-//! Output frames are packed back-to-back as `chunk_size` cells, each
-//! `[power, time_adjustment, frequency_adjustment]` (`[f32; 3]`). Frame `f`,
-//! bin `m` therefore lives at `(f * chunk_size + m) * 3` `f32`s into the
-//! output slice.
+//! Output frames are packed back-to-back as `chunk_size` points, each four
+//! `u16` values. Frame `f`, bin `m` therefore lives at
+//! `(f * chunk_size + m) * 4` `u16`s into the output slice. The output slice
+//! is shaped `[2 * chunks, chunk_size, 4]`.
 //!
 //! # Buffer contract
 //!
 //! For `n` input chunks, with `sample_bytes` equal to `2` for `i8` input and
 //! `8` for `f32` input:
 //!
-//! | buffer  | shape                    | bytes                                          |
-//! |---------|--------------------------|------------------------------------------------|
-//! | input   | `[n, chunk_size, 1]`     | `n * chunk_size * sample_bytes`                |
-//! | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 12`                      |
-//! | scratch | four distinct buffers    | each [`ReassignedSpectrogram::scratch_size`]`(n)` |
+//! | buffer      | shape                    | bytes                                          |
+//! |-------------|--------------------------|------------------------------------------------|
+//! | input       | `[n, chunk_size, 1]`     | `n * chunk_size * sample_bytes`                |
+//! | output      | `[2 * n, chunk_size, 4]` | `2 * n * chunk_size * 8`                       |
+//! | `scratch[0..4]` | four distinct buffers | each [`ReassignedSpectrogram::scratch_size`]`(n)` |
+//! | `scratch[4]`    | one cell buffer       | [`ReassignedSpectrogram::cell_scratch_size`]`(n)` |
 //!
 //! All underlying buffers need [`STORAGE`](wgpu::BufferUsages::STORAGE)
-//! usage. The four scratch buffers must not alias one another.
+//! usage. The five scratch buffers must not alias one another.
 
 use std::marker::PhantomData;
 
@@ -132,18 +188,27 @@ use crate::error::{Error, Result};
 use crate::kernels::{PLAIN_STORE, PLAIN_STORE_FN};
 use crate::slice::{TypedBufferSlice, TypedElement};
 
-use super::shared::{self, COMPLEX_F32_BYTES, InputKind, WORKGROUP_SIZE};
+use super::shared::{self, COMPLEX_F32_BYTES, InputKind, WORKGROUP_SIZE, quantize_definitions};
 
-/// One reassigned spectrogram cell.
-///
-/// The entries are, in order, `power`, `time_adjustment` (samples), and
-/// `frequency_adjustment` (bins). See the [module documentation](self).
-pub type ReassignedBin = [f32; 3];
+/// Bytes per output point: four `u16` values.
+const REASSIGNED_POINT_BYTES: u64 = 4 * <u16 as TypedElement>::BYTE_SIZE;
 
-/// Bytes per output cell.
-const REASSIGNED_BIN_BYTES: u64 = <ReassignedBin as TypedElement>::BYTE_SIZE;
+/// Ridge added to the plane-fit normal equations.
+const PLANE_RIDGE: f64 = 1.0e-3;
 
-/// WGSL fragment that combines the three spectra into one output cell.
+/// Prior variance of a normalized offset when the residual data are weak.
+const PRIOR_VARIANCE: f64 = 0.25;
+
+/// Weight, in pseudo-observations, of [`PRIOR_VARIANCE`].
+const PRIOR_WEIGHT: f64 = 2.0;
+
+/// Variance of the incoherent hypothesis's offset disagreement, normalized.
+const INCOHERENCE_VARIANCE: f64 = 0.25;
+
+/// Base rate of a coherent cell, used as the posterior prior.
+const PRIOR_PROBABILITY: f64 = 0.5;
+
+/// WGSL fragment that combines the three spectra into one unquantized cell.
 ///
 /// Bindings 5 and 6 hold the windowed and time-ramped spectra written by the
 /// previous two FFT chains. The derivative-window spectrum arrives as the
@@ -187,12 +252,12 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 /// A reassigned spectrogram processor.
 ///
 /// `T` is the input scalar type: `f32` or `i8`. Input buffers hold
-/// [`Complex<T>`] samples; output buffers hold [`ReassignedBin`] cells. Use
+/// [`Complex<T>`] samples; output buffers hold four `u16` values per point. Use
 /// `ReassignedSpectrogram::<f32>::new` or
 /// `ReassignedSpectrogram::<i8>::new`.
 ///
-/// See the [module documentation](self) for the transform's definition, an
-/// example, and the buffer contract, and the
+/// See the [module documentation](self) for the transform and point encodings,
+/// an example, and the buffer contract, and the
 /// [processor conventions](crate::processors) for the shared API shape.
 #[derive(Debug)]
 pub struct ReassignedSpectrogram<T> {
@@ -208,9 +273,11 @@ pub struct ReassignedSpectrogram<T> {
     state: wgpu::Buffer,
     bind_group_layout: wgpu::BindGroupLayout,
     combine_bind_group_layout: wgpu::BindGroupLayout,
+    confidence_layout: wgpu::BindGroupLayout,
     stages: Vec<shared::StagePipeline>,
     /// Last stage of the derivative-window FFT, with the combine store fused in.
     combine_last: shared::StagePipeline,
+    confidence_pipeline: wgpu::ComputePipeline,
     state_pipeline: wgpu::ComputePipeline,
     /// Workgroups in the state-update dispatch (fixed by the chunk size).
     state_workgroups: u32,
@@ -284,6 +351,11 @@ impl<T> ReassignedSpectrogram<T> {
             "wgpu-sdr reassigned combine bind group layout",
             &[read, write, read, read, write, read, read],
         );
+        let confidence_layout = shared::create_bind_group_layout(
+            device,
+            "wgpu-sdr reassigned confidence bind group layout",
+            &[read, write],
+        );
         let pipeline_layout = shared::create_pipeline_layout(
             device,
             "wgpu-sdr reassigned pipeline layout",
@@ -293,6 +365,11 @@ impl<T> ReassignedSpectrogram<T> {
             device,
             "wgpu-sdr reassigned combine pipeline layout",
             &combine_bind_group_layout,
+        );
+        let confidence_pipeline_layout = shared::create_pipeline_layout(
+            device,
+            "wgpu-sdr reassigned confidence pipeline layout",
+            &confidence_layout,
         );
 
         // The first two FFT chains (windowed and time-ramped) share the plain
@@ -322,6 +399,12 @@ impl<T> ReassignedSpectrogram<T> {
             "wgpu-sdr reassigned combine",
         );
 
+        let confidence_pipeline = shared::create_pipeline(
+            device,
+            &confidence_pipeline_layout,
+            &confidence_shader(chunk_size),
+            "wgpu-sdr reassigned confidence",
+        );
         let state_pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
@@ -339,8 +422,10 @@ impl<T> ReassignedSpectrogram<T> {
             state: state_buffer,
             bind_group_layout,
             combine_bind_group_layout,
+            confidence_layout,
             stages,
             combine_last,
+            confidence_pipeline,
             state_pipeline,
             state_workgroups: limits.state_workgroups,
             buffer_alignment: limits.buffer_alignment,
@@ -360,16 +445,25 @@ impl<T> ReassignedSpectrogram<T> {
         input_chunks
             .saturating_mul(2)
             .saturating_mul(u64::from(self.chunk_size))
-            .saturating_mul(REASSIGNED_BIN_BYTES)
+            .saturating_mul(REASSIGNED_POINT_BYTES)
     }
 
-    /// Scratch bytes required for **each** of the four scratch buffers.
+    /// Scratch bytes required for **each** of the first four scratch buffers.
     ///
     /// `encode` expects two FFT work buffers followed by the windowed and
     /// time-ramped auxiliary spectra, each of this size (one spectrum). The
     /// size is always non-zero and scratch is never read before being written.
     pub fn scratch_size(&self, input_chunks: u64) -> u64 {
         spectrum_bytes(input_chunks, u64::from(self.chunk_size))
+    }
+
+    /// Scratch bytes required for the fifth scratch buffer.
+    ///
+    /// This buffer holds the unquantized `[power, time, frequency]` cells that
+    /// the confidence pass reads, so it is three `f32`s per cell. It must be
+    /// distinct from the four spectrum buffers.
+    pub fn cell_scratch_size(&self, input_chunks: u64) -> u64 {
+        cell_bytes(input_chunks, u64::from(self.chunk_size))
     }
 
     /// Zero the overlap state so that the next call starts a new stream.
@@ -385,12 +479,13 @@ impl<T> ReassignedSpectrogram<T> {
     ///
     /// `input` is a typed slice of complex samples in the processor's input
     /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
-    /// [`ReassignedBin`] cells, shaped `[2 * chunks, chunk_size, 1]` (see the
-    /// [module documentation](self) for the cell layout). `scratch` holds four
-    /// distinct raw slices: two FFT work buffers, then the windowed and
-    /// time-ramped auxiliary spectra. Each must be at least
-    /// [`Self::scratch_size`] bytes. All underlying buffers must be created
-    /// with [`wgpu::BufferUsages::STORAGE`].
+    /// `u16` values shaped `[2 * chunks, chunk_size, 4]`, four per point (see
+    /// the [module documentation](self) for the point encoding). `scratch`
+    /// holds five distinct raw slices: two FFT work buffers, the windowed and
+    /// time-ramped auxiliary spectra, then the cell buffer. The first four
+    /// must be at least [`Self::scratch_size`] bytes and the last at least
+    /// [`Self::cell_scratch_size`] bytes. All underlying buffers must be
+    /// created with [`wgpu::BufferUsages::STORAGE`].
     ///
     /// Only the region described by each typed slice's shape is used; the
     /// backing slices may be larger. The slices must not alias one another;
@@ -412,8 +507,8 @@ impl<T> ReassignedSpectrogram<T> {
         &mut self,
         device: &wgpu::Device,
         input: TypedBufferSlice<'_, Complex<T>>,
-        output: TypedBufferSlice<'_, ReassignedBin>,
-        scratch: [wgpu::BufferSlice<'_>; 4],
+        output: TypedBufferSlice<'_, u16>,
+        scratch: [wgpu::BufferSlice<'_>; 5],
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()>
     where
@@ -445,60 +540,73 @@ impl<T> ReassignedSpectrogram<T> {
         }
 
         let output_shape = output.shape();
-        if output_shape != [frames, chunk_samples, 1] {
+        if output_shape != [frames, chunk_samples, 4] {
             return Err(Error::InvalidShape {
                 name: "output",
-                expected: "[2 * chunks, chunk_size, 1]",
+                expected: "[2 * chunks, chunk_size, 4]",
                 actual: output_shape,
             });
         }
 
+        let cells = frames
+            .checked_mul(chunk_samples)
+            .ok_or(Error::AddressOverflow { what: "cell count" })?;
         let input_bytes = chunks
             .checked_mul(self.chunk_bytes)
             .ok_or(Error::AddressOverflow {
                 what: "input byte length",
             })?;
-        let required_output = frames
-            .checked_mul(chunk_samples)
-            .and_then(|count| count.checked_mul(REASSIGNED_BIN_BYTES))
-            .ok_or(Error::AddressOverflow {
-                what: "output byte length",
-            })?;
-        let spectrum_bytes = frames
-            .checked_mul(chunk_samples)
-            .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
-            .ok_or(Error::AddressOverflow {
-                what: "spectrum byte length",
-            })?;
+        let required_output =
+            cells
+                .checked_mul(REASSIGNED_POINT_BYTES)
+                .ok_or(Error::AddressOverflow {
+                    what: "output byte length",
+                })?;
+        let spectrum_bytes =
+            cells
+                .checked_mul(COMPLEX_F32_BYTES)
+                .ok_or(Error::AddressOverflow {
+                    what: "spectrum byte length",
+                })?;
+        let cell_bytes = cells.checked_mul(3 * 4).ok_or(Error::AddressOverflow {
+            what: "cell byte length",
+        })?;
 
         self.check_bindable("input", &input, input_bytes)?;
         self.check_bindable("output", &output, required_output)?;
-        let scratch_names = ["scratch[0]", "scratch[1]", "scratch[2]", "scratch[3]"];
+        let scratch_names = [
+            "scratch[0]",
+            "scratch[1]",
+            "scratch[2]",
+            "scratch[3]",
+            "scratch[4]",
+        ];
         for (index, slice) in scratch.iter().enumerate() {
             for other in &scratch[..index] {
                 if slice.buffer() == other.buffer() {
                     return Err(Error::ScratchBuffersAlias);
                 }
             }
+            let required = if index < 4 {
+                spectrum_bytes
+            } else {
+                cell_bytes
+            };
             let name = scratch_names[index];
-            self.check_bindable(name, slice, spectrum_bytes)?;
-            if slice.size() < spectrum_bytes {
+            self.check_bindable(name, slice, required)?;
+            if slice.size() < required {
                 return Err(Error::BufferSliceTooSmall {
                     name,
-                    required: spectrum_bytes,
+                    required,
                     actual: slice.size(),
                 });
             }
         }
 
-        // The output buffer has the largest scalar index: three floats per
-        // cell, versus two per auxiliary spectrum sample.
-        let max_index = frames
-            .checked_mul(chunk_samples)
-            .and_then(|count| count.checked_mul(3))
-            .ok_or(Error::AddressOverflow {
-                what: "sample index",
-            })?;
+        // The cell buffer has the largest scalar index: three floats per cell.
+        let max_index = cells.checked_mul(3).ok_or(Error::AddressOverflow {
+            what: "sample index",
+        })?;
         if max_index > u64::from(u32::MAX) {
             return Err(Error::AddressOverflow {
                 what: "sample index",
@@ -506,13 +614,28 @@ impl<T> ReassignedSpectrogram<T> {
         }
 
         let input_binding = shared::bind_slice(&input, input_bytes);
-        let output_cells = shared::bind_slice(&output, required_output);
+        let output_binding = shared::bind_slice(&output, required_output);
         let work0 = shared::bind_slice(&scratch[0], spectrum_bytes);
         let work1 = shared::bind_slice(&scratch[1], spectrum_bytes);
         let aux_w = shared::bind_slice(&scratch[2], spectrum_bytes);
         let aux_nw = shared::bind_slice(&scratch[3], spectrum_bytes);
+        let cell_binding = shared::bind_slice(&scratch[4], cell_bytes);
         let work = [work0, work1];
         let frames = frames as u32;
+
+        let confidence_bind_group = shared::create_bind_group(
+            device,
+            &self.confidence_layout,
+            "wgpu-sdr reassigned confidence bind group",
+            &[
+                wgpu::BindingResource::Buffer(cell_binding.clone()),
+                wgpu::BindingResource::Buffer(output_binding),
+            ],
+        );
+        let (confidence_x, confidence_y) = shared::split_dispatch(
+            u64::from(frames) * u64::from(chunk_samples),
+            self.max_frames,
+        )?;
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -542,18 +665,23 @@ impl<T> ReassignedSpectrogram<T> {
             );
 
             // Derivative-window spectrum, combined with the two above as its
-            // last stage writes to the caller's output.
+            // last stage writes unquantized cells.
             self.dispatch_combine(
                 &mut pass,
                 device,
                 &input_binding,
                 &work,
-                &output_cells,
+                &cell_binding,
                 &aux_w,
                 &aux_nw,
                 &self.derivative_window,
                 frames,
             );
+
+            // Quantize the cells and compute the neighborhood confidence.
+            pass.set_pipeline(&self.confidence_pipeline);
+            pass.set_bind_group(0, &confidence_bind_group, &[]);
+            pass.dispatch_workgroups(confidence_x, confidence_y, 1);
 
             // Save the second half of the last chunk for the next call. The
             // state kernel only reads the source and writes the state buffer,
@@ -776,6 +904,215 @@ fn spectrum_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
         .saturating_mul(COMPLEX_F32_BYTES)
 }
 
+/// Bytes in the unquantized cell buffer of `input_chunks` chunks.
+fn cell_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
+    input_chunks
+        .saturating_mul(2)
+        .saturating_mul(chunk_size)
+        .saturating_mul(3 * 4)
+}
+
+/// WGSL that quantizes the reassigned cells into points and computes the
+/// neighborhood confidence.
+///
+/// The first binding holds `[power, time, frequency]` per cell; the second is
+/// the `u16` point list seen as 32-bit words. One invocation owns one cell and
+/// its two output words, so no read-modify-write races occur.
+fn confidence_shader(chunk_size: u32) -> String {
+    format!(
+        r#"
+@group(0) @binding(0) var<storage, read> cells: array<f32>;
+@group(0) @binding(1) var<storage, read_write> points: array<u32>;
+
+const N: u32 = {chunk_size}u;
+const RIDGE: f32 = {ridge}f;
+const PRIOR_VARIANCE: f32 = {prior_variance}f;
+const PRIOR_WEIGHT: f32 = {prior_weight}f;
+const INCOHERENCE_VARIANCE: f32 = {incoherence}f;
+const PRIOR_PROBABILITY: f32 = {prior_probability}f;
+const MIN_WEIGHT: f32 = 1.0e-30;
+
+{quantize}
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+    @builtin(local_invocation_index) local_index: u32,
+) {{
+    let cell_count = arrayLength(&cells) / 3u;
+    let frames = cell_count / N;
+    let index = (workgroup.y * groups.x + workgroup.x) * {workgroup_size}u + local_index;
+    if (index >= cell_count) {{
+        return;
+    }}
+    let row = index / N;
+    let col = index % N;
+    let time_scale = 2.0 / f32(N);
+
+    // Gather the eight neighbors. Zero-power cells contribute nothing, so
+    // they are missing observations rather than zero-valued ones.
+    var sum_w = 0.0;
+    var count = 0u;
+    var s_u = 0.0;
+    var s_v = 0.0;
+    var s_uu = 0.0;
+    var s_uv = 0.0;
+    var s_vv = 0.0;
+    var b_t0 = 0.0;
+    var b_t1 = 0.0;
+    var b_t2 = 0.0;
+    var b_f0 = 0.0;
+    var b_f1 = 0.0;
+    var b_f2 = 0.0;
+
+    for (var k = 0u; k < 9u; k = k + 1u) {{
+        if (k == 4u) {{
+            continue;
+        }}
+        let dr = i32(k / 3u) - 1;
+        let dc = i32(k % 3u) - 1;
+        let nr = i32(row) + dr;
+        let nc = i32(col) + dc;
+        if (nr < 0 || nr >= i32(frames) || nc < 0 || nc >= i32(N)) {{
+            continue;
+        }}
+        let neighbor = u32(nr) * N + u32(nc);
+        let weight = cells[neighbor * 3u];
+        if (weight <= 0.0) {{
+            continue;
+        }}
+        let u = f32(dr);
+        let v = f32(dc);
+        let t = cells[neighbor * 3u + 1u] * time_scale;
+        let f = cells[neighbor * 3u + 2u];
+        sum_w = sum_w + weight;
+        count = count + 1u;
+        s_u = s_u + weight * u;
+        s_v = s_v + weight * v;
+        s_uu = s_uu + weight * u * u;
+        s_uv = s_uv + weight * u * v;
+        s_vv = s_vv + weight * v * v;
+        b_t0 = b_t0 + weight * t;
+        b_t1 = b_t1 + weight * u * t;
+        b_t2 = b_t2 + weight * v * t;
+        b_f0 = b_f0 + weight * f;
+        b_f1 = b_f1 + weight * u * f;
+        b_f2 = b_f2 + weight * v * f;
+    }}
+
+    let center_power = cells[index * 3u];
+    var confidence = quantize_unit(PRIOR_PROBABILITY);
+    if (count > 0u && sum_w > MIN_WEIGHT) {{
+        if (center_power > 0.0) {{
+            let inv_w = 1.0 / sum_w;
+            let a00 = 1.0 + RIDGE;
+            let a01 = s_u * inv_w;
+            let a02 = s_v * inv_w;
+            let a11 = s_uu * inv_w + RIDGE;
+            let a12 = s_uv * inv_w;
+            let a22 = s_vv * inv_w + RIDGE;
+
+            // Adjugate of the symmetric normal matrix.
+            let c00 = a11 * a22 - a12 * a12;
+            let c01 = a02 * a12 - a01 * a22;
+            let c02 = a01 * a12 - a02 * a11;
+            let c11 = a00 * a22 - a02 * a02;
+            let c12 = a01 * a02 - a00 * a12;
+            let c22 = a00 * a11 - a01 * a01;
+            let det = a00 * c00 + a01 * c01 + a02 * c02;
+            let inv_det = 1.0 / det;
+
+            let bt0 = b_t0 * inv_w;
+            let bt1 = b_t1 * inv_w;
+            let bt2 = b_t2 * inv_w;
+            let bf0 = b_f0 * inv_w;
+            let bf1 = b_f1 * inv_w;
+            let bf2 = b_f2 * inv_w;
+
+            let beta_t0 = (c00 * bt0 + c01 * bt1 + c02 * bt2) * inv_det;
+            let beta_t1 = (c01 * bt0 + c11 * bt1 + c12 * bt2) * inv_det;
+            let beta_t2 = (c02 * bt0 + c12 * bt1 + c22 * bt2) * inv_det;
+            let beta_f0 = (c00 * bf0 + c01 * bf1 + c02 * bf2) * inv_det;
+            let beta_f1 = (c01 * bf0 + c11 * bf1 + c12 * bf2) * inv_det;
+            let beta_f2 = (c02 * bf0 + c12 * bf1 + c22 * bf2) * inv_det;
+            let inv00 = c00 * inv_det;
+
+            // Weighted residual variance for each axis.
+            var ss_t = 0.0;
+            var ss_f = 0.0;
+            for (var j = 0u; j < 9u; j = j + 1u) {{
+                if (j == 4u) {{
+                    continue;
+                }}
+                let dr = i32(j / 3u) - 1;
+                let dc = i32(j % 3u) - 1;
+                let nr = i32(row) + dr;
+                let nc = i32(col) + dc;
+                if (nr < 0 || nr >= i32(frames) || nc < 0 || nc >= i32(N)) {{
+                    continue;
+                }}
+                let neighbor = u32(nr) * N + u32(nc);
+                let weight = cells[neighbor * 3u];
+                if (weight <= 0.0) {{
+                    continue;
+                }}
+                let u = f32(dr);
+                let v = f32(dc);
+                let q = weight * inv_w;
+                let rt = cells[neighbor * 3u + 1u] * time_scale
+                    - (beta_t0 + beta_t1 * u + beta_t2 * v);
+                let rf = cells[neighbor * 3u + 2u]
+                    - (beta_f0 + beta_f1 * u + beta_f2 * v);
+                ss_t = ss_t + q * rt * rt;
+                ss_f = ss_f + q * rf * rf;
+            }}
+
+            let dof = max(f32(count) - 3.0, 0.0);
+            let sigma_t = (ss_t + PRIOR_WEIGHT * PRIOR_VARIANCE) / (dof + PRIOR_WEIGHT);
+            let sigma_f = (ss_f + PRIOR_WEIGHT * PRIOR_VARIANCE) / (dof + PRIOR_WEIGHT);
+            let variance_t = max(sigma_t * inv00, 1.0e-12);
+            let variance_f = max(sigma_f * inv00, 1.0e-12);
+
+            let center_t = cells[index * 3u + 1u] * time_scale;
+            let center_f = cells[index * 3u + 2u];
+            let residual_t = center_t - beta_t0;
+            let residual_f = center_f - beta_f0;
+
+            let log_ratio = 0.5 * log(
+                (variance_t + INCOHERENCE_VARIANCE) * (variance_f + INCOHERENCE_VARIANCE)
+                    / (variance_t * variance_f),
+            ) - 0.5 * (
+                residual_t * residual_t * (1.0 / variance_t - 1.0 / (variance_t + INCOHERENCE_VARIANCE))
+                + residual_f * residual_f * (1.0 / variance_f - 1.0 / (variance_f + INCOHERENCE_VARIANCE))
+            );
+            let logit = log(PRIOR_PROBABILITY / (1.0 - PRIOR_PROBABILITY)) + log_ratio;
+            let posterior = 1.0 / (1.0 + exp(-clamp(logit, -60.0, 60.0)));
+            confidence = quantize_unit(posterior);
+        }} else {{
+            confidence = 0u;
+        }}
+    }}
+
+    let frequency = cells[index * 3u + 2u];
+    let x = fract((f32(col) + frequency) / f32(N));
+    let y = clamp((f32(row) + cells[index * 3u + 1u] * time_scale) / f32(frames), 0.0, 1.0);
+    let word = index * 2u;
+    points[word] = quantize_unit(x) | (quantize_unit(y) << 16u);
+    points[word + 1u] = quantize_power(center_power) | (confidence << 16u);
+}}
+"#,
+        chunk_size = chunk_size,
+        ridge = PLANE_RIDGE,
+        prior_variance = PRIOR_VARIANCE,
+        prior_weight = PRIOR_WEIGHT,
+        incoherence = INCOHERENCE_VARIANCE,
+        prior_probability = PRIOR_PROBABILITY,
+        quantize = quantize_definitions(),
+        workgroup_size = WORKGROUP_SIZE,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -835,6 +1172,7 @@ mod tests {
                 ));
                 validate(&shared::state_shader(chunk, WORKGROUP_SIZE, input));
             }
+            validate(&confidence_shader(chunk));
         }
     }
 }

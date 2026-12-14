@@ -16,7 +16,8 @@ wgpu = "31"
 | Processor | Turns | Into |
 |-----------|-------|------|
 | `Stft<T>` | complex `i8` or `f32` samples | overlapping, windowed, DC-centered spectra |
-| `ReassignedSpectrogram<T>` | complex `i8` or `f32` samples | sharper time–frequency cells with reassignment offsets |
+| `Spectrogram<T>` | complex `i8` or `f32` samples | fixed-point dBFS power levels |
+| `ReassignedSpectrogram<T>` | complex `i8` or `f32` samples | reassigned `[x, y, power, confidence]` points |
 | `Istft` | DC-centered spectra | complex time samples at a new rate |
 | `RealStft` | real `f32` samples | one-sided complex spectra |
 | `RealIstft` | one-sided spectra | real `f32` samples |
@@ -33,35 +34,41 @@ Processors record work into a command encoder that the caller submits. They
 never submit, read back, or require a particular event-loop model.
 
 ```rust
-use wgpu_sdr::{Stft, TypedBufferSlice};
+use wgpu_sdr::{Spectrogram, TypedBufferSlice};
 
 fn spectrogram(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     samples: wgpu::Buffer,
 ) -> wgpu_sdr::Result<()> {
-    let mut stft = Stft::<f32>::new(device, 1024)?;
-    let chunks = samples.size() / stft.chunk_bytes();
+    let mut spectrogram = Spectrogram::<f32>::new(device, 1024)?;
+    let chunks = samples.size() / spectrogram.chunk_bytes();
 
-    let spectra = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("spectra"),
-        size: stft.output_size(chunks),
+    // `u16` levels, linear in dBFS over a fixed -120..0 dB range.
+    let levels = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("levels"),
+        size: spectrogram.output_size(chunks),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let scratch = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scratch"),
-        size: stft.scratch_size(chunks),
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
+    let scratch_size = spectrogram.scratch_size(chunks);
+    let scratch: Vec<wgpu::Buffer> = (0..2)
+        .map(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scratch"),
+                size: scratch_size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        })
+        .collect();
 
     let mut encoder = device.create_command_encoder(&Default::default());
-    stft.encode(
+    spectrogram.encode(
         device,
         TypedBufferSlice::new(samples.slice(..), [chunks, 1024, 1])?,
-        TypedBufferSlice::new(spectra.slice(..), [2 * chunks, 1024, 1])?,
-        scratch.slice(..),
+        TypedBufferSlice::new(levels.slice(..), [2 * chunks, 1024, 1])?,
+        [scratch[0].slice(..), scratch[1].slice(..)],
         &mut encoder,
     )?;
     queue.submit([encoder.finish()]);
