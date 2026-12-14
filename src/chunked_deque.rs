@@ -416,6 +416,26 @@ mod tests {
     }
 
     #[test]
+    fn test_bincode_roundtrip() {
+        // Documents are saved with bincode, which encodes structs as sequences
+        // rather than maps. Make sure the deserializer handles that path.
+        let mut deque = ChunkedDeque::starting_at(-3);
+        for i in 0..600 {
+            deque.push_back(i);
+        }
+
+        let bytes = bincode::serialize(&deque).unwrap();
+        let restored: ChunkedDeque<i32> = bincode::deserialize(&bytes).unwrap();
+
+        assert_eq!(restored.start_index(), -3);
+        assert_eq!(restored.end_index(), 597);
+        assert_eq!(restored.len(), 600);
+        for (i, value) in restored.iter().enumerate() {
+            assert_eq!(*value, i as i32);
+        }
+    }
+
+    #[test]
     fn test_negative_indices() {
         let mut deque = ChunkedDeque::new();
 
@@ -458,9 +478,24 @@ impl<'de, T: Deserialize<'de> + Clone> Deserialize<'de> for ChunkedDeque<T> {
     where
         D: Deserializer<'de>,
     {
-        use serde::de::{self, MapAccess, Visitor};
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
 
         struct ChunkedDequeVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<T: Clone> ChunkedDequeVisitor<T> {
+            fn from_parts(elements: Vec<T>, start_index: isize) -> ChunkedDeque<T> {
+                // Reconstruct the ChunkedDeque by pushing elements
+                let mut deque = ChunkedDeque::new();
+                deque.start_index = start_index;
+                deque.end_index = start_index;
+
+                for element in elements {
+                    deque.push_back(element);
+                }
+
+                deque
+            }
+        }
 
         impl<'de, T: Deserialize<'de> + Clone> Visitor<'de> for ChunkedDequeVisitor<T> {
             type Value = ChunkedDeque<T>;
@@ -494,16 +529,23 @@ impl<'de, T: Deserialize<'de> + Clone> Deserialize<'de> for ChunkedDeque<T> {
                 let start_index =
                     start_index.ok_or_else(|| de::Error::missing_field("start_index"))?;
 
-                // Reconstruct the ChunkedDeque by pushing elements
-                let mut deque = ChunkedDeque::new();
-                deque.start_index = start_index;
-                deque.end_index = start_index;
+                Ok(Self::from_parts(elements, start_index))
+            }
 
-                for element in elements {
-                    deque.push_back(element);
-                }
+            // Formats such as bincode encode structs as a sequence of fields
+            // (no field names), so this path is required to load saved documents.
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let elements = seq
+                    .next_element::<Vec<T>>()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let start_index = seq
+                    .next_element::<isize>()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
 
-                Ok(deque)
+                Ok(Self::from_parts(elements, start_index))
             }
         }
 
