@@ -312,6 +312,15 @@ impl ClipGraphics {
         // Pick a FFT size that is a power of 2 that is at least `sample_rate / target_bin_size`
         let min_fft_size = (descriptor.sample_rate / TARGET_BIN_SIZE).ceil() as usize;
         let fft_size = min_fft_size.next_power_of_two().max(4);
+        assert!(
+            SEGMENT_HEIGHT as u64 * fft_size as u64 * 4
+                <= device.limits().max_storage_buffer_binding_size,
+            "waterfall tile ({} bytes for FFT size {}) exceeds the device's \
+             max storage buffer binding size ({} bytes)",
+            SEGMENT_HEIGHT as u64 * fft_size as u64 * 4,
+            fft_size,
+            device.limits().max_storage_buffer_binding_size,
+        );
 
         // One display row per document chunk, on average.
         let hop = fft_size as f64 / 2.0;
