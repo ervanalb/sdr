@@ -3,7 +3,6 @@
 use chrono::{DateTime, Utc};
 use eframe::egui;
 use sdr::analysis::{Analysis, ProcessorId};
-use sdr::asr_provider::AsrProvider;
 use sdr::band_info::BandsInfo;
 use sdr::document::{ActiveDocument, RecordingId};
 use sdr::document_graphics::DocumentGraphics;
@@ -70,21 +69,25 @@ fn load_processors()
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    wgpu_setup.device_descriptor = std::sync::Arc::new(|adapter| {
+        // Use the adapter's limits so the waterfall can use large
+        // storage buffers (FFT sizes can exceed the maximum 2D
+        // texture dimensions).
+        wgpu::DeviceDescriptor {
+            label: Some("sdr wgpu device"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }
+    });
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
             .with_title("SDR"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
-                eframe::egui_wgpu::WgpuSetupCreateNew {
-                    device_descriptor: std::sync::Arc::new(|_| wgpu::DeviceDescriptor {
-                        required_features: wgpu::Features::FLOAT32_FILTERABLE,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            ),
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
             ..Default::default()
         },
         ..Default::default()
@@ -133,18 +136,6 @@ impl SdrApp {
         // Try to load processors from disk, or use defaults
         let processor_parameters = load_processors().unwrap_or_default();
 
-        // Try to initialize ASR provider
-        let asr_provider = match AsrProvider::new() {
-            Ok(provider) => {
-                log::info!("ASR provider initialized successfully");
-                Some(provider)
-            }
-            Err(e) => {
-                log::warn!("Failed to initialize ASR provider: {}", e);
-                None
-            }
-        };
-
         Self {
             hardware: Some(Hardware::new()),
             hardware_params: HardwareParams::default(),
@@ -160,7 +151,6 @@ impl SdrApp {
             analysis: Analysis::new(
                 wgpu_render_state.device.clone(),
                 wgpu_render_state.queue.clone(),
-                asr_provider,
             ),
             processor_graphics: ProcessorGraphics::new(),
             prev_time: now,
@@ -183,7 +173,8 @@ impl eframe::App for SdrApp {
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = root_ui.ctx().clone();
         // Request continuous repaints
         ctx.request_repaint();
 
@@ -259,7 +250,7 @@ impl eframe::App for SdrApp {
             }
         }
 
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+        egui::Panel::top("menu_bar").show(root_ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
@@ -304,10 +295,10 @@ impl eframe::App for SdrApp {
             });
         });
 
-        egui::SidePanel::left("left_sidebar")
-            .default_width(300.0)
-            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(egui::Color32::from_gray(40)))
-            .show(ctx, |ui| {
+        egui::Panel::left("left_sidebar")
+            .default_size(300.0)
+            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
+            .show(root_ui, |ui| {
                 ui.add_space(8.0);
                 ui.heading("Hardware Control");
                 ui.separator();
@@ -464,10 +455,10 @@ impl eframe::App for SdrApp {
                 });
             });
 
-        egui::SidePanel::right("right_sidebar")
-            .default_width(450.0)
-            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(egui::Color32::from_gray(40)))
-            .show(ctx, |ui| {
+        egui::Panel::right("right_sidebar")
+            .default_size(450.0)
+            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
+            .show(root_ui, |ui| {
                 self.processor_graphics.ui(
                     ui,
                     &mut self.processor_parameters,
@@ -477,7 +468,7 @@ impl eframe::App for SdrApp {
                 );
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
             let mut scroll_to_playhead = false;
 
@@ -652,7 +643,7 @@ impl eframe::App for SdrApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.label("Loop mode will clear all existing content.");
                     ui.label("Do you want to proceed?");
                     ui.add_space(10.0);
@@ -694,7 +685,7 @@ impl eframe::App for SdrApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.label(format!(
                         "Are you sure you want to delete '{}'?",
                         processor_name

@@ -2,10 +2,10 @@ pub mod fm;
 use fm::FmProcessorParameters;
 
 use crate::{
-    asr_provider::AsrProvider, document::ClipId, preprocessor::PreprocessedClipDescriptor,
+    document::{ClipDescriptor, ClipId},
+    hardware::RawIqSamples,
     ui::Viewport,
 };
-use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
@@ -19,10 +19,9 @@ impl SpecificProcessorParameters {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        asr_provider: Option<&AsrProvider>,
     ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
         match self {
-            SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue, asr_provider),
+            SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue),
         }
     }
 
@@ -56,8 +55,16 @@ pub struct ProcessorParameters {
 
 pub trait Processor: Send {
     fn reset(&mut self);
-    fn start_clip(&mut self, clip_id: ClipId, descriptor: &PreprocessedClipDescriptor);
-    fn process_chunk(&mut self, clip_id: ClipId, index: isize, preprocessed_data: &[Complex<f32>]);
+    fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor);
+    fn process_chunk(&mut self, clip_id: ClipId, index: isize, data: &RawIqSamples);
+
+    /// Submit and read back any work queued by `process_chunk`.
+    ///
+    /// The analysis loop calls this when it has caught up with the document.
+    /// Implementations that do all their work synchronously can leave the
+    /// default empty implementation.
+    fn flush(&mut self) {}
+
     fn end_clip(&mut self, clip_id: ClipId);
 }
 

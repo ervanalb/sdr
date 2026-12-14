@@ -1,3 +1,14 @@
+// Waterfall rendering from a plain storage buffer of f32 powers.
+//
+// Each tile is drawn as one quad. Tiles do not overlap: a new tile begins with
+// an exact copy of the previous tile's last spectrum, so the shared boundary
+// instant has the same colour on both sides without any filtering across tile
+// storage.
+//
+// Data layout is row-major `[row][frequency bin]`, where a row is one display
+// spectrum. The quad's horizontal axis is time (rows) and the vertical axis is
+// frequency.
+
 struct ViewportUniforms {
     viewport_size: vec2<f32>,
 }
@@ -6,73 +17,67 @@ struct ViewportUniforms {
 var<uniform> viewport: ViewportUniforms;
 
 @group(0) @binding(1)
-var waterfall_texture: texture_2d<f32>;
-
-@group(0) @binding(2)
-var prev_waterfall_texture: texture_2d<f32>;
-
-@group(0) @binding(3)
-var next_waterfall_texture: texture_2d<f32>;
-
-@group(0) @binding(4)
-var waterfall_sampler: sampler;
+var<storage, read> data: array<f32>;
 
 struct VertexInput {
-    @location(0) position: vec2<f32>,  // in egui pixel coordinates
-    @location(1) uv: vec2<f32>,
-    @location(2) color_range: vec2<f32>,
+    @location(0) position: vec2<f32>, // egui pixel coordinates
+    @location(1) uv: vec2<f32>,       // (time [0,1], frequency [0,1])
+    @location(2) db_range: vec2<f32>, // adaptive display range in dB
+    @location(3) dims: vec2<f32>,     // (valid rows, spectrum length)
 }
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color_range_db: vec2<f32>,
+    @location(0) texel: vec2<f32>,
+    @location(1) db_range: vec2<f32>,
+    @location(2) @interpolate(flat) dims: vec2<f32>,
 }
 
 @vertex
 fn vs_main(vertex: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    // Convert pixel coordinates to normalized device coordinates
     let ndc = vertex.position * vec2<f32>(2., -2.) / viewport.viewport_size + vec2<f32>(-1., 1.);
     out.clip_position = vec4<f32>(ndc, 0.0, 1.0);
-    out.uv = vertex.uv;
-    out.color_range_db = 10. * log(vertex.color_range) / log(10.);
+    // Texel x is the row (time), texel y is the frequency bin.
+    out.texel = vertex.uv * vec2<f32>(
+        max(vertex.dims.x - 1.0, 0.0),
+        max(vertex.dims.y - 1.0, 0.0),
+    );
+    out.db_range = vertex.db_range;
+    out.dims = vertex.dims;
     return out;
 }
 
 fn jet_colormap(t: f32) -> vec3<f32> {
-    return clamp(vec3<f32>(1.5) - abs(4.0 * vec3<f32>(t) + vec3<f32>(-3., -2., -1.)), vec3<f32>(0.), vec3<f32>(1.));
+    return clamp(
+        vec3<f32>(1.5) - abs(4.0 * vec3<f32>(t) + vec3<f32>(-3., -2., -1.)),
+        vec3<f32>(0.),
+        vec3<f32>(1.),
+    );
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Sample the waterfall texture
+    let rows = max(u32(round(in.dims.x)), 1u);
+    let width = max(u32(round(in.dims.y)), 1u);
 
-    var value = 0.;
+    let x = clamp(in.texel.x, 0.0, f32(rows - 1u));
+    let y = clamp(in.texel.y, 0.0, f32(width - 1u));
+    let x0 = u32(floor(x));
+    let y0 = u32(floor(y));
+    let x1 = min(x0 + 1u, rows - 1u);
+    let y1 = min(y0 + 1u, width - 1u);
+    let fx = x - floor(x);
+    let fy = y - floor(y);
 
-    // TODO: Manually pass in mip level & manually interpolate texture data
-    let alpha_prev = 0.5 - in.uv.y * f32(textureDimensions(waterfall_texture).y);
-    let prev_value = textureSample(prev_waterfall_texture, waterfall_sampler, vec2<f32>(in.uv.x, in.uv.y + 1.)).r;
-    let alpha_next = 0.5 - (1. - in.uv.y) * f32(textureDimensions(waterfall_texture).y);
-    let next_value = textureSample(next_waterfall_texture, waterfall_sampler, vec2<f32>(in.uv.x, in.uv.y - 1.)).r;
-    let cur_value = textureSample(waterfall_texture, waterfall_sampler, in.uv).r;
-    if alpha_prev > 0. {
-	value = mix(cur_value, prev_value, alpha_prev);
-    } else if alpha_next > 0. {
-	value = mix(cur_value, next_value, alpha_next);
-    } else {
-        value = cur_value;
-    }
+    let p00 = data[x0 * width + y0];
+    let p01 = data[x0 * width + y1];
+    let p10 = data[x1 * width + y0];
+    let p11 = data[x1 * width + y1];
+    let power = mix(mix(p00, p01, fy), mix(p10, p11, fy), fx);
 
-    // Convert to dB
-    let db = 10. * log(value) / log(10.);
-
-    // Normalize within the dB range of interest
-    let norm = (db - in.color_range_db.x) / (in.color_range_db.y - in.color_range_db.x);
-    let norm_clamped = clamp(norm, 0., 1.);
-
-    // Convert to color
-    let color = jet_colormap(norm_clamped);
-
-    return vec4<f32>(color, 1.0);
+    let db = 10.0 * log(max(power, 1e-30)) / log(10.0);
+    let span = max(in.db_range.y - in.db_range.x, 1e-3);
+    let norm = clamp((db - in.db_range.x) / span, 0.0, 1.0);
+    return vec4<f32>(jet_colormap(norm), 1.0);
 }

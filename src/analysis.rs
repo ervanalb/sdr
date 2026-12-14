@@ -1,8 +1,6 @@
 use crate::{
-    asr_provider::AsrProvider,
     document::{Clip, ClipDescriptor, ClipId, Document},
     id_factory::IdFactory,
-    preprocessor::StreamPreprocessor,
     processor::{Processor, ProcessorHistory, ProcessorParameters},
 };
 use rayon::prelude::*;
@@ -163,16 +161,11 @@ pub struct Analysis {
     _processing_thread_handle: JoinHandle<()>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    asr_provider: Option<AsrProvider>,
     prev_document: Document,
 }
 
 impl Analysis {
-    pub fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        asr_provider: Option<AsrProvider>,
-    ) -> Analysis {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Analysis {
         let (main_thread_sender, child_thread_receiver) = channel::<ProcessingInputMessage>();
 
         let _processing_thread_handle = spawn(move || {
@@ -186,7 +179,6 @@ impl Analysis {
             _processing_thread_handle,
             device,
             queue,
-            asr_provider,
             prev_document: Document::new(),
         }
     }
@@ -220,7 +212,7 @@ impl Analysis {
             if !self.processors.contains_key(processor_id) {
                 let (processor, history) = processor_parameters
                     .specific_parameters
-                    .create_instance(&self.device, &self.queue, self.asr_provider.as_ref());
+                    .create_instance(&self.device, &self.queue);
                 let instance_id = self.instance_id_factory.create();
                 self.processors.insert(
                     *processor_id,
@@ -242,11 +234,9 @@ impl Analysis {
             {
                 removed_processors.push(processor_state.instance_id);
                 let instance_id = self.instance_id_factory.create();
-                let (processor, history) = parameters.specific_parameters.create_instance(
-                    &self.device,
-                    &self.queue,
-                    self.asr_provider.as_ref(),
-                );
+                let (processor, history) = parameters
+                    .specific_parameters
+                    .create_instance(&self.device, &self.queue);
                 *processor_state = MainThreadProcessorState {
                     instance_id,
                     last_parameters: parameters.clone(),
@@ -344,7 +334,6 @@ enum Event {
 }
 
 fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage>) {
-    let mut preprocessors: BTreeMap<ClipId, StreamPreprocessor> = BTreeMap::new();
     let mut prev_document = Document::new();
     let mut prev_active_clips = BTreeSet::new();
     let mut preprocessor_cursor = Cursor::new_empty();
@@ -544,21 +533,19 @@ fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage
                 match event {
                     Event::ClipStart(clip_id) => {
                         let clip = new_document.clips.get(&clip_id).unwrap();
-                        let (preprocessor, desc) = StreamPreprocessor::new(&clip.descriptor);
-                        preprocessors.insert(clip_id, preprocessor);
 
                         // Notify processors of clip start
                         for processor_state in processors
                             .values_mut()
                             .filter(|ps| ps.cursor.is_before(&preprocessor_cursor))
                         {
-                            processor_state.processor.start_clip(clip_id, &desc);
+                            processor_state
+                                .processor
+                                .start_clip(clip_id, &clip.descriptor);
                             processor_state.cursor = preprocessor_cursor.clone();
                         }
                     }
                     Event::ClipEnd(clip_id) => {
-                        preprocessors.remove(&clip_id);
-
                         // Notify processors of clip end
                         for processor_state in processors
                             .values_mut()
@@ -572,33 +559,36 @@ fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage
                         let clip = new_document.clips.get(&clip_id).unwrap();
                         let chunk = clip.chunks.get(chunk_index).unwrap();
 
-                        // Preprocess
-                        if let Some(preprocessor) = preprocessors.get_mut(&clip_id) {
-                            let preprocessed_data = preprocessor.process(chunk.as_ref());
+                        // Process with all processors
+                        let work: Vec<_> = processors
+                            .values_mut()
+                            .filter(|ps| ps.cursor.is_before(&preprocessor_cursor))
+                            .map(|ps| {
+                                ps.cursor = preprocessor_cursor.clone();
+                                &mut ps.processor
+                            })
+                            .collect();
 
-                            // Process with all processors
-                            let work: Vec<_> = processors
-                                .values_mut()
-                                .filter(|ps| ps.cursor.is_before(&preprocessor_cursor))
-                                .map(|ps| {
-                                    ps.cursor = preprocessor_cursor.clone();
-                                    &mut ps.processor
-                                })
-                                .collect();
-
-                            work.into_par_iter().for_each(|processor| {
-                                processor.process_chunk(clip_id, chunk_index, &preprocessed_data);
-                            });
-                        }
+                        work.into_par_iter().for_each(|processor| {
+                            processor.process_chunk(clip_id, chunk_index, chunk.as_ref());
+                        });
                     }
                 }
 
                 // Check for interrupting messages
                 if let Ok(new_msg) = child_thread_receiver.try_recv() {
                     msg = new_msg;
+                    for processor_state in processors.values_mut() {
+                        processor_state.processor.flush();
+                    }
                     // Continue outer loop to handle new message
                     continue 'interrupted;
                 }
+            }
+
+            // Caught up: submit and read back queued GPU work.
+            for processor_state in processors.values_mut() {
+                processor_state.processor.flush();
             }
             break;
         }

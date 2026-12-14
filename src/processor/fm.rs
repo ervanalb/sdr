@@ -1,24 +1,21 @@
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
-    ops::Range,
     sync::mpsc::{Receiver, Sender, channel},
 };
 
-use egui::{Align, Layout, Sense};
+use egui::{Align, Layout};
 use num_complex::Complex;
 use serde::{Deserialize, Serialize};
+use wgpu_sdr::{
+    FmDemodulator, Istft, RealIstft, RealResampler, RealStft, RowPowerSum, Stft, TypedBufferSlice,
+};
 
 use crate::{
-    asr_provider::{self, AsrProvider, AsrStream},
     audio::{self, AudioBuffer, AudioOutput, FeedResult},
     chunked_deque::ChunkedDeque,
-    document::ClipId,
-    dsp::{
-        CubicInterpolator, FmDemod, Ifft, OverlapExpand, OverlapReduce, RealFft, RealIfft,
-        Rechunker, fft_bin2freq, fft_dc_bin, fft_freq2bin, hann_window,
-    },
+    document::{ClipDescriptor, ClipId},
+    hardware::RawIqSamples,
     id_factory::IdFactory,
-    preprocessor::PreprocessedClipDescriptor,
     processor::{Processor, ProcessorHistory, ProcessorUi},
     ui::{
         PlayState, StreamTransmissionResponse, TransmissionInspectorState, Viewport,
@@ -31,7 +28,16 @@ type TransmissionId = usize;
 
 pub const CHANNEL_MARGIN: f64 = 0.05; // Add 5% of channel bandwidth as margin on each side
 const AUDIO_CUTOFF_FREQ: f64 = 22e3;
-const ASR_CUTOFF_FREQ: f64 = asr_provider::SAMPLE_RATE * 0.45; // Cutoff slightly below Nyquist
+const TARGET_BIN_SIZE: f64 = 2.5e3;
+/// Length of the baseband stream rows handed to the real STFT.
+///
+/// This only controls how the continuous baseband stream is repacked; it does
+/// not change the channel's sample rate. It must be a power of two for
+/// [`RealStft`].
+const DEMOD_CHUNK: usize = 1024;
+/// Maximum number of document chunks queued before a processor submits its
+/// GPU work. This bounds CPU-side raw-sample buffering.
+const MAX_PENDING_CHUNKS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FmProcessorParameters {
@@ -55,19 +61,12 @@ impl Default for FmProcessorParameters {
 impl FmProcessorParameters {
     pub fn create_processor(
         &self,
-        _device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        asr_provider: Option<&AsrProvider>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
     ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
         let (sender, receiver) = channel();
-        let processor = FmProcessor::new(self, sender, asr_provider.cloned());
-        let transcription_latency = asr_provider.map(|p| p.latency()).unwrap_or(0.0);
-        let history = FmHistory::new(
-            self.frequency,
-            self.bandwidth,
-            receiver,
-            transcription_latency,
-        );
+        let processor = FmProcessor::new(self, sender, device, queue);
+        let history = FmHistory::new(self.frequency, self.bandwidth, receiver);
         (Box::new(processor), Box::new(history))
     }
 
@@ -86,26 +85,106 @@ impl FmProcessorParameters {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleFormat {
+    I8,
+    F32,
+}
+
+impl SampleFormat {
+    fn bytes_per_sample(self) -> usize {
+        match self {
+            SampleFormat::I8 => 2,
+            SampleFormat::F32 => 8,
+        }
+    }
+}
+
+/// A complex STFT selected by the input sample format.
+enum StftKind {
+    I8(Stft<i8>),
+    F32(Stft<f32>),
+}
+
+impl StftKind {
+    fn new(
+        device: &wgpu::Device,
+        chunk_size: usize,
+        format: SampleFormat,
+    ) -> wgpu_sdr::Result<Self> {
+        Ok(match format {
+            SampleFormat::I8 => StftKind::I8(Stft::<i8>::new(device, chunk_size)?),
+            SampleFormat::F32 => StftKind::F32(Stft::<f32>::new(device, chunk_size)?),
+        })
+    }
+
+    fn scratch_size(&self, chunks: u64) -> u64 {
+        match self {
+            StftKind::I8(processor) => processor.scratch_size(chunks),
+            StftKind::F32(processor) => processor.scratch_size(chunks),
+        }
+    }
+
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        chunk_size: u64,
+        input: &wgpu::Buffer,
+        chunks: u64,
+        output: &wgpu::Buffer,
+        scratch: wgpu::BufferSlice<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> wgpu_sdr::Result<()> {
+        let frames = 2 * chunks;
+        let output_bytes = frames * chunk_size * 8;
+        match self {
+            StftKind::I8(processor) => processor.encode(
+                device,
+                TypedBufferSlice::new(
+                    input.slice(0..chunks * processor.chunk_bytes()),
+                    [chunks, chunk_size, 1],
+                )?,
+                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
+                scratch,
+                encoder,
+            ),
+            StftKind::F32(processor) => processor.encode(
+                device,
+                TypedBufferSlice::new(
+                    input.slice(0..chunks * processor.chunk_bytes()),
+                    [chunks, chunk_size, 1],
+                )?,
+                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
+                scratch,
+                encoder,
+            ),
+        }
+    }
+}
+
 pub struct FmProcessor {
     parameters: FmProcessorParameters,
     clips: BTreeMap<ClipId, ClipProcessor>,
     sender: Sender<FmMessage>,
     transmission_id_factory: IdFactory,
-    asr_provider: Option<AsrProvider>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
 }
 
 impl FmProcessor {
     pub fn new(
         parameters: &FmProcessorParameters,
         sender: Sender<FmMessage>,
-        asr_provider: Option<AsrProvider>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
     ) -> FmProcessor {
         FmProcessor {
             clips: BTreeMap::new(),
             parameters: parameters.clone(),
             sender,
             transmission_id_factory: IdFactory::default(),
-            asr_provider,
+            device: device.clone(),
+            queue: queue.clone(),
         }
     }
 }
@@ -116,14 +195,15 @@ impl Processor for FmProcessor {
         self.sender.send(FmMessage::Reset).ok();
     }
 
-    fn start_clip(&mut self, clip_id: usize, clip_descriptor: &PreprocessedClipDescriptor) {
+    fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
         match self.clips.entry(clip_id) {
             Entry::Vacant(e) => {
                 if let Some(processor) = ClipProcessor::new(
+                    &self.device,
+                    &self.queue,
                     clip_id,
+                    descriptor,
                     &self.parameters,
-                    clip_descriptor,
-                    self.asr_provider.as_ref(),
                 ) {
                     e.insert(processor);
                 }
@@ -134,206 +214,721 @@ impl Processor for FmProcessor {
         }
     }
 
-    fn process_chunk(&mut self, clip_id: ClipId, index: isize, preprocessed_data: &[Complex<f32>]) {
+    fn process_chunk(&mut self, clip_id: ClipId, index: isize, data: &RawIqSamples) {
         if let Some(processor) = self.clips.get_mut(&clip_id) {
             processor.process_chunk(
                 index,
-                preprocessed_data,
+                data,
                 &mut self.sender,
                 &mut self.transmission_id_factory,
             );
         }
     }
 
-    fn end_clip(&mut self, clip_id: usize) {
-        if let Some(mut processor) = self.clips.remove(&clip_id) {
-            processor.end_transmission(&mut self.sender);
+    fn flush(&mut self) {
+        for processor in self.clips.values_mut() {
+            processor.flush(&mut self.sender, &mut self.transmission_id_factory);
         }
     }
+
+    fn end_clip(&mut self, clip_id: ClipId) {
+        if let Some(mut processor) = self.clips.remove(&clip_id) {
+            processor.finish(&mut self.sender, &mut self.transmission_id_factory);
+        }
+    }
+}
+
+struct PendingChunk {
+    chunk_index: isize,
+    fft_chunks: usize,
 }
 
 pub struct ClipProcessor {
     clip_id: ClipId,
     clip_name: String,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+
     fft_size: usize,
-    margin_bin_count: usize,
-    bins: Range<usize>,
-    phasors: [f32; 2],
-    counter: bool,
+    output_sample_rate: f64,
+    demod_chunk: usize,
+    audio_chunk: usize,
+
+    stft: Option<StftKind>,
+    stft_scratch: wgpu::Buffer,
+    istft: Istft,
+    istft_scratch: [wgpu::Buffer; 2],
+    fm_demod: FmDemodulator,
+    real_stft: RealStft,
+    real_stft_scratch: wgpu::Buffer,
+    real_istft: RealIstft,
+    real_istft_scratch: [wgpu::Buffer; 2],
+    resampler: RealResampler,
+    row_power: RowPowerSum,
+
+    input_buffer: wgpu::Buffer,
+    stft_output: wgpu::Buffer,
+    istft_output: wgpu::Buffer,
+    demod_output: wgpu::Buffer,
+    real_stft_output: wgpu::Buffer,
+    real_istft_output: wgpu::Buffer,
+    resampler_output: wgpu::Buffer,
+    power_output: wgpu::Buffer,
+
+    iq_staging: wgpu::Buffer,
+    audio_staging: wgpu::Buffer,
+    power_staging: wgpu::Buffer,
+
+    format: Option<SampleFormat>,
+    raw: Vec<u8>,
+    raw_consumed: usize,
+    assigned_fft_chunks: usize,
+    pending: VecDeque<PendingChunk>,
+
     squelch_low: f32,
     squelch_high: f32,
-    ifft: Ifft,
-    overlap_reduce: OverlapReduce<Complex<f32>>,
-    fm_demod: FmDemod,
-    demodulated_overlap_expand: OverlapExpand<f32>,
-    demodulated_hann_window: Box<[f32]>,
-    demodulated_fft: RealFft,
-    audio_signal_bins: usize,
-    audio_ifft: RealIfft,
-    audio_overlap_reduce: OverlapReduce<f32>,
-    audio_interpolator: CubicInterpolator<f32>,
-    asr_signal_bins: usize,
-    asr_ifft: RealIfft,
-    asr_overlap_reduce: OverlapReduce<f32>,
-    asr_interpolator: CubicInterpolator<f32>,
-    asr: Option<(Rechunker<f32>, AsrStream)>,
     active_transmission: Option<TransmissionId>,
-    output_sample_rate: f64,
     clip_reference_time: f64,
     clip_chunk_size: usize,
     clip_sample_rate: f64,
 }
 
+fn fft_bin2freq(fft_size: usize, bin: usize) -> f64 {
+    (bin as f64 - (fft_size / 2) as f64) / fft_size as f64
+}
+
+fn fft_freq2bin(fft_size: usize, freq: f64) -> usize {
+    ((freq * fft_size as f64) + (fft_size / 2) as f64).round() as usize
+}
+
+fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(4),
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
 impl ClipProcessor {
     fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         clip_id: ClipId,
+        descriptor: &ClipDescriptor,
         parameters: &FmProcessorParameters,
-        clip_descriptor: &PreprocessedClipDescriptor,
-        asr_provider: Option<&AsrProvider>,
     ) -> Option<ClipProcessor> {
-        let fft_size = clip_descriptor.fft_size;
+        let min_fft_size = (descriptor.sample_rate / TARGET_BIN_SIZE).ceil() as usize;
+        let fft_size = min_fft_size.next_power_of_two().max(4);
 
-        // Compute channel width, in bins
-        let signal_bin_count = fft_size as f64 * parameters.bandwidth / clip_descriptor.sample_rate;
-        let signal_bin_count = (signal_bin_count / 2.).max(1.).ceil() as usize * 2; // Round up to even size of at least 2
+        // Compute channel width, in bins.
+        let signal_bin_count = fft_size as f64 * parameters.bandwidth / descriptor.sample_rate;
+        let signal_bin_count = (signal_bin_count / 2.).max(1.).ceil() as usize * 2;
         let margin_bin_count =
-            fft_size as f64 * parameters.bandwidth * CHANNEL_MARGIN / clip_descriptor.sample_rate;
+            fft_size as f64 * parameters.bandwidth * CHANNEL_MARGIN / descriptor.sample_rate;
         let margin_bin_count = margin_bin_count.max(1.).ceil() as usize;
-        let ifft_size = signal_bin_count + 2 * margin_bin_count;
+        let synthesis_len = signal_bin_count + 2 * margin_bin_count;
 
-        // Find the bins of interest
+        // Find the bins of interest.
         let center_bin = fft_freq2bin(
             fft_size,
-            (parameters.frequency - clip_descriptor.frequency) / clip_descriptor.sample_rate,
+            (parameters.frequency - descriptor.frequency) / descriptor.sample_rate,
         );
-        // If left bin < 0, skip this channel
-        let left_bin = center_bin.checked_sub(fft_dc_bin(ifft_size) - margin_bin_count)?;
+        let left_bin = center_bin.checked_sub(signal_bin_count / 2)?;
         let right_bin = left_bin + signal_bin_count;
         if right_bin > fft_size {
-            // If right bin > fft_size, skip this channel
             return None;
         }
-        let bins = left_bin..right_bin;
 
-        let tuning_error = fft_bin2freq(fft_size, center_bin) * clip_descriptor.sample_rate
-            + clip_descriptor.frequency
+        let tuning_error = fft_bin2freq(fft_size, center_bin) * descriptor.sample_rate
+            + descriptor.frequency
             - parameters.frequency;
+        let output_sample_rate = descriptor.sample_rate * synthesis_len as f64 / fft_size as f64;
+        let omega_e = (-tuning_error / output_sample_rate * std::f64::consts::TAU) as f32;
 
-        // Phasor to correct the phase shift caused by overlapping chunks.
-        // General form: e^(j * f_shift * 2pi * t_overlap)
-        let phasor: f32 = (-1_f32).powi((center_bin % 2) as i32);
-        // General form: [phasor^0, phasor^1, phasor^2, ...]
-        let phasors = [1., phasor];
+        // Audio chain. The baseband stream is repacked into DEMOD_CHUNK rows so
+        // the real STFT sees a power-of-two frame. The real ISTFT then selects
+        // the audio band and decimates it to roughly 48 kHz; the cubic
+        // resampler removes the remaining rate error.
+        let demod_chunk = DEMOD_CHUNK;
+        let audio_s_minus_one =
+            (24000.0 * demod_chunk as f64 / output_sample_rate).round() as usize;
+        let audio_s_minus_one = audio_s_minus_one.max(2);
+        let audio_synthesis_len = audio_s_minus_one + 1;
+        let max_audio_input_bins = demod_chunk / 2 + 1;
+        let audio_bins = ((AUDIO_CUTOFF_FREQ * demod_chunk as f64 / output_sample_rate).round()
+            as usize)
+            .clamp(1, audio_synthesis_len.min(max_audio_input_bins));
+        let audio_chunk = 2 * audio_s_minus_one;
+        let audio_output_rate = audio_chunk as f64 * output_sample_rate / demod_chunk as f64;
+        let resample_rate = audio_output_rate / audio::SAMPLE_RATE;
 
-        let output_sample_rate = clip_descriptor.sample_rate * ifft_size as f64 / fft_size as f64;
+        let istft = Istft::new(
+            device,
+            left_bin,
+            signal_bin_count,
+            margin_bin_count,
+            margin_bin_count,
+            demod_chunk,
+            0.0,
+        )
+        .ok()?;
+        let fm_demod = FmDemodulator::new(device, omega_e, std::f32::consts::PI).ok()?;
+        let real_stft = RealStft::new(device, demod_chunk).ok()?;
+        let real_istft = RealIstft::new(
+            device,
+            0,
+            audio_bins,
+            0,
+            audio_synthesis_len - audio_bins,
+            audio_chunk,
+        )
+        .ok()?;
+        let resampler = RealResampler::new(device, resample_rate).ok()?;
+        let row_power = RowPowerSum::new(device).ok()?;
 
-        let audio_fft_size =
-            2 * (0.5 * ifft_size as f64 * audio::SAMPLE_RATE / output_sample_rate).ceil() as usize;
-        let audio_signal_bins =
-            (0.5 * ifft_size as f64 * AUDIO_CUTOFF_FREQ / output_sample_rate).round() as usize;
-        let audio_ifft_sample_rate = audio_fft_size as f64 * output_sample_rate / ifft_size as f64;
+        let max_fft_chunks = descriptor.chunk_size.div_ceil(fft_size) + 2;
+        let max_istft_rows = (max_fft_chunks as u64 * synthesis_len as u64)
+            .div_ceil(demod_chunk as u64) as usize
+            + 4;
+        let max_real_stft_rows = 2 * max_istft_rows;
+        let max_audio_rows = real_istft.output_chunks(max_real_stft_rows as u64) as usize + 2;
+        let max_audio_samples = max_audio_rows * audio_chunk;
+        let max_resampled = resampler.output_len(max_audio_samples as u64) as usize + 16;
 
-        let asr_fft_size = 2
-            * (0.5 * ifft_size as f64 * asr_provider::SAMPLE_RATE / output_sample_rate).ceil()
-                as usize;
-        let asr_signal_bins =
-            (0.5 * ifft_size as f64 * ASR_CUTOFF_FREQ / output_sample_rate).round() as usize;
-        let asr_ifft_sample_rate = asr_fft_size as f64 * output_sample_rate / ifft_size as f64;
+        let stft_scratch_size = 2 * max_fft_chunks as u64 * fft_size as u64 * 8;
+        let istft_scratch_size = istft.scratch_size(2 * max_fft_chunks as u64);
+        let real_stft_scratch_size = real_stft.scratch_size(max_istft_rows as u64);
+        let real_istft_scratch_size = real_istft.scratch_size(max_real_stft_rows as u64);
+
+        let input_size = max_fft_chunks as u64 * fft_size as u64 * 8;
+        let stft_output_size = 2 * max_fft_chunks as u64 * fft_size as u64 * 8;
+        let istft_output_size = max_istft_rows as u64 * demod_chunk as u64 * 8;
+        let demod_output_size = max_istft_rows as u64 * demod_chunk as u64 * 4;
+        let real_stft_output_size = max_real_stft_rows as u64 * (demod_chunk as u64 / 2 + 1) * 8;
+        let real_istft_output_size = (max_audio_rows * audio_chunk) as u64 * 4;
+        let resampler_output_size = max_resampled as u64 * 4;
+        let power_output_size = max_istft_rows as u64 * 4;
+
+        let input_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FM input"),
+            size: input_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stft_output = storage_buffer(device, "FM STFT output", stft_output_size);
+        let istft_output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FM ISTFT output"),
+            size: istft_output_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let demod_output = storage_buffer(device, "FM demodulated", demod_output_size);
+        let real_stft_output = storage_buffer(device, "FM audio STFT", real_stft_output_size);
+        let real_istft_output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FM audio ISTFT"),
+            size: real_istft_output_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let resampler_output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FM audio"),
+            size: resampler_output_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let power_output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FM channel power"),
+            size: power_output_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let stft_scratch = storage_buffer(device, "FM STFT scratch", stft_scratch_size.max(4));
+        let istft_scratch = std::array::from_fn(|index| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("FM ISTFT scratch {index}")),
+                size: istft_scratch_size.max(4),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        let real_stft_scratch = storage_buffer(
+            device,
+            "FM audio STFT scratch",
+            real_stft_scratch_size.max(4),
+        );
+        let real_istft_scratch = std::array::from_fn(|index| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("FM audio ISTFT scratch {index}")),
+                size: real_istft_scratch_size.max(4),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+
+        let staging = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.max(4),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let iq_staging = staging("FM IQ readback", istft_output_size);
+        let audio_staging = staging("FM audio readback", resampler_output_size);
+        let power_staging = staging("FM power readback", power_output_size);
 
         Some(ClipProcessor {
             clip_id,
-            clip_name: clip_descriptor.clip_name.clone(),
+            clip_name: descriptor.name.clone(),
+            device: device.clone(),
+            queue: queue.clone(),
             fft_size,
-            margin_bin_count,
-            bins,
-            phasors,
-            counter: false,
+            output_sample_rate,
+            demod_chunk,
+            audio_chunk,
+            stft: None,
+            stft_scratch,
+            istft,
+            istft_scratch,
+            fm_demod,
+            real_stft,
+            real_stft_scratch,
+            real_istft,
+            real_istft_scratch,
+            resampler,
+            row_power,
+            input_buffer,
+            stft_output,
+            istft_output,
+            demod_output,
+            real_stft_output,
+            real_istft_output,
+            resampler_output,
+            power_output,
+            iq_staging,
+            audio_staging,
+            power_staging,
+            format: None,
+            raw: Vec::new(),
+            raw_consumed: 0,
+            assigned_fft_chunks: 0,
+            pending: VecDeque::new(),
             squelch_low: 10_f64
                 .powf(0.1 * (parameters.squelch_db - parameters.squelch_hysteresis_db))
                 as f32,
             squelch_high: 10_f64.powf(0.1 * parameters.squelch_db) as f32,
-            ifft: Ifft::new(ifft_size),
-            overlap_reduce: OverlapReduce::new(ifft_size / 2),
-            fm_demod: FmDemod::new(tuning_error / output_sample_rate),
-            demodulated_overlap_expand: OverlapExpand::new(ifft_size),
-            demodulated_hann_window: hann_window(ifft_size),
-            demodulated_fft: RealFft::new(ifft_size),
-            audio_signal_bins,
-            audio_ifft: RealIfft::new(audio_fft_size),
-            audio_overlap_reduce: OverlapReduce::new(audio_fft_size / 2),
-            audio_interpolator: CubicInterpolator::new(audio_ifft_sample_rate / audio::SAMPLE_RATE),
-            asr_signal_bins,
-            asr_ifft: RealIfft::new(asr_fft_size),
-            asr_overlap_reduce: OverlapReduce::new(asr_fft_size / 2),
-            asr_interpolator: CubicInterpolator::new(
-                asr_ifft_sample_rate / asr_provider::SAMPLE_RATE,
-            ),
-            asr: asr_provider.map(|provider| {
-                let rechunker = Rechunker::new(provider.chunk_samples());
-                let stream = provider
-                    .create_stream()
-                    .expect("Could not create ASR stream");
-                (rechunker, stream)
-            }),
             active_transmission: None,
-            output_sample_rate,
-            clip_reference_time: clip_descriptor.reference_time,
-            clip_chunk_size: clip_descriptor.chunk_size,
-            clip_sample_rate: clip_descriptor.sample_rate,
+            clip_reference_time: descriptor.reference_time,
+            clip_chunk_size: descriptor.chunk_size,
+            clip_sample_rate: descriptor.sample_rate,
         })
     }
 
     fn process_chunk(
         &mut self,
         index: isize,
-        preprocessed_data: &[Complex<f32>],
+        data: &RawIqSamples,
         sender: &mut Sender<FmMessage>,
         transmission_id_factory: &mut IdFactory,
     ) {
-        // Pick out the relevant bins from the overall FFT data
-        let fft_count = preprocessed_data.len() / self.fft_size;
-        let chunk_slice_len = self.bins.end - self.bins.start;
-        let mut fft_buffer = Vec::with_capacity(chunk_slice_len * fft_count);
-        for one_fft in preprocessed_data.chunks_exact(self.fft_size) {
-            let start = fft_buffer.len() + self.margin_bin_count;
-            let end = fft_buffer.len() + self.ifft.size() - self.margin_bin_count;
-            // Resize to accomodate IFFT, filling margin with zeros
-            fft_buffer.resize(fft_buffer.len() + self.ifft.size(), Complex::ZERO);
-            // Copy in FFT data
-            fft_buffer[start..end].clone_from_slice(&one_fft[self.bins.clone()]);
-
-            // Apply phase correction due to overlap
-            let phasor = self.phasors[self.counter as usize];
-            for sample in fft_buffer[start..end].iter_mut() {
-                *sample *= phasor;
+        let (bytes, format) = match data {
+            RawIqSamples::CS8(samples) => (bytemuck::cast_slice(samples), SampleFormat::I8),
+            RawIqSamples::CF32(samples) => (bytemuck::cast_slice(samples), SampleFormat::F32),
+        };
+        match self.format {
+            Some(existing) if existing != format => {
+                log::error!(
+                    "FM processor for clip {} received a different IQ sample format",
+                    self.clip_id
+                );
+                return;
             }
-            self.counter = !self.counter;
+            None => {
+                self.format = Some(format);
+                match StftKind::new(&self.device, self.fft_size, format) {
+                    Ok(stft) => self.stft = Some(stft),
+                    Err(error) => {
+                        log::error!(
+                            "Could not create STFT for FM clip {}: {error}",
+                            self.clip_id
+                        );
+                        return;
+                    }
+                }
+            }
+            _ => {}
         }
 
-        // Measure mean energy in the band
-        let energy = fft_buffer
-            .iter()
-            .map(|sample| sample.re * sample.re + sample.im * sample.im)
-            .sum::<f32>()
-            / fft_count as f32;
+        self.raw.extend_from_slice(bytes);
+        let frame_bytes = self.fft_size * format.bytes_per_sample();
+        let available = self.raw.len() / frame_bytes;
+        let new_chunks = available.saturating_sub(self.assigned_fft_chunks);
+        self.assigned_fft_chunks += new_chunks;
+        self.pending.push_back(PendingChunk {
+            chunk_index: index,
+            fft_chunks: new_chunks,
+        });
 
-        // TODO: LPF energy?
+        if self.pending.len() >= MAX_PENDING_CHUNKS {
+            self.flush(sender, transmission_id_factory);
+        }
+    }
 
-        // Perform squelch, and only continue execution if there is an active transmission
+    fn flush(&mut self, sender: &mut Sender<FmMessage>, transmission_id_factory: &mut IdFactory) {
+        while let Some(pending) = self.pending.pop_front() {
+            self.process_pending(pending, sender, transmission_id_factory);
+        }
+        if self.raw_consumed > 0 {
+            self.raw.drain(..self.raw_consumed);
+            self.raw_consumed = 0;
+        }
+        self.assigned_fft_chunks = 0;
+    }
+
+    fn finish(&mut self, sender: &mut Sender<FmMessage>, transmission_id_factory: &mut IdFactory) {
+        self.flush(sender, transmission_id_factory);
+        if let Some(transmission) = self.active_transmission.take() {
+            sender.send(FmMessage::EndTransmission(transmission)).ok();
+        }
+    }
+
+    fn process_pending(
+        &mut self,
+        pending: PendingChunk,
+        sender: &mut Sender<FmMessage>,
+        transmission_id_factory: &mut IdFactory,
+    ) {
+        let chunks = pending.fft_chunks;
+        if chunks == 0 {
+            self.update_transmission(
+                0.0,
+                pending.chunk_index,
+                Box::new([]),
+                Box::new([]),
+                sender,
+                transmission_id_factory,
+            );
+            return;
+        }
+
+        let Some(stft) = self.stft.as_mut() else {
+            return;
+        };
+        let format = self.format.expect("format set with STFT");
+        let frame_bytes = self.fft_size * format.bytes_per_sample();
+        let byte_count = chunks * frame_bytes;
+        debug_assert!(byte_count <= self.raw.len() - self.raw_consumed);
+        self.queue.write_buffer(
+            &self.input_buffer,
+            0,
+            &self.raw[self.raw_consumed..self.raw_consumed + byte_count],
+        );
+        self.raw_consumed += byte_count;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("FM GPU chain"),
+            });
+
+        let chunks_u64 = chunks as u64;
+        let frames = 2 * chunks_u64;
+        let scratch_bytes = stft.scratch_size(chunks_u64);
+        if let Err(error) = stft.encode(
+            &self.device,
+            self.fft_size as u64,
+            &self.input_buffer,
+            chunks_u64,
+            &self.stft_output,
+            self.stft_scratch.slice(0..scratch_bytes),
+            &mut encoder,
+        ) {
+            log::error!("FM STFT encode failed: {error}");
+            self.update_transmission(
+                0.0,
+                pending.chunk_index,
+                Box::new([]),
+                Box::new([]),
+                sender,
+                transmission_id_factory,
+            );
+            return;
+        }
+
+        let istft_rows = self.istft.output_chunks(frames);
+        let istft_output_bytes = istft_rows * self.demod_chunk as u64 * 8;
+        if let Err(error) = self.istft.encode(
+            &self.device,
+            TypedBufferSlice::new(
+                self.stft_output.slice(0..frames * self.fft_size as u64 * 8),
+                [frames, self.fft_size as u64, 1],
+            )
+            .unwrap(),
+            TypedBufferSlice::new(
+                self.istft_output.slice(0..istft_output_bytes),
+                [istft_rows, self.demod_chunk as u64, 1],
+            )
+            .unwrap(),
+            [
+                self.istft_scratch[0].slice(..),
+                self.istft_scratch[1].slice(..),
+            ],
+            &mut encoder,
+        ) {
+            log::error!("FM ISTFT encode failed: {error}");
+            self.update_transmission(
+                0.0,
+                pending.chunk_index,
+                Box::new([]),
+                Box::new([]),
+                sender,
+                transmission_id_factory,
+            );
+            return;
+        }
+
+        if istft_rows == 0 {
+            // The inverse transform is still warming up; its state advanced,
+            // but there is nothing to demodulate yet.
+            return;
+        }
+
+        let rows_u64 = istft_rows;
+        let row_samples = self.demod_chunk as u64;
+        let iq_bytes = rows_u64 * row_samples * 8;
+        let power_bytes = rows_u64 * 4;
+        let iq_binding = TypedBufferSlice::new(
+            self.istft_output.slice(0..iq_bytes),
+            [rows_u64, row_samples, 1],
+        )
+        .unwrap();
+
+        if let Err(error) = self.row_power.encode(
+            &self.device,
+            iq_binding,
+            TypedBufferSlice::new(self.power_output.slice(0..power_bytes), [rows_u64, 1, 1])
+                .unwrap(),
+            &mut encoder,
+        ) {
+            log::error!("FM row power encode failed: {error}");
+        }
+
+        let demod_bytes = rows_u64 * row_samples * 4;
+        if let Err(error) = self.fm_demod.encode(
+            &self.device,
+            TypedBufferSlice::new(
+                self.istft_output.slice(0..iq_bytes),
+                [rows_u64, row_samples, 1],
+            )
+            .unwrap(),
+            TypedBufferSlice::new(
+                self.demod_output.slice(0..demod_bytes),
+                [rows_u64, row_samples, 1],
+            )
+            .unwrap(),
+            &mut encoder,
+        ) {
+            log::error!("FM demodulator encode failed: {error}");
+            self.update_transmission(
+                0.0,
+                pending.chunk_index,
+                Box::new([]),
+                Box::new([]),
+                sender,
+                transmission_id_factory,
+            );
+            return;
+        }
+
+        let real_frames = 2 * rows_u64;
+        let real_bins = self.demod_chunk as u64 / 2 + 1;
+        let real_stft_bytes = real_frames * real_bins * 8;
+        let real_scratch_bytes = self.real_stft.scratch_size(rows_u64);
+        if let Err(error) = self.real_stft.encode(
+            &self.device,
+            TypedBufferSlice::new(
+                self.demod_output.slice(0..demod_bytes),
+                [rows_u64, row_samples, 1],
+            )
+            .unwrap(),
+            TypedBufferSlice::new(
+                self.real_stft_output.slice(0..real_stft_bytes),
+                [real_frames, real_bins, 1],
+            )
+            .unwrap(),
+            self.real_stft_scratch.slice(0..real_scratch_bytes),
+            &mut encoder,
+        ) {
+            log::error!("FM audio STFT encode failed: {error}");
+            self.update_transmission(
+                0.0,
+                pending.chunk_index,
+                Box::new([]),
+                Box::new([]),
+                sender,
+                transmission_id_factory,
+            );
+            return;
+        }
+
+        let audio_rows = self.real_istft.output_chunks(real_frames);
+        let audio_samples = audio_rows * self.audio_chunk as u64;
+        let audio_bytes = audio_samples * 4;
+        if let Err(error) = self.real_istft.encode(
+            &self.device,
+            TypedBufferSlice::new(
+                self.real_stft_output.slice(0..real_stft_bytes),
+                [real_frames, real_bins, 1],
+            )
+            .unwrap(),
+            TypedBufferSlice::new(
+                self.real_istft_output.slice(0..audio_bytes),
+                [audio_rows, self.audio_chunk as u64, 1],
+            )
+            .unwrap(),
+            [
+                self.real_istft_scratch[0].slice(..),
+                self.real_istft_scratch[1].slice(..),
+            ],
+            &mut encoder,
+        ) {
+            log::error!("FM audio ISTFT encode failed: {error}");
+            self.update_transmission(
+                0.0,
+                pending.chunk_index,
+                Box::new([]),
+                Box::new([]),
+                sender,
+                transmission_id_factory,
+            );
+            return;
+        }
+
+        let resampled_len = if audio_rows == 0 {
+            0
+        } else {
+            self.resampler.output_len(audio_samples)
+        };
+        let resampled_bytes = resampled_len * 4;
+        if audio_rows > 0 {
+            if let Err(error) = self.resampler.encode(
+                &self.device,
+                TypedBufferSlice::new(
+                    self.real_istft_output.slice(0..audio_bytes),
+                    [audio_rows, self.audio_chunk as u64, 1],
+                )
+                .unwrap(),
+                TypedBufferSlice::new(
+                    self.resampler_output.slice(0..resampled_bytes),
+                    [resampled_len, 1, 1],
+                )
+                .unwrap(),
+                &mut encoder,
+            ) {
+                log::error!("FM resampler encode failed: {error}");
+            }
+        }
+
+        if iq_bytes > 0 {
+            encoder.copy_buffer_to_buffer(&self.istft_output, 0, &self.iq_staging, 0, iq_bytes);
+        }
+        if power_bytes > 0 {
+            encoder.copy_buffer_to_buffer(
+                &self.power_output,
+                0,
+                &self.power_staging,
+                0,
+                power_bytes,
+            );
+        }
+        if resampled_bytes > 0 {
+            encoder.copy_buffer_to_buffer(
+                &self.resampler_output,
+                0,
+                &self.audio_staging,
+                0,
+                resampled_bytes,
+            );
+        }
+        self.queue.submit([encoder.finish()]);
+
+        let iq = if iq_bytes > 0 {
+            read_back(&self.device, &self.iq_staging, iq_bytes)
+        } else {
+            Vec::new()
+        };
+        let audio = if resampled_bytes > 0 {
+            read_back(&self.device, &self.audio_staging, resampled_bytes)
+        } else {
+            Vec::new()
+        };
+        let power = if power_bytes > 0 {
+            read_back(&self.device, &self.power_staging, power_bytes)
+        } else {
+            Vec::new()
+        };
+
+        let energy = if power.is_empty() {
+            0.0
+        } else {
+            let sum: f32 = power
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                .sum();
+            sum / (istft_rows as f32 * self.demod_chunk as f32)
+        };
+
+        let iq = iq
+            .chunks_exact(8)
+            .map(|bytes| Complex {
+                re: f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                im: f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let audio = audio
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        self.update_transmission(
+            energy,
+            pending.chunk_index,
+            iq,
+            audio,
+            sender,
+            transmission_id_factory,
+        );
+    }
+
+    fn update_transmission(
+        &mut self,
+        energy: f32,
+        chunk_index: isize,
+        iq_data: Box<[Complex<f32>]>,
+        audio_data: Box<[f32]>,
+        sender: &mut Sender<FmMessage>,
+        transmission_id_factory: &mut IdFactory,
+    ) {
         let active_transmission_id = match &mut self.active_transmission {
             Some(transmission) => {
                 if energy < self.squelch_low {
                     sender.send(FmMessage::EndTransmission(*transmission)).ok();
                     self.active_transmission = None;
                     return;
-                } else {
-                    transmission
                 }
+                Some(*transmission)
             }
             None => {
                 if energy > self.squelch_high {
                     let transmission_id = transmission_id_factory.create();
-                    let transmission = self.active_transmission.insert(transmission_id);
+                    self.active_transmission = Some(transmission_id);
                     let period = self.clip_chunk_size as f64 / self.clip_sample_rate;
                     sender
                         .send(FmMessage::StartTransmission {
@@ -341,117 +936,57 @@ impl ClipProcessor {
                             clip_id: self.clip_id,
                             clip_name: self.clip_name.clone(),
                             reference_time: self.clip_reference_time,
-                            start_index: index,
+                            start_index: chunk_index,
                             period,
                             iq_sample_rate: self.output_sample_rate,
                         })
                         .ok();
-                    transmission
+                    Some(transmission_id)
                 } else {
-                    return;
+                    None
                 }
             }
         };
 
-        // Recover IQ samples @ baseband by doing IFFT + overlap
-        self.ifft.process_inplace(&mut fft_buffer);
-        let iq_data = self.overlap_reduce.process(&fft_buffer);
-
-        // Demodulate FM by finding angle of each IQ sample
-        let demodulated = self.fm_demod.process(&iq_data);
-
-        // Overlap
-        let mut demodulated = self.demodulated_overlap_expand.process(&demodulated);
-
-        let fft_count = demodulated.len() / self.ifft.size();
-
-        // Apply Hann window
-        for one_fft in demodulated.chunks_exact_mut(self.ifft.size()) {
-            for (sample, win) in one_fft.iter_mut().zip(self.demodulated_hann_window.iter()) {
-                *sample *= win;
-            }
+        if let Some(transmission_id) = active_transmission_id {
+            sender
+                .send(FmMessage::PushChunk {
+                    transmission_id,
+                    iq_data,
+                    audio_data,
+                })
+                .ok();
         }
-
-        // FFT
-        let demodulated_spectrum = self.demodulated_fft.process(demodulated);
-
-        // Apply AA filter by selecting only bins below the cutoff freq
-        let demodulated_bin_count = self.demodulated_fft.size() / 2 + 1;
-        let audio_bin_count = self.audio_ifft.size() / 2 + 1;
-        let mut audio_spectrum =
-            vec![Complex::ZERO; audio_bin_count * fft_count].into_boxed_slice();
-        for (in_fft, out_fft) in demodulated_spectrum
-            .chunks_exact(demodulated_bin_count)
-            .zip(audio_spectrum.chunks_exact_mut(audio_bin_count))
-        {
-            // Copy in FFT data
-            out_fft[..self.audio_signal_bins].clone_from_slice(&in_fft[..self.audio_signal_bins]);
-        }
-
-        // IFFT (downsamples because IFFT is shorter than FFT)
-        let audio_data = self.audio_ifft.process(audio_spectrum);
-        // Reconstruct audio signal at new sample rate
-        let audio_data = self.audio_overlap_reduce.process(&audio_data);
-        let audio_data = self.audio_interpolator.process(&audio_data);
-
-        // Automatic speech recognition (ASR)
-        let transcription = if let Some((asr_rechunker, asr_stream)) = self.asr.as_mut() {
-            // Apply AA filter by selecting only bins below the cutoff freq
-            let demodulated_bin_count = self.demodulated_fft.size() / 2 + 1;
-            let asr_bin_count = self.asr_ifft.size() / 2 + 1;
-            let mut asr_spectrum =
-                vec![Complex::ZERO; asr_bin_count * fft_count].into_boxed_slice();
-            for (in_fft, out_fft) in demodulated_spectrum
-                .chunks_exact(demodulated_bin_count)
-                .zip(asr_spectrum.chunks_exact_mut(asr_bin_count))
-            {
-                // Copy in FFT data
-                out_fft[..self.asr_signal_bins].clone_from_slice(&in_fft[..self.asr_signal_bins]);
-            }
-
-            // IFFT (downsamples because IFFT is shorter than FFT)
-            let asr_data = self.asr_ifft.process(asr_spectrum);
-            // Reconstruct asr signal at new sample rate
-            let asr_data = self.asr_overlap_reduce.process(&asr_data);
-            let asr_data = self.asr_interpolator.process(&asr_data);
-
-            let mut transcription = None;
-            asr_rechunker.process(&asr_data, |asr_data| {
-                // Convert f32 to i16 for ASR
-                let asr_i16_data: Box<[i16]> = asr_data
-                    .iter()
-                    .map(|&sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
-                    .collect();
-
-                // Send to ASR stream and get transcription
-
-                if let Some(t) = asr_stream
-                    .transcribe(asr_i16_data)
-                    .expect("Error running ASR")
-                {
-                    transcription
-                        .get_or_insert_with(|| String::new())
-                        .push_str(&t);
-                }
-            });
-            transcription
-        } else {
-            None
-        };
-
-        sender
-            .send(FmMessage::PushChunk {
-                transmission_id: *active_transmission_id,
-                iq_data,
-                audio_data,
-                transcription,
-            })
-            .ok();
     }
+}
 
-    fn end_transmission(&mut self, sender: &mut Sender<FmMessage>) {
-        if let Some(transmission) = self.active_transmission.take() {
-            sender.send(FmMessage::EndTransmission(transmission)).ok();
+fn read_back(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
+    let slice = buffer.slice(0..bytes);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        sender.send(result).ok();
+    });
+    if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
+        log::error!("FM readback poll failed: {error}");
+        return Vec::new();
+    }
+    match receiver.recv() {
+        Ok(Ok(())) => {
+            let view = slice
+                .get_mapped_range()
+                .expect("FM readback mapped range unavailable");
+            let data = view.to_vec();
+            drop(view);
+            buffer.unmap();
+            data
+        }
+        Ok(Err(error)) => {
+            log::error!("FM readback map failed: {error}");
+            Vec::new()
+        }
+        Err(error) => {
+            log::error!("FM readback callback dropped: {error}");
+            Vec::new()
         }
     }
 }
@@ -472,7 +1007,6 @@ pub enum FmMessage {
         transmission_id: TransmissionId,
         iq_data: Box<[Complex<f32>]>,
         audio_data: Box<[f32]>,
-        transcription: Option<String>,
     },
 }
 
@@ -503,13 +1037,11 @@ impl std::fmt::Debug for FmMessage {
                 transmission_id,
                 iq_data,
                 audio_data,
-                transcription,
             } => f
                 .debug_struct("PushChunk")
                 .field("transmission_id", transmission_id)
                 .field("iq_data.len()", &iq_data.len())
                 .field("audio_data.len()", &audio_data.len())
-                .field("transcription", transcription)
                 .finish(),
         }
     }
@@ -593,90 +1125,93 @@ impl ProcessorUi for FmUi {
                 continue;
             }
 
-            ui.push_id(ui.id().with(("transmission", transmission_id)), |ui| {
-                let start_time = transmission.time(transmission.chunks.start_index() as f64);
-                let end_time = transmission.time(transmission.chunks.end_index() as f64);
+            ui.push_id(
+                ui.scope_id().with(("transmission", transmission_id)),
+                |ui| {
+                    let start_time = transmission.time(transmission.chunks.start_index() as f64);
+                    let end_time = transmission.time(transmission.chunks.end_index() as f64);
 
-                // Determine playhead position if this transmission is being inspected
-                let playhead = self
-                    .inspector_state
-                    .as_ref()
-                    .filter(|s| s.transmission_id == *transmission_id)
-                    .map(|s| s.time);
+                    // Determine playhead position if this transmission is being inspected
+                    let playhead = self
+                        .inspector_state
+                        .as_ref()
+                        .filter(|s| s.transmission_id == *transmission_id)
+                        .map(|s| s.time);
 
-                let StreamTransmissionResponse {
-                    response,
-                    pressed_at,
-                } = stream_transmission_ui(
-                    start_time,
-                    end_time,
-                    freq_min,
-                    freq_max,
-                    playhead,
-                    ui,
-                    figure_painter,
-                    figure_rect,
-                    viewport,
-                );
+                    let StreamTransmissionResponse {
+                        response,
+                        pressed_at,
+                    } = stream_transmission_ui(
+                        start_time,
+                        end_time,
+                        freq_min,
+                        freq_max,
+                        playhead,
+                        ui,
+                        figure_painter,
+                        figure_rect,
+                        viewport,
+                    );
 
-                // Handle inspector state updates based on user interaction
-                if let Some(time) = pressed_at {
-                    // Handle click and drag behavior similar to canvas
-                    if response.hovered() && ui.ctx().input(|i| i.pointer.primary_pressed()) {
-                        Self::inspect_and_play(
-                            &mut self.inspector_state,
-                            &mut self.player,
-                            *transmission_id,
-                            time,
-                        )
+                    // Handle inspector state updates based on user interaction
+                    if let Some(time) = pressed_at {
+                        // Handle click and drag behavior similar to canvas
+                        if response.hovered() && ui.ctx().input(|i| i.pointer.primary_pressed()) {
+                            Self::inspect_and_play(
+                                &mut self.inspector_state,
+                                &mut self.player,
+                                *transmission_id,
+                                time,
+                            )
+                        }
                     }
-                }
 
-                // Pass hover/click down to parent
-                *clip_response = clip_response.union(response.clone());
+                    // Pass hover/click down to parent
+                    *clip_response = clip_response.union(response.clone());
 
-                egui::Popup::context_menu(&response)
-                    .id(ui.id().with("context_menu"))
-                    .show(|ui| {
-                        if ui.button("Export audio...").clicked() {
-                            ui.close();
+                    egui::Popup::context_menu(&response)
+                        .id(ui.scope_id().with("context_menu"))
+                        .show(|ui| {
+                            if ui.button("Export audio...").clicked() {
+                                ui.close();
 
-                            // Sanitize the channel name for use as a filename
-                            let default_name =
-                                format!("fm.wav").replace(" ", "_").replace("/", "_");
+                                // Sanitize the channel name for use as a filename
+                                let default_name =
+                                    format!("fm.wav").replace(" ", "_").replace("/", "_");
 
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name(&default_name)
-                                .add_filter("WAV Audio", &["wav"])
-                                .save_file()
-                            {
-                                if let Err(e) = transmission.export_audio_data(&path) {
-                                    eprintln!("Failed to export audio data: {}", e);
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name(&default_name)
+                                    .add_filter("WAV Audio", &["wav"])
+                                    .save_file()
+                                {
+                                    if let Err(e) = transmission.export_audio_data(&path) {
+                                        eprintln!("Failed to export audio data: {}", e);
+                                    }
                                 }
                             }
-                        }
-                        if ui.button("Export IQ data...").clicked() {
-                            ui.close();
+                            if ui.button("Export IQ data...").clicked() {
+                                ui.close();
 
-                            // Sanitize the channel name for use as a filename
-                            let default_name =
-                                format!("fm_{}sps.raw", transmission.iq_sample_rate.round())
-                                    .replace(" ", "_")
-                                    .replace("/", "_");
+                                // Sanitize the channel name for use as a filename
+                                let default_name =
+                                    format!("fm_{}sps.raw", transmission.iq_sample_rate.round())
+                                        .replace(" ", "_")
+                                        .replace("/", "_");
 
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name(&default_name)
-                                .add_filter("Raw (complex f32 samples)", &["raw"])
-                                .save_file()
-                            {
-                                if let Err(e) = transmission.export_iq_data(&path) {
-                                    eprintln!("Failed to export IQ data: {}", e);
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name(&default_name)
+                                    .add_filter("Raw (complex f32 samples)", &["raw"])
+                                    .save_file()
+                                {
+                                    if let Err(e) = transmission.export_iq_data(&path) {
+                                        eprintln!("Failed to export IQ data: {}", e);
+                                    }
                                 }
                             }
-                        }
-                    });
-                //response.on_hover_text(descriptor.name.clone());
-            });
+                        });
+                    //response.on_hover_text(descriptor.name.clone());
+                },
+            );
         }
     }
 
@@ -889,44 +1424,6 @@ impl ProcessorUi for FmUi {
             ui.label(format!("Chunk index: {}", chunk_index));
             ui.label(format!("Audio samples: {}", chunk.audio_data.len()));
             ui.label(format!("IQ samples: {}", chunk.iq_data.len()));
-            // Find the current chunk index based on inspector time, accounting for transcription latency
-            let current_chunk_idx =
-                transmission.index(inspector.time + fm_history.transcription_latency) as isize;
-            let current_transcription_idx = transmission
-                .transcription
-                .partition_point(|chunk| chunk.chunk_idx < current_chunk_idx)
-                .saturating_sub(1);
-
-            if !transmission.transcription.is_empty() {
-                ui.label("Transcription:");
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for (idx, transcription_chunk) in transmission.transcription.iter().enumerate()
-                    {
-                        let is_current = idx == current_transcription_idx;
-                        let text = &transcription_chunk.text;
-
-                        // Highlight current chunk
-                        let label = if is_current {
-                            egui::Label::new(egui::RichText::new(text).strong())
-                        } else {
-                            egui::Label::new(text)
-                        };
-
-                        let label = label.sense(Sense::drag());
-
-                        // Make chunk clickable to seek
-                        let response = ui.add(label);
-                        if response.hovered() && ui.ctx().input(|i| i.pointer.primary_pressed()) {
-                            // Convert chunk_idx to time, accounting for transcription latency
-                            pressed_at = Some(
-                                transmission.time(transcription_chunk.chunk_idx as f64)
-                                    - fm_history.transcription_latency,
-                            );
-                        }
-                    }
-                });
-            }
 
             ui.separator();
 
@@ -948,7 +1445,7 @@ impl ProcessorUi for FmUi {
                 * IQ_PLOT_MARGIN;
 
             // Store target in memory and animate toward it
-            let iq_plot_id = egui::Id::new((id, inspector.transmission_id, "iq_max"));
+            let iq_plot_id = egui::Id::unique((id, inspector.transmission_id, "iq_max"));
             ui.ctx()
                 .data_mut(|d| d.insert_temp(iq_plot_id, target_max_val));
             let animated_max_val = ui.ctx().animate_value_with_time(
@@ -1072,8 +1569,8 @@ impl ProcessorUi for FmUi {
                 self.player = None;
             }
 
-            // Handle mouse down on transcription
-            if let Some(time) = pressed_at {
+            // Handle mouse down on the inspector.
+            if let Some(time) = pressed_at.take() {
                 let transmission_id = inspector.transmission_id;
                 Self::inspect_and_play(
                     &mut self.inspector_state,
@@ -1099,22 +1596,15 @@ pub struct FmHistory {
     bandwidth: f64,
     receiver: Receiver<FmMessage>,
     pub transmissions: BTreeMap<TransmissionId, FmTransmission>,
-    pub transcription_latency: f64,
 }
 
 impl FmHistory {
-    pub fn new(
-        frequency: f64,
-        bandwidth: f64,
-        receiver: Receiver<FmMessage>,
-        transcription_latency: f64,
-    ) -> Self {
+    pub fn new(frequency: f64, bandwidth: f64, receiver: Receiver<FmMessage>) -> Self {
         FmHistory {
             frequency,
             bandwidth,
             receiver,
             transmissions: BTreeMap::new(),
-            transcription_latency,
         }
     }
 }
@@ -1159,10 +1649,9 @@ impl ProcessorHistory for FmHistory {
                     transmission_id,
                     iq_data,
                     audio_data,
-                    transcription,
                 } => {
                     if let Some(transmission) = self.transmissions.get_mut(&transmission_id) {
-                        transmission.push(iq_data, audio_data, transcription);
+                        transmission.push(iq_data, audio_data);
                     }
                     // Transmission may be missing if it was expired
                 }
@@ -1204,7 +1693,6 @@ pub struct FmTransmission {
     period: f64,
     iq_sample_rate: f64,
     chunks: ChunkedDeque<FmTransmissionChunk>,
-    transcription: VecDeque<TranscriptionChunk>,
 }
 
 impl FmTransmission {
@@ -1218,43 +1706,25 @@ impl FmTransmission {
     ) -> FmTransmission {
         FmTransmission {
             active: true,
-            clip_id: clip_id,
+            clip_id,
             clip_name,
             reference_time,
             period,
             iq_sample_rate,
             chunks: ChunkedDeque::starting_at(start_index),
-            transcription: VecDeque::new(),
         }
     }
 
-    fn push(
-        &mut self,
-        iq_data: Box<[Complex<f32>]>,
-        audio_data: Box<[f32]>,
-        transcription: Option<String>,
-    ) {
+    fn push(&mut self, iq_data: Box<[Complex<f32>]>, audio_data: Box<[f32]>) {
         self.chunks.push_back(FmTransmissionChunk {
             iq_data,
             audio_data,
         });
-        if let Some(text) = transcription {
-            self.transcription.push_back(TranscriptionChunk {
-                chunk_idx: self.chunks.end_index(),
-                text,
-            })
-        }
     }
 
     fn prune_old_data(&mut self, retain_time: f64) -> bool {
         let cutoff_index = self.index(retain_time) as isize;
         self.chunks.remove_front(cutoff_index);
-
-        let transcription_cutoff_index = self
-            .transcription
-            .partition_point(|&TranscriptionChunk { chunk_idx, .. }| chunk_idx < cutoff_index);
-        self.transcription.drain(..transcription_cutoff_index);
-
         !self.chunks.is_empty()
     }
 
@@ -1316,11 +1786,6 @@ pub struct FmTransmissionChunk {
     pub audio_data: Box<[f32]>,
 }
 
-pub struct TranscriptionChunk {
-    pub chunk_idx: isize,
-    pub text: String,
-}
-
 ///////////////////////////////////////////////////////////////////////////////
 
 const IQ_PLOT_MARGIN: f32 = 1.5;
@@ -1330,4 +1795,99 @@ struct Player {
     audio_output: AudioOutput,
     next_seq_num: isize,
     time_adj: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr fm chain test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
+    }
+
+    #[test]
+    fn fm_chain_produces_finite_audio_and_iq() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM chain test");
+            return;
+        };
+
+        let descriptor = ClipDescriptor {
+            name: "Test".into(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 0.0,
+            chunk_size: 12_000,
+        };
+        let parameters = FmProcessorParameters {
+            frequency: 100e6,
+            bandwidth: 200e3,
+            squelch_db: -200.0,
+            squelch_hysteresis_db: 0.0,
+        };
+        let mut clip = ClipProcessor::new(&device, &queue, 1, &descriptor, &parameters)
+            .expect("clip processor");
+        let (mut sender, receiver) = channel();
+        let mut factory = IdFactory::default();
+
+        let samples: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
+            .map(|index| {
+                let phase =
+                    std::f32::consts::TAU * 1_000.0 * index as f32 / descriptor.sample_rate as f32;
+                Complex::new(0.5 * phase.cos(), 0.5 * phase.sin())
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let data = RawIqSamples::CF32(samples);
+
+        for index in 0..3 {
+            clip.process_chunk(index, &data, &mut sender, &mut factory);
+        }
+        clip.flush(&mut sender, &mut factory);
+
+        let messages: Vec<_> = receiver.try_iter().collect();
+        let mut pushed = 0;
+        for message in &messages {
+            assert!(
+                !matches!(message, FmMessage::StartTransmission { .. })
+                    || messages
+                        .iter()
+                        .any(|m| matches!(m, FmMessage::StartTransmission { .. })),
+            );
+            if let FmMessage::PushChunk {
+                audio_data,
+                iq_data,
+                ..
+            } = message
+            {
+                pushed += 1;
+                assert!(!audio_data.is_empty(), "audio chunk should not be empty");
+                assert!(!iq_data.is_empty(), "IQ chunk should not be empty");
+                assert!(audio_data.iter().all(|sample| sample.is_finite()));
+                assert!(
+                    iq_data
+                        .iter()
+                        .all(|sample| sample.re.is_finite() && sample.im.is_finite())
+                );
+            }
+        }
+        assert!(pushed > 0, "the FM chain should push at least one chunk");
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, FmMessage::StartTransmission { .. })),
+            "squelch should open for the tone"
+        );
+    }
 }

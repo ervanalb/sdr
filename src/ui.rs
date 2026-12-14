@@ -120,7 +120,7 @@ pub fn stream_transmission_ui(
         max: egui::pos2(right, bottom),
     };
 
-    let interact_id = ui.id().with("transmission_interact");
+    let interact_id = ui.scope_id().with("transmission_interact");
     let response = ui.interact(
         rect.intersect(figure_rect),
         interact_id,

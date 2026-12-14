@@ -1,28 +1,24 @@
 use crate::{
     document::{ClipDescriptor, ClipId, Document},
-    dsp::{Fft, OverlapExpand, hann_window, log_mix_f32},
     hardware::RawIqSamples,
     ui::Viewport,
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
 use egui::Rect;
-use num_complex::Complex;
 use rayon::prelude::*;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    mem,
-};
-use wgpu::{
-    Device, Extent3d, Origin3d, Queue, Texture, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use wgpu::{Buffer, BufferUsages, Device, Queue};
+use wgpu_sdr::{RowQuantiles, Spectrogram, SpectrumAverager, TypedBufferSlice};
 
-const TARGET_BIN_SIZE: f64 = 2.5e3; // 2.5 KHz
-const MIN_QUANTILE: f64 = 0.1;
-const MAX_QUANTILE: f64 = 0.999;
+const TARGET_BIN_SIZE: f64 = 0.5e3; // 0.5 KHz
+const MIN_QUANTILE: f32 = 0.1;
+const MAX_QUANTILE: f32 = 0.999;
 const MIN_MAX_TIME_CONSTANT: f64 = 1.;
-const TEXTURE_HEIGHT: u32 = 256; //1024;
+const SEGMENT_HEIGHT: u32 = 256;
+const DB_FLOOR: f32 = -140.0;
+const DB_CEILING: f32 = 0.0;
+/// Maximum number of GPU batches processed for one clip in one UI frame.
+const MAX_BATCHES_PER_FRAME: usize = 64;
 
 pub struct DocumentGraphics {
     pub clips: BTreeMap<ClipId, ClipGraphics>,
@@ -48,7 +44,7 @@ impl DocumentGraphics {
         device: &Device,
         queue: &Queue,
         document: &Document,
-        active_clips: &BTreeSet<ClipId>,
+        _active_clips: &BTreeSet<ClipId>,
     ) {
         // Remove clip graphics for deleted clips
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
@@ -80,8 +76,6 @@ impl DocumentGraphics {
             if sample_rate != prev_sample_rate
                 || chunk_size != prev_chunk_size
                 || !new_clip.chunks.is_continuation_of(&prev_clip.chunks)
-                || (clip_graphics.active_segment.is_none()
-                    && new_clip.chunks.end_index() > clip_graphics.end_index)
             {
                 *clip_graphics = ClipGraphics::new(
                     device,
@@ -128,13 +122,6 @@ impl DocumentGraphics {
             }
             assert_eq!(clip_graphics.end_index, work_end_index);
         });
-
-        // Set active_segment to None for any clips that are no longer active
-        for (&clip_id, clip_graphics) in self.clips.iter_mut() {
-            if clip_graphics.active_segment.is_some() && !active_clips.contains(&clip_id) {
-                clip_graphics.active_segment = None;
-            }
-        }
     }
 
     pub fn bring_to_top(&mut self, clip_id: ClipId) {
@@ -162,19 +149,103 @@ impl DocumentGraphics {
             panic!("Clips added--expiry should not add clips");
         }
 
-        // Shrink any clip graphics that have had content removed from the start
+        // Drop tiles that are entirely before the clip's new start time.
         for (clip_id, clip) in self.clips.iter_mut() {
-            let remove_start_index = clip.start_index;
-            let remove_end_index = document.clips.get(clip_id).unwrap().chunks.start_index();
-            let segments_to_remove: usize = (remove_end_index.div_euclid(TEXTURE_HEIGHT as isize)
-                - remove_start_index.div_euclid(TEXTURE_HEIGHT as isize))
-            .try_into()
-            .unwrap();
-            clip.segments.drain(..segments_to_remove);
-            clip.start_index = remove_end_index;
+            let new_clip = document.clips.get(clip_id).unwrap();
+            let new_start_index = new_clip.chunks.start_index();
+            let new_start_time = clip.descriptor.time(new_start_index as f64);
+            while let Some(segment) = clip.segments.front() {
+                let end_time = clip.row_time(segment.first_row + segment.valid_rows as u64);
+                if end_time <= new_start_time {
+                    let removed = clip.segments.pop_front().unwrap();
+                    clip.next_row = clip
+                        .next_row
+                        .max(removed.first_row + removed.valid_rows as u64);
+                } else {
+                    break;
+                }
+            }
+            clip.start_index = new_start_index;
+            clip.end_index = clip.end_index.max(new_start_index);
         }
 
         self.prev_document = document.clone();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleFormat {
+    I8,
+    F32,
+}
+
+impl SampleFormat {
+    fn bytes_per_sample(self) -> usize {
+        match self {
+            SampleFormat::I8 => 2,
+            SampleFormat::F32 => 8,
+        }
+    }
+}
+
+enum SpectrogramKind {
+    I8(Spectrogram<i8>),
+    F32(Spectrogram<f32>),
+}
+
+impl SpectrogramKind {
+    fn new(
+        device: &Device,
+        chunk_size: usize,
+        format: SampleFormat,
+    ) -> wgpu_sdr::Result<SpectrogramKind> {
+        Ok(match format {
+            SampleFormat::I8 => SpectrogramKind::I8(Spectrogram::<i8>::new(device, chunk_size)?),
+            SampleFormat::F32 => SpectrogramKind::F32(Spectrogram::<f32>::new(device, chunk_size)?),
+        })
+    }
+
+    fn scratch_size(&self, chunks: u64) -> u64 {
+        match self {
+            SpectrogramKind::I8(processor) => processor.scratch_size(chunks),
+            SpectrogramKind::F32(processor) => processor.scratch_size(chunks),
+        }
+    }
+
+    fn encode(
+        &mut self,
+        device: &Device,
+        chunk_size: u64,
+        input: &Buffer,
+        chunks: u64,
+        output: &Buffer,
+        scratch: [wgpu::BufferSlice<'_>; 2],
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> wgpu_sdr::Result<()> {
+        let frames = 2 * chunks;
+        let output_bytes = frames * chunk_size * 4;
+        match self {
+            SpectrogramKind::I8(processor) => processor.encode(
+                device,
+                TypedBufferSlice::new(
+                    input.slice(0..chunks * processor.chunk_bytes()),
+                    [chunks, chunk_size, 1],
+                )?,
+                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
+                scratch,
+                encoder,
+            ),
+            SpectrogramKind::F32(processor) => processor.encode(
+                device,
+                TypedBufferSlice::new(
+                    input.slice(0..chunks * processor.chunk_bytes()),
+                    [chunks, chunk_size, 1],
+                )?,
+                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
+                scratch,
+                encoder,
+            ),
+        }
     }
 }
 
@@ -182,182 +253,359 @@ pub struct ClipGraphics {
     pub descriptor: ClipDescriptor,
     pub start_index: isize,
     pub end_index: isize,
-    buffer: Vec<Complex<f32>>,
-    overlap_expand: OverlapExpand<Complex<f32>>,
-    hann_window: Box<[f32]>,
-    fft: Fft,
-    min_index: usize,
-    max_index: usize,
+    fft_size: usize,
+    batch_fft_chunks: usize,
+    spectra_per_batch: usize,
+    groups_per_batch: usize,
+    row_period: f64,
     min_max_alpha: f32,
-    min: f32,
-    max: f32,
-    active_segment: Option<ActiveSegment>,
+    min_db: f32,
+    max_db: f32,
+    spectrogram: Option<SpectrogramKind>,
+    format: Option<SampleFormat>,
+    input_buffer: Buffer,
+    spectrum_output: Buffer,
+    scratch: [Buffer; 2],
+    averaged: Buffer,
+    quantiles_output: Buffer,
+    quantiles_staging: Buffer,
+    averager: SpectrumAverager,
+    quantiles: RowQuantiles,
+    raw: Vec<u8>,
     segments: VecDeque<Segment>,
-    blank_texture: Texture,
+    next_row: u64,
+}
+
+#[derive(Clone)]
+struct Segment {
+    buffer: Buffer,
+    first_row: u64,
+    valid_rows: u32,
+}
+
+impl Segment {
+    fn new(device: &Device, first_row: u64, fft_size: usize) -> Segment {
+        Segment {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Waterfall Segment Buffer"),
+                size: SEGMENT_HEIGHT as u64 * fft_size as u64 * 4,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            first_row,
+            valid_rows: 0,
+        }
+    }
+}
+
+fn storage_buffer(device: &Device, label: &str, size: u64) -> Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(4),
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
 }
 
 impl ClipGraphics {
     fn new(device: &Device, descriptor: ClipDescriptor, start_index: isize) -> ClipGraphics {
         // Pick a FFT size that is a power of 2 that is at least `sample_rate / target_bin_size`
         let min_fft_size = (descriptor.sample_rate / TARGET_BIN_SIZE).ceil() as usize;
-        let fft_size = min_fft_size.next_power_of_two();
+        let fft_size = min_fft_size.next_power_of_two().max(4);
 
-        let overlap_expand = OverlapExpand::new(fft_size);
-        let fft = Fft::new(fft_size);
+        // One display row per document chunk, on average.
+        let hop = fft_size as f64 / 2.0;
+        let frames_per_row = ((descriptor.chunk_size as f64 / hop).round() as usize).max(1);
+        // Make the batch emit a whole number of display rows.
+        let batch_fft_chunks = if frames_per_row % 2 == 0 {
+            frames_per_row / 2
+        } else {
+            frames_per_row
+        }
+        .max(1);
+        let spectra_per_batch = 2 * batch_fft_chunks;
+        let groups_per_batch = spectra_per_batch / frames_per_row;
+        debug_assert_eq!(spectra_per_batch % frames_per_row, 0);
+        debug_assert!(groups_per_batch >= 1);
 
-        let min_index = (MIN_QUANTILE * fft_size as f64).clamp(0., fft_size as f64 - 1.) as usize;
-        let max_index = (MAX_QUANTILE * fft_size as f64).clamp(0., fft_size as f64 - 1.) as usize;
+        let row_period = frames_per_row as f64 * hop / descriptor.sample_rate;
+        let min_max_alpha = (row_period / (MIN_MAX_TIME_CONSTANT + row_period)) as f32;
 
-        let chunk_period = descriptor.chunk_size as f64 / descriptor.sample_rate;
-        let min_max_alpha = (chunk_period / (MIN_MAX_TIME_CONSTANT + chunk_period)) as f32;
+        let input_size = batch_fft_chunks as u64 * fft_size as u64 * 8;
+        let spectrum_size = spectra_per_batch as u64 * fft_size as u64 * 4;
+        let scratch_size = spectra_per_batch as u64 * fft_size as u64 * 8;
+        let averaged_size = groups_per_batch as u64 * fft_size as u64 * 4;
+        let quantiles_size = groups_per_batch as u64 * 2 * 4;
 
-        let blank_texture = device.create_texture(&TextureDescriptor {
-            label: Some("Blank Waterfall Texture"),
-            size: Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::R32Float,
-            usage: TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        let input_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Waterfall Input Buffer"),
+            size: input_size.max(4),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+
+        let averager = SpectrumAverager::new(device, frames_per_row)
+            .expect("Could not create spectrum averager");
+        let quantiles = RowQuantiles::new(device, MIN_QUANTILE, MAX_QUANTILE, DB_FLOOR, DB_CEILING)
+            .expect("Could not create row quantiles processor");
 
         ClipGraphics {
             descriptor,
             start_index,
             end_index: start_index,
-            buffer: vec![],
-            overlap_expand,
-            hann_window: hann_window(fft_size),
-            fft,
-            min_index,
-            max_index,
+            fft_size,
+            batch_fft_chunks,
+            spectra_per_batch,
+            groups_per_batch,
+            row_period,
             min_max_alpha,
-            min: f32::NAN,
-            max: f32::NAN,
-            active_segment: Some(ActiveSegment::new(fft_size as u32)),
+            min_db: f32::NAN,
+            max_db: f32::NAN,
+            spectrogram: None,
+            format: None,
+            input_buffer,
+            spectrum_output: storage_buffer(device, "Waterfall Spectrum Buffer", spectrum_size),
+            scratch: std::array::from_fn(|index| {
+                storage_buffer(device, &format!("Waterfall Scratch {index}"), scratch_size)
+            }),
+            averaged: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Waterfall Averaged Buffer"),
+                size: averaged_size.max(4),
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            quantiles_output: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Waterfall Quantiles Buffer"),
+                size: quantiles_size.max(4),
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            quantiles_staging: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Waterfall Quantiles Readback"),
+                size: quantiles_size.max(4),
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            averager,
+            quantiles,
+            raw: Vec::new(),
             segments: VecDeque::new(),
-            blank_texture,
+            next_row: 0,
         }
     }
 
+    fn row_time(&self, row: u64) -> f64 {
+        self.descriptor.reference_time + row as f64 * self.row_period
+    }
+
     fn process(&mut self, device: &Device, queue: &Queue, data: &RawIqSamples) {
-        // Convert data to Complex<f32>
-        match data {
-            RawIqSamples::CS8(samples) => {
-                self.buffer.extend(samples.iter().map(|&sample| {
-                    (1. / 127.)
-                        * Complex {
-                            re: sample.re as f32,
-                            im: sample.im as f32,
-                        }
-                }));
-            }
-            RawIqSamples::CF32(samples) => {
-                self.buffer.extend(samples);
-            }
-        }
-
-        // Split off an integer number of FFTs
-        let fft_count = self.buffer.len() / self.fft.size();
-        let split_pt = fft_count * self.fft.size();
-        let mut samples = self.buffer.split_off(split_pt);
-        mem::swap(&mut self.buffer, &mut samples); // split_off works the opposite way from what we want
-
-        // Process incoming data into overlapping chunks
-        let mut samples = self.overlap_expand.process(&samples);
-
-        // Apply Hann window
-        for one_fft in samples.chunks_exact_mut(self.fft.size()) {
-            for (sample, win) in one_fft.iter_mut().zip(self.hann_window.iter()) {
-                *sample *= win;
-            }
-        }
-
-        // FFT
-        self.fft.process_inplace(&mut samples);
-
-        let mut spectrum = vec![0.; self.fft.size()].into_boxed_slice();
-
-        // Accumulate power, for waterfall
-        for one_fft in samples.chunks_exact(self.fft.size()) {
-            for (&sample, spectrum_sample) in one_fft.iter().zip(spectrum.iter_mut()) {
-                *spectrum_sample += sample.re * sample.re + sample.im * sample.im;
-            }
-        }
-
-        let inv_fft_count = 1.0 / (fft_count as f32);
-        for sample in spectrum.iter_mut() {
-            *sample *= inv_fft_count;
-        }
-
-        let mut spectrum_for_quantiles = spectrum.clone();
-        let (_, &mut new_min, _) = spectrum_for_quantiles
-            .select_nth_unstable_by(self.min_index, |a, b| {
-                a.partial_cmp(b).unwrap_or(Ordering::Equal)
-            });
-        let (_, &mut new_max, _) = spectrum_for_quantiles
-            .select_nth_unstable_by(self.max_index, |a, b| {
-                a.partial_cmp(b).unwrap_or(Ordering::Equal)
-            });
-
-        let new_min = new_min.max(1e-10);
-        let new_max = new_max.max(1e-10);
-
-        // Compute min/max with LPF
-        if self.min <= self.max {
-            // Normal case:
-
-            // LPF in log space
-            self.min = log_mix_f32(self.min, new_min, self.min_max_alpha);
-            self.max = log_mix_f32(self.max, new_max, self.min_max_alpha);
-        } else {
-            // On startup, or if something goes wrong:
-            self.min = new_min;
-            self.max = new_max;
-        }
-
-        let active_segment = self
-            .active_segment
-            .as_mut()
-            .expect("Data was pushed to a clip after it was finalized");
-
-        // Calculate which segment this row belongs to
-        let segment_index = self.end_index.div_euclid(TEXTURE_HEIGHT as isize)
-            - self.start_index.div_euclid(TEXTURE_HEIGHT as isize);
-        let row_in_segment = self.end_index.rem_euclid(TEXTURE_HEIGHT as isize) as u32;
-
-        // Create new segment if needed
-        if segment_index >= self.segments.len() as isize {
-            let mip_level_count = TEXTURE_HEIGHT.ilog2().max(1);
-            let texture = device.create_texture(&TextureDescriptor {
-                label: Some("Waterfall Texture"),
-                size: Extent3d {
-                    width: spectrum.len() as u32,
-                    height: TEXTURE_HEIGHT,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R32Float,
-                usage: TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_DST
-                    | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-
-            self.segments.push_back(Segment { texture });
-        }
-
-        // Push the row to the appropriate segment
-        let segment = &self.segments[segment_index as usize];
-        active_segment.push_row(queue, &segment.texture, row_in_segment, &spectrum);
         self.end_index += 1;
+        let (bytes, format) = match data {
+            RawIqSamples::CS8(samples) => (bytemuck::cast_slice(samples), SampleFormat::I8),
+            RawIqSamples::CF32(samples) => (bytemuck::cast_slice(samples), SampleFormat::F32),
+        };
+        match self.format {
+            Some(existing) if existing != format => {
+                log::error!("Waterfall clip received a different IQ sample format");
+                return;
+            }
+            None => {
+                self.format = Some(format);
+                match SpectrogramKind::new(device, self.fft_size, format) {
+                    Ok(spectrogram) => self.spectrogram = Some(spectrogram),
+                    Err(error) => {
+                        log::error!("Could not create waterfall spectrogram: {error}");
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        self.raw.extend_from_slice(bytes);
+        let frame_bytes = self.fft_size * format.bytes_per_sample();
+        let batch_bytes = self.batch_fft_chunks * frame_bytes;
+
+        let mut offset = 0;
+        let mut batches = 0;
+        while self.raw.len() - offset >= batch_bytes && batches < MAX_BATCHES_PER_FRAME {
+            let batch = self.raw[offset..offset + batch_bytes].to_vec();
+            self.process_batch(device, queue, &batch);
+            offset += batch_bytes;
+            batches += 1;
+        }
+        if offset > 0 {
+            self.raw.drain(..offset);
+        }
+    }
+
+    fn process_batch(&mut self, device: &Device, queue: &Queue, data: &[u8]) {
+        let Some(spectrogram) = self.spectrogram.as_mut() else {
+            return;
+        };
+        let format = self.format.expect("format set with spectrogram");
+        let frame_bytes = self.fft_size * format.bytes_per_sample();
+        debug_assert_eq!(data.len(), self.batch_fft_chunks * frame_bytes);
+
+        queue.write_buffer(&self.input_buffer, 0, data);
+
+        let chunks = self.batch_fft_chunks as u64;
+        let frames = self.spectra_per_batch as u64;
+        let groups = self.groups_per_batch as u64;
+        let width = self.fft_size as u64;
+        let row_bytes = width * 4;
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Waterfall GPU chain"),
+        });
+
+        let scratch_bytes = spectrogram.scratch_size(chunks);
+        if let Err(error) = spectrogram.encode(
+            device,
+            width,
+            &self.input_buffer,
+            chunks,
+            &self.spectrum_output,
+            [
+                self.scratch[0].slice(0..scratch_bytes),
+                self.scratch[1].slice(0..scratch_bytes),
+            ],
+            &mut encoder,
+        ) {
+            log::error!("Waterfall spectrogram encode failed: {error}");
+            return;
+        }
+
+        if let Err(error) = self.averager.encode(
+            device,
+            TypedBufferSlice::new(
+                self.spectrum_output.slice(0..frames * width * 4),
+                [frames, width, 1],
+            )
+            .unwrap(),
+            TypedBufferSlice::new(
+                self.averaged.slice(0..groups * width * 4),
+                [groups, width, 1],
+            )
+            .unwrap(),
+            &mut encoder,
+        ) {
+            log::error!("Waterfall spectrum averaging failed: {error}");
+            return;
+        }
+
+        if let Err(error) = self.quantiles.encode(
+            device,
+            TypedBufferSlice::new(
+                self.averaged.slice(0..groups * width * 4),
+                [groups, width, 1],
+            )
+            .unwrap(),
+            TypedBufferSlice::new(
+                self.quantiles_output.slice(0..groups * 2 * 4),
+                [groups, 2, 1],
+            )
+            .unwrap(),
+            &mut encoder,
+        ) {
+            log::error!("Waterfall quantile reduction failed: {error}");
+            return;
+        }
+
+        let averaged = self.averaged.clone();
+        for group in 0..self.groups_per_batch {
+            self.ensure_segment(device, &mut encoder);
+            let (first_row, local_row) = {
+                let segment = self.segments.back_mut().unwrap();
+                let local_row = segment.valid_rows;
+                debug_assert!(local_row < SEGMENT_HEIGHT);
+                encoder.copy_buffer_to_buffer(
+                    &averaged,
+                    group as u64 * row_bytes,
+                    &segment.buffer,
+                    local_row as u64 * row_bytes,
+                    row_bytes,
+                );
+                segment.valid_rows += 1;
+                (segment.first_row, local_row)
+            };
+            self.next_row = first_row + local_row as u64 + 1;
+        }
+
+        let quantiles_bytes = groups * 2 * 4;
+        encoder.copy_buffer_to_buffer(
+            &self.quantiles_output,
+            0,
+            &self.quantiles_staging,
+            0,
+            quantiles_bytes,
+        );
+        queue.submit([encoder.finish()]);
+
+        let Some(data) = read_back(device, &self.quantiles_staging, quantiles_bytes) else {
+            return;
+        };
+        for group in 0..self.groups_per_batch {
+            let offset = group * 8;
+            let new_min = f32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            let new_max = f32::from_le_bytes([
+                data[offset + 4],
+                data[offset + 5],
+                data[offset + 6],
+                data[offset + 7],
+            ]);
+            self.update_levels(new_min, new_max);
+        }
+    }
+
+    fn ensure_segment(&mut self, device: &Device, encoder: &mut wgpu::CommandEncoder) {
+        if self.segments.is_empty() {
+            self.segments
+                .push_back(Segment::new(device, self.next_row, self.fft_size));
+            return;
+        }
+
+        let (prev_first, prev_valid, prev_buffer) = {
+            let last = self.segments.back().unwrap();
+            (last.first_row, last.valid_rows as u64, last.buffer.clone())
+        };
+        if prev_valid < SEGMENT_HEIGHT as u64 {
+            return;
+        }
+
+        let first_row = prev_first + prev_valid - 1;
+        let mut segment = Segment::new(device, first_row, self.fft_size);
+        // Row 0 duplicates the previous tile's last row, so the shared
+        // boundary instant has identical data on both sides.
+        segment.valid_rows = 1;
+        encoder.copy_buffer_to_buffer(
+            &prev_buffer,
+            (prev_valid - 1) * self.fft_size as u64 * 4,
+            &segment.buffer,
+            0,
+            self.fft_size as u64 * 4,
+        );
+        self.segments.push_back(segment);
+    }
+
+    fn update_levels(&mut self, new_min: f32, new_max: f32) {
+        let new_min = new_min.clamp(DB_FLOOR, DB_CEILING);
+        let new_max = new_max.clamp(DB_FLOOR, DB_CEILING);
+        if self.min_db.is_finite() && self.max_db.is_finite() && self.min_db <= self.max_db {
+            self.min_db += self.min_max_alpha * (new_min - self.min_db);
+            self.max_db += self.min_max_alpha * (new_max - self.max_db);
+        } else {
+            self.min_db = new_min;
+            self.max_db = new_max;
+        }
+        if self.max_db - self.min_db < 1.0 {
+            self.max_db = self.min_db + 1.0;
+        }
     }
 
     pub fn draw(
@@ -371,66 +619,49 @@ impl ClipGraphics {
     ) -> (egui::Response, egui::Response) {
         let y_top = viewport.screen_space_y(self.descriptor.freq_max());
         let y_bottom = viewport.screen_space_y(self.descriptor.freq_min());
-        let x_left = viewport.screen_space_x(self.descriptor.time(self.start_index as f64));
-        let x_right = viewport.screen_space_x(self.descriptor.time(self.end_index as f64));
+
+        let min_db = if self.min_db.is_finite() {
+            self.min_db
+        } else {
+            -100.0
+        };
+        let max_db = if self.max_db.is_finite() && self.max_db > min_db {
+            self.max_db
+        } else {
+            -20.0
+        };
 
         let draw_list = self
             .segments
             .iter()
             .enumerate()
-            .map(move |(seg_idx, segment)| {
-                // Calculate the unclamped start and end indices for this segment
-                let seg_start_index = self.start_index.div_euclid(TEXTURE_HEIGHT as isize)
-                    * TEXTURE_HEIGHT as isize
-                    + seg_idx as isize * TEXTURE_HEIGHT as isize;
-                let seg_end_index = seg_start_index + TEXTURE_HEIGHT as isize;
-
-                // Calculate v_start and clamp seg_start_index
-                let v_start = ((self.start_index - seg_start_index) as f32
-                    * (1. / TEXTURE_HEIGHT as f32))
-                    .max(0.);
-                let clamped_start_index = seg_start_index.max(self.start_index);
-
-                // Calculate v_end and clamp seg_end_index
-                let v_end = (1.0
-                    - (seg_end_index - self.end_index) as f32 * (1. / TEXTURE_HEIGHT as f32))
-                    .min(1.);
-                let clamped_end_index = seg_end_index.min(self.end_index);
-
-                let x_start =
-                    viewport.screen_space_x(self.descriptor.time(clamped_start_index as f64));
-                let x_end = viewport.screen_space_x(self.descriptor.time(clamped_end_index as f64));
-
-                // Get prev and next textures from array
-                let prev_texture = if seg_idx > 0 {
-                    self.segments[seg_idx - 1].texture.clone()
+            .filter(|(_, segment)| segment.valid_rows > 0)
+            .map(|(index, segment)| {
+                let is_last = index + 1 == self.segments.len();
+                let end_row = if is_last {
+                    segment.first_row + segment.valid_rows as u64
                 } else {
-                    self.blank_texture.clone()
+                    // A full tile ends at its last row's instant; the next
+                    // tile's duplicated first row covers the interval after it.
+                    segment.first_row + segment.valid_rows.saturating_sub(1) as u64
                 };
-
-                let next_texture = if seg_idx + 1 < self.segments.len() {
-                    self.segments[seg_idx + 1].texture.clone()
-                } else {
-                    self.blank_texture.clone()
-                };
-
+                let x_start = viewport.screen_space_x(self.row_time(segment.first_row));
+                let x_end = viewport.screen_space_x(self.row_time(end_row));
                 WaterfallDrawInfo {
                     rect: egui::Rect::from_min_max(
                         egui::pos2(x_start, y_top),
                         egui::pos2(x_end, y_bottom),
                     ),
-                    texture: segment.texture.clone(),
-                    prev_texture,
-                    next_texture,
-                    min: self.min,
-                    max: self.max,
-                    v_start,
-                    v_end,
+                    buffer: segment.buffer.clone(),
+                    spectrum_len: self.fft_size as u32,
+                    valid_rows: segment.valid_rows,
+                    min_db,
+                    max_db,
                 }
             })
             .collect();
 
-        let id = ui.id().with("waterfall");
+        let id = ui.scope_id().with("waterfall");
 
         // Draw waterfall
         figure_painter.add(egui_wgpu::Callback::new_paint_callback(
@@ -442,10 +673,25 @@ impl ClipGraphics {
             },
         ));
 
+        // Compute the clip's interaction rectangle from the tile time span,
+        // falling back to the document-chunk span when no tile exists yet.
+        let (clip_x_left, clip_x_right) =
+            if let (Some(first), Some(last)) = (self.segments.front(), self.segments.back()) {
+                (
+                    viewport.screen_space_x(self.row_time(first.first_row)),
+                    viewport.screen_space_x(self.row_time(last.first_row + last.valid_rows as u64)),
+                )
+            } else {
+                (
+                    viewport.screen_space_x(self.descriptor.time(self.start_index as f64)),
+                    viewport.screen_space_x(self.descriptor.time(self.end_index as f64)),
+                )
+            };
+
         // Create interaction area for clip
         let clip_rect = Rect::from_min_max(
-            figure_rect.min + egui::vec2(x_left, y_top),
-            figure_rect.min + egui::vec2(x_right, y_bottom),
+            figure_rect.min + egui::vec2(clip_x_left, y_top),
+            figure_rect.min + egui::vec2(clip_x_right, y_bottom),
         );
 
         // Extend interaction area to include name bar above the clip
@@ -456,7 +702,7 @@ impl ClipGraphics {
         // Intersect with figure_rect to prevent interaction outside the visible area
         let clip_interact_rect = clip_rect_with_bar.intersect(figure_rect);
 
-        let clip_interact_id = ui.id().with("clip_interact");
+        let clip_interact_id = ui.scope_id().with("clip_interact");
         let response = ui.interact(clip_interact_rect, clip_interact_id, egui::Sense::click());
 
         // Create separate interaction area for the head bar to enable dragging
@@ -466,7 +712,7 @@ impl ClipGraphics {
         )
         .intersect(figure_rect);
 
-        let head_bar_id = ui.id().with("clip_head_bar");
+        let head_bar_id = ui.scope_id().with("clip_head_bar");
         let head_bar_response = ui
             .interact(head_bar_rect, head_bar_id, egui::Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
@@ -524,88 +770,35 @@ impl ClipGraphics {
     }
 }
 
-#[derive(Debug)]
-pub struct ActiveSegment {
-    mip_level_count: u32,
-    mip_buffer: Vec<f32>,
-}
-
-impl ActiveSegment {
-    fn new(spectrum_len: u32) -> Self {
-        let mip_level_count = TEXTURE_HEIGHT.ilog2().max(1);
-
-        Self {
-            mip_level_count,
-            // Allocate some extra space in the mip_buffer
-            // in case waterfall_row.len() is very small
-            mip_buffer: vec![0.; (2 * spectrum_len + mip_level_count) as usize],
+fn read_back(device: &Device, buffer: &Buffer, bytes: u64) -> Option<Vec<u8>> {
+    let slice = buffer.slice(0..bytes);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        sender.send(result).ok();
+    });
+    if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
+        log::error!("Waterfall readback poll failed: {error}");
+        return None;
+    }
+    match receiver.recv() {
+        Ok(Ok(())) => {
+            let view = slice
+                .get_mapped_range()
+                .expect("waterfall readback mapped range unavailable");
+            let data = view.to_vec();
+            drop(view);
+            buffer.unmap();
+            Some(data)
+        }
+        Ok(Err(error)) => {
+            log::error!("Waterfall readback map failed: {error}");
+            None
+        }
+        Err(error) => {
+            log::error!("Waterfall readback callback dropped: {error}");
+            None
         }
     }
-
-    fn push_row(&mut self, queue: &Queue, texture: &Texture, row_index: u32, spectrum: &[f32]) {
-        let mut row_idx = row_index;
-        let mut row_len = texture.width();
-        let mut buffer_offset = 0;
-        self.mip_buffer[0..row_len as usize].clone_from_slice(spectrum);
-        for mip_level in 0..self.mip_level_count {
-            let (row, rest) = self.mip_buffer[buffer_offset..].split_at_mut(row_len as usize);
-
-            // Upload the row data to the GPU
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level,
-                    origin: Origin3d {
-                        x: 0,
-                        y: row_idx,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&row),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row_len * 4), // 4 bytes per f32
-                    rows_per_image: Some(1),
-                },
-                Extent3d {
-                    width: row_len,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            // Accumulate into the next row
-            let next_row_len = (row_len / 2).max(1);
-            let next_row = &mut rest[..next_row_len as usize];
-            if row_len == 1 {
-                next_row[0] = 0.5 * row[0];
-            } else {
-                let (chunked_row, _) = row.as_chunks::<2>();
-                for ([a, b], out) in chunked_row.iter().zip(next_row.iter_mut()) {
-                    *out += 0.25 * (a + b);
-                }
-            }
-
-            // Zero out this row
-            row.fill(0.);
-
-            // See if the next mip level is done accumulating
-            if row_idx % 2 == 0 {
-                // Not ready yet
-                break;
-            }
-
-            // Ready--loop
-            row_idx = row_idx / 2;
-            buffer_offset += row_len as usize;
-            row_len = next_row_len;
-        }
-    }
-}
-
-struct Segment {
-    texture: Texture,
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -713,5 +906,119 @@ impl egui_wgpu::CallbackTrait for Callback {
             // Draw waterfall
             resources.waterfall_renderer.render(render_pass);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex;
+
+    fn gpu() -> Option<(Device, Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr waterfall chain test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
+    }
+
+    #[test]
+    fn waterfall_tiles_share_their_boundary_row() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping waterfall tile test");
+            return;
+        };
+
+        let descriptor = ClipDescriptor {
+            name: "Test".into(),
+            frequency: 0.0,
+            sample_rate: 48_000.0,
+            reference_time: 0.0,
+            chunk_size: 128,
+        };
+        let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
+        let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
+            .map(|index| {
+                let phase =
+                    std::f32::consts::TAU * 1_000.0 * index as f32 / descriptor.sample_rate as f32;
+                Complex::new(0.5 * phase.cos(), 0.5 * phase.sin())
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let data = RawIqSamples::CF32(data);
+
+        // Each chunk produces one display row, so this fills the first tile
+        // and starts the second one.
+        let chunks = SEGMENT_HEIGHT as usize + 1;
+        for _ in 0..chunks {
+            graphics.process(&device, &queue, &data);
+        }
+
+        assert_eq!(graphics.segments.len(), 2, "the second tile should start");
+        let first = graphics.segments[0].clone();
+        let second = graphics.segments[1].clone();
+        assert_eq!(first.valid_rows, SEGMENT_HEIGHT);
+        assert_eq!(second.valid_rows, 2);
+        assert_eq!(
+            second.first_row,
+            first.first_row + SEGMENT_HEIGHT as u64 - 1,
+            "the second tile starts with a duplicate of the first tile's last row"
+        );
+        assert_eq!(graphics.next_row, chunks as u64);
+    }
+
+    #[test]
+    fn waterfall_chain_produces_adaptive_rows() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping waterfall chain test");
+            return;
+        };
+
+        let descriptor = ClipDescriptor {
+            name: "Test".into(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 0.0,
+            chunk_size: 12_000,
+        };
+        let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
+        let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
+            .map(|index| {
+                let phase = std::f32::consts::TAU * 100_000.0 * index as f32
+                    / descriptor.sample_rate as f32;
+                Complex::new(0.5 * phase.cos(), 0.5 * phase.sin())
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let data = RawIqSamples::CF32(data);
+
+        for _ in 0..16 {
+            graphics.process(&device, &queue, &data);
+        }
+
+        assert!(!graphics.segments.is_empty(), "a tile should be created");
+        let segment = graphics.segments.back().unwrap();
+        assert!(segment.valid_rows > 0, "the tile should have rows");
+        assert!(
+            segment.valid_rows <= SEGMENT_HEIGHT,
+            "rows must fit in one tile"
+        );
+        assert!(
+            graphics.min_db.is_finite() && graphics.max_db.is_finite(),
+            "adaptive levels should be initialized"
+        );
+        assert!(
+            graphics.max_db > graphics.min_db,
+            "adaptive range should be non-empty"
+        );
+        assert_eq!(graphics.end_index, 16);
     }
 }

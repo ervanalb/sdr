@@ -35,7 +35,7 @@ impl ProcessorGraphics {
         delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
     ) {
         ui.add_space(8.0);
-        let processors_root_ui_id = ui.id();
+        let processors_root_ui_id = ui.scope_id();
 
         // Header with "Processors" title, search box, and "+" button
         ui.horizontal(|ui| {
@@ -272,7 +272,7 @@ impl ProcessorGraphics {
                                 active_instance_ids.insert(instance_id);
 
                                 // Draw the processor UI
-                                processor_ui.draw(history, ui, egui::Id::new(processor_id), dt);
+                                processor_ui.draw(history, ui, egui::Id::unique(processor_id), dt);
                             }
                         });
                 });
@@ -302,7 +302,7 @@ impl ProcessorGraphics {
                 analysis.get_processor_instance_and_history_mut(*processor_id)
                 && let Some(processor_ui) = self.uis.get_mut(&instance_id)
             {
-                ui.push_id(ui.id().with(("processor", processor_id)), |ui| {
+                ui.push_id(ui.scope_id().with(("processor", processor_id)), |ui| {
                     processor_ui.draw_clip(
                         history,
                         ui,

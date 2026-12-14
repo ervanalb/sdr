@@ -3,30 +3,34 @@ use std::ops::Range;
 
 const BUFFER_LEN: usize = 4096;
 
+/// Everything needed to draw one tile of a clip's waterfall.
+///
+/// A tile owns a storage buffer of `valid_rows * spectrum_len` `f32` powers.
+/// Tiles are drawn as non-overlapping quads; the first row of a tile is a
+/// duplicate of the previous tile's last row, so the shared boundary is
+/// continuous without cross-tile filtering.
 #[derive(Debug, Clone)]
 pub struct WaterfallDrawInfo {
-    pub rect: egui::Rect, // in pixel coordinates
-    pub texture: wgpu::Texture,
-    pub prev_texture: wgpu::Texture,
-    pub next_texture: wgpu::Texture,
-    pub min: f32,
-    pub max: f32,
-    pub v_start: f32, // for partially filled texture, the lowest valid V component of UV coordinate
-    pub v_end: f32, // for partially filled texture, the highest valid V component of UV coordinate
+    pub rect: egui::Rect, // in figure-local pixel coordinates
+    pub buffer: wgpu::Buffer,
+    pub spectrum_len: u32,
+    pub valid_rows: u32,
+    pub min_db: f32,
+    pub max_db: f32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct WaterfallVertex {
-    position: [f32; 2],    // x, y in egui pixel coordinates
-    uv: [f32; 2],          // in texel coordinates (u=0..width, v=0..height)
-    color_range: [f32; 2], // should be a uniform but its less overhead to pass it here
+    position: [f32; 2],
+    uv: [f32; 2],
+    db_range: [f32; 2],
+    dims: [f32; 2],
 }
 
 pub struct WaterfallRenderer {
     render_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
     vertex_buffer: wgpu::Buffer,
     vertices: Vec<WaterfallVertex>,
     draw_calls: Vec<DrawCall>,
@@ -39,11 +43,9 @@ impl WaterfallRenderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("waterfall_shader.wgsl").into()),
         });
 
-        // Create bind group layout for uniform buffer, texture, and sampler
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Waterfall Bind Group Layout"),
             entries: &[
-                // Viewport uniforms
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX,
@@ -54,42 +56,14 @@ impl WaterfallRenderer {
                     },
                     count: None,
                 },
-                // Textures
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -98,8 +72,8 @@ impl WaterfallRenderer {
         let render_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Waterfall Pipeline Layout"),
-                bind_group_layouts: &[&bind_group_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
             });
 
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -108,30 +82,32 @@ impl WaterfallRenderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<WaterfallVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[
-                        // position
                         wgpu::VertexAttribute {
                             offset: 0,
                             shader_location: 0,
                             format: wgpu::VertexFormat::Float32x2,
                         },
-                        // uv
                         wgpu::VertexAttribute {
                             offset: 8,
                             shader_location: 1,
                             format: wgpu::VertexFormat::Float32x2,
                         },
-                        // color_range
                         wgpu::VertexAttribute {
                             offset: 16,
                             shader_location: 2,
                             format: wgpu::VertexFormat::Float32x2,
                         },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
                     ],
-                }],
+                })],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -159,22 +135,10 @@ impl WaterfallRenderer {
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Waterfall Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        // Create vertex buffer
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Waterfall Vertex Buffer"),
             size: (BUFFER_LEN * std::mem::size_of::<WaterfallVertex>() * 6) as u64,
@@ -185,7 +149,6 @@ impl WaterfallRenderer {
         Self {
             render_pipeline,
             bind_group_layout,
-            sampler,
             vertex_buffer,
             vertices: vec![],
             draw_calls: vec![],
@@ -203,55 +166,53 @@ impl WaterfallRenderer {
         self.vertices.clear();
 
         for chunk in chunks {
-            // Extract pixel coordinates from the rect
             let x_left = chunk.rect.min.x;
             let x_right = chunk.rect.max.x;
             let y_top = chunk.rect.min.y;
             let y_bottom = chunk.rect.max.y;
 
-            // Calculate the V coordinate of one texel
-            let color_range = [chunk.min, chunk.max];
+            let db_range = [chunk.min_db, chunk.max_db];
+            let dims = [chunk.valid_rows as f32, chunk.spectrum_len as f32];
 
-            // Create quad as two triangles (in pixel coordinates)
             let vertices_start = self.vertices.len();
             self.vertices.push(WaterfallVertex {
                 position: [x_left, y_top],
-                uv: [1., chunk.v_start],
-                color_range,
+                uv: [0., 1.],
+                db_range,
+                dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_right, y_top],
-                uv: [1., chunk.v_end],
-                color_range,
+                uv: [1., 1.],
+                db_range,
+                dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_left, y_bottom],
-                uv: [0., chunk.v_start],
-                color_range,
+                uv: [0., 0.],
+                db_range,
+                dims,
             });
 
             self.vertices.push(WaterfallVertex {
                 position: [x_left, y_bottom],
-                uv: [0., chunk.v_start],
-                color_range,
+                uv: [0., 0.],
+                db_range,
+                dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_right, y_top],
-                uv: [1., chunk.v_end],
-                color_range,
+                uv: [1., 1.],
+                db_range,
+                dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_right, y_bottom],
-                uv: [0., chunk.v_end],
-                color_range,
+                uv: [1., 0.],
+                db_range,
+                dims,
             });
 
-            // Create texture view
-            let texture_view = chunk.texture.create_view(&Default::default());
-            let prev_texture_view = chunk.prev_texture.create_view(&Default::default());
-            let next_texture_view = chunk.next_texture.create_view(&Default::default());
-
-            // Create bind group
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Waterfall Bind Group"),
                 layout: &self.bind_group_layout,
@@ -262,19 +223,7 @@ impl WaterfallRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&texture_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&prev_texture_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&next_texture_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        resource: chunk.buffer.as_entire_binding(),
                     },
                 ],
             });
@@ -282,12 +231,12 @@ impl WaterfallRenderer {
             self.draw_calls.push(DrawCall {
                 vertices_range: vertices_start as u32..self.vertices.len() as u32,
                 bind_group,
-                _texture_view: texture_view,
             });
         }
 
-        // Write the vertex buffer
-        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
+        if !self.vertices.is_empty() {
+            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
+        }
     }
 
     pub fn render(&self, render_pass: &mut wgpu::RenderPass) {
@@ -304,5 +253,4 @@ impl WaterfallRenderer {
 pub struct DrawCall {
     pub vertices_range: Range<u32>,
     pub bind_group: wgpu::BindGroup,
-    pub _texture_view: wgpu::TextureView,
 }

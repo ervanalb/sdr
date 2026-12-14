@@ -1,16 +1,13 @@
 pub mod analysis;
-pub mod asr_provider;
 pub mod audio;
 pub mod band_info;
 pub mod chunked_deque;
 pub mod document;
 pub mod document_graphics;
-pub mod dsp;
 pub mod duration_ext;
 pub mod format;
 pub mod hardware;
 mod id_factory;
-pub mod preprocessor;
 pub mod processor;
 pub mod processor_graphics;
 pub mod ui;

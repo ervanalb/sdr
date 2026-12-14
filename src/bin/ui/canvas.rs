@@ -94,7 +94,7 @@ pub fn ui(
     let max_zoom = 1e9;
 
     // Sticky viewport tracking for loop mode
-    let sticky_viewport_id = ui.id().with("sticky_viewport_translation");
+    let sticky_viewport_id = ui.scope_id().with("sticky_viewport_translation");
     let prev_translation_x: Option<f64> = ui
         .ctx()
         .memory_mut(|m| *m.data.get_temp_mut_or_default(sticky_viewport_id));
@@ -369,7 +369,7 @@ pub fn ui(
             );
 
             // Get RX stream drag state from egui memory
-            let drag_state_id = ui.id().with("rx_stream_drag_state");
+            let drag_state_id = ui.scope_id().with("rx_stream_drag_state");
             let mut drag_state: Option<RxStreamDragState> = ui.ctx().memory_mut(|m| {
                 m.data
                     .get_temp::<Option<RxStreamDragState>>(drag_state_id)
@@ -476,7 +476,7 @@ pub fn ui(
     }
 
     // Get clip drag state from egui memory
-    let clip_drag_state_id = ui.id().with("clip_drag_state");
+    let clip_drag_state_id = ui.scope_id().with("clip_drag_state");
     let mut clip_drag_state: Option<ClipDragState> = ui.ctx().memory_mut(|m| {
         m.data
             .get_temp::<Option<ClipDragState>>(clip_drag_state_id)
@@ -495,7 +495,7 @@ pub fn ui(
     document_graphics.hovered.clear();
 
     for (clip_id, is_hovered) in sorted_draw_order.into_iter() {
-        ui.push_id(ui.id().with(("clip", clip_id)), |ui| {
+        ui.push_id(ui.scope_id().with(("clip", clip_id)), |ui| {
             let clip = document_graphics.clips.get(&clip_id).unwrap();
             let is_selected = document_graphics.selected.contains(&clip_id);
             let (response, head_bar_response) = clip.draw(
