@@ -508,14 +508,17 @@ impl ClipGraphics {
         let frame_bytes = self.fft_size * format.bytes_per_sample();
         let batch_bytes = self.batch_fft_chunks * frame_bytes;
 
+        // Take the buffer out so the assembled batch can be written to the
+        // GPU directly; `process_batch` borrows all of `self`.
+        let raw = std::mem::take(&mut self.raw);
         let mut offset = 0;
         let mut batches = 0;
-        while self.raw.len() - offset >= batch_bytes && batches < MAX_BATCHES_PER_FRAME {
-            let batch = self.raw[offset..offset + batch_bytes].to_vec();
-            self.process_batch(device, queue, &batch);
+        while raw.len() - offset >= batch_bytes && batches < MAX_BATCHES_PER_FRAME {
+            self.process_batch(device, queue, &raw[offset..offset + batch_bytes]);
             offset += batch_bytes;
             batches += 1;
         }
+        self.raw = raw;
         if offset > 0 {
             self.raw.drain(..offset);
         }

@@ -1475,21 +1475,23 @@ impl ClipChain {
         fm_perf::max_of(Counter::MaxFftChunksPerSubmission, chunks_u64);
 
         // Map every channel's staging buffers once, wait once, then copy.
+        // Each buffer is copied straight into a typed vector, so the readback
+        // never round-trips through an untyped `Vec<u8>`.
         let mut read_order = Vec::with_capacity(channel_offsets.len());
-        let mut buffers: Vec<(&wgpu::Buffer, u64)> = Vec::new();
+        let mut buffers: Vec<(&wgpu::Buffer, u64, ReadbackKind)> = Vec::new();
         for (channel_id, offsets) in &channel_offsets {
             let Some(channel) = self.channels.get(channel_id) else {
                 continue;
             };
             read_order.push(*channel_id);
             if offsets.iq > 0 {
-                buffers.push((&channel.iq_staging, offsets.iq));
+                buffers.push((&channel.iq_staging, offsets.iq, ReadbackKind::Iq));
             }
             if offsets.audio > 0 {
-                buffers.push((&channel.audio_staging, offsets.audio));
+                buffers.push((&channel.audio_staging, offsets.audio, ReadbackKind::F32));
             }
             if offsets.power > 0 {
-                buffers.push((&channel.power_staging, offsets.power));
+                buffers.push((&channel.power_staging, offsets.power, ReadbackKind::F32));
             }
         }
         let mut data = read_back_many(&self.device, &buffers);
@@ -1501,23 +1503,25 @@ impl ClipChain {
             audio: usize,
             power: usize,
         }
-        let mut reads: BTreeMap<ChannelId, (Vec<u8>, Vec<u8>, Vec<u8>, ReadCursors)> =
-            BTreeMap::new();
+        let mut reads: BTreeMap<
+            ChannelId,
+            (ReadbackData, ReadbackData, ReadbackData, ReadCursors),
+        > = BTreeMap::new();
         let mut data_index = 0usize;
         for channel_id in read_order {
             let offsets = channel_offsets[&channel_id];
-            let mut take = |bytes: u64| {
+            let mut take = |bytes: u64, empty: fn() -> ReadbackData| {
                 if bytes == 0 {
-                    Vec::new()
+                    empty()
                 } else {
-                    let value = std::mem::take(&mut data[data_index]);
+                    let value = std::mem::replace(&mut data[data_index], empty());
                     data_index += 1;
                     value
                 }
             };
-            let iq = take(offsets.iq);
-            let audio = take(offsets.audio);
-            let power = take(offsets.power);
+            let iq = take(offsets.iq, ReadbackData::empty_iq);
+            let audio = take(offsets.audio, ReadbackData::empty_f32);
+            let power = take(offsets.power, ReadbackData::empty_f32);
             reads.insert(channel_id, (iq, audio, power, ReadCursors::default()));
         }
 
@@ -1546,39 +1550,28 @@ impl ClipChain {
                         };
                         let (iq_data, audio_data, power_data, cursors) =
                             reads.get_mut(&channel_id).unwrap();
-                        let iq_bytes = take_readback(iq_data, &mut cursors.iq, encoded.iq_bytes);
-                        let audio_bytes =
-                            take_readback(audio_data, &mut cursors.audio, encoded.resampled_bytes);
-                        let power_bytes =
-                            take_readback(power_data, &mut cursors.power, encoded.power_bytes);
 
                         let parse_start = fm_perf::span();
-                        let energy = if power_bytes.is_empty() {
+                        // Power is only summed, so borrow it in place. IQ and
+                        // audio are retained for playback/export and are
+                        // copied once each into their own box.
+                        let power = take_readback_slice(
+                            power_data.f32(),
+                            &mut cursors.power,
+                            encoded.power_bytes,
+                        );
+                        let energy = if power.is_empty() {
                             0.0
                         } else {
-                            let sum: f32 = power_bytes
-                                .chunks_exact(4)
-                                .map(|bytes| {
-                                    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                                })
-                                .sum();
-                            sum / (encoded.istft_rows as f32 * channel.demod_chunk as f32)
+                            power.iter().sum::<f32>()
+                                / (encoded.istft_rows as f32 * channel.demod_chunk as f32)
                         };
-                        let iq = iq_bytes
-                            .chunks_exact(8)
-                            .map(|bytes| Complex {
-                                re: f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                                im: f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-                            })
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice();
-                        let audio = audio_bytes
-                            .chunks_exact(4)
-                            .map(|bytes| {
-                                f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                            })
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice();
+                        let iq = take_readback(iq_data.iq(), &mut cursors.iq, encoded.iq_bytes);
+                        let audio = take_readback(
+                            audio_data.f32(),
+                            &mut cursors.audio,
+                            encoded.resampled_bytes,
+                        );
                         fm_perf::add(Field::Parse, parse_start);
                         channel.results.push_back(ChannelResult {
                             chunk_index: item.chunk_index,
@@ -1813,7 +1806,7 @@ impl ClipProcessor {
                 result.energy,
                 result.chunk_index,
                 result.iq,
-                result.audio,
+                result.audio.into(),
                 sender,
                 transmission_id_factory,
             );
@@ -1832,7 +1825,7 @@ impl ClipProcessor {
         energy: f32,
         chunk_index: isize,
         iq_data: Box<[Complex<f32>]>,
-        audio_data: Box<[f32]>,
+        audio_data: Arc<[f32]>,
         sender: &mut Sender<FmMessage>,
         transmission_id_factory: &mut IdFactory,
     ) {
@@ -1888,29 +1881,81 @@ impl Drop for ClipProcessor {
     }
 }
 
-/// Copy `bytes` starting at `cursor` out of one staging readback.
+/// Element type of one staging readback.
+#[derive(Clone, Copy)]
+enum ReadbackKind {
+    Iq,
+    F32,
+}
+
+/// A mapped staging buffer copied into its native element type.
+enum ReadbackData {
+    Iq(Vec<Complex<f32>>),
+    F32(Vec<f32>),
+}
+
+impl ReadbackData {
+    fn empty_iq() -> Self {
+        Self::Iq(Vec::new())
+    }
+
+    fn empty_f32() -> Self {
+        Self::F32(Vec::new())
+    }
+
+    fn empty(kind: ReadbackKind) -> Self {
+        match kind {
+            ReadbackKind::Iq => Self::empty_iq(),
+            ReadbackKind::F32 => Self::empty_f32(),
+        }
+    }
+
+    fn iq(&self) -> &[Complex<f32>] {
+        match self {
+            Self::Iq(data) => data,
+            Self::F32(_) => panic!("expected IQ readback data"),
+        }
+    }
+
+    fn f32(&self) -> &[f32] {
+        match self {
+            Self::F32(data) => data,
+            Self::Iq(_) => panic!("expected f32 readback data"),
+        }
+    }
+}
+
+/// Borrow `bytes` worth of elements starting at `cursor`.
 ///
 /// Staging buffers are shared by every segment in a batch, so each segment
 /// takes its own slice rather than the whole mapped buffer.
-fn take_readback(data: &[u8], cursor: &mut usize, bytes: u64) -> Vec<u8> {
-    let bytes = bytes as usize;
+fn take_readback_slice<'a, T>(data: &'a [T], cursor: &mut usize, bytes: u64) -> &'a [T] {
     if bytes == 0 {
-        return Vec::new();
+        return &[];
     }
-    let end = (*cursor + bytes).min(data.len());
-    let value = data[*cursor..end].to_vec();
+    let count = bytes as usize / std::mem::size_of::<T>();
+    let end = (*cursor + count).min(data.len());
+    let value = &data[*cursor..end];
     *cursor = end;
     value
 }
 
+/// Copy `bytes` worth of elements starting at `cursor` into an owned box.
+fn take_readback<T: Copy>(data: &[T], cursor: &mut usize, bytes: u64) -> Box<[T]> {
+    take_readback_slice(data, cursor, bytes).into()
+}
+
 /// Map every buffer, wait once for the submission that produced them, then
-/// copy each result.
-fn read_back_many(device: &wgpu::Device, buffers: &[(&wgpu::Buffer, u64)]) -> Vec<Vec<u8>> {
+/// copy each result into its typed element view.
+fn read_back_many(
+    device: &wgpu::Device,
+    buffers: &[(&wgpu::Buffer, u64, ReadbackKind)],
+) -> Vec<ReadbackData> {
     if buffers.is_empty() {
         return Vec::new();
     }
     let mut receivers = Vec::with_capacity(buffers.len());
-    for &(buffer, bytes) in buffers {
+    for &(buffer, bytes, _) in buffers {
         let (sender, receiver) = std::sync::mpsc::channel();
         let map_start = fm_perf::span();
         buffer
@@ -1927,11 +1972,14 @@ fn read_back_many(device: &wgpu::Device, buffers: &[(&wgpu::Buffer, u64)]) -> Ve
     fm_perf::add(Field::ReadbackPollFirst, poll_start);
     if let Err(ref error) = poll_result {
         log::error!("FM readback poll failed: {error}");
-        return vec![Vec::new(); buffers.len()];
+        return buffers
+            .iter()
+            .map(|&(_, _, kind)| ReadbackData::empty(kind))
+            .collect();
     }
 
     let mut results = Vec::with_capacity(buffers.len());
-    for ((buffer, bytes), receiver) in buffers.iter().zip(receivers) {
+    for ((buffer, bytes, kind), receiver) in buffers.iter().zip(receivers) {
         let copy_start = fm_perf::span();
         let data = match receiver.recv() {
             Ok(Ok(())) if poll_result.is_ok() => {
@@ -1939,7 +1987,17 @@ fn read_back_many(device: &wgpu::Device, buffers: &[(&wgpu::Buffer, u64)]) -> Ve
                 let view = slice
                     .get_mapped_range()
                     .expect("FM readback mapped range unavailable");
-                let data = view.to_vec();
+                // wgpu maps staging ranges at `COPY_BUFFER_ALIGNMENT`, and
+                // every staged element is written whole, so the byte range
+                // is a valid typed view of the element type.
+                let data = match kind {
+                    ReadbackKind::Iq => {
+                        ReadbackData::Iq(bytemuck::cast_slice::<u8, Complex<f32>>(&view).to_vec())
+                    }
+                    ReadbackKind::F32 => {
+                        ReadbackData::F32(bytemuck::cast_slice::<u8, f32>(&view).to_vec())
+                    }
+                };
                 drop(view);
                 buffer.unmap();
                 fm_perf::bump(Counter::Readbacks);
@@ -1948,13 +2006,13 @@ fn read_back_many(device: &wgpu::Device, buffers: &[(&wgpu::Buffer, u64)]) -> Ve
             }
             Ok(Err(error)) => {
                 log::error!("FM readback map failed: {error}");
-                Vec::new()
+                ReadbackData::empty(*kind)
             }
             Err(error) => {
                 log::error!("FM readback callback dropped: {error}");
-                Vec::new()
+                ReadbackData::empty(*kind)
             }
-            Ok(Ok(())) => Vec::new(),
+            Ok(Ok(())) => ReadbackData::empty(*kind),
         };
         fm_perf::add(Field::ReadbackCopy, copy_start);
         results.push(data);
@@ -1977,7 +2035,7 @@ pub enum FmMessage {
     PushChunk {
         transmission_id: TransmissionId,
         iq_data: Box<[Complex<f32>]>,
-        audio_data: Box<[f32]>,
+        audio_data: Arc<[f32]>,
     },
 }
 
@@ -2743,7 +2801,7 @@ impl FmTransmission {
         }
     }
 
-    fn push(&mut self, iq_data: Box<[Complex<f32>]>, audio_data: Box<[f32]>) {
+    fn push(&mut self, iq_data: Box<[Complex<f32>]>, audio_data: Arc<[f32]>) {
         self.chunks.push_back(FmTransmissionChunk {
             iq_data,
             audio_data,
@@ -2792,7 +2850,7 @@ impl FmTransmission {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
         for chunk in self.chunks.iter() {
-            for sample in &chunk.audio_data {
+            for sample in chunk.audio_data.iter() {
                 // Convert f32 [-1.0, 1.0] to i16 [-32768, 32767]
                 let sample_i16 = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
                 writer
@@ -2811,7 +2869,9 @@ impl FmTransmission {
 #[derive(Clone)]
 pub struct FmTransmissionChunk {
     pub iq_data: Box<[Complex<f32>]>,
-    pub audio_data: Box<[f32]>,
+    /// Shared with playback so feeding the audio queue does not copy the
+    /// chunk payload. The transmission history keeps the sole owned copy.
+    pub audio_data: Arc<[f32]>,
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -2853,6 +2913,35 @@ struct Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_slices_are_typed_and_advance_the_cursor() {
+        let iq = [
+            Complex::new(1.0f32, 2.0),
+            Complex::new(3.0, 4.0),
+            Complex::new(5.0, 6.0),
+        ];
+        let mut cursor = 0;
+        let first: Box<[Complex<f32>]> = take_readback(&iq, &mut cursor, 16);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1], Complex::new(3.0, 4.0));
+        assert_eq!(
+            take_readback_slice(&iq, &mut cursor, 8),
+            &[Complex::new(5.0, 6.0)]
+        );
+        assert_eq!(cursor, 3);
+
+        let power = [0.5f32, 1.5, 2.0];
+        let mut cursor = 0;
+        assert_eq!(
+            take_readback_slice(&power, &mut cursor, 8)
+                .iter()
+                .sum::<f32>(),
+            2.0
+        );
+        assert!(take_readback_slice(&power, &mut cursor, 0).is_empty());
+        assert_eq!(cursor, 2);
+    }
 
     fn pending_with_frames(fft_chunks: usize) -> PendingChainChunk {
         PendingChainChunk {
