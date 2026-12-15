@@ -48,8 +48,8 @@ pub struct WaterfallDrawInfo {
     pub buffer: wgpu::Buffer,
     pub spectrum_len: u32,
     pub valid_rows: u32,
-    pub min_db: f32,
-    pub max_db: f32,
+    /// Adaptive display levels: `[state_min, state_max, min_db, max_db]`.
+    pub levels: wgpu::Buffer,
 }
 
 #[repr(C)]
@@ -57,7 +57,6 @@ pub struct WaterfallDrawInfo {
 struct WaterfallVertex {
     position: [f32; 2],
     uv: [f32; 2],
-    db_range: [f32; 2],
     dims: [f32; 2],
 }
 
@@ -71,9 +70,10 @@ pub struct WaterfallRenderer {
     draw_calls: Vec<DrawCall>,
     /// Geometry from the last `prepare`. Repeating it needs no GPU work.
     cached_chunks: Vec<WaterfallDrawInfo>,
-    /// Bind groups keyed by the uniform and segment buffers they bind. The dB
-    /// range is a vertex attribute, so it invalidates vertices but not these.
-    bind_groups: HashMap<(wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+    /// Bind groups keyed by the uniform, levels, and segment buffers they
+    /// bind. The adaptive levels live in a per-clip buffer the shader reads,
+    /// so level changes invalidate neither vertices nor bind groups.
+    bind_groups: HashMap<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
     /// Number of full vertex-buffer uploads, for cache tests.
     #[cfg(test)]
     vertex_uploads: u64,
@@ -104,6 +104,16 @@ impl WaterfallRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -145,11 +155,6 @@ impl WaterfallRenderer {
                         wgpu::VertexAttribute {
                             offset: 16,
                             shader_location: 2,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 24,
-                            shader_location: 3,
                             format: wgpu::VertexFormat::Float32x2,
                         },
                     ],
@@ -255,49 +260,46 @@ impl WaterfallRenderer {
             let y_top = chunk.rect.min.y;
             let y_bottom = chunk.rect.max.y;
 
-            let db_range = [chunk.min_db, chunk.max_db];
             let dims = [chunk.valid_rows as f32, chunk.spectrum_len as f32];
 
             let vertices_start = self.vertices.len();
             self.vertices.push(WaterfallVertex {
                 position: [x_left, y_top],
                 uv: [0., 1.],
-                db_range,
                 dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_right, y_top],
                 uv: [1., 1.],
-                db_range,
                 dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_left, y_bottom],
                 uv: [0., 0.],
-                db_range,
                 dims,
             });
 
             self.vertices.push(WaterfallVertex {
                 position: [x_left, y_bottom],
                 uv: [0., 0.],
-                db_range,
                 dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_right, y_top],
                 uv: [1., 1.],
-                db_range,
                 dims,
             });
             self.vertices.push(WaterfallVertex {
                 position: [x_right, y_bottom],
                 uv: [1., 0.],
-                db_range,
                 dims,
             });
 
-            let key = (uniform_buffer.clone(), chunk.buffer.clone());
+            let key = (
+                uniform_buffer.clone(),
+                chunk.levels.clone(),
+                chunk.buffer.clone(),
+            );
             let bind_group = match self.bind_groups.get(&key) {
                 Some(bind_group) => bind_group.clone(),
                 None => {
@@ -312,6 +314,10 @@ impl WaterfallRenderer {
                             wgpu::BindGroupEntry {
                                 binding: 1,
                                 resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.levels.as_entire_binding(),
                             },
                         ],
                     });
@@ -405,6 +411,12 @@ mod tests {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let levels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test levels"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
 
         // More tiles than the renderer's original fixed capacity of 4096.
         let tile_count = BUFFER_LEN + 17;
@@ -416,8 +428,7 @@ mod tests {
                     buffer: tile_data.clone(),
                     spectrum_len: 64,
                     valid_rows: 2,
-                    min_db: -100.0,
-                    max_db: -20.0,
+                    levels: levels.clone(),
                 }
             })
             .collect();
@@ -485,13 +496,18 @@ mod tests {
                 mapped_at_creation: false,
             })
         };
+        let levels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test levels"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let draw_info = |buffer: wgpu::Buffer, x: f32, valid_rows: u32| WaterfallDrawInfo {
             rect: egui::Rect::from_min_max(egui::pos2(x, 0.0), egui::pos2(x + 1.0, 1.0)),
             buffer,
             spectrum_len: 64,
             valid_rows,
-            min_db: -100.0,
-            max_db: -20.0,
+            levels: levels.clone(),
         };
 
         let tile_a = tile("tile a");

@@ -19,18 +19,28 @@ var<uniform> viewport: ViewportUniforms;
 @group(0) @binding(1)
 var<storage, read> data: array<f32>;
 
+struct Levels {
+    state_min: f32,
+    state_max: f32,
+    display_min: f32,
+    display_max: f32,
+}
+
+// Adaptive display levels shared by every tile of one clip, written on the
+// GPU by the level smoothing pass.
+@group(0) @binding(2)
+var<storage, read> levels: Levels;
+
 struct VertexInput {
     @location(0) position: vec2<f32>, // egui pixel coordinates
     @location(1) uv: vec2<f32>,       // (time [0,1], frequency [0,1])
-    @location(2) db_range: vec2<f32>, // adaptive display range in dB
-    @location(3) dims: vec2<f32>,     // (valid rows, spectrum length)
+    @location(2) dims: vec2<f32>,     // (valid rows, spectrum length)
 }
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) texel: vec2<f32>,
-    @location(1) db_range: vec2<f32>,
-    @location(2) @interpolate(flat) dims: vec2<f32>,
+    @location(1) @interpolate(flat) dims: vec2<f32>,
 }
 
 @vertex
@@ -43,7 +53,6 @@ fn vs_main(vertex: VertexInput) -> VertexOutput {
         max(vertex.dims.x - 1.0, 0.0),
         max(vertex.dims.y - 1.0, 0.0),
     );
-    out.db_range = vertex.db_range;
     out.dims = vertex.dims;
     return out;
 }
@@ -77,7 +86,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let power = mix(mix(p00, p01, fy), mix(p10, p11, fy), fx);
 
     let db = 10.0 * log(max(power, 1e-30)) / log(10.0);
-    let span = max(in.db_range.y - in.db_range.x, 1e-3);
-    let norm = clamp((db - in.db_range.x) / span, 0.0, 1.0);
+    let min_db = levels.display_min;
+    let span = max(levels.display_max - min_db, 1e-3);
+    let norm = clamp((db - min_db) / span, 0.0, 1.0);
     return vec4<f32>(jet_colormap(norm), 1.0);
 }

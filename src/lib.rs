@@ -16,6 +16,7 @@ pub mod preferences;
 pub mod processor;
 pub mod processor_graphics;
 pub mod spectrogram_config;
+pub mod spectrogram_levels;
 pub mod spectrogram_render;
 pub mod ui;
 pub mod ui_glyphs;
