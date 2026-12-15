@@ -10,7 +10,6 @@ use crate::{
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
 use egui::Rect;
-use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::{Buffer, BufferUsages, Device, Queue};
@@ -138,15 +137,17 @@ impl DocumentGraphics {
             })
             .collect();
 
-        // Run the work in parallel
-        work.into_par_iter().for_each(|(clip_graphics, clip)| {
+        // Run the work serially: each clip's processing submits and then
+        // blocks on a quantile readback, so a shared device cannot overlap
+        // them and parallel dispatch only adds queue contention.
+        for (clip_graphics, clip) in work {
             let work_start_index = clip_graphics.end_index;
             let work_end_index = clip.chunks.end_index();
             for chunk in clip.chunks.range(work_start_index..work_end_index) {
                 clip_graphics.process(device, queue, chunk.as_ref());
             }
             assert_eq!(clip_graphics.end_index, work_end_index);
-        });
+        }
     }
 
     pub fn bring_to_top(&mut self, clip_id: ClipId) {
