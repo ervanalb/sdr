@@ -29,6 +29,10 @@ const AVAILABLE_TIME_GRIDLINES: [f64; 15] = [
 const BAR_WIDTH: f32 = 14.;
 /// Width of an RX-stream bar. Wide enough to draw a response curve.
 const RX_STREAM_BAR_WIDTH: f32 = 56.;
+/// Height of the RX-stream label line at the top of the bar.
+const RX_STREAM_LABEL_HEIGHT: f32 = 16.;
+/// Height of the horizontal filter-response line-art, one text line.
+const RX_STREAM_RESPONSE_HEIGHT: f32 = 14.;
 /// Distance from the figure's left edge to the RX-stream bar's left edge.
 const RX_STREAM_BAR_OFFSET: f32 = 160.;
 /// Distance from the figure's left edge to the band bars.
@@ -57,9 +61,9 @@ enum RxStreamDragKind {
     /// Interior drag: move the center frequency.
     Frequency,
     /// Outer bar edge: resize the sample rate symmetrically.
-    SampleRate { top: bool },
-    /// Filter-curve edge: resize the bandwidth symmetrically.
-    Bandwidth { top: bool },
+    SampleRate { positive: bool },
+    /// Filter-response edge: resize the bandwidth symmetrically.
+    Bandwidth { positive: bool },
 }
 
 /// The edge or region of an RX-stream bar under the pointer.
@@ -67,18 +71,20 @@ enum RxStreamDragKind {
 enum RxStreamHit {
     SampleRateTop,
     SampleRateBottom,
-    BandwidthTop,
-    BandwidthBottom,
+    /// Low-frequency edge of the horizontal filter response.
+    BandwidthLeading,
+    /// High-frequency edge of the horizontal filter response.
+    BandwidthTrailing,
     Interior,
 }
 
 impl RxStreamHit {
     fn drag_kind(self) -> RxStreamDragKind {
         match self {
-            Self::SampleRateTop => RxStreamDragKind::SampleRate { top: true },
-            Self::SampleRateBottom => RxStreamDragKind::SampleRate { top: false },
-            Self::BandwidthTop => RxStreamDragKind::Bandwidth { top: true },
-            Self::BandwidthBottom => RxStreamDragKind::Bandwidth { top: false },
+            Self::SampleRateTop => RxStreamDragKind::SampleRate { positive: true },
+            Self::SampleRateBottom => RxStreamDragKind::SampleRate { positive: false },
+            Self::BandwidthLeading => RxStreamDragKind::Bandwidth { positive: false },
+            Self::BandwidthTrailing => RxStreamDragKind::Bandwidth { positive: true },
             Self::Interior => RxStreamDragKind::Frequency,
         }
     }
@@ -118,44 +124,102 @@ fn rx_stream_bar_rect(
     )
 }
 
-/// The filter passband spans the configured bandwidth, centered on frequency.
-fn rx_stream_passband_edges(
-    figure_top: f32,
-    viewport: &Viewport,
-    center: f64,
-    bandwidth: f64,
-) -> (f32, f32) {
-    let half = 0.5 * bandwidth.abs();
-    (
-        rx_frequency_to_y(figure_top, viewport, center + half),
-        rx_frequency_to_y(figure_top, viewport, center - half),
-    )
+/// The label line at the top of the bar. The filter response is drawn below
+/// it so the two never overlap.
+fn rx_stream_label_rect(bar: egui::Rect) -> egui::Rect {
+    let height = RX_STREAM_LABEL_HEIGHT.min(bar.height()).max(0.0);
+    egui::Rect::from_min_max(bar.min, egui::pos2(bar.right(), bar.top() + height))
 }
 
-/// Pick the drag target for a pointer at `y`. Outer sample-rate edges win
-/// over bandwidth edges when both are within tolerance, and the top edge wins
-/// over the bottom when the bar is shorter than the tolerance.
-fn rx_stream_hit(
-    y: f32,
+/// The horizontal strip below the label where the filter response is drawn.
+/// It collapses to an empty rect when the bar is too short.
+fn rx_stream_response_rect(bar: egui::Rect) -> egui::Rect {
+    let top = rx_stream_label_rect(bar).bottom();
+    let bottom = (top + RX_STREAM_RESPONSE_HEIGHT).min(bar.bottom());
+    if bottom <= top {
+        egui::Rect::NOTHING
+    } else {
+        egui::Rect::from_min_max(egui::pos2(bar.left(), top), egui::pos2(bar.right(), bottom))
+    }
+}
+
+/// Screen X positions of the passband's low- and high-frequency edges. The
+/// response's horizontal axis spans the sample rate, so the bandwidth maps to
+/// a centered fraction of the bar width.
+fn rx_stream_passband_x(
     bar: egui::Rect,
+    sample_rate: f64,
+    bandwidth: f64,
+) -> Option<(f32, f32)> {
+    if !sample_rate.is_finite()
+        || sample_rate == 0.0
+        || !bandwidth.is_finite()
+        || bandwidth <= 0.0
+        || bar.width() <= 0.0
+    {
+        return None;
+    }
+    let fraction = (bandwidth.abs() / sample_rate.abs()).clamp(0.0, 1.0);
+    let half = 0.5 * fraction * bar.width() as f64;
+    let center = bar.center().x as f64;
+    Some(((center - half) as f32, (center + half) as f32))
+}
+
+/// Frequency change per horizontal pixel in the response strip.
+fn rx_stream_frequency_per_response_px(bar: egui::Rect, sample_rate: f64) -> f64 {
+    if !sample_rate.is_finite() || sample_rate == 0.0 || bar.width() <= 0.0 {
+        return 0.0;
+    }
+    sample_rate.abs() as f64 / bar.width() as f64
+}
+
+/// Pick the drag target for a pointer. Sample-rate edges (the top and bottom
+/// of the bar) win over response edges; the response edges are vertical and
+/// only apply inside the response strip.
+fn rx_stream_hit(
+    pointer: egui::Pos2,
+    bar: egui::Rect,
+    response: egui::Rect,
     passband: Option<(f32, f32)>,
     tolerance: f32,
 ) -> RxStreamHit {
-    if (y - bar.top()).abs() <= tolerance {
+    if (pointer.y - bar.top()).abs() <= tolerance {
         RxStreamHit::SampleRateTop
-    } else if (y - bar.bottom()).abs() <= tolerance {
+    } else if (pointer.y - bar.bottom()).abs() <= tolerance {
         RxStreamHit::SampleRateBottom
-    } else if let Some((top, bottom)) = passband {
-        if (y - top).abs() <= tolerance {
-            RxStreamHit::BandwidthTop
-        } else if (y - bottom).abs() <= tolerance {
-            RxStreamHit::BandwidthBottom
+    } else if response.height() > 0.0
+        && response.expand(tolerance).contains(pointer)
+        && let Some((leading, trailing)) = passband
+    {
+        if (pointer.x - leading).abs() <= tolerance {
+            RxStreamHit::BandwidthLeading
+        } else if (pointer.x - trailing).abs() <= tolerance {
+            RxStreamHit::BandwidthTrailing
         } else {
             RxStreamHit::Interior
         }
     } else {
         RxStreamHit::Interior
     }
+}
+
+/// Pick the drag target from the press origin, not the pointer position when
+/// the drag is first recognized. Egui starts a drag only after a few pixels of
+/// movement, which can carry the current position out of a narrow edge region
+/// and turn an edge grab into an interior frequency move. Falls back to the
+/// interact position when the origin is unavailable.
+fn rx_stream_drag_hit(
+    press_origin: Option<egui::Pos2>,
+    interact_pos: Option<egui::Pos2>,
+    bar: egui::Rect,
+    response: egui::Rect,
+    passband: Option<(f32, f32)>,
+    tolerance: f32,
+) -> RxStreamHit {
+    press_origin
+        .or(interact_pos)
+        .map(|pointer| rx_stream_hit(pointer, bar, response, passband, tolerance))
+        .unwrap_or(RxStreamHit::Interior)
 }
 
 /// Clamp to `min..=max`, tolerating reversed or non-finite bounds.
@@ -168,21 +232,61 @@ fn clamp_to_range(value: f64, min: f64, max: f64) -> f64 {
 }
 
 /// Resize a span symmetrically about the center. `delta_frequency` is the
-/// pointer's frequency movement (positive upward); either edge moves half the
-/// span, so the span changes by twice that.
+/// pointer's movement along the resized edge's outward direction (positive
+/// upward for the top edge, positive rightward for the right edge); either
+/// edge moves half the span, so the span changes by twice that.
 fn resize_span_symmetrically(
     value: f64,
     delta_frequency: f64,
-    top: bool,
+    positive: bool,
     min: f64,
     max: f64,
 ) -> f64 {
-    let signed = if top {
+    let signed = if positive {
         delta_frequency
     } else {
         -delta_frequency
     };
     clamp_to_range(value + 2.0 * signed, min, max)
+}
+
+/// Draw the filter response as line-art: a flat passband top with triangular
+/// skirts down to the baseline, reading left-to-right like a line of text.
+fn paint_rx_stream_response(
+    painter: &egui::Painter,
+    response: egui::Rect,
+    passband: Option<(f32, f32)>,
+    stroke: egui::Stroke,
+) {
+    if response.height() < 2.0 || response.width() < 2.0 {
+        return;
+    }
+    let Some((leading, trailing)) = passband else {
+        return;
+    };
+    let left = response.left() + 1.0;
+    let right = response.right() - 1.0;
+    let top = response.top() + 1.0;
+    let baseline = response.bottom() - 1.0;
+    let leading = leading.clamp(left, right);
+    let trailing = trailing.clamp(left, right);
+    let skirt = ((trailing - leading) * 0.35).clamp(2.0, 12.0);
+    let skirt_left = (leading - skirt).max(left);
+    let skirt_right = (trailing + skirt).min(right);
+
+    let mut points = vec![egui::pos2(left, baseline)];
+    if skirt_left > left {
+        points.push(egui::pos2(skirt_left, baseline));
+    }
+    if leading > skirt_left {
+        points.push(egui::pos2(leading, top));
+    }
+    points.push(egui::pos2(trailing, top));
+    if skirt_right > trailing {
+        points.push(egui::pos2(skirt_right, baseline));
+    }
+    points.push(egui::pos2(right, baseline));
+    painter.add(egui::Shape::line(points, stroke));
 }
 
 /// Bandwidth may never exceed the sample rate, even when the configured
@@ -814,15 +918,13 @@ pub fn ui(
                 rect_left,
                 RX_STREAM_BAR_WIDTH,
             );
-            let passband = bandwidth
-                .map(|bw| rx_stream_passband_edges(figure_rect.top(), viewport, current_freq, bw));
+            let response_rect = rx_stream_response_rect(rect);
+            let passband = bandwidth.and_then(|bw| rx_stream_passband_x(rect, sample_rate, bw));
 
-            let response = ui
-                .allocate_rect(rect, egui::Sense::click_and_drag())
-                .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
             let visuals = ui.visuals().widgets.style(&response);
 
-            // Draw the bar frame and label.
+            // Draw the bar frame and the horizontal label line at its top.
             painter.rect(
                 rect,
                 visuals.corner_radius,
@@ -831,21 +933,26 @@ pub fn ui(
                 egui::StrokeKind::Outside,
             );
 
+            let label_rect = rx_stream_label_rect(rect)
+                .intersect(ui_rect)
+                .shrink2(egui::vec2(2.0, 0.0));
             paint_elided_text(
                 &painter,
-                rect.intersect(ui_rect),
+                label_rect,
                 format!("{} RX stream {}", device_id, channel_idx),
                 egui::FontId::proportional(12.),
                 visuals.fg_stroke.color,
-                true,
-                true,
+                false,
+                false,
             );
 
             response.clone().on_hover_text(format!(
                 "{device_id} RX stream {channel_idx}\n\
                  Center: {}\n\
                  Sample rate: {}\n\
-                 Bandwidth: {}",
+                 Bandwidth: {}\n\
+                 Drag the top/bottom edges to change sample rate, the response\n\
+                 edges to change bandwidth, or the interior to retune.",
                 format_freq_fixed(current_freq, 3),
                 format_freq_fixed(sample_rate, 3),
                 bandwidth
@@ -853,52 +960,10 @@ pub fn ui(
                     .unwrap_or_else(|| "n/a".to_string()),
             ));
 
-            // Filter response: a flat passband with triangular skirts. This is
-            // a visualization of the configured bandwidth, not the DSP
-            // response. Clipped to the bar, which already spans the
-            // sample-rate range.
+            // Filter response: horizontal line-art below the label, sized like
+            // a line of text. This is a visualization of the configured
+            // bandwidth, not the DSP response.
             let bar_painter = painter.with_clip_rect(rect.intersect(ui_rect));
-            let curve_fill = ui.visuals().selection.bg_fill;
-            if let Some((pass_top, pass_bottom)) = passband
-                && pass_bottom - pass_top >= 0.5
-            {
-                let curve_left = rect.left() + 1.0;
-                let curve_right = rect.right() - 1.0;
-                bar_painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(curve_left, pass_top),
-                        egui::pos2(curve_right, pass_bottom),
-                    ),
-                    0.0,
-                    curve_fill,
-                );
-
-                let skirt = ((pass_bottom - pass_top) * 0.35).clamp(1.0, 12.0);
-                let top_end = (pass_top - skirt).max(rect.top());
-                if pass_top > rect.top() + 0.5 {
-                    bar_painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            egui::pos2(curve_right, pass_top),
-                            egui::pos2(curve_left, top_end),
-                            egui::pos2(curve_left, pass_top),
-                        ],
-                        curve_fill,
-                        egui::Stroke::NONE,
-                    ));
-                }
-                let bottom_end = (pass_bottom + skirt).min(rect.bottom());
-                if pass_bottom < rect.bottom() - 0.5 {
-                    bar_painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            egui::pos2(curve_right, pass_bottom),
-                            egui::pos2(curve_left, bottom_end),
-                            egui::pos2(curve_left, pass_bottom),
-                        ],
-                        curve_fill,
-                        egui::Stroke::NONE,
-                    ));
-                }
-            }
 
             // Get RX stream drag state from egui memory
             let drag_state_id = ui.scope_id().with("rx_stream_drag_state");
@@ -909,14 +974,27 @@ pub fn ui(
                     .clone()
             });
 
-            let hover_hit = response
-                .hover_pos()
-                .map(|pos| rx_stream_hit(pos.y, rect, passband, RX_STREAM_HANDLE_TOLERANCE));
+            let hover_hit = response.hover_pos().map(|pos| {
+                rx_stream_hit(
+                    pos,
+                    rect,
+                    response_rect,
+                    passband,
+                    RX_STREAM_HANDLE_TOLERANCE,
+                )
+            });
             let active_kind = drag_state
                 .as_ref()
                 .filter(|state| &state.device_id == device_id && state.channel_idx == channel_idx)
                 .map(|state| state.kind);
             let highlight_kind = active_kind.or(hover_hit.map(RxStreamHit::drag_kind));
+            if response.hovered() || response.dragged() {
+                let cursor = match highlight_kind {
+                    Some(RxStreamDragKind::Bandwidth { .. }) => egui::CursorIcon::ResizeHorizontal,
+                    _ => egui::CursorIcon::ResizeVertical,
+                };
+                ui.ctx().set_cursor_icon(cursor);
+            }
 
             // Outer edges resize the sample rate.
             let outer_width = if matches!(highlight_kind, Some(RxStreamDragKind::SampleRate { .. }))
@@ -929,18 +1007,34 @@ pub fn ui(
             bar_painter.hline(rect.x_range(), rect.top(), outer_stroke);
             bar_painter.hline(rect.x_range(), rect.bottom(), outer_stroke);
 
-            // Filter edges resize the bandwidth.
-            if let Some((pass_top, pass_bottom)) = passband {
-                let filter_width =
-                    if matches!(highlight_kind, Some(RxStreamDragKind::Bandwidth { .. })) {
-                        3.0
-                    } else {
-                        2.0
-                    };
-                let filter_stroke =
-                    egui::Stroke::new(filter_width, ui.visuals().selection.stroke.color);
-                bar_painter.hline(rect.x_range(), pass_top, filter_stroke);
-                bar_painter.hline(rect.x_range(), pass_bottom, filter_stroke);
+            // The filter response line-art and its edge handles resize the
+            // bandwidth.
+            let filter_width = if matches!(highlight_kind, Some(RxStreamDragKind::Bandwidth { .. }))
+            {
+                2.5
+            } else {
+                1.5
+            };
+            let filter_color = ui.visuals().selection.stroke.color;
+            paint_rx_stream_response(
+                &bar_painter,
+                response_rect,
+                passband,
+                egui::Stroke::new(filter_width, filter_color),
+            );
+            if let Some((leading, trailing)) = passband
+                && response_rect.height() > 0.0
+            {
+                bar_painter.vline(
+                    leading,
+                    response_rect.y_range(),
+                    egui::Stroke::new(filter_width, filter_color),
+                );
+                bar_painter.vline(
+                    trailing,
+                    response_rect.y_range(),
+                    egui::Stroke::new(filter_width, filter_color),
+                );
             }
 
             // Recording and playback both disable stream edits; a drag in
@@ -948,10 +1042,16 @@ pub fn ui(
             if playback_enabled {
                 drag_state = None;
             } else if response.drag_started() {
-                let hit = response
-                    .interact_pointer_pos()
-                    .map(|pos| rx_stream_hit(pos.y, rect, passband, RX_STREAM_HANDLE_TOLERANCE))
-                    .unwrap_or(RxStreamHit::Interior);
+                // Use the press origin: by the time egui reports the drag,
+                // the pointer may already have moved out of a narrow edge.
+                let hit = rx_stream_drag_hit(
+                    ui.input(|i| i.pointer.press_origin()),
+                    response.interact_pointer_pos(),
+                    rect,
+                    response_rect,
+                    passband,
+                    RX_STREAM_HANDLE_TOLERANCE,
+                );
                 drag_state = Some(RxStreamDragState {
                     device_id: device_id.clone(),
                     channel_idx,
@@ -973,18 +1073,19 @@ pub fn ui(
                 && state.channel_idx == channel_idx
             {
                 if response.dragged() {
-                    // Y axis is flipped, so an upward drag is positive.
+                    // Y axis is flipped, so an upward drag is positive. The
+                    // response's horizontal axis increases to the right.
                     let drag = response.drag_delta();
                     let freq_delta = -drag.y as f64 / viewport.scale_y;
                     match state.kind {
                         RxStreamDragKind::Frequency => {
                             state.proposed_frequency += freq_delta;
                         }
-                        RxStreamDragKind::SampleRate { top } => {
+                        RxStreamDragKind::SampleRate { positive } => {
                             let sample_rate = resize_span_symmetrically(
                                 state.proposed_sample_rate,
                                 freq_delta,
-                                top,
+                                positive,
                                 min_sample_rate,
                                 max_sample_rate,
                             );
@@ -994,14 +1095,17 @@ pub fn ui(
                                 clamp_bandwidth(bw, min_bandwidth, max_bandwidth, sample_rate)
                             });
                         }
-                        RxStreamDragKind::Bandwidth { top } => {
+                        RxStreamDragKind::Bandwidth { positive } => {
                             let bandwidth = state.proposed_bandwidth;
                             let sample_rate = state.proposed_sample_rate;
+                            let per_px =
+                                rx_stream_frequency_per_response_px(rect, sample_rate);
+                            let bandwidth_delta = drag.x as f64 * per_px;
                             state.proposed_bandwidth = bandwidth.map(|bw| {
                                 let resized = resize_span_symmetrically(
                                     bw,
-                                    freq_delta,
-                                    top,
+                                    bandwidth_delta,
+                                    positive,
                                     min_bandwidth,
                                     max_bandwidth,
                                 );
@@ -1027,15 +1131,18 @@ pub fn ui(
                     egui::StrokeKind::Outside,
                 );
                 if let Some(proposed_bandwidth) = state.proposed_bandwidth {
-                    let (ghost_top, ghost_bottom) = rx_stream_passband_edges(
-                        figure_rect.top(),
-                        viewport,
-                        state.proposed_frequency,
+                    let ghost_response = rx_stream_response_rect(ghost_rect);
+                    let ghost_passband = rx_stream_passband_x(
+                        ghost_rect,
+                        state.proposed_sample_rate,
                         proposed_bandwidth,
                     );
-                    let ghost_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-                    painter.hline(ghost_rect.x_range(), ghost_top, ghost_stroke);
-                    painter.hline(ghost_rect.x_range(), ghost_bottom, ghost_stroke);
+                    paint_rx_stream_response(
+                        &painter,
+                        ghost_response,
+                        ghost_passband,
+                        egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    );
                 }
 
                 if response.drag_stopped() {
@@ -1811,60 +1918,178 @@ mod tests {
         assert!((center_y - 100.).abs() < 1e-3);
         assert!((bar.center().y - center_y).abs() < 1e-3);
 
-        // The passband spans the bandwidth inside the bar, centered equally.
-        let (pass_top, pass_bottom) = rx_stream_passband_edges(100., &viewport, 100e6, 1e6);
-        assert!(pass_top > bar.top() && pass_top < center_y);
-        assert!(pass_bottom < bar.bottom() && pass_bottom > center_y);
-        assert!((pass_bottom - pass_top - 10.).abs() < 1e-3);
-        assert!((0.5 * (pass_top + pass_bottom) - center_y).abs() < 1e-3);
+        // The label sits on a line at the top and the response below it.
+        let label = rx_stream_label_rect(bar);
+        let response = rx_stream_response_rect(bar);
+        assert!((label.top() - bar.top()).abs() < 1e-3);
+        assert!((label.height() - RX_STREAM_LABEL_HEIGHT).abs() < 1e-3);
+        assert!((response.top() - label.bottom()).abs() < 1e-3);
+        assert!((response.height() - RX_STREAM_RESPONSE_HEIGHT).abs() < 1e-3);
+        assert!(response.bottom() <= bar.bottom());
+
+        // The response's horizontal axis spans the sample rate, and the
+        // passband is centered with a width proportional to the bandwidth.
+        let (leading, trailing) = rx_stream_passband_x(bar, 2e6, 1e6).expect("valid bandwidth");
+        assert!((0.5 * (leading + trailing) - bar.center().x).abs() < 1e-3);
+        assert!((trailing - leading - 0.5 * bar.width()).abs() < 1e-3);
 
         // Growing the sample rate keeps the center fixed and grows both edges.
         let wider = rx_stream_bar_rect(100., &viewport, 100e6, 2.2e6, 500., RX_STREAM_BAR_WIDTH);
         assert!((wider.center().y - bar.center().y).abs() < 1e-3);
         assert!(wider.top() < bar.top());
         assert!(wider.bottom() > bar.bottom());
+
+        // Invalid or unset bandwidths produce no response edges.
+        assert_eq!(rx_stream_passband_x(bar, 2e6, 0.0), None);
+        assert_eq!(rx_stream_passband_x(bar, 0.0, 1e6), None);
     }
 
     #[test]
-    fn rx_stream_hit_prefers_outer_edges_then_bandwidth_edges() {
+    fn rx_stream_hit_prefers_bar_edges_then_response_edges() {
+        // Bar 0..56 x 10..110; label 10..26; response strip 26..40.
         let bar = egui::Rect::from_min_max(egui::pos2(0., 10.), egui::pos2(56., 110.));
-        let passband = Some((30., 90.));
+        let response = rx_stream_response_rect(bar);
+        let passband = Some((14., 42.));
 
+        // Sample-rate edges span the whole bar width, regardless of x.
         assert_eq!(
-            rx_stream_hit(10., bar, passband, RX_STREAM_HANDLE_TOLERANCE),
+            rx_stream_hit(
+                egui::pos2(30., 10.),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
             RxStreamHit::SampleRateTop
         );
         assert_eq!(
-            rx_stream_hit(7., bar, passband, RX_STREAM_HANDLE_TOLERANCE),
-            RxStreamHit::SampleRateTop
-        );
-        assert_eq!(
-            rx_stream_hit(110., bar, passband, RX_STREAM_HANDLE_TOLERANCE),
+            rx_stream_hit(
+                egui::pos2(30., 113.),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
             RxStreamHit::SampleRateBottom
         );
+
+        // Response edges are vertical handles inside the response strip.
         assert_eq!(
-            rx_stream_hit(33., bar, passband, RX_STREAM_HANDLE_TOLERANCE),
-            RxStreamHit::BandwidthTop
+            rx_stream_hit(
+                egui::pos2(14., 32.),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::BandwidthLeading
         );
         assert_eq!(
-            rx_stream_hit(87., bar, passband, RX_STREAM_HANDLE_TOLERANCE),
-            RxStreamHit::BandwidthBottom
+            rx_stream_hit(
+                egui::pos2(42., 30.),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::BandwidthTrailing
         );
         assert_eq!(
-            rx_stream_hit(60., bar, passband, RX_STREAM_HANDLE_TOLERANCE),
+            rx_stream_hit(
+                egui::pos2(28., 32.),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
             RxStreamHit::Interior
         );
 
-        // A filter edge near the bar edge: the sample-rate edge owns it.
-        let overlapping = Some((13., 90.));
+        // The same response edge outside the response strip is interior: the
+        // handle only lives on the response line.
         assert_eq!(
-            rx_stream_hit(14., bar, overlapping, RX_STREAM_HANDLE_TOLERANCE),
-            RxStreamHit::SampleRateTop
+            rx_stream_hit(
+                egui::pos2(14., 80.),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::Interior
         );
 
         // Without a bandwidth value the whole interior moves frequency.
         assert_eq!(
-            rx_stream_hit(30., bar, None, RX_STREAM_HANDLE_TOLERANCE),
+            rx_stream_hit(
+                egui::pos2(14., 32.),
+                bar,
+                response,
+                None,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::Interior
+        );
+
+        // A super-short bar has no response strip; its edges still resize.
+        let tiny = egui::Rect::from_min_max(egui::pos2(0., 10.), egui::pos2(56., 18.));
+        assert_eq!(egui::Rect::NOTHING, rx_stream_response_rect(tiny));
+        assert_eq!(
+            rx_stream_hit(
+                egui::pos2(10., 10.),
+                tiny,
+                rx_stream_response_rect(tiny),
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::SampleRateTop
+        );
+    }
+
+    #[test]
+    fn rx_stream_drag_hit_uses_the_press_origin_not_the_moved_pointer() {
+        let bar = egui::Rect::from_min_max(egui::pos2(0., 10.), egui::pos2(56., 110.));
+        let response = rx_stream_response_rect(bar);
+        let passband = Some((14., 42.));
+
+        // The press was on the top sample-rate edge, but egui recognized the
+        // drag only after the pointer moved into the interior.
+        assert_eq!(
+            rx_stream_drag_hit(
+                Some(egui::pos2(30., 12.)),
+                Some(egui::pos2(30., 50.)),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::SampleRateTop
+        );
+        // Press origin also wins for a response edge.
+        assert_eq!(
+            rx_stream_drag_hit(
+                Some(egui::pos2(14., 32.)),
+                Some(egui::pos2(28., 32.)),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::BandwidthLeading
+        );
+        // Falls back to the interact position when no origin is available.
+        assert_eq!(
+            rx_stream_drag_hit(
+                None,
+                Some(egui::pos2(42., 32.)),
+                bar,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::BandwidthTrailing
+        );
+        assert_eq!(
+            rx_stream_drag_hit(None, None, bar, response, passband, 5.),
             RxStreamHit::Interior
         );
     }
@@ -1887,5 +2112,21 @@ mod tests {
         assert_eq!(clamp_bandwidth(2.5e6, 1e3, 10e6, 2e6), 2e6);
         assert_eq!(clamp_bandwidth(500., 1e3, 10e6, 2e6), 1e3);
         assert_eq!(clamp_bandwidth(5e6, 3e6, 10e6, 2e6), 2e6);
+
+        // Horizontal response movement converts to frequency through the
+        // sample-rate span. A 56 px bar at 2.8 MSPS is 50 kHz per pixel.
+        let bar = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(56., 100.));
+        assert!((rx_stream_frequency_per_response_px(bar, 2.8e6) - 50e3).abs() < 1e-6);
+        let per_px = rx_stream_frequency_per_response_px(bar, 2e6);
+        // Right edge moving right grows the bandwidth symmetrically.
+        assert_eq!(
+            resize_span_symmetrically(1e6, 2.0 * per_px, true, 1e3, 10e6),
+            1e6 + 4.0 * per_px
+        );
+        // Left edge moving left grows it by the same amount.
+        assert_eq!(
+            resize_span_symmetrically(1e6, -2.0 * per_px, false, 1e3, 10e6),
+            1e6 + 4.0 * per_px
+        );
     }
 }
