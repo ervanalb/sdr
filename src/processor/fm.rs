@@ -365,6 +365,23 @@ struct PendingChainChunk {
     replay: bool,
 }
 
+/// A replay chunk a late joiner offered after another channel's replay had
+/// already flushed past it. It is retained until the active session reaches
+/// the frontier, then replayed in one serialized session from the clip start.
+struct DeferredReplayChunk {
+    chunk_index: isize,
+    bytes: Vec<u8>,
+}
+
+/// Buffered replay work for one channel that arrived behind an already-flushed
+/// span of another channel's replay.
+struct DeferredReplay {
+    /// First chunk index this channel still needs. Indices below it were
+    /// delivered to the channel before it fell behind the active session.
+    missing_from: isize,
+    chunks: Vec<DeferredReplayChunk>,
+}
+
 /// Parsed per-channel output waiting to be delivered by that channel's
 /// processor on its next flush.
 struct ChannelResult {
@@ -1135,6 +1152,19 @@ struct ClipChain {
     /// the pending queue (those entries are gone), so it must start a fresh
     /// serialized replay instead of appending duplicate frames.
     replay_processed: Option<isize>,
+    /// Appended input bytes for every chunk queued while a replay session is
+    /// active, keyed by chunk index. A late joiner that arrives after part of
+    /// the session was flushed needs one shared copy of that span to rebuild
+    /// the front end from the clip start without duplicating frames.
+    session_raw: BTreeMap<isize, Vec<u8>>,
+    /// Chunk spans buffered from late joiners while another channel's replay
+    /// had already flushed past them. They are replayed in a serialized
+    /// session once the active session reaches the frontier.
+    deferred_replays: BTreeMap<ChannelId, DeferredReplay>,
+    /// Per-channel highest replay index already delivered by a deferred
+    /// serialized session. Chunks below it may be re-fed by the processor and
+    /// must be ignored rather than delivered twice.
+    replay_prewarmed_until: BTreeMap<ChannelId, isize>,
     reset_stft_state: bool,
 
     /// Diagnostics: submissions and shared STFT passes since construction.
@@ -1196,6 +1226,9 @@ impl ClipChain {
             replay_target: None,
             replay_pending_reset: false,
             replay_processed: None,
+            session_raw: BTreeMap::new(),
+            deferred_replays: BTreeMap::new(),
+            replay_prewarmed_until: BTreeMap::new(),
             reset_stft_state: false,
             submissions: 0,
             stft_passes: 0,
@@ -1231,9 +1264,15 @@ impl ClipChain {
     fn unregister(&mut self, id: ChannelId) {
         self.channels.remove(&id);
         self.replaying.remove(&id);
-        if self.replaying.is_empty() {
+        self.deferred_replays.remove(&id);
+        self.replay_prewarmed_until.remove(&id);
+        // Removing the active replayer may leave only deferred joiners. Their
+        // serialized session starts at the next flush, which is a safe point:
+        // every processor has already queued the chunk the worker delivered.
+        if self.replaying.is_empty() && self.deferred_replays.is_empty() {
             self.replay_target = None;
             self.replay_processed = None;
+            self.session_raw.clear();
         }
     }
 
@@ -1295,6 +1334,15 @@ impl ClipChain {
         if !self.channels.contains_key(&channel_id) {
             return;
         }
+        if let Some(prewarmed_until) = self.replay_prewarmed_until.get(&channel_id).copied() {
+            if index < prewarmed_until {
+                // A serialized deferred replay already delivered this span to
+                // the channel. The processor is now re-feeding it while it
+                // catches up; the frames must not be delivered twice.
+                return;
+            }
+            self.replay_prewarmed_until.remove(&channel_id);
+        }
         match self.format {
             Some(existing) if existing != format => {
                 log::error!("FM chain received a different IQ sample format");
@@ -1309,6 +1357,16 @@ impl ClipChain {
         }
 
         if self.replaying.contains(&channel_id) {
+            if let Some(deferred) = self.deferred_replays.get_mut(&channel_id) {
+                // The active session already flushed past this channel's
+                // replay. Buffer the span instead of dropping it; it runs as a
+                // serialized session once the active session is quiescent.
+                deferred.chunks.push(DeferredReplayChunk {
+                    chunk_index: index,
+                    bytes: bytes.to_vec(),
+                });
+                return;
+            }
             if self.replay_pending_reset {
                 // This is the first enqueue of a replay session. Existing
                 // channels may have live chunks queued but not yet flushed
@@ -1326,6 +1384,11 @@ impl ClipChain {
                 self.assigned_fft_chunks = 0;
                 self.reset_stft_state = true;
                 self.replay_pending_reset = false;
+                // A fresh session rebuilds the span from the clip start; any
+                // retained bytes or flushed mark from a previous session no
+                // longer apply.
+                self.replay_processed = None;
+                self.session_raw.clear();
                 // The replay must cover every chunk the shared front end has
                 // processed, including the work just flushed.
                 // `next_chunk_index` already points at that live frontier.
@@ -1349,30 +1412,22 @@ impl ClipChain {
                     .replay_processed
                     .is_some_and(|processed| index <= processed);
                 if already_processed {
-                    // This part of the session was already flushed, so it is
-                    // not in `pending` anymore and cannot be merged. Restart a
-                    // fresh replay session for this channel instead of
-                    // appending duplicate frames after the live frontier. A
-                    // restart is only safe when no other channel is still
-                    // mid-replay; interleaved sessions are rejected rather than
-                    // corrupting the shared stream.
-                    if self.replaying.len() == 1 {
-                        self.flush();
-                        self.pending.clear();
-                        self.raw.clear();
-                        self.raw_consumed = 0;
-                        self.assigned_fft_chunks = 0;
-                        self.reset_stft_state = true;
-                        self.replay_processed = None;
-                        self.replay_target = Some(self.chunks_processed);
-                    } else {
-                        self.chunks_received_after_flush += 1;
-                        log::error!(
-                            "FM chain cannot serialize replay for channel {channel_id:?} \
-                             behind processed chunk {index}"
-                        );
-                        return;
-                    }
+                    // This part of the session is no longer in `pending`, so
+                    // it cannot be merged. Buffer the channel's span and run a
+                    // fresh serialized replay once every active replayer has
+                    // reached the frontier; the retained session bytes rebuild
+                    // the shared front end from the clip start for it.
+                    self.deferred_replays.insert(
+                        channel_id,
+                        DeferredReplay {
+                            missing_from: index,
+                            chunks: vec![DeferredReplayChunk {
+                                chunk_index: index,
+                                bytes: bytes.to_vec(),
+                            }],
+                        },
+                    );
+                    return;
                 }
                 if let Some(queued) = self
                     .pending
@@ -1418,6 +1473,11 @@ impl ClipChain {
                 }
             }
         }
+        if self.replaying.is_empty() && self.deferred_replays.is_empty() {
+            self.replay_target = None;
+            self.replay_processed = None;
+            self.session_raw.clear();
+        }
     }
 
     fn enqueue_raw(
@@ -1428,14 +1488,34 @@ impl ClipChain {
         channel_id: ChannelId,
         replay: bool,
     ) {
+        self.enqueue_raw_with(index, bytes, format, vec![channel_id], replay);
+    }
+
+    fn enqueue_raw_with(
+        &mut self,
+        index: isize,
+        bytes: &[u8],
+        format: SampleFormat,
+        participants: Vec<ChannelId>,
+        replay: bool,
+    ) {
         if let Some(last) = self.pending.back_mut()
             && last.chunk_index == index
             && last.replay == replay
         {
-            if !last.participants.contains(&channel_id) {
-                last.participants.push(channel_id);
+            for channel_id in participants {
+                if !last.participants.contains(&channel_id) {
+                    last.participants.push(channel_id);
+                }
             }
             return;
+        }
+        if replay || !self.replaying.is_empty() {
+            // Retain one shared copy of the session's input. A late joiner
+            // rebuilds the front end from it after the active session ends.
+            self.session_raw
+                .entry(index)
+                .or_insert_with(|| bytes.to_vec());
         }
         let write = fm_perf::span();
         self.raw.extend_from_slice(bytes);
@@ -1447,9 +1527,114 @@ impl ClipChain {
         self.pending.push_back(PendingChainChunk {
             chunk_index: index,
             fft_chunks: new_chunks,
-            participants: vec![channel_id],
+            participants,
             replay,
         });
+    }
+
+    /// Replay the buffered spans of late joiners in one serialized session.
+    ///
+    /// Only called from `flush` once the active replay has reached the
+    /// frontier and its queued work has been delivered. The shared front end
+    /// is reset and rebuilt from the clip start using the retained session
+    /// bytes, and each deferred channel is added as a participant from the
+    /// first chunk it still needs. Frames already delivered to a channel are
+    /// not delivered again.
+    fn start_deferred_replay(&mut self) {
+        self.pending.clear();
+        self.raw.clear();
+        self.raw_consumed = 0;
+        self.assigned_fft_chunks = 0;
+        self.reset_stft_state = true;
+        self.replay_pending_reset = false;
+        self.replay_processed = None;
+        self.replay_target = None;
+
+        let Some(format) = self.format else {
+            self.deferred_replays.clear();
+            return;
+        };
+        let first = self.first_chunk_index.unwrap_or(0);
+        let frontier = first + self.chunks_processed as isize;
+
+        let deferred = std::mem::take(&mut self.deferred_replays);
+        let mut buffered: BTreeMap<isize, Vec<u8>> = BTreeMap::new();
+        let mut buffered_participants: BTreeMap<isize, Vec<ChannelId>> = BTreeMap::new();
+        let mut participants_at: BTreeMap<isize, Vec<ChannelId>> = BTreeMap::new();
+        let mut channels = Vec::new();
+        for (channel_id, replay) in &deferred {
+            for chunk in &replay.chunks {
+                buffered
+                    .entry(chunk.chunk_index)
+                    .or_insert_with(|| chunk.bytes.clone());
+                let participants = buffered_participants.entry(chunk.chunk_index).or_default();
+                if !participants.contains(channel_id) {
+                    participants.push(*channel_id);
+                }
+            }
+            for index in replay.missing_from..frontier {
+                let participants = participants_at.entry(index).or_default();
+                if !participants.contains(channel_id) {
+                    participants.push(*channel_id);
+                }
+            }
+            channels.push(*channel_id);
+        }
+
+        // Rebuild the shared front end from the clip start. Indices below a
+        // channel's `missing_from` still run through the STFT (so the state is
+        // continuous) but deliver no results to that channel.
+        for index in first..frontier {
+            let bytes = self
+                .session_raw
+                .get(&index)
+                .cloned()
+                .or_else(|| buffered.get(&index).cloned());
+            let Some(bytes) = bytes else {
+                log::error!("FM chain lost the retained replay span at chunk {index}");
+                continue;
+            };
+            let participants = participants_at.remove(&index).unwrap_or_default();
+            self.enqueue_raw_with(index, &bytes, format, participants, true);
+        }
+
+        // A buffered chunk past the live frontier is live work, not replay.
+        let live: Vec<isize> = buffered
+            .keys()
+            .copied()
+            .filter(|index| *index >= frontier)
+            .collect();
+        for index in live {
+            let Some(bytes) = buffered.remove(&index) else {
+                continue;
+            };
+            let participants = buffered_participants.remove(&index).unwrap_or_default();
+            if self.next_chunk_index == Some(index) {
+                self.enqueue_raw_with(index, &bytes, format, participants, false);
+                self.next_chunk_index = Some(index + 1);
+            } else if let Some(queued) = self
+                .pending
+                .iter_mut()
+                .rev()
+                .find(|queued| queued.chunk_index == index && !queued.replay)
+            {
+                for channel_id in participants {
+                    if !queued.participants.contains(&channel_id) {
+                        queued.participants.push(channel_id);
+                    }
+                }
+            } else {
+                self.chunks_received_after_flush += 1;
+                log::error!("FM chain could not place deferred chunk {index}");
+            }
+        }
+
+        // Every deferred channel now has results through the frontier; its own
+        // re-feeds of that span must be ignored rather than delivered twice.
+        for channel_id in channels {
+            self.replaying.remove(&channel_id);
+            self.replay_prewarmed_until.insert(channel_id, frontier);
+        }
     }
 
     /// Process every queued chunk in batches of at most the configured target.
@@ -1459,6 +1644,27 @@ impl ClipChain {
     /// performs one readback wait. A backlog larger than the target produces
     /// more submissions, never a larger batch.
     fn flush(&mut self) {
+        self.flush_pending();
+        // A deferred serialized replay needs the active session's queued work
+        // delivered first, and a flush is a safe point to reset the front end:
+        // every processor has already queued the chunk the worker delivered.
+        if !self.deferred_replays.is_empty()
+            && !self
+                .replaying
+                .iter()
+                .any(|id| !self.deferred_replays.contains_key(id))
+        {
+            self.start_deferred_replay();
+            self.flush_pending();
+        }
+        if self.replaying.is_empty() && self.deferred_replays.is_empty() {
+            self.replay_target = None;
+            self.replay_processed = None;
+            self.session_raw.clear();
+        }
+    }
+
+    fn flush_pending(&mut self) {
         let _prof = fm_perf::Guard::new(Field::Flush);
         fm_perf::bump(Counter::Flushes);
         self.ensure_shared_capacity();
@@ -4447,6 +4653,138 @@ mod tests {
             chain.next_chunk_index,
             Some(chunks.len() as isize),
             "concurrent joins left the chunk index behind the live frontier"
+        );
+    }
+
+    /// Ticket 0124: a channel that joins after another channel's replay has
+    /// already been flushed mid-session must still replay the whole clip. The
+    /// clip spans more than the production flush interval (64 chunk events),
+    /// so the active replay is flushed part way through before the second
+    /// joiner arrives. Its span must be buffered and serialized once the
+    /// active session is quiescent, not dropped.
+    #[test]
+    fn fm_late_join_after_mid_replay_flush_matches_solo() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM late-join-after-flush test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        // One more chunk than the production flush cadence, plus a chunk past
+        // the replay frontier so the active session can complete.
+        const CHUNKS: usize = 66;
+        let chunks: Vec<_> = (0..CHUNKS)
+            .map(|index| test_chunk(12_000, index as u32 * 31 + 5))
+            .collect();
+        let parameters_a = fm_parameters(99.4e6);
+        let parameters_b = fm_parameters(100.0e6);
+        let parameters_c = fm_parameters(100.6e6);
+
+        // A advances through one full flush interval, then queues chunk 64.
+        let group = crate::processor::new_processor_group();
+        let (a_sender, a_receiver) = channel();
+        let mut a = FmProcessor::new(&parameters_a, a_sender, &device, &queue, group);
+        a.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate().take(64) {
+            a.process_chunk(1, index as isize, chunk);
+        }
+        a.flush();
+        a.process_chunk(1, 64, &chunks[64]);
+
+        // B joins and replays from the clip start. Its first enqueue flushes
+        // A's queued chunk 64, making the replay target chunk 65.
+        let (b_sender, b_receiver) = channel();
+        let mut b = FmProcessor::new(&parameters_b, b_sender, &device, &queue, group);
+        b.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate().take(41) {
+            b.process_chunk(1, index as isize, chunk);
+        }
+        // Production-cadence mid-replay flush: replay_processed now covers
+        // chunks 0..40.
+        b.flush();
+
+        // C joins after that flushed span and re-feeds the clip from the
+        // start. Every chunk is behind replay_processed, so it must be
+        // buffered rather than dropped.
+        let (c_sender, c_receiver) = channel();
+        let mut c = FmProcessor::new(&parameters_c, c_sender, &device, &queue, group);
+        c.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate() {
+            c.process_chunk(1, index as isize, chunk);
+        }
+
+        // B finishes its replay and both live channels reach chunk 65, which
+        // lets the buffered serialized session for C run.
+        for (index, chunk) in chunks.iter().enumerate().skip(41).take(24) {
+            b.process_chunk(1, index as isize, chunk);
+        }
+        a.process_chunk(1, 65, &chunks[65]);
+        b.process_chunk(1, 65, &chunks[65]);
+        a.flush();
+        b.flush();
+        c.flush();
+
+        let a_output = collect_output(&a_receiver);
+        let b_output = collect_output(&b_receiver);
+        let c_output = collect_output(&c_receiver);
+        assert!(!a_output.0.is_empty(), "early processor produced no IQ");
+        assert!(
+            !b_output.0.is_empty(),
+            "first late processor produced no IQ"
+        );
+        assert!(
+            !c_output.0.is_empty(),
+            "joiner after the flushed span produced no IQ"
+        );
+
+        // Reference runs cover the whole clip with one processor each.
+        let solo = |parameters: &FmProcessorParameters| {
+            let group = crate::processor::new_processor_group();
+            let (_, output) = run_composite(
+                &device,
+                &queue,
+                group,
+                &descriptor,
+                std::slice::from_ref(parameters),
+                &chunks,
+            );
+            output.into_iter().next().unwrap()
+        };
+        let solo_a = solo(&parameters_a);
+        let solo_b = solo(&parameters_b);
+        let solo_c = solo(&parameters_c);
+
+        assert_eq!(a_output.0, solo_a.0, "mid-replay flush changed A IQ");
+        assert_eq!(a_output.1, solo_a.1, "mid-replay flush changed A audio");
+        assert_eq!(b_output.0, solo_b.0, "mid-replay flush changed B IQ");
+        assert_eq!(b_output.1, solo_b.1, "mid-replay flush changed B audio");
+        assert_eq!(c_output.0, solo_c.0, "late join after flush dropped C IQ");
+        assert_eq!(
+            c_output.1, solo_c.1,
+            "late join after flush dropped C audio"
+        );
+
+        let chain = a.clips[&1].chain.lock().unwrap();
+        assert_eq!(
+            chain.chunks_received_after_flush, 0,
+            "a late joiner offered a chunk after the frontier passed it"
+        );
+        assert!(chain.replaying.is_empty(), "replay sessions did not finish");
+        assert!(
+            chain.deferred_replays.is_empty(),
+            "deferred replay was never serialized"
+        );
+        assert!(
+            chain.replay_target.is_none(),
+            "replay target leaked after the sessions finished"
+        );
+        assert!(
+            chain.replay_processed.is_none(),
+            "replay progress leaked after the sessions finished"
+        );
+        assert_eq!(
+            chain.next_chunk_index,
+            Some(CHUNKS as isize),
+            "late join after a flush left the chunk index behind the frontier"
         );
     }
 
