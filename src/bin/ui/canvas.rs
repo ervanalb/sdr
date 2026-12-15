@@ -39,6 +39,16 @@ struct ClipDragState {
     proposed_reference_time: f64,
 }
 
+/// Per-axis scale factors for right-drag zoom. The vertical factor is inverted
+/// because the frequency axis is drawn bottom-up, so an upward drag zooms in
+/// like matplotlib.
+fn drag_zoom_factors(drag: egui::Vec2) -> (f64, f64) {
+    (
+        DRAG_ZOOM_SPEED.powf(drag.x) as f64,
+        DRAG_ZOOM_SPEED.powf(-drag.y) as f64,
+    )
+}
+
 pub fn ui(
     ui: &mut egui::Ui,
     viewport: &mut Viewport,
@@ -153,8 +163,9 @@ pub fn ui(
         let drag = ui_response.drag_delta();
         let old_scale_x = viewport.scale_x;
         let old_scale_y = viewport.scale_y;
-        viewport.scale_x *= DRAG_ZOOM_SPEED.powf(drag.x) as f64;
-        viewport.scale_y *= DRAG_ZOOM_SPEED.powf(drag.y) as f64;
+        let (zoom_x, zoom_y) = drag_zoom_factors(drag);
+        viewport.scale_x *= zoom_x;
+        viewport.scale_y *= zoom_y;
         viewport.scale_x = viewport
             .scale_x
             .clamp(min_scale.x as f64, (min_scale.x * max_zoom) as f64);
@@ -674,5 +685,29 @@ pub fn ui(
             // Delete selected clips (skips active clips and keeps them selected)
             document.delete_selection(&mut document_graphics.selected);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_zoom_inverts_only_the_vertical_direction() {
+        let (right_x, right_y) = drag_zoom_factors(egui::vec2(20.0, 0.0));
+        assert!(right_x > 1.0);
+        assert!((right_y - 1.0).abs() < 1e-12);
+
+        let (left_x, left_y) = drag_zoom_factors(egui::vec2(-20.0, 0.0));
+        assert!(left_x < 1.0);
+        assert!((left_y - 1.0).abs() < 1e-12);
+
+        // An upward drag (negative y) must now zoom in vertically.
+        let (_, up_y) = drag_zoom_factors(egui::vec2(0.0, -20.0));
+        assert!(up_y > 1.0);
+
+        // A downward drag must zoom out vertically.
+        let (_, down_y) = drag_zoom_factors(egui::vec2(0.0, 20.0));
+        assert!(down_y < 1.0);
     }
 }
