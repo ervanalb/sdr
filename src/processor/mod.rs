@@ -25,7 +25,8 @@ impl SpecificProcessorParameters {
         }
     }
 
-    pub fn draw_setup(&mut self, ui: &mut egui::Ui) {
+    /// Draw the per-type setup controls, returning whether any value changed.
+    pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
         match self {
             SpecificProcessorParameters::Fm(p) => p.draw_setup(ui),
         }

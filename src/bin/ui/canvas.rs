@@ -68,7 +68,8 @@ pub fn ui(
     scroll_to_playhead: bool,
     processor_graphics: &mut ProcessorGraphics,
     document_epoch: u64,
-) {
+) -> bool {
+    let mut document_changed = false;
     let highest_freq = bands_info.highest_freq;
 
     let ui_size = ui.available_size();
@@ -657,6 +658,7 @@ pub fn ui(
                     // next core tick forwards the changed document.
                     analysis.invalidate("clip drag committed");
                     clip_drag_state = None;
+                    document_changed = true;
                 }
 
                 // Store drag state back to egui memory
@@ -724,9 +726,13 @@ pub fn ui(
         });
         if delete_consumed {
             // Delete selected clips (skips active clips and keeps them selected)
-            document.delete_selection(&mut document_graphics.selected);
+            if document.delete_selection(&mut document_graphics.selected) {
+                document_changed = true;
+            }
         }
     }
+
+    document_changed
 }
 
 #[cfg(test)]

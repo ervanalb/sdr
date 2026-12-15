@@ -535,9 +535,21 @@ impl Core {
         })
     }
 
+    /// Advance the document revision. Every structural edit must bump exactly
+    /// once, whether it originates from a core command, the GUI, or MCP; MCP
+    /// clients use the value to reject writes based on a stale document.
     pub fn bump_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.generation
+    }
+
+    /// Remove a processor and bump the document revision when one was removed.
+    pub fn remove_processor(&mut self, processor_id: ProcessorId) -> Option<ProcessorParameters> {
+        let removed = self.document.remove_processor(processor_id);
+        if removed.is_some() {
+            self.bump_generation();
+        }
+        removed
     }
 
     /// Mark processor analysis as unavailable when GPU initialization failed.
@@ -1958,6 +1970,78 @@ mod tests {
         });
         assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
+    }
+
+    #[test]
+    fn remove_processor_bumps_generation_only_on_removal() {
+        use crate::processor::SpecificProcessorParameters;
+
+        let mut core = Core::without_gpu(None);
+        let processor_id = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        let generation = core.generation;
+
+        assert!(core.remove_processor(999).is_none());
+        assert_eq!(core.generation, generation);
+
+        assert!(core.remove_processor(processor_id).is_some());
+        assert_eq!(core.generation, generation + 1);
+    }
+
+    #[test]
+    fn gui_structural_edits_bump_generation_before_mcp_writes() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Clip, ClipDescriptor};
+        use crate::processor::SpecificProcessorParameters;
+        use std::collections::BTreeSet;
+
+        fn clip() -> Arc<Clip> {
+            Arc::new(Clip {
+                descriptor: ClipDescriptor {
+                    name: "Clip".into(),
+                    frequency: 0.0,
+                    sample_rate: 128.0,
+                    reference_time: 0.0,
+                    chunk_size: 128,
+                    fft_size: 128,
+                    averaging_count: 2,
+                },
+                chunks: ChunkedDeque::new(),
+            })
+        }
+
+        let mut core = Core::without_gpu(None);
+        core.document.document.clips.insert(0, clip());
+        core.document.document.clips.insert(1, clip());
+        let generation = core.generation;
+
+        // Sidebar "Add processor": a direct ActiveDocument mutation followed by
+        // the GUI bump before the next command drain.
+        core.document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        core.bump_generation();
+        let stale = core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![0],
+            generation: Some(generation),
+        });
+        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
+
+        // Keyboard clip deletion: ActiveDocument reports the change, then the
+        // GUI bump invalidates the earlier generation.
+        let generation = core.generation;
+        let mut selection = BTreeSet::from([0, 1]);
+        assert!(core.document.delete_selection(&mut selection));
+        core.bump_generation();
+        let stale = core.execute(CoreCommand::DocumentSetClipName {
+            clip_id: 0,
+            name: "Renamed".into(),
+            generation: Some(generation),
+        });
+        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
+
+        // Deleting with nothing left reports no change.
+        assert!(!core.document.delete_selection(&mut selection));
     }
 
     #[test]

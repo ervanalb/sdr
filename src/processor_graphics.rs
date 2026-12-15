@@ -33,7 +33,8 @@ impl ProcessorGraphics {
         analysis: &mut Analysis,
         dt: f64,
         delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
-    ) {
+    ) -> bool {
+        let mut document_changed = false;
         ui.add_space(8.0);
         let processors_root_ui_id = ui.scope_id();
 
@@ -48,6 +49,7 @@ impl ProcessorGraphics {
                         {
                             if ui.button(type_name).clicked() {
                                 let next_id = document.add_processor(create_fn());
+                                document_changed = true;
                                 let name = document
                                     .document
                                     .processors
@@ -117,7 +119,9 @@ impl ProcessorGraphics {
                                 egui::vec2(ui.available_width(), 26.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.checkbox(&mut parameters.enabled, "");
+                                    if ui.checkbox(&mut parameters.enabled, "").changed() {
+                                        document_changed = true;
+                                    }
 
                                     let name_edit_id = id.with("processor_name_editing");
                                     let editing_name = ui.data(|d| {
@@ -139,6 +143,7 @@ impl ProcessorGraphics {
 
                                         if accept {
                                             parameters.name = temp_name;
+                                            document_changed = true;
                                             ui.data_mut(|d| {
                                                 d.insert_temp(name_edit_id, None::<String>)
                                             });
@@ -189,7 +194,9 @@ impl ProcessorGraphics {
                             ui.data_mut(|d| d.insert_temp(setup_id, show_setup));
 
                             // Clip association applies to every processor type.
-                            clip_association_ui(ui, id, parameters, clips);
+                            if clip_association_ui(ui, id, parameters, clips) {
+                                document_changed = true;
+                            }
 
                             // Draw setup UI if toggle is on
                             if show_setup {
@@ -201,7 +208,9 @@ impl ProcessorGraphics {
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        parameters.specific_parameters.draw_setup(ui);
+                                        if parameters.specific_parameters.draw_setup(ui) {
+                                            document_changed = true;
+                                        }
                                     });
                             }
 
@@ -228,6 +237,8 @@ impl ProcessorGraphics {
         // Clean up UIs for processors that are no longer active
         self.uis
             .retain(|instance_id, _| active_instance_ids.contains(instance_id));
+
+        document_changed
     }
 
     /// Draw processor UI overlays on the canvas for a specific clip
@@ -279,7 +290,8 @@ fn clip_association_ui(
     id: egui::Id,
     parameters: &mut ProcessorParameters,
     clips: &BTreeMap<ClipId, Arc<Clip>>,
-) {
+) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label("Clip:");
         let selected_text = match parameters.associated_clip {
@@ -297,12 +309,14 @@ fn clip_association_ui(
                     .clicked()
                 {
                     parameters.associated_clip = None;
+                    changed = true;
                 }
                 for (clip_id, clip) in clips.iter() {
                     let selected = parameters.associated_clip == Some(*clip_id);
                     let label = format!("{clip_id}: {}", clip.descriptor.name);
                     if ui.selectable_label(selected, label).clicked() {
                         parameters.associated_clip = Some(*clip_id);
+                        changed = true;
                     }
                 }
             });
@@ -318,6 +332,7 @@ fn clip_association_ui(
                     );
                     if ui.button("Clear association").clicked() {
                         parameters.associated_clip = None;
+                        changed = true;
                     }
                 });
             }
@@ -336,4 +351,6 @@ fn clip_association_ui(
         },
         None => {}
     }
+
+    changed
 }

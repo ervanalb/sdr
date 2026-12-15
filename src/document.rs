@@ -1078,7 +1078,11 @@ impl ActiveDocument {
         });
     }
 
-    pub fn delete_selection(&mut self, selection: &mut BTreeSet<ClipId>) {
+    /// Remove clips that are not active, returning whether any were removed.
+    /// The caller is responsible for bumping the document generation, since
+    /// the revision lives on the core.
+    pub fn delete_selection(&mut self, selection: &mut BTreeSet<ClipId>) -> bool {
+        let before = self.document.clips.len();
         // Remove clips that are not active
         selection.retain(|clip_id| {
             if self.active_clips.contains(clip_id) {
@@ -1090,6 +1094,7 @@ impl ActiveDocument {
                 false
             }
         });
+        self.document.clips.len() != before
     }
 }
 

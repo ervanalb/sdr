@@ -479,6 +479,9 @@ impl SdrApp {
         if applied_any && !pending_delta.is_zero() {
             self.last_memory_delta = Some(pending_delta);
         }
+        if applied_any {
+            self.core.bump_generation();
+        }
 
         if let Some(error) = &self.clip_settings_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -848,13 +851,16 @@ impl eframe::App for SdrApp {
                     ..
                 } = self;
                 let analysis = core.analysis.as_mut().expect("GUI core has analysis");
-                processor_graphics.ui(
+                let changed = processor_graphics.ui(
                     ui,
                     &mut core.document,
                     analysis,
                     dt,
                     delete_confirmation_processor,
                 );
+                if changed {
+                    core.bump_generation();
+                }
             });
 
         egui::CentralPanel::default().show(root_ui, |ui| {
@@ -1048,7 +1054,7 @@ impl eframe::App for SdrApp {
                 ..
             } = self;
             let analysis = core.analysis.as_mut().expect("GUI core has analysis");
-            self::ui::canvas::ui(
+            let document_changed = self::ui::canvas::ui(
                 ui,
                 viewport_state,
                 &mut core.document,
@@ -1064,6 +1070,9 @@ impl eframe::App for SdrApp {
                 processor_graphics,
                 core.document_epoch,
             );
+            if document_changed {
+                core.bump_generation();
+            }
         });
 
         // Document switch refusal modal
@@ -1150,8 +1159,7 @@ impl eframe::App for SdrApp {
                         }
 
                         if ui.button("Delete").clicked() {
-                            self.core.document.remove_processor(processor_id);
-                            self.core.bump_generation();
+                            self.core.remove_processor(processor_id);
                             self.delete_confirmation_processor = None;
                         }
                     });
