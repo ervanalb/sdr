@@ -100,6 +100,10 @@ struct RxStreamDragState {
     kind: RxStreamDragKind,
     proposed_frequency: f64,
     proposed_sample_rate: f64,
+    /// The bandwidth when the drag started. A sample-rate drag recomputes the
+    /// preview from this value instead of mutating the running preview, so
+    /// shrinking and then growing the rate restores the original bandwidth.
+    drag_start_bandwidth: Option<f64>,
     proposed_bandwidth: Option<f64>,
 }
 
@@ -302,6 +306,22 @@ fn clamp_bandwidth(value: f64, min: f64, max: f64, sample_rate: f64) -> f64 {
     let upper = max.min(sample_rate.abs());
     let lower = min.min(upper);
     clamp_to_range(value, lower, upper)
+}
+
+/// Preview bandwidth during a sample-rate drag.
+///
+/// The preview is always recomputed from the bandwidth at drag start and the
+/// current proposed sample rate. Shrinking the rate below the bandwidth clamps
+/// the preview, but growing it back restores the original instead of keeping
+/// the narrowed value. `None` (no configured bandwidth) stays `None`.
+fn sample_rate_drag_bandwidth(
+    drag_start_bandwidth: Option<f64>,
+    sample_rate: f64,
+    min_bandwidth: f64,
+    max_bandwidth: f64,
+) -> Option<f64> {
+    drag_start_bandwidth
+        .map(|bandwidth| clamp_bandwidth(bandwidth, min_bandwidth, max_bandwidth, sample_rate))
 }
 
 /// Screen-pixel movement required before the drag axis is chosen.
@@ -1304,6 +1324,7 @@ pub fn ui(
                     kind: hit.drag_kind(),
                     proposed_frequency: current_freq,
                     proposed_sample_rate: sample_rate,
+                    drag_start_bandwidth: bandwidth,
                     proposed_bandwidth: bandwidth,
                 });
 
@@ -1336,10 +1357,15 @@ pub fn ui(
                                 max_sample_rate,
                             );
                             state.proposed_sample_rate = sample_rate;
-                            let bandwidth = state.proposed_bandwidth;
-                            state.proposed_bandwidth = bandwidth.map(|bw| {
-                                clamp_bandwidth(bw, min_bandwidth, max_bandwidth, sample_rate)
-                            });
+                            // Recompute from the pre-drag bandwidth every
+                            // frame: clamping the running preview would lose
+                            // the original when the rate later grows back.
+                            state.proposed_bandwidth = sample_rate_drag_bandwidth(
+                                state.drag_start_bandwidth,
+                                sample_rate,
+                                min_bandwidth,
+                                max_bandwidth,
+                            );
                         }
                         RxStreamDragKind::Bandwidth { positive } => {
                             let bandwidth = state.proposed_bandwidth;
@@ -1404,7 +1430,15 @@ pub fn ui(
                             }
                             RxStreamDragKind::SampleRate { .. } => {
                                 rx_channel_params.sample_rate = Some(state.proposed_sample_rate);
-                                if let Some(bandwidth) = state.proposed_bandwidth {
+                                // Clamp against the final rate only; when it
+                                // can carry the original bandwidth, commit it
+                                // unchanged.
+                                if let Some(bandwidth) = sample_rate_drag_bandwidth(
+                                    state.drag_start_bandwidth,
+                                    state.proposed_sample_rate,
+                                    min_bandwidth,
+                                    max_bandwidth,
+                                ) {
                                     rx_channel_params.bandwidth = Some(bandwidth);
                                 }
                             }
@@ -2701,6 +2735,37 @@ mod tests {
         assert_eq!(
             rx_stream_drag_hit(None, None, bar, response, passband, 5.),
             RxStreamHit::Interior
+        );
+    }
+
+    #[test]
+    fn sample_rate_drag_restores_bandwidth_after_shrink_then_grow() {
+        let original = Some(2.0e6);
+        let min = 1e3;
+        let max = 10e6;
+
+        // Shrinking the rate below the bandwidth clamps the preview.
+        assert_eq!(
+            sample_rate_drag_bandwidth(original, 1.5e6, min, max),
+            Some(1.5e6)
+        );
+        // Growing back within the same drag restores the pre-drag bandwidth
+        // instead of keeping the narrowed preview.
+        assert_eq!(
+            sample_rate_drag_bandwidth(original, 2.4e6, min, max),
+            Some(2.0e6)
+        );
+        // Ending below the bandwidth clamps to the final rate at commit.
+        assert_eq!(
+            sample_rate_drag_bandwidth(original, 1.2e6, min, max),
+            Some(1.2e6)
+        );
+        // No configured bandwidth stays absent.
+        assert_eq!(sample_rate_drag_bandwidth(None, 1.5e6, min, max), None);
+        // The hardware bandwidth range still applies.
+        assert_eq!(
+            sample_rate_drag_bandwidth(Some(20e6), 2.4e6, min, max),
+            Some(2.4e6)
         );
     }
 
