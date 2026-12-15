@@ -745,8 +745,13 @@ fn draw_processor_band(
         .as_ref()
         .is_some_and(|response| response.hovered());
     let header_pressed = header_hovered && primary_pressed;
-    let header_clicked = header_hovered && primary_clicked;
-    if body_clicked || header_pressed {
+    // Interaction overlays on top of the band (such as transmissions) can
+    // claim clicks from the band body, so also treat any primary click inside
+    // the band region or its header as selecting this band.
+    let pointer_on_band = ui.rect_contains_pointer(visible_rect)
+        || (header_rect.is_positive() && ui.rect_contains_pointer(header_rect));
+    let band_clicked_here = primary_clicked && pointer_on_band;
+    if body_clicked || header_pressed || band_clicked_here {
         *selected = Some(selection);
     }
     let is_selected = *selected == Some(selection);
@@ -830,8 +835,6 @@ fn draw_processor_band(
     let dragging_now = drag
         .as_ref()
         .is_some_and(|state| state.processor_id == processor_id);
-    let pointer_on_band = ui.rect_contains_pointer(visible_rect)
-        || (header_rect.is_positive() && ui.rect_contains_pointer(header_rect));
     let hovered = header_hovered || body_response.hovered() || pointer_on_band;
     let fill_alpha = if dragging_now {
         90
@@ -913,7 +916,7 @@ fn draw_processor_band(
 
     Some(BandDrawOutcome {
         changed: committed,
-        band_clicked: body_clicked || header_pressed || header_clicked || dragging_now,
+        band_clicked: body_clicked || header_pressed || band_clicked_here || dragging_now,
         body_response,
     })
 }
