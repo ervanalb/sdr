@@ -2,6 +2,7 @@ use crate::{
     chunked_deque::ChunkedDeque,
     hardware::{HardwareResult, RawIqSamples, StreamId},
     id_factory::IdFactory,
+    processor::{ProcessorParameters, SpecificProcessorParameters},
     spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size},
 };
 use chrono::{DateTime, Utc};
@@ -14,6 +15,9 @@ use std::{
 
 pub type ClipId = usize;
 pub type RecordingId = usize;
+/// Document-scoped processor identifier. Allocated as `max + 1` and never
+/// reused.
+pub type ProcessorId = usize;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClipDescriptor {
@@ -95,6 +99,7 @@ impl<'de> serde::Deserialize<'de> for Chunk {
 #[derive(Clone, Debug, Default)]
 pub struct Document {
     pub clips: BTreeMap<ClipId, Arc<Clip>>,
+    pub processors: BTreeMap<ProcessorId, ProcessorParameters>,
 }
 
 impl serde::Serialize for Document {
@@ -103,7 +108,7 @@ impl serde::Serialize for Document {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("Document", 1)?;
+        let mut state = serializer.serialize_struct("Document", 2)?;
         // Serialize the BTreeMap<ClipId, Arc<Clip>> as BTreeMap<ClipId, Clip>
         let clips: BTreeMap<ClipId, &Clip> = self
             .clips
@@ -111,6 +116,7 @@ impl serde::Serialize for Document {
             .map(|(id, clip)| (*id, clip.as_ref()))
             .collect();
         state.serialize_field("clips", &clips)?;
+        state.serialize_field("processors", &self.processors)?;
         state.end()
     }
 }
@@ -123,6 +129,7 @@ impl<'de> serde::Deserialize<'de> for Document {
         #[derive(Deserialize)]
         struct DocumentHelper {
             clips: BTreeMap<ClipId, Clip>,
+            processors: BTreeMap<ProcessorId, ProcessorParameters>,
         }
 
         let helper = DocumentHelper::deserialize(deserializer)?;
@@ -132,6 +139,7 @@ impl<'de> serde::Deserialize<'de> for Document {
                 .into_iter()
                 .map(|(id, clip)| (id, Arc::new(clip)))
                 .collect(),
+            processors: helper.processors,
         })
     }
 }
@@ -140,6 +148,7 @@ impl Document {
     pub fn new() -> Self {
         Document {
             clips: BTreeMap::new(),
+            processors: BTreeMap::new(),
         }
     }
 
@@ -227,6 +236,7 @@ pub struct ActiveDocument {
     pub active_clips: BTreeSet<ClipId>,
     pub spectrogram_targets: SpectrogramTargets,
     clip_id_factory: IdFactory,
+    next_processor_id: ProcessorId,
     recording_id_factory: IdFactory,
     recordings: BTreeMap<RecordingId, RecordingInfo>,
     clip_name_counter: usize,
@@ -243,11 +253,10 @@ struct RecordingInfo {
 impl ActiveDocument {
     pub fn new() -> ActiveDocument {
         ActiveDocument {
-            document: Document {
-                clips: BTreeMap::new(),
-            },
+            document: Document::new(),
             spectrogram_targets: SpectrogramTargets::default(),
             clip_id_factory: IdFactory::default(),
+            next_processor_id: 1,
             recording_id_factory: IdFactory::default(),
             recordings: BTreeMap::new(),
             active_clips: BTreeSet::new(),
@@ -278,20 +287,72 @@ impl ActiveDocument {
             .unwrap_or(0);
         let clip_name_counter = max_clip_number + 1;
 
+        // Processor IDs are never reused; continue one past the largest ID in
+        // the loaded document.
+        let next_processor_id = document
+            .processors
+            .keys()
+            .max()
+            .map_or(1, |id| id + 1);
+
         ActiveDocument {
             document,
             active_clips: BTreeSet::new(),
             spectrogram_targets: SpectrogramTargets::default(),
             clip_id_factory,
+            next_processor_id,
             recording_id_factory: IdFactory::default(),
             recordings: BTreeMap::new(),
             clip_name_counter,
         }
     }
 
+    /// Add an enabled processor with default parameters and a unique name.
+    pub fn add_processor(
+        &mut self,
+        specific_parameters: SpecificProcessorParameters,
+    ) -> ProcessorId {
+        let processor_id = self.next_processor_id;
+        self.next_processor_id += 1;
+        let name = self.unique_processor_name(specific_parameters.type_name());
+        self.document.processors.insert(
+            processor_id,
+            ProcessorParameters {
+                name,
+                enabled: true,
+                specific_parameters,
+                associated_clip: None,
+            },
+        );
+        processor_id
+    }
+
+    /// Remove a processor from the document, if it exists.
+    pub fn remove_processor(&mut self, processor_id: ProcessorId) -> Option<ProcessorParameters> {
+        self.document.processors.remove(&processor_id)
+    }
+
+    /// A unique default name for a new processor of the given type.
+    pub fn unique_processor_name(&self, type_name: &str) -> String {
+        let mut number = 1;
+        loop {
+            let candidate = format!("{type_name} {number}");
+            if !self
+                .document
+                .processors
+                .values()
+                .any(|processor| processor.name == candidate)
+            {
+                return candidate;
+            }
+            number += 1;
+        }
+    }
+
     pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         let saved = SavedDocument::new(Document {
             clips: self.document.clips.clone(),
+            processors: self.document.processors.clone(),
         });
         let file = std::fs::File::create(path)?;
         bincode::serialize_into(file, &saved)?;

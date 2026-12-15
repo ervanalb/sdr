@@ -1,6 +1,6 @@
 use crate::{
-    analysis::{Analysis, ProcessorId},
-    document::ClipId,
+    analysis::Analysis,
+    document::{ClipId, ProcessorId},
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
     ui::Viewport,
     ui_glyphs,
@@ -68,6 +68,7 @@ impl ProcessorGraphics {
                                     name: name.clone(),
                                     enabled: true,
                                     specific_parameters: specific_params,
+                                    associated_clip: None,
                                 },
                             );
 

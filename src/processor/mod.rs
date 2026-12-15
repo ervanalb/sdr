@@ -51,6 +51,9 @@ pub struct ProcessorParameters {
     pub name: String,
     pub enabled: bool,
     pub specific_parameters: SpecificProcessorParameters,
+    /// Reserved for ticket 0005 (processor-to-clip association). Always `None`
+    /// in format v2.
+    pub associated_clip: Option<ClipId>,
 }
 
 pub trait Processor: Send {

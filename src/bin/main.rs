@@ -2,9 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use eframe::egui;
-use sdr::analysis::{Analysis, ProcessorId};
+use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
-use sdr::document::{ActiveDocument, RecordingId};
+use sdr::document::{ActiveDocument, ProcessorId, RecordingId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{Hardware, HardwareParams};
 use sdr::processor::ProcessorParameters;

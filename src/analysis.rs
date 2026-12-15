@@ -1,5 +1,5 @@
 use crate::{
-    document::{Clip, ClipDescriptor, ClipId, Document},
+    document::{Clip, ClipDescriptor, ClipId, Document, ProcessorId},
     id_factory::IdFactory,
     processor::{Processor, ProcessorHistory, ProcessorParameters},
 };
@@ -10,7 +10,6 @@ use std::{
     thread::{JoinHandle, spawn},
 };
 
-pub type ProcessorId = usize;
 pub type ProcessorInstanceId = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -1,8 +1,8 @@
 use egui::epaint::MarginF32;
 use egui::vec2;
-use sdr::analysis::{Analysis, ProcessorId};
+use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
-use sdr::document::ActiveDocument;
+use sdr::document::{ActiveDocument, ProcessorId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::format::{format_freq, format_time};
 use sdr::hardware::HardwareParams;
