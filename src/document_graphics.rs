@@ -34,6 +34,15 @@ const MAX_BATCHES_PER_FRAME: usize = 64;
 /// [`chunks_for_target_ms`] and [`REBUILD_FRAME_BUDGET`].
 pub const REBUILD_BUDGET_MS: f64 = 15.0;
 
+/// Upper bound on the number of source chunks in one 15 ms-of-audio unit.
+///
+/// The unit is normally three chunks for the app's 5 ms capture chunks, but a
+/// valid document may have chunks far shorter than 15 ms (ticket 0122): a
+/// 2.4 MSPS document with one-sample chunks would otherwise put 36 000 chunks
+/// in one unit. This restores the old `MAX_CHUNKS_PER_FRAME = 64` bound for
+/// pathological chunk sizes while leaving the production 5 ms path unchanged.
+const MAX_REBUILD_UNIT_CHUNKS: usize = 64;
+
 /// Wall-clock work budget for one GUI frame's rebuild effort.
 ///
 /// Rounds of 15 ms-of-audio units repeat until this budget is spent, so a GPU
@@ -86,7 +95,9 @@ fn chunks_this_frame(processed: isize, target: isize, budget: usize) -> usize {
 /// frame scales with sample rate and chunk size exactly as processor batches
 /// do. Rounding is downward so a unit never exceeds the target; a chunk whose
 /// own period is longer than the target still forms one unit so progress is
-/// always possible.
+/// always possible. The unit is capped at [`MAX_REBUILD_UNIT_CHUNKS`] so a
+/// document with tiny chunks cannot schedule an unbounded round 0 (ticket
+/// 0122). Normal 5 ms capture chunks still produce three chunks per unit.
 fn chunks_for_target_ms(sample_rate: f64, chunk_size: usize, target_ms: f64) -> usize {
     if chunk_size == 0
         || !sample_rate.is_finite()
@@ -97,7 +108,7 @@ fn chunks_for_target_ms(sample_rate: f64, chunk_size: usize, target_ms: f64) -> 
         return 1;
     }
     let chunks = (target_ms / 1_000.0 * sample_rate / chunk_size as f64).floor();
-    (chunks as usize).max(1)
+    (chunks as usize).clamp(1, MAX_REBUILD_UNIT_CHUNKS)
 }
 
 /// Display-row index corresponding to `start_index`, so a rebuilt clip keeps
@@ -366,7 +377,7 @@ impl DocumentGraphics {
                 }
 
                 // One unit is 15 ms of audio, rounded down to whole retained
-                // chunks. It replaces the old fixed 64-chunk budget.
+                // chunks and capped for pathological chunk sizes.
                 let unit = chunks_for_target_ms(
                     clip.descriptor.sample_rate,
                     clip.descriptor.chunk_size,
@@ -1680,9 +1691,14 @@ mod tests {
 
         // 48 kHz, 128-sample chunks: 15 ms = 720 samples = 5.625 chunks.
         assert_eq!(chunks_for_target_ms(48_000.0, 128, 15.0), 5);
-        // 2.4 MSPS with the same chunk size needs far more chunks for the same
-        // audio span, which is exactly why a fixed count was chunky.
-        assert_eq!(chunks_for_target_ms(2_400_000.0, 128, 15.0), 281);
+        // 2.4 MSPS with the same chunk size would need 281 chunks for the same
+        // audio span; the unit is capped by chunk count (ticket 0122) so a
+        // pathological chunk size cannot make one unit enormous. Normal 5 ms
+        // capture chunks below are unaffected.
+        assert_eq!(
+            chunks_for_target_ms(2_400_000.0, 128, 15.0),
+            MAX_REBUILD_UNIT_CHUNKS
+        );
         // 20 MSPS broadcast-FM recording chunks (5 ms of audio each) need
         // three chunks.
         assert_eq!(chunks_for_target_ms(20_000_000.0, 100_000, 15.0), 3);
@@ -1694,6 +1710,26 @@ mod tests {
             assert_eq!(chunks_for_target_ms(rate, chunk_size, 15.0), 1);
         }
         assert_eq!(chunks_for_target_ms(48_000.0, 128, 0.0), 1);
+    }
+
+    #[test]
+    fn tiny_source_chunks_cannot_schedule_an_unbounded_unit() {
+        // Ticket 0122: a valid 1-sample-chunk document used to turn one 15 ms
+        // unit into tens of thousands of chunks and block round 0.
+        assert_eq!(
+            chunks_for_target_ms(2_400_000.0, 1, REBUILD_BUDGET_MS),
+            MAX_REBUILD_UNIT_CHUNKS
+        );
+        assert_eq!(
+            chunks_for_target_ms(20_000_000.0, 1, REBUILD_BUDGET_MS),
+            MAX_REBUILD_UNIT_CHUNKS
+        );
+        assert_eq!(MAX_REBUILD_UNIT_CHUNKS, 64, "restores the old chunk bound");
+        // The production 5 ms capture path is unchanged: three chunks.
+        assert_eq!(
+            chunks_for_target_ms(20_000_000.0, 100_000, REBUILD_BUDGET_MS),
+            3
+        );
     }
 
     #[test]
