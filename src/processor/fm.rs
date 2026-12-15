@@ -1881,7 +1881,18 @@ impl ClipChain {
                 // no energy measurement was made. Leaving the squelch state
                 // unchanged keeps an active transmission open across sub-frame
                 // chunks.
-                if !item.replay {
+                if item.replay {
+                    // `plan_batches` emits no segment for a zero-frame item,
+                    // so `process_batch` never advances the replay mark for
+                    // it. Advance it here: a replay span whose tail does not
+                    // complete a frame must still count as delivered, or idle
+                    // completion never fires and a deferred joiner starves
+                    // (ticket 0129).
+                    self.replay_processed =
+                        Some(self.replay_processed.map_or(item.chunk_index, |processed| {
+                            processed.max(item.chunk_index)
+                        }));
+                } else {
                     self.chunks_processed += 1;
                 }
             }
@@ -5258,6 +5269,137 @@ mod tests {
             chain.next_chunk_index,
             Some((CLIP + 1) as isize),
             "the live chunk past the replay span was not consumed"
+        );
+    }
+
+    /// Ticket 0129: a replay span that ends in a sub-frame chunk still counts
+    /// as delivered for idle completion. A chunk of 512 samples at 2.4 MSPS
+    /// never completes the chain's 1024-sample FFT frame on its own, and such
+    /// chunks produce no batch segment to advance the replay high-water mark.
+    #[test]
+    fn fm_idle_replay_completes_with_sub_frame_tail() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM sub-frame replay test");
+            return;
+        };
+        let descriptor = ClipDescriptor {
+            name: "Sub-frame".into(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 0.0,
+            chunk_size: 512,
+            fft_size: 8192,
+            averaging_count: 8,
+        };
+        // With 512-sample chunks and a 1024-sample chain FFT, odd chunks
+        // complete a frame and even chunks after the first are sub-frame. The
+        // odd chunk count leaves the span ending in a partial frame, so the
+        // framed-batch high-water mark stops one short of the frontier.
+        const CHUNKS: usize = 25;
+        const MID: usize = 2;
+        let chunks: Vec<_> = (0..CHUNKS)
+            .map(|index| test_chunk(512, index as u32 * 47 + 13))
+            .collect();
+        let parameters_a = fm_parameters(99.4e6);
+        let parameters_b = fm_parameters(100.0e6);
+        let parameters_c = fm_parameters(100.6e6);
+
+        // A processes the whole retained clip and goes idle.
+        let group = crate::processor::new_processor_group();
+        let (a_sender, a_receiver) = channel();
+        let mut a = FmProcessor::new(&parameters_a, a_sender, &device, &queue, group);
+        a.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate() {
+            a.process_chunk(1, index as isize, chunk);
+        }
+        a.flush();
+
+        // B replays the first two chunks and flushes, then finishes the span.
+        // Its final chunk is sub-frame, so no framed batch advances the mark
+        // past CHUNKS - 2.
+        let (b_sender, b_receiver) = channel();
+        let mut b = FmProcessor::new(&parameters_b, b_sender, &device, &queue, group);
+        b.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate().take(MID) {
+            b.process_chunk(1, index as isize, chunk);
+        }
+        b.flush();
+        for (index, chunk) in chunks.iter().enumerate().skip(MID) {
+            b.process_chunk(1, index as isize, chunk);
+        }
+
+        // C joins behind B's flushed mark and is deferred.
+        let (c_sender, c_receiver) = channel();
+        let mut c = FmProcessor::new(&parameters_c, c_sender, &device, &queue, group);
+        c.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate() {
+            c.process_chunk(1, index as isize, chunk);
+        }
+
+        // No chunk past the frontier ever arrives. B's flush must still close
+        // the idle session so C's serialized replay can run.
+        a.flush();
+        b.flush();
+        c.flush();
+
+        let a_output = collect_output(&a_receiver);
+        let b_output = collect_output(&b_receiver);
+        let c_output = collect_output(&c_receiver);
+        assert!(!a_output.0.is_empty(), "early processor produced no IQ");
+        assert!(
+            !c_output.0.is_empty(),
+            "deferred joiner on a sub-frame idle clip produced no IQ"
+        );
+
+        let solo = |parameters: &FmProcessorParameters| {
+            let group = crate::processor::new_processor_group();
+            let (_, output) = run_composite(
+                &device,
+                &queue,
+                group,
+                &descriptor,
+                std::slice::from_ref(parameters),
+                &chunks,
+            );
+            output.into_iter().next().unwrap()
+        };
+        let solo_a = solo(&parameters_a);
+        let solo_b = solo(&parameters_b);
+        let solo_c = solo(&parameters_c);
+        assert_eq!(a_output.0, solo_a.0, "sub-frame idle replay changed A IQ");
+        assert_eq!(b_output.0, solo_b.0, "sub-frame replay changed B IQ");
+        assert_eq!(b_output.1, solo_b.1, "sub-frame replay changed B audio");
+        assert_eq!(
+            c_output.0, solo_c.0,
+            "deferred joiner on a sub-frame idle clip differs from solo"
+        );
+        assert_eq!(
+            c_output.1, solo_c.1,
+            "deferred joiner audio on a sub-frame idle clip differs from solo"
+        );
+
+        let chain = a.clips[&1].chain.lock().unwrap();
+        assert!(
+            chain.replaying.is_empty(),
+            "the sub-frame idle replay session never completed"
+        );
+        assert!(
+            chain.deferred_replays.is_empty(),
+            "the deferred session was never serialized"
+        );
+        assert!(
+            chain.session_raw.is_empty() && chain.deferred_span.is_empty(),
+            "retained span was not released"
+        );
+        assert!(chain.deferred_live.is_empty(), "buffered live work leaked");
+        assert!(
+            chain.replay_target.is_none() && chain.replay_processed.is_none(),
+            "replay session state leaked after the sub-frame clip completed"
+        );
+        assert_eq!(
+            chain.next_chunk_index,
+            Some(CHUNKS as isize),
+            "no chunk past the frontier should have been consumed"
         );
     }
 
