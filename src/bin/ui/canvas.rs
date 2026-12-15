@@ -53,6 +53,30 @@ fn drag_zoom_factors(drag: egui::Vec2) -> (f64, f64) {
     )
 }
 
+/// Apply one zoom factor around `anchor`, in canvas coordinates.
+///
+/// Scaling moves `translation` so that the content under `anchor` stays put:
+/// with `canvas = content * scale + translation`, the new translation is
+/// `anchor - (anchor - translation) * (new_scale / old_scale)`.
+fn zoom_around_anchor(
+    viewport: &mut Viewport,
+    zoom: f64,
+    anchor: egui::Vec2,
+    min_scale: egui::Vec2,
+    max_zoom: f32,
+) {
+    let old_scale_x = viewport.scale_x;
+    let old_scale_y = viewport.scale_y;
+    viewport.scale_x =
+        (viewport.scale_x * zoom).clamp(min_scale.x as f64, (min_scale.x * max_zoom) as f64);
+    viewport.scale_y =
+        (viewport.scale_y * zoom).clamp(min_scale.y as f64, (min_scale.y * max_zoom) as f64);
+    viewport.translation_x = anchor.x as f64
+        - (anchor.x as f64 - viewport.translation_x) * (viewport.scale_x / old_scale_x);
+    viewport.translation_y = anchor.y as f64
+        - (anchor.y as f64 - viewport.translation_y) * (viewport.scale_y / old_scale_y);
+}
+
 pub fn ui(
     ui: &mut egui::Ui,
     viewport: &mut Viewport,
@@ -114,16 +138,19 @@ pub fn ui(
 
     // Handle scroll and zoom
     if ui.rect_contains_pointer(ui_rect) {
-        let (scroll_delta, zoom_delta, pointer_pos) = ui.input(|i| {
+        let (scroll_delta, zoom_delta, pointer_pos, multi_touch_active) = ui.input(|i| {
             (
                 i.smooth_scroll_delta,
                 i.zoom_delta(),
                 i.pointer.latest_pos(),
+                i.multi_touch().is_some(),
             )
         });
 
-        // Ctrl + scroll wheel: zoom
-        if zoom_delta != 1.0 {
+        // Ctrl + scroll wheel: zoom. `zoom_delta()` reports the pinch factor
+        // during a multi-touch gesture, which the multi-touch block below
+        // applies with a gesture-center anchor, so skip it here.
+        if zoom_delta != 1.0 && !multi_touch_active {
             let old_scale_x = viewport.scale_x;
             let old_scale_y = viewport.scale_y;
             let zoom = zoom_delta.powf(WHEEL_ZOOM_SPEED) as f64;
@@ -192,27 +219,16 @@ pub fn ui(
 
     // Handle multi-touch gestures
     if let Some(multi_touch) = ui.input(|i| i.multi_touch()) {
-        // Pinch to zoom
+        // Pinch to zoom, anchored on the centroid of the active touches.
         if multi_touch.zoom_delta != 1.0 {
-            let old_scale_x = viewport.scale_x;
-            let old_scale_y = viewport.scale_y;
-            let zoom = multi_touch.zoom_delta as f64;
-            viewport.scale_x *= zoom;
-            viewport.scale_y *= zoom;
-            viewport.scale_x = viewport
-                .scale_x
-                .clamp(min_scale.x as f64, (min_scale.x * max_zoom) as f64);
-            viewport.scale_y = viewport
-                .scale_y
-                .clamp(min_scale.y as f64, (min_scale.y * max_zoom) as f64);
-
-            let gesture_center = multi_touch.translation_delta;
-            viewport.translation_x = gesture_center.x as f64
-                - (gesture_center.x as f64 - viewport.translation_x)
-                    * (viewport.scale_x / old_scale_x);
-            viewport.translation_y = gesture_center.y as f64
-                - (gesture_center.y as f64 - viewport.translation_y)
-                    * (viewport.scale_y / old_scale_y);
+            let gesture_center = multi_touch.center_pos - figure_rect.min;
+            zoom_around_anchor(
+                viewport,
+                multi_touch.zoom_delta as f64,
+                gesture_center,
+                min_scale,
+                max_zoom,
+            );
         }
 
         // Two-finger pan
@@ -766,5 +782,35 @@ mod tests {
         // A downward drag must zoom out vertically.
         let (_, down_y) = drag_zoom_factors(egui::vec2(0.0, 20.0));
         assert!(down_y < 1.0);
+    }
+
+    #[test]
+    fn pinch_zoom_applies_once_and_keeps_the_anchor_stationary() {
+        let mut viewport = Viewport {
+            translation_x: 30.0,
+            translation_y: -10.0,
+            scale_x: 2.0,
+            scale_y: 4.0,
+        };
+        let min_scale = egui::vec2(0.5, 0.5);
+        let anchor = egui::vec2(100.0, 50.0);
+        let content_before = (
+            (anchor.x as f64 - viewport.translation_x) / viewport.scale_x,
+            (anchor.y as f64 - viewport.translation_y) / viewport.scale_y,
+        );
+
+        zoom_around_anchor(&mut viewport, 1.5, anchor, min_scale, 1e9);
+
+        // The factor is applied exactly once, not squared.
+        assert!((viewport.scale_x - 3.0).abs() < 1e-12);
+        assert!((viewport.scale_y - 6.0).abs() < 1e-12);
+
+        // The content under the gesture center does not move.
+        let content_after = (
+            (anchor.x as f64 - viewport.translation_x) / viewport.scale_x,
+            (anchor.y as f64 - viewport.translation_y) / viewport.scale_y,
+        );
+        assert!((content_after.0 - content_before.0).abs() < 1e-12);
+        assert!((content_after.1 - content_before.1).abs() < 1e-12);
     }
 }
