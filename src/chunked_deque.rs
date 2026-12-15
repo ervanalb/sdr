@@ -164,7 +164,12 @@ impl<T> ChunkedDeque<T> {
 
         self.end_index -= 1;
 
-        if offset == 0 {
+        // If the pop emptied the deque at a mid-chunk offset, the chunk still
+        // holds no values but would otherwise remain mapped to the old start
+        // index. Clear it so the next push re-derives its chunk position.
+        if self.is_empty() {
+            self.chunks.clear();
+        } else if offset == 0 {
             self.chunks.pop_back();
         }
 
@@ -187,7 +192,11 @@ impl<T> ChunkedDeque<T> {
 
         self.start_index += 1;
 
-        if offset == CHUNK_SIZE - 1 {
+        // Mirror `pop_back`: a pop that empties the deque mid-chunk must clear
+        // the stale chunk so the next push maps to the right position.
+        if self.is_empty() {
+            self.chunks.clear();
+        } else if offset == CHUNK_SIZE - 1 {
             self.chunks.pop_front();
         }
 
@@ -455,6 +464,77 @@ mod tests {
         assert_eq!(*deque.get(-1).unwrap(), 100);
         assert_eq!(*deque.get(0).unwrap(), 0);
         assert_eq!(*deque.get(9).unwrap(), 9);
+    }
+
+    #[test]
+    fn pop_front_to_empty_then_push_back_keeps_chunk_mapping() {
+        let mut deque = ChunkedDeque::new();
+        deque.push_back(1);
+        deque.push_back(2);
+        deque.push_back(3);
+        for expected in [1, 2, 3] {
+            assert_eq!(deque.pop_front(), Some(expected));
+        }
+
+        assert!(deque.is_empty());
+        assert_eq!(deque.len(), 0);
+        assert_eq!(deque.start_index(), 3);
+        assert_eq!(deque.end_index(), 3);
+
+        deque.push_back(4);
+        assert_eq!(deque.len(), 1);
+        assert_eq!(deque.get(3), Some(&4));
+        assert_eq!(deque.back(), Some(&4));
+        assert_eq!(deque[3], 4);
+        assert_eq!(deque.iter().copied().collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn pop_back_to_empty_then_push_back_keeps_chunk_mapping() {
+        let mut deque = ChunkedDeque::starting_at(5);
+        deque.push_back(1);
+        deque.push_back(2);
+        deque.push_back(3);
+        for expected in [3, 2, 1] {
+            assert_eq!(deque.pop_back(), Some(expected));
+        }
+
+        assert!(deque.is_empty());
+        assert_eq!(deque.len(), 0);
+        assert_eq!(deque.start_index(), 5);
+        assert_eq!(deque.end_index(), 5);
+
+        deque.push_back(4);
+        assert_eq!(deque.len(), 1);
+        assert_eq!(deque.get(5), Some(&4));
+        assert_eq!(deque.back(), Some(&4));
+        assert_eq!(deque.front(), Some(&4));
+        assert_eq!(deque[5], 4);
+        assert_eq!(deque.iter().copied().collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn pop_to_empty_then_push_round_trips_through_serde() {
+        let mut deque = ChunkedDeque::new();
+        for value in 0..3 {
+            deque.push_back(value);
+        }
+        for _ in 0..3 {
+            deque.pop_front().unwrap();
+        }
+        deque.push_back(42);
+        deque.push_front(7);
+
+        let bytes = postcard::to_stdvec(&deque).unwrap();
+        let restored: ChunkedDeque<i32> = postcard::from_bytes(&bytes).unwrap();
+
+        assert_eq!(restored.start_index(), deque.start_index());
+        assert_eq!(restored.end_index(), deque.end_index());
+        assert_eq!(restored.len(), deque.len());
+        let expected: Vec<i32> = deque.iter().copied().collect();
+        let actual: Vec<i32> = restored.iter().copied().collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual, vec![7, 42]);
     }
 }
 
