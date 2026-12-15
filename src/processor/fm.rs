@@ -269,9 +269,8 @@ impl Processor for FmProcessor {
                 if let Some(processor) = processor {
                     e.insert(processor);
                 } else {
-                    log::warn!(
-                        "FM processor for clip {clip_id} does not fit the clip band; \
-                         it will produce no output"
+                    log::error!(
+                        "failed to create GPU state for the FM processor on clip {clip_id}"
                     );
                 }
             }
@@ -422,25 +421,56 @@ impl ChannelState {
         fft_size: usize,
         batch_fft_chunks: usize,
     ) -> Option<ChannelState> {
-        // Compute channel width, in bins.
+        // Compute channel width, in bins. The target band is always this wide,
+        // even when only part (or none) of it overlaps the clip's bins.
         let signal_bin_count = fft_size as f64 * parameters.bandwidth / descriptor.sample_rate;
-        let signal_bin_count = (signal_bin_count / 2.).max(1.).ceil() as usize * 2;
+        let signal_bin_count = ((signal_bin_count / 2.).max(1.).ceil() as usize).checked_mul(2)?;
         let margin_bin_count =
             fft_size as f64 * parameters.bandwidth * CHANNEL_MARGIN / descriptor.sample_rate;
+        if !margin_bin_count.is_finite() {
+            return None;
+        }
         let margin_bin_count = margin_bin_count.max(1.).ceil() as usize;
-        let synthesis_len = signal_bin_count + 2 * margin_bin_count;
+        let synthesis_len = margin_bin_count
+            .checked_mul(2)
+            .and_then(|margins| margins.checked_add(signal_bin_count))?;
 
-        // Find the bins of interest.
+        // Locate the target band in the clip's DC-centered bin space. Both
+        // edges may lie outside `[0, fft_size)`; the intersection with the
+        // clip's bins selects what the ISTFT reads, and the rest is zero
+        // padding.
         let center_bin = fft_freq2bin(
             fft_size,
             (parameters.frequency - descriptor.frequency) / descriptor.sample_rate,
         );
-        let left_bin = center_bin.checked_sub(signal_bin_count / 2)?;
-        let right_bin = left_bin + signal_bin_count;
-        if right_bin > fft_size {
-            return None;
-        }
+        let signal_bin_count_i128 = signal_bin_count as i128;
+        let target_left = center_bin as i128 - signal_bin_count_i128 / 2;
+        let target_right = target_left + signal_bin_count_i128;
+        let available_left = target_left.max(0);
+        let available_right = target_right.min(fft_size as i128);
+        let available_bins = (available_right - available_left).max(0);
 
+        let (start_bin, n_bins, missing_low, missing_high) = if available_bins > 0 {
+            (
+                available_left as usize,
+                available_bins as usize,
+                (available_left - target_left) as usize,
+                (target_right - available_right) as usize,
+            )
+        } else if target_right <= 0 {
+            // Entirely below the clip band. Select no input bins; the whole
+            // target band is zero padding.
+            (0, 0, signal_bin_count, 0)
+        } else {
+            // Entirely above the clip band.
+            (0, 0, 0, signal_bin_count)
+        };
+        let left_pad = margin_bin_count.checked_add(missing_low)?;
+        let right_pad = margin_bin_count.checked_add(missing_high)?;
+
+        // Tuning follows the nearest bin center of the full target band, not
+        // the available subset, so zero-filled sides do not detune the
+        // channel.
         let tuning_error = fft_bin2freq(fft_size, center_bin) * descriptor.sample_rate
             + descriptor.frequency
             - parameters.frequency;
@@ -464,12 +494,15 @@ impl ChannelState {
         let audio_output_rate = audio_chunk as f64 * output_sample_rate / demod_chunk as f64;
         let resample_rate = audio_output_rate / audio::SAMPLE_RATE;
 
+        // `n_bins == 0` is the fully-out-of-range case: the ISTFT reads no
+        // input bins and synthesizes an all-zero target band, so it needs no
+        // dedicated zero-spectrum buffer or CPU readback.
         let istft = Istft::new(
             device,
-            left_bin,
-            signal_bin_count,
-            margin_bin_count,
-            margin_bin_count,
+            start_bin,
+            n_bins,
+            left_pad,
+            right_pad,
             demod_chunk,
             0.0,
         )
@@ -1712,12 +1745,15 @@ pub struct ClipProcessor {
     clip_sample_rate: f64,
 }
 
-fn fft_bin2freq(fft_size: usize, bin: usize) -> f64 {
+/// Frequency of a DC-centered bin, which may lie outside the clip's range.
+fn fft_bin2freq(fft_size: usize, bin: i64) -> f64 {
     (bin as f64 - (fft_size / 2) as f64) / fft_size as f64
 }
 
-fn fft_freq2bin(fft_size: usize, freq: f64) -> usize {
-    ((freq * fft_size as f64) + (fft_size / 2) as f64).round() as usize
+/// Nearest DC-centered bin for a frequency, which may lie outside the clip's
+/// range. Casting saturates, so absurd frequencies stay finite bin indices.
+fn fft_freq2bin(fft_size: usize, freq: f64) -> i64 {
+    ((freq * fft_size as f64) + (fft_size / 2) as f64).round() as i64
 }
 
 fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -3553,38 +3589,278 @@ mod tests {
         }
     }
 
+    /// Complex tone at `frequency` Hz in a 2.4 MSPS baseband stream.
+    fn tone_at(len: usize, frequency: f64) -> Vec<Complex<f32>> {
+        (0..len)
+            .map(|index| {
+                let phase = std::f64::consts::TAU * frequency * index as f64 / 2.4e6;
+                Complex::new(0.4 * phase.cos() as f32, 0.4 * phase.sin() as f32)
+            })
+            .collect()
+    }
+
+    /// `skip` drops the stream's startup transient: the STFT begins with an
+    /// implicit silence prefix, so its first frame is only partly filled and
+    /// spreads energy into bins that the reference edge would normally leave
+    /// empty. Steady state is what the zero-padding contract governs.
+    fn assert_iq_close(
+        actual: &[Complex<f32>],
+        expected: &[Complex<f32>],
+        skip: usize,
+        label: &str,
+    ) {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{label}: sample count differs"
+        );
+        assert!(expected.len() > skip, "{label}: reference is too short");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate().skip(skip) {
+            let tolerance = 1e-2 * expected.norm().max(1.0);
+            assert!(
+                (actual - expected).norm() <= tolerance,
+                "{label}: sample {index} differs ({actual} vs {expected})"
+            );
+        }
+    }
+
+    fn assert_audio_close(actual: &[f32], expected: &[f32], skip: usize, label: &str) {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{label}: sample count differs"
+        );
+        assert!(expected.len() > skip, "{label}: reference is too short");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate().skip(skip) {
+            let tolerance = 1e-2 * expected.abs().max(1.0);
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "{label}: sample {index} differs ({actual} vs {expected})"
+            );
+        }
+    }
+
+    /// A target entirely outside the clip band constructs, runs, and emits
+    /// nothing. Its output rate follows the full target band, not the (empty)
+    /// available subset.
     #[test]
-    fn clip_processor_rejects_out_of_band_target() {
+    fn clip_processor_zero_pads_fully_out_of_range_targets() {
         let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter, skipping FM containment test");
+            eprintln!("no GPU adapter, skipping FM out-of-range test");
             return;
         };
-        let descriptor = ClipDescriptor {
-            name: "Containment".into(),
-            frequency: 100e6,
-            sample_rate: 2.4e6,
-            reference_time: 0.0,
-            chunk_size: 12_000,
-            fft_size: 8192,
-            averaging_count: 8,
+        let descriptor = multi_descriptor();
+        // 200 kHz at 2.4 MSPS: 86 signal bins plus 5-bin margins each side.
+        let synthesis_len = 86 + 2 * 5;
+        let expected_rate = descriptor.sample_rate * synthesis_len as f64 / 1024.0;
+
+        for target in [80e6, 120e6] {
+            let parameters = fm_parameters(target);
+            let group = crate::processor::new_processor_group();
+            let (sender, receiver) = channel();
+            let mut processor = FmProcessor::new(&parameters, sender, &device, &queue, group);
+            processor.start_clip(1, &descriptor);
+            let clip = processor
+                .clips
+                .get(&1)
+                .unwrap_or_else(|| panic!("out-of-range target {target} must create a processor"));
+            assert!(
+                (clip.output_sample_rate - expected_rate).abs() < 1e-9,
+                "target {target} must keep the full target-band output rate"
+            );
+
+            let chunks = [
+                test_chunk(descriptor.chunk_size, 1),
+                test_chunk(descriptor.chunk_size, 2),
+            ];
+            for (index, chunk) in chunks.iter().enumerate() {
+                processor.process_chunk(1, index as isize, chunk);
+            }
+            processor.flush();
+            let messages: Vec<_> = receiver.try_iter().collect();
+            assert!(
+                !messages.iter().any(|message| matches!(
+                    message,
+                    FmMessage::StartTransmission { .. } | FmMessage::PushChunk { .. }
+                )),
+                "fully out-of-range target {target} must stay silent"
+            );
+        }
+    }
+
+    /// A partially overlapping target must match a reference clip in which the
+    /// same absolute signal and target band are fully inside the clip, so the
+    /// missing bins are real zeros. The reference clip is shifted by whole FFT
+    /// bins; an integer-bin tone shifts with it, making the two spectra equal.
+    #[test]
+    fn partial_out_of_range_target_matches_shifted_reference() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM partial-overlap test");
+            return;
         };
-        let mut parameters = FmProcessorParameters {
-            frequency: 100e6,
-            bandwidth: 200e3,
+        let sample_rate = 2.4e6;
+        let bin = sample_rate / 1024.0;
+        let shift_bins = 100.0;
+        // High side: target center +500 bins, right edge +543 > Nyquist.
+        // Low side: target center -490 bins, left edge -533 < -Nyquist.
+        for (target_bins, tone_bins) in [(500.0, 480.0), (-490.0, -480.0)] {
+            let descriptor = multi_descriptor();
+            let parameters = FmProcessorParameters {
+                frequency: descriptor.frequency + target_bins * bin,
+                bandwidth: 200e3,
+                squelch_db: -200.0,
+                squelch_hysteresis_db: 0.0,
+            };
+            let shift = if target_bins > 0.0 {
+                shift_bins
+            } else {
+                -shift_bins
+            };
+            let mut reference_descriptor = descriptor.clone();
+            reference_descriptor.frequency = descriptor.frequency + shift * bin;
+
+            let total = 4 * descriptor.chunk_size;
+            let chunks = |baseband: f64| {
+                tone_at(total, baseband)
+                    .chunks(descriptor.chunk_size)
+                    .map(|samples| RawIqSamples::CF32(samples.to_vec().into_boxed_slice()))
+                    .collect::<Vec<_>>()
+            };
+            let out_of_range_chunks = chunks(tone_bins * bin);
+            let reference_chunks = chunks((tone_bins - shift) * bin);
+
+            let (_, mut out_of_range) = run_composite(
+                &device,
+                &queue,
+                crate::processor::new_processor_group(),
+                &descriptor,
+                std::slice::from_ref(&parameters),
+                &out_of_range_chunks,
+            );
+            let (_, mut reference) = run_composite(
+                &device,
+                &queue,
+                crate::processor::new_processor_group(),
+                &reference_descriptor,
+                std::slice::from_ref(&parameters),
+                &reference_chunks,
+            );
+            let (out_iq, out_audio) = out_of_range.remove(0);
+            let (reference_iq, reference_audio) = reference.remove(0);
+            assert!(
+                !reference_iq.is_empty(),
+                "target {target_bins} bins: reference produced no IQ"
+            );
+            assert_iq_close(&out_iq, &reference_iq, 512, "partial-overlap IQ");
+            assert_audio_close(&out_audio, &reference_audio, 512, "partial-overlap audio");
+        }
+    }
+
+    /// A target wider than the clip zero-fills both sides while an in-band tone
+    /// still reaches the demodulator.
+    #[test]
+    fn target_wider_than_clip_zero_fills_both_sides() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM wide-target test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        let parameters = FmProcessorParameters {
+            frequency: descriptor.frequency,
+            bandwidth: 3e6,
             squelch_db: -200.0,
             squelch_hysteresis_db: 0.0,
         };
         let group = crate::processor::new_processor_group();
-        parameters.frequency = 120e6;
+        let (sender, receiver) = channel();
+        let mut processor = FmProcessor::new(&parameters, sender, &device, &queue, group);
+        processor.start_clip(1, &descriptor);
         assert!(
-            ClipProcessor::new(&device, &queue, group, 1, &descriptor, &parameters).is_none(),
-            "a target outside the clip band must be rejected"
+            processor.clips.contains_key(&1),
+            "a target wider than the clip must create a processor"
         );
-        parameters.frequency = 100e6;
+        let stream = tone_at(2 * descriptor.chunk_size, 2_000.0);
+        for (index, samples) in stream.chunks(descriptor.chunk_size).enumerate() {
+            let data = RawIqSamples::CF32(samples.to_vec().into_boxed_slice());
+            processor.process_chunk(1, index as isize, &data);
+        }
+        processor.flush();
+        let (iq, audio) = collect_output(&receiver);
         assert!(
-            ClipProcessor::new(&device, &queue, group, 1, &descriptor, &parameters).is_some(),
-            "an in-band target must create a clip processor"
+            !iq.is_empty(),
+            "an in-band tone must survive both-side zero padding"
         );
+        assert!(
+            iq.iter()
+                .all(|sample| sample.re.is_finite() && sample.im.is_finite())
+        );
+        assert!(audio.iter().all(|sample| sample.is_finite()));
+    }
+
+    /// Band edges, one available bin, and a small FFT must all construct and
+    /// run without panicking.
+    #[test]
+    fn out_of_range_edge_cases_construct_and_run() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM out-of-range edge-case test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        let bin = descriptor.sample_rate / 1024.0;
+        // 200 kHz is 86 bins wide (43 each side of center).
+        let targets = [
+            descriptor.frequency - 43.0 * bin, // right edge exactly at -Nyquist
+            descriptor.frequency + 555.0 * bin, // left edge exactly at +Nyquist
+            descriptor.frequency - 42.0 * bin, // one available bin, low edge
+            descriptor.frequency + 554.0 * bin, // one available bin, high edge
+        ];
+        for frequency in targets {
+            let parameters = FmProcessorParameters {
+                frequency,
+                bandwidth: 200e3,
+                squelch_db: -200.0,
+                squelch_hysteresis_db: 0.0,
+            };
+            let group = crate::processor::new_processor_group();
+            let (sender, receiver) = channel();
+            let mut processor = FmProcessor::new(&parameters, sender, &device, &queue, group);
+            processor.start_clip(1, &descriptor);
+            assert!(
+                processor.clips.contains_key(&1),
+                "edge target at {frequency} Hz must create a processor"
+            );
+            processor.process_chunk(1, 0, &test_chunk(descriptor.chunk_size, 3));
+            processor.flush();
+            let _ = receiver.try_iter().count();
+        }
+
+        // 2 kSPS gives a 4-bin FFT. A target entirely above it still works.
+        let small = ClipDescriptor {
+            name: "Small FFT".into(),
+            frequency: 100e6,
+            sample_rate: 2_000.0,
+            reference_time: 0.0,
+            chunk_size: 256,
+            fft_size: 4,
+            averaging_count: 1,
+        };
+        let parameters = FmProcessorParameters {
+            frequency: 100e6 + 1_500.0,
+            bandwidth: 400.0,
+            squelch_db: -200.0,
+            squelch_hysteresis_db: 0.0,
+        };
+        let group = crate::processor::new_processor_group();
+        let (sender, _receiver) = channel();
+        let mut processor = FmProcessor::new(&parameters, sender, &device, &queue, group);
+        processor.start_clip(1, &small);
+        assert!(
+            processor.clips.contains_key(&1),
+            "a target above a small-FFT clip must create a processor"
+        );
+        let silence = RawIqSamples::CF32(vec![Complex::new(0.0, 0.0); 256].into_boxed_slice());
+        processor.process_chunk(1, 0, &silence);
+        processor.flush();
     }
     // -----------------------------------------------------------------
     // Shared clip STFT and composite submission (tickets 0023, 0033)

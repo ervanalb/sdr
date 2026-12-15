@@ -355,18 +355,9 @@ fn clip_association_ui(
                     }
                 });
             }
-            Some(clip) => {
-                if !parameters.associated_clip_covers_target(&clip.descriptor) {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!(
-                            "Clip {} does not cover this processor's target band, so it will \
-                             produce no data.",
-                            clip.descriptor.name
-                        ),
-                    );
-                }
-            }
+            // A clip outside the target band is valid: the processor runs
+            // with zero-padded FFT bins rather than being marked as an error.
+            Some(_) => {}
         },
         None => {}
     }

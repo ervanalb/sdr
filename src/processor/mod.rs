@@ -83,8 +83,9 @@ pub struct ProcessorParameters {
     pub enabled: bool,
     pub specific_parameters: SpecificProcessorParameters,
     /// Optional document-scoped clip this processor is bound to. `None` runs
-    /// the processor on every clip whose frequency range contains its target
-    /// region; `Some(clip_id)` restricts it to that clip.
+    /// the processor on every clip; `Some(clip_id)` restricts it to that clip.
+    /// A clip outside the target band is valid: the processor zero-pads the
+    /// missing FFT bins instead of skipping the clip.
     #[serde(default)]
     pub associated_clip: Option<ClipId>,
 }
@@ -92,19 +93,11 @@ pub struct ProcessorParameters {
 impl ProcessorParameters {
     /// Whether this processor should receive events for `clip_id`.
     ///
-    /// An association narrows the candidate set; the processor's own
-    /// frequency-containment check still applies when it starts the clip.
+    /// An association narrows the candidate set; processors run on every
+    /// associated clip regardless of whether its range covers the target band.
     pub fn processes_clip(&self, clip_id: ClipId) -> bool {
         self.associated_clip
             .map_or(true, |associated| associated == clip_id)
-    }
-
-    /// Whether the clip covers this processor's target frequency band. Only
-    /// meaningful when `associated_clip` names an existing clip. An
-    /// out-of-band association is valid but produces no processor output.
-    pub fn associated_clip_covers_target(&self, descriptor: &ClipDescriptor) -> bool {
-        let (min, max) = self.specific_parameters.target_frequency_band();
-        descriptor.freq_min() <= min && max <= descriptor.freq_max()
     }
 }
 
@@ -175,18 +168,6 @@ mod tests {
         }
     }
 
-    fn descriptor(frequency: f64, sample_rate: f64) -> ClipDescriptor {
-        ClipDescriptor {
-            name: "Clip".to_string(),
-            frequency,
-            sample_rate,
-            reference_time: 0.0,
-            chunk_size: 1024,
-            fft_size: 8192,
-            averaging_count: 1,
-        }
-    }
-
     #[test]
     fn processes_clip_honors_the_association() {
         let all = parameters(None);
@@ -200,12 +181,15 @@ mod tests {
     }
 
     #[test]
-    fn association_coverage_checks_the_target_band() {
+    fn association_coverage_does_not_gate_processing() {
         let parameters = parameters(Some(1));
-        // 100 MHz clip at 2.4 MSPS covers 98.8-101.2 MHz; the default FM
-        // target band (100 MHz +/- 100 kHz) fits.
-        assert!(parameters.associated_clip_covers_target(&descriptor(100e6, 2.4e6)));
-        // A clip centered at 120 MHz does not cover the target band.
-        assert!(!parameters.associated_clip_covers_target(&descriptor(120e6, 2.4e6)));
+        // The target band of the default FM parameters is 100 MHz +/- 100 kHz.
+        // A clip whose range does not cover it is still processed; the clip
+        // zero-pads the bins outside its range.
+        assert!(parameters.processes_clip(1));
+        assert_eq!(
+            parameters.specific_parameters.target_frequency_band(),
+            (99.9e6, 100.1e6)
+        );
     }
 }
