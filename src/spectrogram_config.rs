@@ -21,8 +21,7 @@ impl Default for SpectrogramTargets {
     fn default() -> Self {
         SpectrogramTargets {
             target_bin_width: DEFAULT_TARGET_BIN_WIDTH,
-            target_megabytes_per_second_per_msps:
-                DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS,
+            target_megabytes_per_second_per_msps: DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS,
         }
     }
 }

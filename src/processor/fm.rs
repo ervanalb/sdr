@@ -1777,10 +1777,6 @@ impl ProcessorHistory for FmHistory {
         "FM Demodulator"
     }
 
-    fn has_data(&self) -> bool {
-        !self.transmissions.is_empty()
-    }
-
     fn as_any(&self) -> &dyn Any {
         self
     }

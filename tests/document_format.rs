@@ -8,8 +8,8 @@ use sdr::document::{
 };
 use sdr::hardware::RawIqSamples;
 use sdr::processor::ProcessorParameters;
-use sdr::processor::fm::FmProcessorParameters;
 use sdr::processor::SpecificProcessorParameters;
+use sdr::processor::fm::FmProcessorParameters;
 use sdr::spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size};
 use std::path::PathBuf;
 use std::sync::Arc;

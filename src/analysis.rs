@@ -182,12 +182,14 @@ impl Analysis {
         }
     }
 
-    pub fn process(
-        &mut self,
-        processor_parameters: &mut BTreeMap<ProcessorId, ProcessorParameters>,
-        document: &Document,
-        active_clips: &BTreeSet<ClipId>,
-    ) {
+    /// Drop all processor instances and histories, for a document switch.
+    pub fn reset(&mut self) {
+        *self = Analysis::new(self.device.clone(), self.queue.clone());
+    }
+
+    pub fn process(&mut self, document: &Document, active_clips: &BTreeSet<ClipId>) {
+        let processor_parameters = &document.processors;
+
         // 1. Add & remove processor states
         let mut removed_processors = vec![];
         self.processors.retain(|&processor_id, processor_state| {
@@ -227,7 +229,7 @@ impl Analysis {
 
         // Check for specific parameter changes (not name changes)
         for (processor_id, processor_state) in self.processors.iter_mut() {
-            let parameters = processor_parameters.get_mut(processor_id).unwrap();
+            let parameters = processor_parameters.get(processor_id).unwrap();
             // Only recreate if specific_parameters changed, not name or enabled
             if parameters.specific_parameters != processor_state.last_parameters.specific_parameters
             {

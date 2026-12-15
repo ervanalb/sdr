@@ -2,14 +2,12 @@ use egui::epaint::MarginF32;
 use egui::vec2;
 use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
-use sdr::document::{ActiveDocument, ProcessorId};
+use sdr::document::ActiveDocument;
 use sdr::document_graphics::DocumentGraphics;
 use sdr::format::{format_freq, format_time};
 use sdr::hardware::HardwareParams;
-use sdr::processor::ProcessorParameters;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::ui::{Viewport, paint_elided_text};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::LOOP_LENGTH;
@@ -55,7 +53,6 @@ pub fn ui(
     loop_active: bool,
     scroll_to_playhead: bool,
     processor_graphics: &mut ProcessorGraphics,
-    processor_parameters: &BTreeMap<ProcessorId, ProcessorParameters>,
 ) {
     let highest_freq = bands_info.highest_freq;
 
@@ -517,7 +514,7 @@ pub fn ui(
                 dt,
                 clip_id,
                 &mut focus_response,
-                processor_parameters,
+                &document.document,
                 analysis,
             );
 

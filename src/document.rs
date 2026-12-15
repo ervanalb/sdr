@@ -260,7 +260,10 @@ impl std::fmt::Display for LoadError {
             LoadError::InvalidReservedHeader(reserved) => {
                 write!(f, "invalid non-zero reserved header field {reserved:#x}")
             }
-            LoadError::PayloadBeyondEof { declared, available } => write!(
+            LoadError::PayloadBeyondEof {
+                declared,
+                available,
+            } => write!(
                 f,
                 "declared payload length {declared} exceeds the {available} bytes available"
             ),
@@ -375,9 +378,8 @@ mod legacy_v1 {
                     let fft_size =
                         resolve_fft_size(clip.descriptor.sample_rate, targets.target_bin_width);
                     let hop = fft_size as f64 / 2.0;
-                    let averaging_count = ((clip.descriptor.chunk_size as f64 / hop).round()
-                        as usize)
-                        .max(1);
+                    let averaging_count =
+                        ((clip.descriptor.chunk_size as f64 / hop).round() as usize).max(1);
                     let descriptor = crate::document::ClipDescriptor {
                         name: clip.descriptor.name,
                         frequency: clip.descriptor.frequency,
@@ -500,11 +502,7 @@ impl ActiveDocument {
 
         // Processor IDs are never reused; continue one past the largest ID in
         // the loaded document.
-        let next_processor_id = document
-            .processors
-            .keys()
-            .max()
-            .map_or(1, |id| id + 1);
+        let next_processor_id = document.processors.keys().max().map_or(1, |id| id + 1);
 
         ActiveDocument {
             document,
@@ -565,9 +563,9 @@ impl ActiveDocument {
     /// length is patched, and the temporary file is renamed into place.
     pub fn save_to_file(&self, path: &Path) -> Result<(), SaveError> {
         let temporary_path = temporary_save_path(path);
-        let result = self.write_v2(&temporary_path).and_then(|()| {
-            std::fs::rename(&temporary_path, path).map_err(SaveError::Io)
-        });
+        let result = self
+            .write_v2(&temporary_path)
+            .and_then(|()| std::fs::rename(&temporary_path, path).map_err(SaveError::Io));
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary_path);
         }
@@ -639,7 +637,10 @@ impl ActiveDocument {
         let declared = u64::from_le_bytes(header[8..16].try_into().unwrap());
         let available = file_len.saturating_sub(HEADER_LEN);
         if declared > available {
-            return Err(LoadError::PayloadBeyondEof { declared, available });
+            return Err(LoadError::PayloadBeyondEof {
+                declared,
+                available,
+            });
         }
         if declared < available {
             return Err(LoadError::TrailingFileBytes {
@@ -660,10 +661,7 @@ impl ActiveDocument {
         Ok(ActiveDocument::from_document(document))
     }
 
-    fn load_legacy_v1(
-        mut file: std::fs::File,
-        file_len: u64,
-    ) -> Result<ActiveDocument, LoadError> {
+    fn load_legacy_v1(mut file: std::fs::File, file_len: u64) -> Result<ActiveDocument, LoadError> {
         file.seek(SeekFrom::Start(0)).map_err(LoadError::Io)?;
         let saved: legacy_v1::SavedDocument =
             bincode::deserialize_from(&mut file).map_err(LoadError::MalformedLegacy)?;

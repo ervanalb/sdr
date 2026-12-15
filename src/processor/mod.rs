@@ -81,9 +81,6 @@ pub trait ProcessorHistory {
     /// Get a human-readable name for this processor type
     fn name(&self) -> &str;
 
-    /// Check if this processor has any data (e.g., transmissions, recordings, etc.)
-    fn has_data(&self) -> bool;
-
     /// Downcast this trait object to Any for type-specific operations
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;

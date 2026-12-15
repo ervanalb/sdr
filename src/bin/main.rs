@@ -7,17 +7,12 @@ use sdr::band_info::BandsInfo;
 use sdr::document::{ActiveDocument, ProcessorId, RecordingId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{Hardware, HardwareParams};
-use sdr::processor::ProcessorParameters;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::ui::Viewport;
 use sdr::ui_glyphs;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 mod ui;
-
-/// How often to check if processor parameters need to be saved (in seconds)
-const PROCESSOR_AUTOSAVE_INTERVAL_SECONDS: i64 = 10;
 
 /// Length of the loop buffer in seconds
 const LOOP_LENGTH: f64 = 120.0;
@@ -39,32 +34,6 @@ struct PlaybackState {
 enum PendingLoopAction {
     Play,
     Record,
-}
-
-fn get_processors_path() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let config_dir = dirs::data_local_dir()
-        .ok_or("Could not find local data directory")?
-        .join("sdr");
-
-    std::fs::create_dir_all(&config_dir)?;
-    Ok(config_dir.join("processors.json"))
-}
-
-fn save_processors(
-    processors: &BTreeMap<ProcessorId, ProcessorParameters>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = get_processors_path()?;
-    let json = serde_json::to_string_pretty(processors)?;
-    std::fs::write(path, json)?;
-    Ok(())
-}
-
-fn load_processors()
--> Result<BTreeMap<ProcessorId, ProcessorParameters>, Box<dyn std::error::Error>> {
-    let path = get_processors_path()?;
-    let data = std::fs::read_to_string(path)?;
-    let processors: BTreeMap<ProcessorId, ProcessorParameters> = serde_json::from_str(&data)?;
-    Ok(processors)
 }
 
 fn main() -> eframe::Result<()> {
@@ -107,9 +76,6 @@ struct SdrApp {
     hardware: Option<Hardware>,
     hardware_params: HardwareParams,
     viewport_state: Viewport,
-    processor_parameters: BTreeMap<ProcessorId, ProcessorParameters>,
-    last_saved_processors: BTreeMap<ProcessorId, ProcessorParameters>,
-    last_save_check: DateTime<Utc>,
     document: ActiveDocument,
     document_graphics: DocumentGraphics,
     playback_state: Option<PlaybackState>,
@@ -134,16 +100,10 @@ impl SdrApp {
         const BANDS_JSON: &str = include_str!("../../bands.json");
         let bands_info: BandsInfo = serde_json::from_str(BANDS_JSON).unwrap();
 
-        // Try to load processors from disk, or use defaults
-        let processor_parameters = load_processors().unwrap_or_default();
-
         Self {
             hardware: Some(Hardware::new()),
             hardware_params: HardwareParams::default(),
             viewport_state: Viewport::new(),
-            last_saved_processors: processor_parameters.clone(),
-            processor_parameters,
-            last_save_check: now,
             document: ActiveDocument::new(),
             document_graphics: DocumentGraphics::new(),
             playback_state: None,
@@ -164,11 +124,6 @@ impl SdrApp {
 
 impl eframe::App for SdrApp {
     fn on_exit(&mut self) {
-        // Save processors before exiting
-        if let Err(e) = save_processors(&self.processor_parameters) {
-            eprintln!("Failed to save processors on exit: {}", e);
-        }
-
         if let Some(hardware) = self.hardware.take() {
             hardware.shutdown();
         }
@@ -189,19 +144,6 @@ impl eframe::App for SdrApp {
         let dt_duration = now.signed_duration_since(self.prev_time);
         let dt = dt_duration.as_seconds_f64();
         self.prev_time = now;
-
-        // Periodically check if we need to save processors
-        let save_check_duration = now.signed_duration_since(self.last_save_check);
-        if save_check_duration.num_seconds() >= PROCESSOR_AUTOSAVE_INTERVAL_SECONDS {
-            self.last_save_check = now;
-            if self.processor_parameters != self.last_saved_processors {
-                if let Err(e) = save_processors(&self.processor_parameters) {
-                    eprintln!("Failed to save processors: {}", e);
-                } else {
-                    self.last_saved_processors = self.processor_parameters.clone();
-                }
-            }
-        }
 
         // Update hardware every frame
         let hardware_results = hardware.update(&mut self.hardware_params);
@@ -233,11 +175,8 @@ impl eframe::App for SdrApp {
         );
 
         // Analyze the document with all processors
-        self.analysis.process(
-            &mut self.processor_parameters,
-            &self.document.document,
-            &self.document.active_clips,
-        );
+        self.analysis
+            .process(&self.document.document, &self.document.active_clips);
 
         // Handle expiration (only in loop mode)
         if let Some(state) = &self.playback_state {
@@ -256,6 +195,8 @@ impl eframe::App for SdrApp {
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
                         self.document = ActiveDocument::new();
+                        self.analysis.reset();
+                        self.processor_graphics = ProcessorGraphics::new();
                         ui.close();
                     }
                     if ui.button("Open...").clicked() {
@@ -266,6 +207,8 @@ impl eframe::App for SdrApp {
                             match sdr::document::ActiveDocument::load_from_file(&path) {
                                 Ok(document) => {
                                     self.document = document;
+                                    self.analysis.reset();
+                                    self.processor_graphics = ProcessorGraphics::new();
                                     ui.close();
                                 }
                                 Err(e) => {
@@ -462,7 +405,7 @@ impl eframe::App for SdrApp {
             .show(root_ui, |ui| {
                 self.processor_graphics.ui(
                     ui,
-                    &mut self.processor_parameters,
+                    &mut self.document,
                     &mut self.analysis,
                     dt,
                     &mut self.delete_confirmation_processor,
@@ -644,7 +587,6 @@ impl eframe::App for SdrApp {
                 loop_active,
                 scroll_to_playhead,
                 &mut self.processor_graphics,
-                &self.processor_parameters,
             );
         });
 
@@ -667,6 +609,8 @@ impl eframe::App for SdrApp {
                         if ui.button("Yes").clicked() {
                             // Clear document and reset playhead
                             self.document = ActiveDocument::new();
+                            self.analysis.reset();
+                            self.processor_graphics = ProcessorGraphics::new();
                             self.playhead = 0.0;
 
                             // Start playback/recording with loop enabled
@@ -709,7 +653,7 @@ impl eframe::App for SdrApp {
                         }
 
                         if ui.button("Delete").clicked() {
-                            self.processor_parameters.remove(&processor_id);
+                            self.document.remove_processor(processor_id);
                             self.delete_confirmation_processor = None;
                         }
                     });
