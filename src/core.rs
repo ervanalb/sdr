@@ -2224,6 +2224,20 @@ mod tests {
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
         assert_eq!(core.preferences.processing_batch_target_ms, 30.0);
 
+        // The batch target is not document state: changing it leaves the
+        // document generation untouched.
+        let generation = core.generation;
+        assert!(
+            core.execute(CoreCommand::PreferencesSet {
+                target_bin_width_hz: None,
+                target_memory_mb_per_s_per_msps: None,
+                processing_batch_target_ms: Some(5.0),
+            })
+            .is_ok()
+        );
+        assert_eq!(core.generation, generation);
+        assert_eq!(core.preferences.processing_batch_target_ms, 5.0);
+
         let bad = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(0.0),
             target_memory_mb_per_s_per_msps: None,

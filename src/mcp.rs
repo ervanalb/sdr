@@ -1902,10 +1902,20 @@ mod tests {
         let prefs = execute_tool(
             &mut core,
             "preferences_set",
-            &json!({ "target_bin_width_hz": 250.0 }),
+            &json!({ "target_bin_width_hz": 250.0, "processing_batch_target_ms": 30.0 }),
         )
         .unwrap();
         assert_eq!(prefs["spectrogram"]["target_bin_width_hz"], 250.0);
+        assert_eq!(prefs["processing_batch_target_ms"], 30.0);
+
+        // Out-of-range values clamp to the documented bounds.
+        let prefs = execute_tool(
+            &mut core,
+            "preferences_set",
+            &json!({ "processing_batch_target_ms": 1.0 }),
+        )
+        .unwrap();
+        assert_eq!(prefs["processing_batch_target_ms"], 5.0);
     }
 
     #[test]

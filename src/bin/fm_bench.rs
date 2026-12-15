@@ -3,8 +3,10 @@
 //! Drives the production `FmProcessor` / `ClipProcessor` path exactly as the
 //! analysis thread does: raw IQ chunks are queued by `process_chunk` in
 //! parallel and flushed serially. All processors share one clip chain, so the
-//! shared STFT runs once per chunk and the chunk costs one submission
-//! regardless of the processor count.
+//! shared STFT runs once per chunk and each flushed batch costs one submission
+//! regardless of the processor count. `--batch-targets` varies the maximum
+//! span grouped into one submission; `--flush-chunks` varies how much backlog
+//! is queued before a flush.
 //! Optional `SDR_FM_PERF` instrumentation splits the time into stages.
 //!
 //! Examples:
