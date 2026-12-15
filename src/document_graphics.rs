@@ -1568,16 +1568,15 @@ impl ClipGraphics {
         let visible_name_bar_rect = name_bar_rect.intersect(figure_rect);
 
         let clip_interact_id = ui.scope_id().with("clip_interact");
-        // The body senses drags so a clip can be moved in time or frequency.
-        // Processor overlays are registered after this widget and keep pointer
-        // priority, so a drag starts only when the body itself owns the press.
-        let response = ui
-            .interact(
-                clip_interact_rect,
-                clip_interact_id,
-                egui::Sense::click_and_drag(),
-            )
-            .on_hover_cursor(egui::CursorIcon::Grab);
+        // The body senses clicks and drags for selection and processor
+        // overlays; clip movement starts from the head bar above it. Processor
+        // overlays are registered after this widget and keep pointer priority,
+        // so a press on one never reaches the clip body.
+        let response = ui.interact(
+            clip_interact_rect,
+            clip_interact_id,
+            egui::Sense::click_and_drag(),
+        );
 
         // Create separate interaction area for the head bar to enable dragging.
         // Only register it when the bar is visible or a drag is in progress so
@@ -1591,11 +1590,21 @@ impl ClipGraphics {
                         head_bar_id,
                         egui::Sense::click_and_drag(),
                     )
-                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal),
+                    .on_hover_cursor(egui::CursorIcon::AllScroll),
                 )
             } else {
                 None
             };
+
+        // The head bar is only registered once the clip is selected or hovered,
+        // so apply the move cursor directly as soon as the pointer is over the
+        // visible bar.
+        let pointer_on_name_bar = ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|pos| visible_name_bar_rect.contains(pos));
+        if pointer_on_name_bar && response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
+        }
 
         // Draw border based on selection and hover state
         let stroke = if is_selected {

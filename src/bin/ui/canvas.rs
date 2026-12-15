@@ -1610,6 +1610,7 @@ pub fn ui(
     sorted_draw_order.sort_by_key(|&(_clip_id, is_hovered)| is_hovered);
 
     document_graphics.hovered.clear();
+    let mut processor_band_clicked = false;
 
     for (clip_id, is_hovered) in sorted_draw_order.into_iter() {
         ui.push_id(ui.scope_id().with(("clip", clip_id)), |ui| {
@@ -1632,7 +1633,7 @@ pub fn ui(
             // before the clip's own drag starts below, so a press on a band
             // handle owns the drag instead of moving the clip.
             let mut focus_response = response.clone();
-            let processor_changed = processor_graphics.draw_clip(
+            let overlay = processor_graphics.draw_clip(
                 ui,
                 &figure_painter,
                 figure_rect,
@@ -1645,7 +1646,43 @@ pub fn ui(
                 analysis,
                 document_epoch,
             );
-            document_changed |= processor_changed;
+            document_changed |= overlay.changed;
+            processor_band_clicked |= overlay.band_clicked;
+            for band_body in &overlay.band_body_responses {
+                // The band body senses clicks so it can be selected; keep the
+                // clip's secondary-click selection and context menu working
+                // over it.
+                if band_body.secondary_clicked() {
+                    document_graphics.bring_to_top(clip_id);
+                    if !document_graphics.selected.contains(&clip_id) {
+                        document_graphics.selected.clear();
+                        document_graphics.selected.insert(clip_id);
+                    }
+                    if let Some(pos) = band_body.interact_pointer_pos() {
+                        let frequency = viewport.canvas_y(pos.y - figure_rect.top());
+                        if frequency.is_finite() {
+                            ui.ctx().memory_mut(|m| {
+                                m.data.insert_temp(channel_menu_frequency_id, frequency)
+                            });
+                        }
+                    }
+                }
+                band_body.context_menu(|ui| {
+                    let frequency = ui
+                        .ctx()
+                        .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+                    if clip_context_menu(
+                        ui,
+                        channels,
+                        frequency,
+                        document,
+                        processor_graphics,
+                        &mut open_clip_settings,
+                    ) {
+                        document_changed = true;
+                    }
+                });
+            }
 
             // Handle hover. The head bar is its own widget above the body, so
             // while the pointer is on the bar the body no longer reports hover.
@@ -1885,6 +1922,18 @@ pub fn ui(
                 clip_drag_state = None;
             }
         });
+    }
+
+    // A primary click on the canvas outside every processor band clears the
+    // band selection; clicking a band keeps it.
+    let canvas_primary_click = ui.input(|i| {
+        i.pointer.primary_clicked()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|pos| ui_rect.contains(pos))
+    });
+    if canvas_primary_click && !processor_band_clicked {
+        processor_graphics.clear_selection();
     }
 
     // Persist the drag state once per frame, after the loop may have started

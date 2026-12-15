@@ -14,8 +14,8 @@ use std::{
 type ProcessorInstanceId = usize;
 
 /// Height of the processor band's header bar, in screen pixels. The bar is the
-/// band's only drag target, mirroring the clip header above a clip.
-const BAND_HEADER_HEIGHT: f32 = 18.0;
+/// band's only drag target and matches the clip name bar's height.
+const BAND_HEADER_HEIGHT: f32 = 20.0;
 /// Width of each explicit bandwidth-resize grip at the header's ends. Grips are
 /// capped to a third of the header width so a short header still has a retune
 /// region between them.
@@ -62,6 +62,32 @@ impl BandDragMode {
 struct BandSpec {
     frequency: f64,
     bandwidth: f64,
+}
+
+/// The processor band selected on the canvas. The document epoch is part of
+/// the key because processor ids restart when a document is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessorSelection {
+    processor_id: ProcessorId,
+    document_epoch: u64,
+}
+
+/// What drawing a clip's processor overlays produced this frame.
+pub struct ProcessorOverlayOutput {
+    /// Whether an overlay edit committed a document change.
+    pub changed: bool,
+    /// Whether a primary press or click landed on a processor band.
+    pub band_clicked: bool,
+    /// Band body responses, one per drawn band, so the canvas can keep the
+    /// clip's context menu working over a band body.
+    pub band_body_responses: Vec<egui::Response>,
+}
+
+/// What drawing one processor band produced this frame.
+struct BandDrawOutcome {
+    changed: bool,
+    band_clicked: bool,
+    body_response: egui::Response,
 }
 
 /// Screen rect of a processor band's header bar.
@@ -212,6 +238,8 @@ pub struct ProcessorGraphics {
     filter_enabled: bool,
     /// In-progress canvas band edit, if any.
     band_drag: Option<ProcessorBandDrag>,
+    /// Processor band selected on the canvas, if any.
+    selected: Option<ProcessorSelection>,
     /// Processor created outside the sidebar that should open its name/setup
     /// editor on the next sidebar frame.
     pending_focus: Option<ProcessorId>,
@@ -223,6 +251,7 @@ impl ProcessorGraphics {
             uis: BTreeMap::new(),
             filter_enabled: false,
             band_drag: None,
+            selected: None,
             pending_focus: None,
         }
     }
@@ -232,6 +261,12 @@ impl ProcessorGraphics {
     /// the same.
     pub fn request_focus(&mut self, processor_id: ProcessorId) {
         self.pending_focus = Some(processor_id);
+    }
+
+    /// Clear the selected canvas band. Called when a click lands outside every
+    /// processor band.
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
     }
 
     /// Render the entire right sidebar with all processors.
@@ -494,15 +529,24 @@ impl ProcessorGraphics {
         document: &mut Document,
         analysis: &mut Analysis,
         document_epoch: u64,
-    ) -> bool {
-        // A drag from a replaced document is discarded: processor ids restart
-        // per document.
+    ) -> ProcessorOverlayOutput {
+        // A drag or selection from a replaced document is discarded:
+        // processor ids restart per document.
         if self
             .band_drag
             .as_ref()
             .is_some_and(|drag| drag.document_epoch != document_epoch)
         {
             self.band_drag = None;
+        }
+        if self.selected.is_some_and(|selection| {
+            selection.document_epoch != document_epoch
+                || !document
+                    .processors
+                    .get(&selection.processor_id)
+                    .is_some_and(|parameters| parameters.enabled)
+        }) {
+            self.selected = None;
         }
 
         let Some((start_time, end_time, sample_rate)) = document.clips.get(&clip_id).map(|clip| {
@@ -512,12 +556,19 @@ impl ProcessorGraphics {
                 clip.descriptor.sample_rate,
             )
         }) else {
-            return false;
+            return ProcessorOverlayOutput {
+                changed: false,
+                band_clicked: false,
+                band_body_responses: Vec::new(),
+            };
         };
 
         let mut changed = false;
+        let mut band_clicked = false;
+        let mut band_body_responses = Vec::new();
         let uis = &mut self.uis;
         let band_drag = &mut self.band_drag;
+        let selected = &mut self.selected;
         for (processor_id, parameters) in document.processors.iter_mut() {
             // Associated processors overlay only the clip they are bound to.
             if !parameters.enabled || !parameters.processes_clip(clip_id) {
@@ -528,7 +579,7 @@ impl ProcessorGraphics {
                 // The band is registered before transmission overlays, so
                 // transmission clicks/context menus keep priority in their
                 // own regions.
-                if draw_processor_band(
+                if let Some(outcome) = draw_processor_band(
                     ui,
                     figure_painter,
                     figure_rect,
@@ -543,8 +594,11 @@ impl ProcessorGraphics {
                     &mut parameters.specific_parameters,
                     clip_name_bar,
                     band_drag,
+                    selected,
                 ) {
-                    changed = true;
+                    changed |= outcome.changed;
+                    band_clicked |= outcome.band_clicked;
+                    band_body_responses.push(outcome.body_response);
                 }
 
                 if let Some((instance_id, history)) =
@@ -570,17 +624,21 @@ impl ProcessorGraphics {
             // finish stale work for the old target band.
             analysis.invalidate("processor band drag committed");
         }
-        changed
+        ProcessorOverlayOutput {
+            changed,
+            band_clicked,
+            band_body_responses,
+        }
     }
 }
 
 /// Draw and edit one processor's target band across the clip's time range.
 ///
-/// The band body is display-only. A header bar above it is the drag target:
-/// dragging the center retunes and dragging either end grip resizes bandwidth.
-/// Returns whether a drag was committed. `specific` is the live processor
-/// parameters; the document is never mutated during a preview, only once on
-/// release.
+/// The band body selects the band on click. A header bar above it is shown
+/// while the band is hovered or selected and is the drag target: dragging the
+/// center retunes and dragging either end grip resizes bandwidth. `specific`
+/// is the live processor parameters; the document is never mutated during a
+/// preview, only once on release.
 #[allow(clippy::too_many_arguments)]
 fn draw_processor_band(
     ui: &mut egui::Ui,
@@ -597,16 +655,17 @@ fn draw_processor_band(
     specific: &mut SpecificProcessorParameters,
     clip_name_bar: Option<egui::Rect>,
     drag: &mut Option<ProcessorBandDrag>,
-) -> bool {
+    selected: &mut Option<ProcessorSelection>,
+) -> Option<BandDrawOutcome> {
     let (frequency, bandwidth) = specific.band_center_bandwidth();
     if !frequency.is_finite() || !bandwidth.is_finite() || bandwidth <= 0.0 {
-        return false;
+        return None;
     }
 
     if drag.as_ref().is_some_and(|state| {
         state.processor_id != processor_id || state.document_epoch != document_epoch
     }) {
-        return false;
+        return None;
     }
 
     // Escape cancels the whole drag without touching the processor.
@@ -615,12 +674,9 @@ fn draw_processor_band(
     }) && ui.input(|i| i.key_pressed(egui::Key::Escape))
     {
         *drag = None;
-        return false;
+        return None;
     }
 
-    let drag_active = drag
-        .as_ref()
-        .is_some_and(|state| state.processor_id == processor_id);
     let active_mode = drag
         .as_ref()
         .and_then(|state| (state.processor_id == processor_id).then_some(state.mode));
@@ -648,20 +704,20 @@ fn draw_processor_band(
     );
     let visible_rect = band_rect.intersect(figure_rect);
     if !visible_rect.is_positive() {
-        return false;
+        return None;
     }
 
     // The header is the band's only drag target. It sits above the band top
     // and is pinned to the figure edge when the band reaches it. Only the
     // header senses drags, so a press on the band body never starts a retune
-    // or resize.
-    // Hover-only: clicks and context menus on the band body reach the clip
-    // beneath it, keeping selection and menus working. Registered before the
-    // header so the header stays on top where the two overlap.
+    // or resize. The body senses clicks to select the band; the canvas keeps
+    // the clip context menu available over it through the returned response.
+    // Registered before the header so the header stays on top where the two
+    // overlap.
     let body_response = ui.interact(
         visible_rect,
         ui.scope_id().with("processor_band_body"),
-        egui::Sense::hover(),
+        egui::Sense::click(),
     );
     let header_rect = band_header_rect_avoiding_clip_bar(
         band_header_rect(visible_rect, figure_rect),
@@ -677,6 +733,23 @@ fn draw_processor_band(
             egui::Sense::drag(),
         )
     });
+
+    let selection = ProcessorSelection {
+        processor_id,
+        document_epoch,
+    };
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
+    let body_clicked = body_response.clicked_by(egui::PointerButton::Primary);
+    let header_hovered = header_response
+        .as_ref()
+        .is_some_and(|response| response.hovered());
+    let header_pressed = header_hovered && primary_pressed;
+    let header_clicked = header_hovered && primary_clicked;
+    if body_clicked || header_pressed {
+        *selected = Some(selection);
+    }
+    let is_selected = *selected == Some(selection);
 
     if let Some(pointer) = header_response
         .as_ref()
@@ -751,16 +824,18 @@ fn draw_processor_band(
         }
     }
 
-    // Visuals: a translucent body with a center line, and an opaque header bar
-    // carrying the label and the drag grips.
+    // Visuals: a translucent body with a center line, and a header bar styled
+    // like the clip name bar that appears on hover or selection.
     let accent = ui.visuals().selection.bg_fill;
-    let hovered = header_response
+    let dragging_now = drag
         .as_ref()
-        .is_some_and(|response| response.hovered())
-        || body_response.hovered();
-    let fill_alpha = if drag_active {
+        .is_some_and(|state| state.processor_id == processor_id);
+    let pointer_on_band = ui.rect_contains_pointer(visible_rect)
+        || (header_rect.is_positive() && ui.rect_contains_pointer(header_rect));
+    let hovered = header_hovered || body_response.hovered() || pointer_on_band;
+    let fill_alpha = if dragging_now {
         90
-    } else if hovered {
+    } else if hovered || is_selected {
         48
     } else {
         24
@@ -789,34 +864,27 @@ fn draw_processor_band(
         );
     }
 
-    // An empty header (fully hidden behind the clip name bar) is not drawn.
-    if header_rect.is_positive() {
-        let header_fill = if drag_active { 235 } else { 210 };
-        figure_painter.rect_filled(
-            header_rect,
-            2.0,
-            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), header_fill),
-        );
-        figure_painter.rect_stroke(
-            header_rect,
-            2.0,
-            egui::Stroke::new(1.0, accent),
-            egui::StrokeKind::Inside,
-        );
-        let grip_y = egui::Rangef::new(header_rect.top() + 4.0, header_rect.bottom() - 4.0);
-        for x in [header_rect.left() + 6.0, header_rect.right() - 6.0] {
-            for dx in [-1.5, 1.5] {
-                figure_painter.vline(x + dx, grip_y, egui::Stroke::new(1.0, egui::Color32::BLACK));
-            }
-        }
+    // The header is shown only while the band is hovered or selected. An
+    // empty header (fully hidden behind the clip name bar) is not drawn.
+    let show_header = header_rect.is_positive() && (hovered || is_selected || dragging_now);
+    if show_header {
+        // Match the clip name bar: the selected color while selected,
+        // otherwise the hover color, with an unrounded fill and black text.
+        let header_fill = if is_selected || dragging_now {
+            ui.visuals().widgets.active.fg_stroke.color
+        } else {
+            ui.visuals().widgets.hovered.bg_stroke.color
+        };
+        figure_painter.rect_filled(header_rect, 0.0, header_fill);
 
         let label = format!(
             "{name}  {}  {}",
             format_freq_compact(drawn.frequency),
             format_freq_compact(drawn.bandwidth)
         );
-        let label_left = header_rect.left() + BAND_HEADER_HANDLE_WIDTH;
-        let label_right = (header_rect.right() - BAND_HEADER_HANDLE_WIDTH).max(label_left);
+        let padding = 4.0;
+        let label_left = header_rect.left() + padding;
+        let label_right = (header_rect.right() - padding).max(label_left);
         paint_elided_text(
             figure_painter,
             egui::Rect::from_min_max(
@@ -824,7 +892,7 @@ fn draw_processor_band(
                 egui::pos2(label_right, header_rect.bottom()),
             ),
             label,
-            egui::FontId::proportional(11.0),
+            egui::FontId::proportional(14.0),
             egui::Color32::BLACK,
             false,
             false,
@@ -843,7 +911,11 @@ fn draw_processor_band(
         }
     }
 
-    committed
+    Some(BandDrawOutcome {
+        changed: committed,
+        band_clicked: body_clicked || header_pressed || header_clicked || dragging_now,
+        body_response,
+    })
 }
 
 /// Per-processor clip association selector. "All matching clips" maps to
