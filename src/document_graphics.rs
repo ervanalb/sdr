@@ -1284,7 +1284,7 @@ impl ClipGraphics {
         is_selected: bool,
         is_hovered: bool,
         is_being_dragged: bool,
-    ) -> (egui::Response, Option<egui::Response>) {
+    ) -> (egui::Response, Option<egui::Response>, egui::Rect) {
         let y_top = viewport.screen_space_y(self.descriptor.freq_max());
         let y_bottom = viewport.screen_space_y(self.descriptor.freq_min());
 
@@ -1361,11 +1361,16 @@ impl ClipGraphics {
 
         // Extend interaction area to include name bar above the clip
         let bar_height = 20.0;
+        let name_bar_rect = Rect::from_min_max(
+            egui::pos2(clip_rect.min.x, clip_rect.min.y - bar_height),
+            egui::pos2(clip_rect.max.x, clip_rect.min.y),
+        );
         let clip_rect_with_bar =
             Rect::from_min_max(clip_rect.min - egui::vec2(0.0, bar_height), clip_rect.max);
 
         // Intersect with figure_rect to prevent interaction outside the visible area
         let clip_interact_rect = clip_rect_with_bar.intersect(figure_rect);
+        let visible_name_bar_rect = name_bar_rect.intersect(figure_rect);
 
         let clip_interact_id = ui.scope_id().with("clip_interact");
         // The body senses drags so a clip can be moved in time or frequency.
@@ -1384,16 +1389,14 @@ impl ClipGraphics {
         // an unselected, unhovered clip has no invisible interactive strip.
         let head_bar_response =
             if head_bar_is_interactive(is_selected, is_hovered, is_being_dragged) {
-                let head_bar_rect = egui::Rect::from_min_max(
-                    egui::pos2(clip_rect.min.x, clip_rect.min.y - bar_height),
-                    egui::pos2(clip_rect.max.x, clip_rect.min.y),
-                )
-                .intersect(figure_rect);
-
                 let head_bar_id = ui.scope_id().with("clip_head_bar");
                 Some(
-                    ui.interact(head_bar_rect, head_bar_id, egui::Sense::click_and_drag())
-                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal),
+                    ui.interact(
+                        visible_name_bar_rect,
+                        head_bar_id,
+                        egui::Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal),
                 )
             } else {
                 None
@@ -1448,7 +1451,7 @@ impl ClipGraphics {
             }
         }
 
-        (response, head_bar_response)
+        (response, head_bar_response, visible_name_bar_rect)
     }
 }
 

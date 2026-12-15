@@ -79,6 +79,38 @@ fn band_header_rect(visible_band: egui::Rect, figure_rect: egui::Rect) -> egui::
     .intersect(figure_rect)
 }
 
+/// Keep a band header from covering the clip's name bar.
+///
+/// The clip name bar is registered after the processor overlay, so a press that
+/// lands on an overlapping header would be routed to the band instead of
+/// starting a clip drag. Shift the header above the name bar; when there is no
+/// room there (the bar reaches the figure top), collapse the header to an empty
+/// rect so the clip bar keeps the press. The band then has no reachable header
+/// at that clip position, which is the conservative choice: clip dragging is
+/// never lost, and the header still works wherever it does not overlap.
+fn band_header_rect_avoiding_clip_bar(
+    header: egui::Rect,
+    clip_name_bar: Option<egui::Rect>,
+    figure_rect: egui::Rect,
+) -> egui::Rect {
+    let Some(clip_name_bar) = clip_name_bar else {
+        return header;
+    };
+    if !header.intersects(clip_name_bar) {
+        return header;
+    }
+    let top = (clip_name_bar.top() - header.height()).max(figure_rect.top());
+    let bottom = clip_name_bar.top().min(figure_rect.bottom());
+    if bottom <= top {
+        egui::Rect::NOTHING
+    } else {
+        egui::Rect::from_min_max(
+            egui::pos2(header.left(), top),
+            egui::pos2(header.right(), bottom),
+        )
+    }
+}
+
 /// Which drag a press inside a header starts. The center retunes; the end grips
 /// resize bandwidth. A press outside the header starts nothing.
 fn header_hit(pos: egui::Pos2, header_rect: egui::Rect) -> Option<BandDragMode> {
@@ -458,6 +490,7 @@ impl ProcessorGraphics {
         dt: f64,
         clip_id: ClipId,
         clip_response: &mut egui::Response,
+        clip_name_bar: Option<egui::Rect>,
         document: &mut Document,
         analysis: &mut Analysis,
         document_epoch: u64,
@@ -508,6 +541,7 @@ impl ProcessorGraphics {
                     document_epoch,
                     &parameters.name,
                     &mut parameters.specific_parameters,
+                    clip_name_bar,
                     band_drag,
                 ) {
                     changed = true;
@@ -561,6 +595,7 @@ fn draw_processor_band(
     document_epoch: u64,
     name: &str,
     specific: &mut SpecificProcessorParameters,
+    clip_name_bar: Option<egui::Rect>,
     drag: &mut Option<ProcessorBandDrag>,
 ) -> bool {
     let (frequency, bandwidth) = specific.band_center_bandwidth();
@@ -628,14 +663,24 @@ fn draw_processor_band(
         ui.scope_id().with("processor_band_body"),
         egui::Sense::hover(),
     );
-    let header_rect = band_header_rect(visible_rect, figure_rect);
-    let header_response = ui.interact(
-        header_rect,
-        ui.scope_id().with("processor_band_header"),
-        egui::Sense::drag(),
+    let header_rect = band_header_rect_avoiding_clip_bar(
+        band_header_rect(visible_rect, figure_rect),
+        clip_name_bar,
+        figure_rect,
     );
+    // An empty header (no room above the clip name bar) is not registered, so
+    // a press there reaches the clip head bar underneath.
+    let header_response = header_rect.is_positive().then(|| {
+        ui.interact(
+            header_rect,
+            ui.scope_id().with("processor_band_header"),
+            egui::Sense::drag(),
+        )
+    });
 
-    if let Some(pointer) = header_response.hover_pos()
+    if let Some(pointer) = header_response
+        .as_ref()
+        .and_then(|response| response.hover_pos())
         && let Some(mode) = header_hit(pointer, header_rect)
     {
         ui.ctx().set_cursor_icon(mode.cursor());
@@ -651,7 +696,9 @@ fn draw_processor_band(
     // Egui starts a drag for any pointer button; a secondary drag is the
     // canvas zoom and must not move the band.
     if drag.is_none()
-        && header_response.drag_started_by(egui::PointerButton::Primary)
+        && header_response
+            .as_ref()
+            .is_some_and(|response| response.drag_started_by(egui::PointerButton::Primary))
         && let Some(press) = ui.input(|i| i.pointer.press_origin())
         && let Some(mode) = band_drag_start(press, header_rect, drag.is_some())
     {
@@ -707,7 +754,10 @@ fn draw_processor_band(
     // Visuals: a translucent body with a center line, and an opaque header bar
     // carrying the label and the drag grips.
     let accent = ui.visuals().selection.bg_fill;
-    let hovered = header_response.hovered() || body_response.hovered();
+    let hovered = header_response
+        .as_ref()
+        .is_some_and(|response| response.hovered())
+        || body_response.hovered();
     let fill_alpha = if drag_active {
         90
     } else if hovered {
@@ -739,54 +789,59 @@ fn draw_processor_band(
         );
     }
 
-    let header_fill = if drag_active { 235 } else { 210 };
-    figure_painter.rect_filled(
-        header_rect,
-        2.0,
-        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), header_fill),
-    );
-    figure_painter.rect_stroke(
-        header_rect,
-        2.0,
-        egui::Stroke::new(1.0, accent),
-        egui::StrokeKind::Inside,
-    );
-    let grip_y = egui::Rangef::new(header_rect.top() + 4.0, header_rect.bottom() - 4.0);
-    for x in [header_rect.left() + 6.0, header_rect.right() - 6.0] {
-        for dx in [-1.5, 1.5] {
-            figure_painter.vline(x + dx, grip_y, egui::Stroke::new(1.0, egui::Color32::BLACK));
+    // An empty header (fully hidden behind the clip name bar) is not drawn.
+    if header_rect.is_positive() {
+        let header_fill = if drag_active { 235 } else { 210 };
+        figure_painter.rect_filled(
+            header_rect,
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), header_fill),
+        );
+        figure_painter.rect_stroke(
+            header_rect,
+            2.0,
+            egui::Stroke::new(1.0, accent),
+            egui::StrokeKind::Inside,
+        );
+        let grip_y = egui::Rangef::new(header_rect.top() + 4.0, header_rect.bottom() - 4.0);
+        for x in [header_rect.left() + 6.0, header_rect.right() - 6.0] {
+            for dx in [-1.5, 1.5] {
+                figure_painter.vline(x + dx, grip_y, egui::Stroke::new(1.0, egui::Color32::BLACK));
+            }
+        }
+
+        let label = format!(
+            "{name}  {}  {}",
+            format_freq_compact(drawn.frequency),
+            format_freq_compact(drawn.bandwidth)
+        );
+        let label_left = header_rect.left() + BAND_HEADER_HANDLE_WIDTH;
+        let label_right = (header_rect.right() - BAND_HEADER_HANDLE_WIDTH).max(label_left);
+        paint_elided_text(
+            figure_painter,
+            egui::Rect::from_min_max(
+                egui::pos2(label_left, header_rect.top()),
+                egui::pos2(label_right, header_rect.bottom()),
+            ),
+            label,
+            egui::FontId::proportional(11.0),
+            egui::Color32::BLACK,
+            false,
+            false,
+        );
+
+        let mode_hint = active_mode.map_or(
+            "drag the header to retune, or a grip to resize",
+            BandDragMode::hint,
+        );
+        if let Some(header_response) = header_response {
+            let _ = header_response.on_hover_text(format!(
+                "{} center, {} bandwidth — {mode_hint}",
+                format_freq_compact(drawn.frequency),
+                format_freq_compact(drawn.bandwidth),
+            ));
         }
     }
-
-    let label = format!(
-        "{name}  {}  {}",
-        format_freq_compact(drawn.frequency),
-        format_freq_compact(drawn.bandwidth)
-    );
-    let label_left = header_rect.left() + BAND_HEADER_HANDLE_WIDTH;
-    let label_right = (header_rect.right() - BAND_HEADER_HANDLE_WIDTH).max(label_left);
-    paint_elided_text(
-        figure_painter,
-        egui::Rect::from_min_max(
-            egui::pos2(label_left, header_rect.top()),
-            egui::pos2(label_right, header_rect.bottom()),
-        ),
-        label,
-        egui::FontId::proportional(11.0),
-        egui::Color32::BLACK,
-        false,
-        false,
-    );
-
-    let mode_hint = active_mode.map_or(
-        "drag the header to retune, or a grip to resize",
-        BandDragMode::hint,
-    );
-    let _ = header_response.on_hover_text(format!(
-        "{} center, {} bandwidth — {mode_hint}",
-        format_freq_compact(drawn.frequency),
-        format_freq_compact(drawn.bandwidth),
-    ));
 
     committed
 }
@@ -1130,6 +1185,51 @@ mod tests {
         let pinned = band_header_rect(at_top, figure);
         assert_eq!(pinned.top(), figure.top());
         assert!((pinned.height() - BAND_HEADER_HEIGHT).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn band_header_yields_the_clip_name_bar_to_the_clip() {
+        let figure = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        // A band whose top edge is the clip top, and the 20 px name bar above
+        // that clip body. The unadjusted header sits inside the name bar.
+        let band = egui::Rect::from_min_max(egui::pos2(50.0, 120.0), egui::pos2(250.0, 160.0));
+        let name_bar = egui::Rect::from_min_max(egui::pos2(50.0, 100.0), egui::pos2(250.0, 120.0));
+        let header = band_header_rect(band, figure);
+        assert!(header.intersects(name_bar));
+        let press_in_bar = egui::pos2(200.0, 110.0);
+
+        let adjusted = band_header_rect_avoiding_clip_bar(header, Some(name_bar), figure);
+        // `Rect::intersects` counts touching edges, so compare the boundary
+        // directly: the header ends where the name bar begins.
+        assert!(adjusted.bottom() <= name_bar.top());
+        assert!(!adjusted.contains(press_in_bar));
+        assert_eq!(adjusted.bottom(), name_bar.top());
+        assert!((adjusted.height() - BAND_HEADER_HEIGHT).abs() < f32::EPSILON);
+
+        // A press in the name bar no longer starts a band drag; the shifted
+        // header still retunes where it now sits.
+        assert_eq!(header_hit(press_in_bar, header), Some(BandDragMode::Retune));
+        assert_eq!(header_hit(press_in_bar, adjusted), None);
+        assert_eq!(
+            header_hit(egui::pos2(200.0, 90.0), adjusted),
+            Some(BandDragMode::Retune)
+        );
+
+        // When the name bar reaches the figure top there is no room above it:
+        // the header collapses so the clip bar keeps every press there.
+        let pinned_header =
+            egui::Rect::from_min_max(egui::pos2(50.0, 0.0), egui::pos2(250.0, 18.0));
+        let top_bar = egui::Rect::from_min_max(egui::pos2(50.0, 0.0), egui::pos2(250.0, 20.0));
+        let collapsed = band_header_rect_avoiding_clip_bar(pinned_header, Some(top_bar), figure);
+        assert!(!collapsed.is_positive());
+        assert_eq!(header_hit(egui::pos2(200.0, 10.0), collapsed), None);
+
+        // Headers that do not overlap the bar are unchanged.
+        let clear_bar = egui::Rect::from_min_max(egui::pos2(50.0, 180.0), egui::pos2(250.0, 200.0));
+        assert_eq!(
+            band_header_rect_avoiding_clip_bar(header, Some(clear_bar), figure),
+            header
+        );
     }
 
     #[test]

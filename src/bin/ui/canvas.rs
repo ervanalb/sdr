@@ -1505,7 +1505,7 @@ pub fn ui(
             let is_being_dragged = clip_drag_state
                 .as_ref()
                 .is_some_and(|state| state.clip_id == clip_id);
-            let (response, head_bar_response) = clip.draw(
+            let (response, head_bar_response, clip_name_bar_rect) = clip.draw(
                 ui,
                 &figure_painter,
                 figure_rect,
@@ -1527,6 +1527,7 @@ pub fn ui(
                 dt,
                 clip_id,
                 &mut focus_response,
+                Some(clip_name_bar_rect),
                 &mut document.document,
                 analysis,
                 document_epoch,
