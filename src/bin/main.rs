@@ -94,6 +94,7 @@ struct SdrApp {
     preferences_bin_width_text: String,
     preferences_memory_text: String,
     preferences_error: Option<String>,
+    clip_settings_error: Option<String>,
 }
 
 impl SdrApp {
@@ -148,6 +149,7 @@ impl SdrApp {
             preferences_store,
             preferences_window_open: false,
             preferences_error: None,
+            clip_settings_error: None,
         }
     }
 
@@ -225,6 +227,129 @@ impl SdrApp {
                 }
             });
         self.preferences_window_open = open;
+    }
+
+    /// Per-clip spectrogram override editor for the current selection.
+    /// Changes apply immediately to every selected clip; a device-limit
+    /// violation leaves all selected clips at their previous settings.
+    fn clip_settings_ui(&mut self, ui: &mut egui::Ui, max_storage_buffer_binding_size: u64) {
+        ui.add_space(8.0);
+        ui.heading("Clip settings");
+
+        let selection = self.document_graphics.selected.clone();
+        let clips: Vec<(usize, usize, usize)> = selection
+            .iter()
+            .filter_map(|clip_id| {
+                self.document.document.clips.get(clip_id).map(|clip| {
+                    (
+                        *clip_id,
+                        clip.descriptor.fft_size,
+                        clip.descriptor.averaging_count,
+                    )
+                })
+            })
+            .collect();
+
+        if clips.is_empty() {
+            ui.label("Select one or more clips to edit their spectrogram settings.");
+            return;
+        }
+
+        let common_fft = clips[0].1;
+        let fft_mixed = clips.iter().any(|(_, fft, _)| *fft != common_fft);
+        let common_averaging = clips[0].2;
+        let averaging_mixed = clips
+            .iter()
+            .any(|(_, _, averaging)| *averaging != common_averaging);
+
+        ui.label(format!(
+            "{} clip{} selected; changes apply to all of them.",
+            clips.len(),
+            if clips.len() == 1 { "" } else { "s" }
+        ));
+
+        let mut requested_fft = None;
+        let mut requested_averaging = None;
+
+        ui.horizontal(|ui| {
+            ui.label("FFT size (bins):");
+            let mut chosen = if fft_mixed { 0 } else { common_fft };
+            egui::ComboBox::from_id_salt("clip_settings_fft_size")
+                .selected_text(if fft_mixed {
+                    "Mixed".to_string()
+                } else {
+                    common_fft.to_string()
+                })
+                .show_ui(ui, |ui| {
+                    for size in
+                        sdr::spectrogram_config::fft_size_options(max_storage_buffer_binding_size)
+                    {
+                        ui.selectable_value(&mut chosen, size, size.to_string());
+                    }
+                });
+            if chosen != 0 && (fft_mixed || chosen != common_fft) {
+                requested_fft = Some(chosen);
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Averaging count:");
+            let mut chosen = common_averaging.max(1);
+            let response = ui.add(
+                egui::DragValue::new(&mut chosen)
+                    .range(1..=1_000_000)
+                    .speed(1.0),
+            );
+            if averaging_mixed {
+                ui.label("Mixed");
+            }
+            if response.changed() && (averaging_mixed || chosen != common_averaging) {
+                requested_averaging = Some(chosen);
+            }
+        });
+
+        if ui
+            .button("Reset to default")
+            .on_hover_text(
+                "Re-resolve both values from the current default targets at each \
+                 clip's sample rate.",
+            )
+            .clicked()
+        {
+            match self
+                .document
+                .reset_selected_spectrogram_settings(&selection, max_storage_buffer_binding_size)
+            {
+                Ok(()) => self.clip_settings_error = None,
+                Err(error) => self.clip_settings_error = Some(error.to_string()),
+            }
+        }
+
+        if let Some(fft_size) = requested_fft {
+            match self.document.set_selected_fft_size(
+                &selection,
+                fft_size,
+                max_storage_buffer_binding_size,
+            ) {
+                Ok(()) => self.clip_settings_error = None,
+                Err(error) => self.clip_settings_error = Some(error.to_string()),
+            }
+        }
+
+        if let Some(averaging_count) = requested_averaging {
+            match self.document.set_selected_averaging_count(
+                &selection,
+                averaging_count,
+                max_storage_buffer_binding_size,
+            ) {
+                Ok(()) => self.clip_settings_error = None,
+                Err(error) => self.clip_settings_error = Some(error.to_string()),
+            }
+        }
+
+        if let Some(error) = &self.clip_settings_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
     }
 }
 
@@ -547,6 +672,12 @@ impl eframe::App for SdrApp {
             .default_size(450.0)
             .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
             .show(root_ui, |ui| {
+                let max_storage_buffer_binding_size = wgpu_render_state
+                    .device
+                    .limits()
+                    .max_storage_buffer_binding_size;
+                self.clip_settings_ui(ui, max_storage_buffer_binding_size);
+                ui.separator();
                 self.processor_graphics.ui(
                     ui,
                     &mut self.document,

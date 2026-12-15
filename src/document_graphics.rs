@@ -1,6 +1,7 @@
 use crate::{
     document::{ClipDescriptor, ClipId, Document},
     hardware::RawIqSamples,
+    spectrogram_config::{SEGMENT_HEIGHT, batch_grouping},
     ui::Viewport,
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
@@ -13,11 +14,35 @@ use wgpu_sdr::{RowQuantiles, Spectrogram, SpectrumAverager, TypedBufferSlice};
 const MIN_QUANTILE: f32 = 0.1;
 const MAX_QUANTILE: f32 = 0.999;
 const MIN_MAX_TIME_CONSTANT: f64 = 1.;
-const SEGMENT_HEIGHT: u32 = 256;
 const DB_FLOOR: f32 = -140.0;
 const DB_CEILING: f32 = 0.0;
 /// Maximum number of GPU batches processed for one clip in one UI frame.
 const MAX_BATCHES_PER_FRAME: usize = 64;
+
+/// Whether a clip's descriptor change invalidates its rendered tiles. A
+/// spectrogram setting change must rebuild from the retained chunks so no tile
+/// encoded with the old FFT size or averaging count survives.
+fn descriptor_requires_rebuild(previous: &ClipDescriptor, current: &ClipDescriptor) -> bool {
+    previous.sample_rate != current.sample_rate
+        || previous.chunk_size != current.chunk_size
+        || previous.fft_size != current.fft_size
+        || previous.averaging_count != current.averaging_count
+}
+
+/// Display-row index corresponding to `start_index`, so a rebuilt clip keeps
+/// its original time range even after older chunks have expired.
+fn initial_row(descriptor: &ClipDescriptor, start_index: isize) -> u64 {
+    if start_index <= 0 {
+        return 0;
+    }
+    let hop = descriptor.fft_size.max(1) as f64 / 2.0;
+    let row_period = descriptor.averaging_count.max(1) as f64 * hop / descriptor.sample_rate;
+    if !(row_period > 0.0) {
+        return 0;
+    }
+    let elapsed = descriptor.time(start_index as f64) - descriptor.reference_time;
+    (elapsed / row_period).floor().max(0.0) as u64
+}
 
 pub struct DocumentGraphics {
     pub clips: BTreeMap<ClipId, ClipGraphics>,
@@ -55,31 +80,9 @@ impl DocumentGraphics {
         // Reset the graphics for clips that changed in a meaningful way,
         // or update graphics for clips that changed in a trivial way
         for (clip_id, prev_clip, new_clip) in self.prev_document.modified_clips(document) {
-            let ClipDescriptor {
-                name: _,
-                frequency: _,
-                sample_rate: prev_sample_rate,
-                reference_time: _,
-                chunk_size: prev_chunk_size,
-                fft_size: prev_fft_size,
-                averaging_count: prev_averaging_count,
-            } = prev_clip.descriptor;
-            let ClipDescriptor {
-                name: _,
-                frequency: _,
-                sample_rate,
-                reference_time: _,
-                chunk_size,
-                fft_size,
-                averaging_count,
-            } = new_clip.descriptor;
-
             let clip_graphics = self.clips.get_mut(&clip_id).unwrap();
 
-            if sample_rate != prev_sample_rate
-                || chunk_size != prev_chunk_size
-                || fft_size != prev_fft_size
-                || averaging_count != prev_averaging_count
+            if descriptor_requires_rebuild(&prev_clip.descriptor, &new_clip.descriptor)
                 || !new_clip.chunks.is_continuation_of(&prev_clip.chunks)
             {
                 *clip_graphics = ClipGraphics::new(
@@ -328,19 +331,13 @@ impl ClipGraphics {
         // One display row every `averaging_count` STFT spectra.
         let hop = fft_size as f64 / 2.0;
         let frames_per_row = descriptor.averaging_count.max(1);
-        // Make the batch emit a whole number of display rows.
-        let batch_fft_chunks = if frames_per_row % 2 == 0 {
-            frames_per_row / 2
-        } else {
-            frames_per_row
-        }
-        .max(1);
-        let spectra_per_batch = 2 * batch_fft_chunks;
-        let groups_per_batch = spectra_per_batch / frames_per_row;
+        let (batch_fft_chunks, spectra_per_batch, groups_per_batch) =
+            batch_grouping(frames_per_row);
         debug_assert_eq!(spectra_per_batch % frames_per_row, 0);
         debug_assert!(groups_per_batch >= 1);
 
         let row_period = frames_per_row as f64 * hop / descriptor.sample_rate;
+        let next_row = initial_row(&descriptor, start_index);
         let min_max_alpha = (row_period / (MIN_MAX_TIME_CONSTANT + row_period)) as f32;
 
         let input_size = batch_fft_chunks as u64 * fft_size as u64 * 8;
@@ -402,7 +399,7 @@ impl ClipGraphics {
             quantiles,
             raw: Vec::new(),
             segments: VecDeque::new(),
-            next_row: 0,
+            next_row,
         }
     }
 
@@ -926,6 +923,56 @@ mod tests {
     use super::*;
     use num_complex::Complex;
 
+    fn test_descriptor(fft_size: usize, averaging_count: usize) -> ClipDescriptor {
+        ClipDescriptor {
+            name: "Test".into(),
+            frequency: 100e6,
+            sample_rate: 48_000.0,
+            reference_time: 0.0,
+            chunk_size: 128,
+            fft_size,
+            averaging_count,
+        }
+    }
+
+    #[test]
+    fn spectrogram_setting_changes_require_a_rebuild() {
+        let base = test_descriptor(128, 2);
+        assert!(!descriptor_requires_rebuild(&base, &base));
+
+        let mut changed = base.clone();
+        changed.fft_size = 256;
+        assert!(descriptor_requires_rebuild(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.averaging_count = 4;
+        assert!(descriptor_requires_rebuild(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.sample_rate = 96_000.0;
+        assert!(descriptor_requires_rebuild(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.chunk_size = 256;
+        assert!(descriptor_requires_rebuild(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.name = "Renamed".into();
+        changed.reference_time = 1.0;
+        changed.frequency = 200e6;
+        assert!(!descriptor_requires_rebuild(&base, &changed));
+    }
+
+    #[test]
+    fn rebuilt_clip_starts_at_the_row_for_its_start_index() {
+        let base = test_descriptor(128, 2);
+        assert_eq!(initial_row(&base, 0), 0);
+        // One chunk is 128 samples = 0.002667 s; a display row is
+        // 2 * (128 / 2) / 48000 = 0.002667 s, so each chunk is one row.
+        assert_eq!(initial_row(&base, 1), 1);
+        assert_eq!(initial_row(&base, 10), 10);
+    }
+
     fn gpu() -> Option<(Device, Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter =
@@ -986,6 +1033,74 @@ mod tests {
             "the second tile starts with a duplicate of the first tile's last row"
         );
         assert_eq!(graphics.next_row, chunks as u64);
+    }
+
+    #[test]
+    fn changing_settings_rebuilds_tiles_without_stale_rows() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping waterfall settings rebuild test");
+            return;
+        };
+
+        let descriptor = test_descriptor(128, 2);
+        let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
+            .map(|_index| Complex::new(0.5, 0.0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let chunk = crate::document::Chunk::new(RawIqSamples::CF32(data));
+        let mut clip = crate::document::Clip {
+            descriptor: descriptor.clone(),
+            chunks: crate::chunked_deque::ChunkedDeque::new(),
+        };
+        for _ in 0..4 {
+            clip.chunks.push_back(chunk.clone());
+        }
+        let mut document = Document::new();
+        document.clips.insert(0, std::sync::Arc::new(clip));
+
+        let mut graphics = DocumentGraphics::new();
+        graphics.process(&device, &queue, &document, &BTreeSet::new());
+
+        let before = graphics.clips.get(&0).unwrap();
+        assert_eq!(before.fft_size, 128);
+        assert!(!before.segments.is_empty());
+        let previous_start = before.start_index;
+        let previous_end = before.end_index;
+        let previous_reference_time = before.descriptor.reference_time;
+        assert!(
+            before
+                .segments
+                .iter()
+                .all(|segment| { segment.buffer.size() == SEGMENT_HEIGHT as u64 * 128 * 4 })
+        );
+
+        // Change only the FFT size; the chunks themselves are unchanged.
+        let clip = document.clips.get_mut(&0).unwrap();
+        std::sync::Arc::make_mut(clip).descriptor.fft_size = 256;
+        graphics.process(&device, &queue, &document, &BTreeSet::new());
+
+        let after = graphics.clips.get(&0).unwrap();
+        assert_eq!(after.fft_size, 256);
+        assert_eq!(after.start_index, previous_start);
+        assert_eq!(after.end_index, previous_end);
+        assert_eq!(after.descriptor.reference_time, previous_reference_time);
+        assert!(
+            after
+                .segments
+                .iter()
+                .all(|segment| { segment.buffer.size() == SEGMENT_HEIGHT as u64 * 256 * 4 }),
+            "every retained tile must use the new FFT size"
+        );
+        assert!(
+            !after.segments.is_empty(),
+            "retained chunks were re-encoded"
+        );
+        assert_eq!(
+            after.row_time(after.segments.front().unwrap().first_row),
+            previous_reference_time,
+            "the rendered time range starts where it did before"
+        );
     }
 
     #[test]

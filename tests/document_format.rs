@@ -11,6 +11,7 @@ use sdr::processor::ProcessorParameters;
 use sdr::processor::SpecificProcessorParameters;
 use sdr::processor::fm::FmProcessorParameters;
 use sdr::spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -219,6 +220,32 @@ fn v2_multiple_clips_and_both_sample_formats_round_trip() {
         loaded.document.clips.get(&9).unwrap().descriptor.fft_size,
         128
     );
+}
+
+#[test]
+fn v2_custom_spectrogram_overrides_round_trip() {
+    let mut document = ActiveDocument::new();
+    document.document.clips.insert(
+        2,
+        Arc::new(clip_with_chunks(
+            descriptor("CS8", 2.4e6, 12_000),
+            vec![cs8_chunk(32, 3)],
+        )),
+    );
+    let selection = BTreeSet::from([2]);
+    document
+        .set_selected_fft_size(&selection, 256, u64::MAX)
+        .unwrap();
+    document
+        .set_selected_averaging_count(&selection, 5, u64::MAX)
+        .unwrap();
+
+    let bytes = save_bytes(&document, "v2-spectrogram-overrides");
+    let loaded = load_bytes(&bytes, "v2-spectrogram-overrides-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    let descriptor = &loaded.document.clips.get(&2).unwrap().descriptor;
+    assert_eq!(descriptor.fft_size, 256);
+    assert_eq!(descriptor.averaging_count, 5);
 }
 
 #[test]

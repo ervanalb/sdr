@@ -3,7 +3,10 @@ use crate::{
     hardware::{HardwareResult, RawIqSamples, StreamId},
     id_factory::IdFactory,
     processor::{ProcessorParameters, SpecificProcessorParameters},
-    spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size},
+    spectrogram_config::{
+        SpectrogramSettingError, SpectrogramTargets, resolve_fft_size,
+        validate_spectrogram_settings,
+    },
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -760,14 +763,8 @@ impl ActiveDocument {
                     let clip_id = self.clip_id_factory.create();
                     let clip_name = format!("Clip {}", self.clip_name_counter);
                     self.clip_name_counter += 1;
-                    let fft_size = resolve_fft_size(
-                        descriptor.sample_rate,
-                        self.spectrogram_targets.target_bin_width,
-                    );
-                    let averaging_count = resolve_averaging_count(
-                        self.spectrogram_targets
-                            .target_megabytes_per_second_per_msps,
-                    );
+                    let (fft_size, averaging_count) =
+                        self.spectrogram_targets.resolve(descriptor.sample_rate);
                     self.document.clips.insert(
                         clip_id,
                         Arc::new(Clip {
@@ -791,6 +788,84 @@ impl ActiveDocument {
                 .chunks
                 .push_back(Chunk::new(chunk.chunk));
         }
+    }
+
+    /// Validate and apply explicit settings to every selected clip that still
+    /// exists. All clips are validated before any is mutated, so a
+    /// device-limit violation leaves the whole selection unchanged.
+    fn apply_selected_spectrogram_settings(
+        &mut self,
+        selection: &BTreeSet<ClipId>,
+        max_storage_buffer_binding_size: u64,
+        mut settings_for: impl FnMut(&ClipDescriptor) -> (usize, usize),
+    ) -> Result<(), SpectrogramSettingError> {
+        let mut updates = Vec::with_capacity(selection.len());
+        for clip_id in selection {
+            let Some(clip) = self.document.clips.get(clip_id) else {
+                continue;
+            };
+            let (fft_size, averaging_count) = settings_for(&clip.descriptor);
+            validate_spectrogram_settings(
+                fft_size,
+                averaging_count,
+                max_storage_buffer_binding_size,
+            )?;
+            updates.push((*clip_id, fft_size, averaging_count));
+        }
+
+        for (clip_id, fft_size, averaging_count) in updates {
+            let clip = self.document.clips.get_mut(&clip_id).unwrap();
+            let descriptor = &mut Arc::make_mut(clip).descriptor;
+            descriptor.fft_size = fft_size;
+            descriptor.averaging_count = averaging_count;
+        }
+        Ok(())
+    }
+
+    /// Set the FFT size for every selected clip, keeping each clip's
+    /// averaging count.
+    pub fn set_selected_fft_size(
+        &mut self,
+        selection: &BTreeSet<ClipId>,
+        fft_size: usize,
+        max_storage_buffer_binding_size: u64,
+    ) -> Result<(), SpectrogramSettingError> {
+        self.apply_selected_spectrogram_settings(
+            selection,
+            max_storage_buffer_binding_size,
+            |descriptor| (fft_size, descriptor.averaging_count),
+        )
+    }
+
+    /// Set the averaging count for every selected clip, keeping each clip's
+    /// FFT size.
+    pub fn set_selected_averaging_count(
+        &mut self,
+        selection: &BTreeSet<ClipId>,
+        averaging_count: usize,
+        max_storage_buffer_binding_size: u64,
+    ) -> Result<(), SpectrogramSettingError> {
+        self.apply_selected_spectrogram_settings(
+            selection,
+            max_storage_buffer_binding_size,
+            |descriptor| (descriptor.fft_size, averaging_count),
+        )
+    }
+
+    /// Re-resolve both settings from `spectrogram_targets` at each selected
+    /// clip's sample rate and apply them. This is the editor's
+    /// reset-to-default action.
+    pub fn reset_selected_spectrogram_settings(
+        &mut self,
+        selection: &BTreeSet<ClipId>,
+        max_storage_buffer_binding_size: u64,
+    ) -> Result<(), SpectrogramSettingError> {
+        let targets = self.spectrogram_targets;
+        self.apply_selected_spectrogram_settings(
+            selection,
+            max_storage_buffer_binding_size,
+            |descriptor| targets.resolve(descriptor.sample_rate),
+        )
     }
 
     pub fn expire(&mut self, retain_time: f64) {
@@ -829,5 +904,126 @@ impl ActiveDocument {
                 false
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn descriptor(sample_rate: f64, fft_size: usize, averaging_count: usize) -> ClipDescriptor {
+        ClipDescriptor {
+            name: format!("Clip {fft_size}"),
+            frequency: 100e6,
+            sample_rate,
+            reference_time: 0.0,
+            chunk_size: 128,
+            fft_size,
+            averaging_count,
+        }
+    }
+
+    fn document_with_clips(descriptors: &[ClipDescriptor]) -> ActiveDocument {
+        let mut document = ActiveDocument::new();
+        for (clip_id, descriptor) in descriptors.iter().enumerate() {
+            document.document.clips.insert(
+                clip_id,
+                Arc::new(Clip {
+                    descriptor: descriptor.clone(),
+                    chunks: ChunkedDeque::new(),
+                }),
+            );
+        }
+        document
+    }
+
+    fn settings(document: &ActiveDocument, clip_id: ClipId) -> (usize, usize) {
+        let descriptor = &document.document.clips[&clip_id].descriptor;
+        (descriptor.fft_size, descriptor.averaging_count)
+    }
+
+    #[test]
+    fn explicit_settings_apply_only_to_selected_clips() {
+        let mut document = document_with_clips(&[
+            descriptor(2.4e6, 8192, 8),
+            descriptor(2.4e6, 8192, 8),
+            descriptor(48_000.0, 128, 8),
+        ]);
+        let selection = BTreeSet::from([0, 2]);
+
+        document
+            .set_selected_fft_size(&selection, 256, u64::MAX)
+            .unwrap();
+        assert_eq!(settings(&document, 0), (256, 8));
+        assert_eq!(settings(&document, 1), (8192, 8));
+        assert_eq!(settings(&document, 2), (256, 8));
+
+        document
+            .set_selected_averaging_count(&selection, 3, u64::MAX)
+            .unwrap();
+        assert_eq!(settings(&document, 0), (256, 3));
+        assert_eq!(settings(&document, 1), (8192, 8));
+        assert_eq!(settings(&document, 2), (256, 3));
+    }
+
+    #[test]
+    fn reset_resolves_defaults_at_each_clips_sample_rate() {
+        let mut document = document_with_clips(&[
+            descriptor(2.4e6, 4, 1),
+            descriptor(48_000.0, 4, 1),
+            descriptor(20e6, 4, 1),
+        ]);
+        document.spectrogram_targets = SpectrogramTargets {
+            target_bin_width: 500.0,
+            target_megabytes_per_second_per_msps: 2.0,
+        };
+
+        document
+            .reset_selected_spectrogram_settings(&BTreeSet::from([0, 1, 2]), u64::MAX)
+            .unwrap();
+
+        assert_eq!(settings(&document, 0), (8192, 4));
+        assert_eq!(settings(&document, 1), (128, 4));
+        assert_eq!(settings(&document, 2), (65536, 4));
+    }
+
+    #[test]
+    fn invalid_settings_leave_all_selected_clips_unchanged() {
+        let mut document =
+            document_with_clips(&[descriptor(2.4e6, 8192, 8), descriptor(2.4e6, 8192, 8)]);
+        let selection = BTreeSet::from([0, 1]);
+
+        assert!(matches!(
+            document.set_selected_fft_size(&selection, 6, u64::MAX),
+            Err(SpectrogramSettingError::FftSizeNotPowerOfTwo(6))
+        ));
+        assert_eq!(settings(&document, 0), (8192, 8));
+        assert_eq!(settings(&document, 1), (8192, 8));
+
+        assert!(matches!(
+            document.set_selected_averaging_count(&selection, 0, u64::MAX),
+            Err(SpectrogramSettingError::AveragingCountTooSmall(0))
+        ));
+        assert_eq!(settings(&document, 0), (8192, 8));
+        assert_eq!(settings(&document, 1), (8192, 8));
+    }
+
+    #[test]
+    fn device_limit_violations_are_atomic_and_preserve_previous_values() {
+        // The first clip's 4-bin tile fits; the second clip's 1024-bin tile
+        // (1048576 bytes) does not.
+        let mut document =
+            document_with_clips(&[descriptor(2.4e6, 4, 8), descriptor(2.4e6, 1024, 8)]);
+        let selection = BTreeSet::from([0, 1]);
+
+        assert!(matches!(
+            document.set_selected_averaging_count(&selection, 2, 131_072),
+            Err(SpectrogramSettingError::DeviceLimit {
+                resource: "waterfall tile",
+                ..
+            })
+        ));
+        assert_eq!(settings(&document, 0), (4, 8));
+        assert_eq!(settings(&document, 1), (1024, 8));
     }
 }
