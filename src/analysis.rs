@@ -338,6 +338,16 @@ impl Analysis {
         u64::from(self.device.limits().max_storage_buffer_binding_size)
     }
 
+    /// The main-thread device, for one-shot work such as a PNG render.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// The main-thread queue, for one-shot work such as a PNG render.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
     /// Forward the current document to the analysis worker.
     ///
     /// Returns an error if the worker has died. Once failed, processing is

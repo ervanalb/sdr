@@ -2799,6 +2799,7 @@ dependencies = [
  "hound",
  "log",
  "num-complex",
+ "png",
  "pollster 1.0.3",
  "postcard",
  "rayon",

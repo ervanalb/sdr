@@ -8,6 +8,7 @@
 use sdr::core::{AppMode, Core, CoreCommand, CoreHandle, drain_commands};
 use sdr::hardware::{Hardware, SignalSource, SyntheticSource};
 use sdr::preferences::PreferencesStore;
+use sdr::spectrogram_render::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -41,6 +42,12 @@ struct Options {
     record_seconds: Option<f64>,
     save: Option<PathBuf>,
     name: Option<String>,
+    render_png: Option<PathBuf>,
+    render_clip: Option<usize>,
+    render_time: Option<(f64, f64)>,
+    render_freq: Option<(f64, f64)>,
+    render_size: Option<(u32, u32)>,
+    render_db: Option<(f32, f32)>,
 }
 
 impl Default for Options {
@@ -62,6 +69,12 @@ impl Default for Options {
             record_seconds: None,
             save: None,
             name: None,
+            render_png: None,
+            render_clip: None,
+            render_time: None,
+            render_freq: None,
+            render_size: None,
+            render_db: None,
         }
     }
 }
@@ -83,6 +96,32 @@ fn parse_f64(value: &str, flag: &str) -> Result<f64, String> {
         return Err(format!("{flag} must be a finite number"));
     }
     Ok(value)
+}
+
+/// Parse a `START:END` pair of finite numbers.
+fn parse_pair(value: &str, flag: &str) -> Result<(f64, f64), String> {
+    let (first, second) = value
+        .split_once(':')
+        .ok_or_else(|| format!("{flag} must be START:END"))?;
+    Ok((parse_f64(first, flag)?, parse_f64(second, flag)?))
+}
+
+/// Parse a `WIDTHxHEIGHT` output size.
+fn parse_size(value: &str, flag: &str) -> Result<(u32, u32), String> {
+    let (width, height) = value
+        .split_once('x')
+        .or_else(|| value.split_once('X'))
+        .ok_or_else(|| format!("{flag} must be WIDTHxHEIGHT"))?;
+    let width: u32 = width
+        .parse()
+        .map_err(|_| format!("{flag} width must be a positive integer"))?;
+    let height: u32 = height
+        .parse()
+        .map_err(|_| format!("{flag} height must be a positive integer"))?;
+    if width == 0 || height == 0 {
+        return Err(format!("{flag} width and height must be positive"));
+    }
+    Ok((width, height))
 }
 
 fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -169,6 +208,34 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Options, St
             "--name" => {
                 options.name = Some(next_value(&mut args, "--name")?);
             }
+            "--render-png" => {
+                options.render_png = Some(PathBuf::from(next_value(&mut args, "--render-png")?));
+            }
+            "--render-clip" => {
+                let value = next_value(&mut args, "--render-clip")?;
+                options.render_clip = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "--render-clip must be a non-negative integer".to_string())?,
+                );
+            }
+            "--render-time" => {
+                let value = next_value(&mut args, "--render-time")?;
+                options.render_time = Some(parse_pair(&value, "--render-time")?);
+            }
+            "--render-freq" => {
+                let value = next_value(&mut args, "--render-freq")?;
+                options.render_freq = Some(parse_pair(&value, "--render-freq")?);
+            }
+            "--render-size" => {
+                let value = next_value(&mut args, "--render-size")?;
+                options.render_size = Some(parse_size(&value, "--render-size")?);
+            }
+            "--render-db" => {
+                let value = next_value(&mut args, "--render-db")?;
+                let (min, max) = parse_pair(&value, "--render-db")?;
+                options.render_db = Some((min as f32, max as f32));
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "usage: sdr-headless [--mcp stdio] [--source hardware|synthetic] \
@@ -176,7 +243,10 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Options, St
                      [--frequency HZ] [--sample-rate HZ] [--bandwidth HZ] \
                      [--gain NAME=DB ...] [--device-id ID] [--stream-index N] \
                      [--activate|--deactivate] [--list-hardware] \
-                     [--record-seconds S] [--save PATH] [--name NAME]"
+                     [--record-seconds S] [--save PATH] [--name NAME] \
+                     [--render-png PATH --render-clip ID \
+                     [--render-time START:END] [--render-freq LOW:HIGH] \
+                     [--render-size WxH] [--render-db MIN:MAX]]"
                 );
                 std::process::exit(0);
             }
@@ -191,6 +261,28 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Options, St
     }
     if options.name.is_some() && options.record_seconds.is_none() {
         return Err("--name requires --record-seconds".to_string());
+    }
+    if options.render_png.is_some() && options.render_clip.is_none() {
+        return Err("--render-png requires --render-clip".to_string());
+    }
+    if options.render_png.is_none() && options.render_clip.is_some() {
+        return Err("--render-clip requires --render-png".to_string());
+    }
+    if options.render_png.is_none()
+        && (options.render_time.is_some()
+            || options.render_freq.is_some()
+            || options.render_size.is_some()
+            || options.render_db.is_some())
+    {
+        return Err(
+            "--render-time, --render-freq, --render-size, and --render-db require --render-png"
+                .to_string(),
+        );
+    }
+    if let Some((min, max)) = options.render_db
+        && (!min.is_finite() || !max.is_finite() || max <= min)
+    {
+        return Err("--render-db must be MIN:MAX with MAX greater than MIN".to_string());
     }
     Ok(options)
 }
@@ -289,6 +381,30 @@ fn record_for_duration(
     }
     core.execute(CoreCommand::RecordingStop { name, path: save })
         .map_err(|error| format!("could not stop recording: {error:?}"))
+}
+
+/// Render the requested clip to a PNG through the core's GPU render path.
+fn render_png(core: &mut Core, options: &Options) -> Result<serde_json::Value, String> {
+    let output = options
+        .render_png
+        .clone()
+        .ok_or_else(|| "--render-png is required".to_string())?;
+    let clip_id = options
+        .render_clip
+        .ok_or_else(|| "--render-clip is required".to_string())?;
+    let (width, height) = options
+        .render_size
+        .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+    core.execute(CoreCommand::SpectrogramRenderPng {
+        clip_id,
+        output,
+        time_range: options.render_time,
+        frequency_range: options.render_freq,
+        width,
+        height,
+        db_range: options.render_db,
+    })
+    .map_err(|error| format!("spectrogram render failed: {error:?}"))
 }
 
 /// Run GPU initialization, treating a panic (for example from a broken EGL
@@ -435,6 +551,18 @@ fn run() -> Result<(), String> {
         }
     }
 
+    // A render may follow `--open` or a completed recording. Under
+    // `--mcp stdio` the server stays up afterwards; otherwise the process
+    // exits after writing the PNG.
+    if options.render_png.is_some() {
+        let result = render_png(&mut core, &options)?;
+        print_json(&result, options.mcp_stdio)?;
+        if !options.mcp_stdio {
+            core.shutdown();
+            return Ok(());
+        }
+    }
+
     while !core.shutdown_requested
         && !closed.load(Ordering::SeqCst)
         && !signal_shutdown.load(Ordering::SeqCst)
@@ -528,6 +656,75 @@ mod tests {
         assert!(parse(&["--name", "Capture"]).is_err());
         assert!(parse(&["--record-seconds", "0"]).is_err());
         assert!(parse(&["--gain", "LNA"]).is_err());
+    }
+
+    #[test]
+    fn parses_render_flags() {
+        let options = parse(&[
+            "--open",
+            "capture.sdr",
+            "--render-png",
+            "out.png",
+            "--render-clip",
+            "3",
+            "--render-time",
+            "1.0:2.5",
+            "--render-freq",
+            "100000000:100200000",
+            "--render-size",
+            "800x600",
+            "--render-db",
+            "-90:-20",
+        ])
+        .unwrap();
+
+        assert_eq!(options.open, Some(PathBuf::from("capture.sdr")));
+        assert_eq!(options.render_png, Some(PathBuf::from("out.png")));
+        assert_eq!(options.render_clip, Some(3));
+        assert_eq!(options.render_time, Some((1.0, 2.5)));
+        assert_eq!(options.render_freq, Some((100_000_000.0, 100_200_000.0)));
+        assert_eq!(options.render_size, Some((800, 600)));
+        assert_eq!(options.render_db, Some((-90.0, -20.0)));
+    }
+
+    #[test]
+    fn rejects_incomplete_render_flags() {
+        assert!(parse(&["--render-png", "out.png"]).is_err());
+        assert!(parse(&["--render-clip", "1"]).is_err());
+        assert!(parse(&["--render-time", "1:2"]).is_err());
+        assert!(
+            parse(&[
+                "--render-png",
+                "out.png",
+                "--render-clip",
+                "1",
+                "--render-time",
+                "1"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--render-png",
+                "out.png",
+                "--render-clip",
+                "1",
+                "--render-size",
+                "0x10"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--render-png",
+                "out.png",
+                "--render-clip",
+                "1",
+                "--render-db",
+                "0:-20"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

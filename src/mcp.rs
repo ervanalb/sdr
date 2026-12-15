@@ -331,6 +331,17 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 "target_memory_mb_per_s_per_msps",
             )?,
         },
+        "spectrogram_render_png" => CoreCommand::SpectrogramRenderPng {
+            clip_id: required_usize(arguments, "clip_id")?,
+            output: PathBuf::from(required_str(arguments, "output")?),
+            time_range: optional_pair_f64(arguments, "time_range")?,
+            frequency_range: optional_pair_f64(arguments, "frequency_range")?,
+            width: optional_u32(arguments, "width")?
+                .unwrap_or(crate::spectrogram_render::DEFAULT_WIDTH),
+            height: optional_u32(arguments, "height")?
+                .unwrap_or(crate::spectrogram_render::DEFAULT_HEIGHT),
+            db_range: optional_pair_f32(arguments, "db_range")?,
+        },
         other => {
             return Err(CoreError::invalid(format!("unknown tool {other:?}")));
         }
@@ -425,6 +436,45 @@ fn optional_f64(arguments: &Value, key: &str) -> Result<Option<f64>, CoreError> 
             .map(Some)
             .ok_or_else(|| CoreError::invalid(format!("{key:?} must be a number"))),
     }
+}
+
+fn optional_u32(arguments: &Value, key: &str) -> Result<Option<u32>, CoreError> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                CoreError::invalid(format!("{key:?} must be a non-negative 32-bit integer"))
+            }),
+    }
+}
+
+fn optional_pair_f64(arguments: &Value, key: &str) -> Result<Option<(f64, f64)>, CoreError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let array = value
+        .as_array()
+        .filter(|array| array.len() == 2)
+        .ok_or_else(|| {
+            CoreError::invalid(format!("{key:?} must be an array of exactly two numbers"))
+        })?;
+    let first = array[0]
+        .as_f64()
+        .ok_or_else(|| CoreError::invalid(format!("{key:?}[0] must be a number")))?;
+    let second = array[1]
+        .as_f64()
+        .ok_or_else(|| CoreError::invalid(format!("{key:?}[1] must be a number")))?;
+    Ok(Some((first, second)))
+}
+
+fn optional_pair_f32(arguments: &Value, key: &str) -> Result<Option<(f32, f32)>, CoreError> {
+    Ok(optional_pair_f64(arguments, key)?.map(|(first, second)| (first as f32, second as f32)))
 }
 
 fn required_usize_array(arguments: &Value, key: &str) -> Result<Vec<usize>, CoreError> {
@@ -547,6 +597,40 @@ pub fn tools() -> Value {
                     "output": path_property("Optional .sdr path to save after recording."),
                 }),
                 json!(["seconds"]),
+            ),
+        },
+        {
+            "name": "spectrogram_render_png",
+            "description": "Render a clip's classic spectrogram to a PNG using the waterfall jet colormap and dB normalization. Returns the output path plus clip, range, size, dB range, and sample-rate metadata.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_id": u64_property("Document-scoped clip ID to render."),
+                    "output": path_property("Destination PNG path."),
+                    "time_range": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [start, end] in document seconds; defaults to the retained clip range.",
+                    },
+                    "frequency_range": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [low, high] frequency range in Hz; defaults to the clip band.",
+                    },
+                    "width": u64_property("Output width in pixels (default 1024)."),
+                    "height": u64_property("Output height in pixels (default 512)."),
+                    "db_range": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [min, max] display range in dB; defaults to adaptive quantiles.",
+                    },
+                }),
+                json!(["clip_id", "output"]),
             ),
         },
         {
@@ -691,6 +775,7 @@ mod tests {
             "document_set_processor",
             "preferences_get",
             "preferences_set",
+            "spectrogram_render_png",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }
@@ -703,6 +788,25 @@ mod tests {
         let result = handle_request(&handle, "initialize", &Value::Null).unwrap();
         assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
         assert!(result["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn spectrogram_render_arguments_are_validated() {
+        let mut core = crate::core::Core::without_gpu(None);
+        let error = execute_tool(&mut core, "spectrogram_render_png", &json!({})).unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument { .. }));
+
+        let error = execute_tool(
+            &mut core,
+            "spectrogram_render_png",
+            &json!({
+                "clip_id": 0,
+                "output": "out.png",
+                "time_range": [0.0],
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument { .. }));
     }
 
     #[test]

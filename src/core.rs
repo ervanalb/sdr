@@ -191,6 +191,16 @@ pub enum CoreCommand {
         target_bin_width_hz: Option<f64>,
         target_memory_mb_per_s_per_msps: Option<f64>,
     },
+    /// Render a clip's classic spectrogram to a PNG on the headless GPU.
+    SpectrogramRenderPng {
+        clip_id: ClipId,
+        output: PathBuf,
+        time_range: Option<(f64, f64)>,
+        frequency_range: Option<(f64, f64)>,
+        width: u32,
+        height: u32,
+        db_range: Option<(f32, f32)>,
+    },
 }
 
 pub type CoreReply = Result<Value, CoreError>;
@@ -752,7 +762,70 @@ impl Core {
                 self.persist_preferences();
                 Ok(preferences_json(&self.preferences))
             }
+            CoreCommand::SpectrogramRenderPng {
+                clip_id,
+                output,
+                time_range,
+                frequency_range,
+                width,
+                height,
+                db_range,
+            } => self.render_spectrogram_png(
+                clip_id,
+                output,
+                time_range,
+                frequency_range,
+                width,
+                height,
+                db_range,
+            ),
         }
+    }
+
+    /// Render a clip's classic spectrogram to a PNG through the headless GPU.
+    #[allow(clippy::too_many_arguments)]
+    fn render_spectrogram_png(
+        &self,
+        clip_id: ClipId,
+        output: PathBuf,
+        time_range: Option<(f64, f64)>,
+        frequency_range: Option<(f64, f64)>,
+        width: u32,
+        height: u32,
+        db_range: Option<(f32, f32)>,
+    ) -> CoreReply {
+        let clip = self
+            .document
+            .document
+            .clips
+            .get(&clip_id)
+            .cloned()
+            .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+        let analysis = self
+            .analysis
+            .as_ref()
+            .ok_or_else(|| CoreError::Unavailable {
+                message: "spectrogram rendering requires a GPU device".to_string(),
+            })?;
+        let request = crate::spectrogram_render::PngRenderRequest {
+            clip_id,
+            output,
+            time_range,
+            frequency_range,
+            width,
+            height,
+            db_range,
+        };
+        let metadata = crate::spectrogram_render::render_clip_png(
+            analysis.device(),
+            analysis.queue(),
+            &clip,
+            &request,
+        )
+        .map_err(|error| CoreError::invalid(format!("spectrogram render failed: {error}")))?;
+        serde_json::to_value(&metadata).map_err(|error| CoreError::Unavailable {
+            message: format!("could not serialize render metadata: {error}"),
+        })
     }
 
     /// Resolve a device id, defaulting to the only device when one is present.

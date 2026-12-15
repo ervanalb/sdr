@@ -53,6 +53,8 @@ pollster = "1.0"
 # SIGINT/SIGTERM handling for headless clean shutdown. The `termination`
 # feature extends the default SIGINT handler to SIGTERM (and SIGHUP).
 ctrlc = { version = "3.5", features = ["termination"] }
+# PNG encoding for headless spectrogram renders; already present in Cargo.lock.
+png = "0.18"
 
 [dev-dependencies]
 pollster = "1.0"
