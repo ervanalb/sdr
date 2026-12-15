@@ -122,6 +122,18 @@ impl Cursor {
         false
     }
 
+    /// Whether any position in `self` is later than the same position in
+    /// `other`. A clip missing from `other` counts as later, so a cursor set
+    /// mismatch never hides a processor that has advanced.
+    fn any_after(&self, other: &Cursor) -> bool {
+        self.cursors.iter().any(|(clip_id, cursor)| {
+            other
+                .cursors
+                .get(clip_id)
+                .map_or(true, |other_cursor| cursor > other_cursor)
+        })
+    }
+
     fn advance(&mut self, document: &Document, active_clips: &BTreeSet<ClipId>) -> Option<Event> {
         // Collect all clips with their times and sort by time
         let mut clips_by_time: Vec<_> = self
@@ -644,6 +656,22 @@ impl ChildThreadProcessorState {
     }
 }
 
+/// Whether any processor has advanced past the shared preprocessor cursor.
+///
+/// Normally the shared cursor is the earliest position, so this is false. It
+/// becomes true when adding a processor resets the shared cursor to the start
+/// of the document while existing processors keep their private cursors: until
+/// a catch-up pass runs, "the shared cursor is before clip X" no longer means
+/// "no processor has processed clip X".
+fn any_processor_ahead(
+    preprocessor_cursor: &Cursor,
+    processors: &BTreeMap<ProcessorInstanceId, ChildThreadProcessorState>,
+) -> bool {
+    processors
+        .values()
+        .any(|state| state.cursor.any_after(preprocessor_cursor))
+}
+
 enum ProcessingInputMessage {
     Process {
         removed_processors: Vec<ProcessorInstanceId>,
@@ -684,6 +712,11 @@ fn processing_thread_loop(
     let mut prev_active_clips = BTreeSet::new();
     let mut preprocessor_cursor = Cursor::new_empty();
     let mut processors = BTreeMap::<ProcessorInstanceId, ChildThreadProcessorState>::new();
+    // Set when a new-processor catch-up pass is skipped (stale snapshot) or
+    // abandoned (epoch change), leaving existing processors ahead of the
+    // shared cursor. The next live snapshot must replay every processor
+    // before its incremental diff is trusted.
+    let mut restart_owed = false;
 
     'messages: while let Ok(mut msg) = child_thread_receiver.recv() {
         'interrupted: loop {
@@ -693,6 +726,10 @@ fn processing_thread_loop(
             // remaining chunks are stale: process the bookkeeping, skip the
             // pass, and move to the newest queued snapshot.
             let stale = msg_epoch < epoch.current();
+            // If an earlier pass left the shared cursor behind existing
+            // processors, a live snapshot must restart all of them; its diff
+            // decisions cannot trust the shared cursor.
+            let replay_all = restart_owed && !stale;
             if stale {
                 log::debug!(
                     "discarding stale processing snapshot at epoch {msg_epoch} \
@@ -715,7 +752,7 @@ fn processing_thread_loop(
 
                     // 2. Get the document update
                     // and see if we need to restart all processors from the beginning.
-                    let mut restart_all = false;
+                    let mut restart_all = replay_all;
 
                     // 2a. Deleted clips
                     for (clip_id, _prev_clip) in prev_document.removed_clips(&new_document) {
@@ -842,7 +879,7 @@ fn processing_thread_loop(
                 } => {
                     // 1. Get the document update
                     // and see if we need to restart all processors from the beginning.
-                    let mut restart_all = false;
+                    let mut restart_all = replay_all;
 
                     // 1a. Deleted clips
                     // These only invalidate the cursor if the cursor is not After them.
@@ -892,10 +929,22 @@ fn processing_thread_loop(
                 }
             }
 
+            if replay_all {
+                // The bookkeeping above reset every processor and the shared
+                // cursor to the start of this document, so the invariant is
+                // restored for the pass below.
+                restart_owed = false;
+            }
+
             // Apply the bookkeeping above for a stale snapshot, but do not
             // spend time processing its chunks or flushing its GPU work. The
             // owner restarts from the newest snapshot.
             if stale {
+                // The skipped pass would have caught the shared cursor up to
+                // any existing processors. Remember that the catch-up is still
+                // owed so the next live snapshot does not trust the shared
+                // cursor for its modified-clip decision.
+                restart_owed |= any_processor_ahead(&preprocessor_cursor, &processors);
                 break;
             }
 
@@ -907,6 +956,10 @@ fn processing_thread_loop(
                 // pass never skips a chunk: if newer work has been signalled,
                 // stop here and wait for the newest document snapshot.
                 if epoch.current() != msg_epoch {
+                    // Abandoning a new-processor catch-up pass leaves existing
+                    // processors past the shared cursor, so the next live
+                    // snapshot must replay them.
+                    restart_owed |= any_processor_ahead(&preprocessor_cursor, &processors);
                     log::debug!(
                         "stopping stale processing pass at epoch {msg_epoch} \
                          (current epoch {})",
@@ -971,14 +1024,21 @@ fn processing_thread_loop(
 
                 // Check for interrupting messages
                 if let Ok(new_msg) = child_thread_receiver.try_recv() {
-                    // Flushing submits and blocks on queued GPU work. Only do
-                    // that when the current results are still valid; a newer
-                    // epoch means this work is stale and must be dropped.
-                    if new_msg.epoch() <= msg_epoch {
+                    // Flushing submits and blocks on queued GPU work
+                    // (`ClipProcessor::process_chunk` also flushes when it
+                    // reaches `MAX_PENDING_CHUNKS`, and a caught-up pass does
+                    // a blocking readback). Only do that when the live epoch
+                    // still matches the pass being processed; if an
+                    // invalidation landed after the queued message was sent,
+                    // this work is stale and must be dropped.
+                    if epoch.current() == msg_epoch {
                         for processor_state in processors.values_mut() {
                             processor_state.processor.flush();
                         }
                     }
+                    // This pass stops here, so any new-processor catch-up it
+                    // still owed must be replayed by a later live snapshot.
+                    restart_owed |= any_processor_ahead(&preprocessor_cursor, &processors);
                     msg = new_msg;
                     // Continue outer loop to handle new message
                     continue 'interrupted;
@@ -1133,6 +1193,13 @@ mod tests {
         bump_on_chunk: usize,
         chunks_seen: usize,
         bumped_tx: Option<Sender<()>>,
+        /// Signals once when the worker flushes, so a test can tell a pass has
+        /// fully completed before sending the next snapshot.
+        flushed_tx: Option<Sender<()>>,
+        /// Queues another snapshot from inside the bumping `process_chunk`, so
+        /// it is guaranteed to be waiting when the worker checks for an
+        /// interrupting message after that chunk.
+        queued_msg: Option<(Sender<ProcessingInputMessage>, ProcessingInputMessage)>,
     }
 
     impl RecordingProcessor {
@@ -1143,6 +1210,8 @@ mod tests {
                 bump_on_chunk: 0,
                 chunks_seen: 0,
                 bumped_tx: None,
+                flushed_tx: None,
+                queued_msg: None,
             }
         }
 
@@ -1164,8 +1233,15 @@ mod tests {
             self.chunks_seen += 1;
             self.record(RecordedCall::Chunk(clip_id, index));
             if self.chunks_seen == self.bump_on_chunk {
-                if let (Some(epoch), Some(tx)) = (self.epoch.clone(), self.bumped_tx.take()) {
+                if let Some(epoch) = self.epoch.clone() {
                     epoch.bump();
+                }
+                // Queue before signalling: the test waiting on `bumped_tx`
+                // then knows the interrupting snapshot is already enqueued.
+                if let Some((tx, msg)) = self.queued_msg.take() {
+                    tx.send(msg).ok();
+                }
+                if let Some(tx) = self.bumped_tx.take() {
                     tx.send(()).ok();
                 }
             }
@@ -1173,6 +1249,9 @@ mod tests {
 
         fn flush(&mut self) {
             self.record(RecordedCall::Flush);
+            if let Some(tx) = self.flushed_tx.take() {
+                tx.send(()).ok();
+            }
         }
 
         fn end_clip(&mut self, clip_id: ClipId) {
@@ -1183,6 +1262,12 @@ mod tests {
     fn changed_descriptor_clip(document: &mut Document, clip_id: ClipId) {
         let clip = Arc::make_mut(document.clips.get_mut(&clip_id).unwrap());
         clip.descriptor.sample_rate *= 0.5;
+    }
+
+    /// Drag a clip later in time without changing its chunk data.
+    fn moved_later_clip(document: &mut Document, clip_id: ClipId, reference_time: f64) {
+        let clip = Arc::make_mut(document.clips.get_mut(&clip_id).unwrap());
+        clip.descriptor.reference_time = reference_time;
     }
 
     #[test]
@@ -1300,6 +1385,241 @@ mod tests {
                 RecordedCall::Chunk(1, 0),
                 RecordedCall::Chunk(1, 1),
                 RecordedCall::End(1),
+                RecordedCall::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_snapshot_that_adds_processor_restarts_existing_processors() {
+        let epoch = ProcessingEpoch::default();
+        let (sender, receiver) = channel::<ProcessingInputMessage>();
+        let worker_epoch = epoch.clone();
+        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+
+        // Let an existing processor finish the original document first.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (flushed_tx, flushed_rx) = channel::<()>();
+        let mut existing = RecordingProcessor::new(calls.clone());
+        existing.flushed_tx = Some(flushed_tx);
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![(0, None, Box::new(existing))],
+                test_document(),
+                epoch.current(),
+            ))
+            .unwrap();
+        flushed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the existing processor should finish the original document");
+
+        // The owner invalidates, then queues a stale snapshot that adds a
+        // processor followed by a live snapshot that drags clip 1 later. The
+        // stale snapshot resets the shared cursor but never runs its catch-up
+        // pass, so the live snapshot must not trust the shared cursor.
+        epoch.bump();
+        let mut moved = test_document();
+        moved_later_clip(&mut moved, 1, 20.0);
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![(
+                    1,
+                    None,
+                    Box::new(RecordingProcessor::new(Arc::new(Mutex::new(Vec::new())))),
+                )],
+                test_document(),
+                0,
+            ))
+            .unwrap();
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![],
+                moved,
+                epoch.current(),
+            ))
+            .unwrap();
+        drop(sender);
+        handle.join().unwrap();
+
+        let calls = calls.lock().unwrap();
+        let reset_at = calls
+            .iter()
+            .rposition(|call| *call == RecordedCall::Reset)
+            .expect("the existing processor must reset after the stale add");
+
+        // The pre-restart document was fully processed; the reset discards it,
+        // and the restarted pass replays the final document from the start.
+        assert!(calls[..reset_at].contains(&RecordedCall::Chunk(1, 0)));
+        assert_eq!(
+            &calls[reset_at + 1..],
+            &[
+                // Clip 1 moved later, so clip 2 is now first.
+                RecordedCall::Start(2),
+                RecordedCall::Chunk(2, 0),
+                RecordedCall::Chunk(2, 1),
+                RecordedCall::End(2),
+                RecordedCall::Start(1),
+                RecordedCall::Chunk(1, 0),
+                RecordedCall::Chunk(1, 1),
+                RecordedCall::End(1),
+                RecordedCall::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn epoch_change_during_new_processor_catch_up_forces_restart() {
+        let epoch = ProcessingEpoch::default();
+        let (sender, receiver) = channel::<ProcessingInputMessage>();
+        let worker_epoch = epoch.clone();
+        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+
+        // Let an existing processor finish the original document first.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (flushed_tx, flushed_rx) = channel::<()>();
+        let mut existing = RecordingProcessor::new(calls.clone());
+        existing.flushed_tx = Some(flushed_tx);
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![(0, None, Box::new(existing))],
+                test_document(),
+                epoch.current(),
+            ))
+            .unwrap();
+        flushed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the existing processor should finish the original document");
+
+        // Adding a processor starts a catch-up pass; the added processor
+        // invalidates after clip 1's first chunk, which abandons that pass
+        // before the shared cursor reaches clip 2.
+        let (bumped_tx, bumped_rx) = channel::<()>();
+        let mut added = RecordingProcessor::new(Arc::new(Mutex::new(Vec::new())));
+        added.epoch = Some(epoch.clone());
+        added.bump_on_chunk = 1;
+        added.bumped_tx = Some(bumped_tx);
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![(1, None, Box::new(added))],
+                test_document(),
+                epoch.current(),
+            ))
+            .unwrap();
+        bumped_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the added processor should start its catch-up pass");
+
+        // Drag clip 2 later. The shared cursor is still before clip 2, so the
+        // existing processor's stale history is only discarded by the forced
+        // restart.
+        let mut moved = test_document();
+        moved_later_clip(&mut moved, 2, 20.0);
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![],
+                moved,
+                epoch.current(),
+            ))
+            .unwrap();
+        drop(sender);
+        handle.join().unwrap();
+
+        let calls = calls.lock().unwrap();
+        let reset_at = calls
+            .iter()
+            .rposition(|call| *call == RecordedCall::Reset)
+            .expect("the abandoned catch-up pass must restart the existing processor");
+        assert_eq!(
+            &calls[reset_at + 1..],
+            &[
+                RecordedCall::Start(1),
+                RecordedCall::Chunk(1, 0),
+                RecordedCall::Chunk(1, 1),
+                RecordedCall::End(1),
+                RecordedCall::Start(2),
+                RecordedCall::Chunk(2, 0),
+                RecordedCall::Chunk(2, 1),
+                RecordedCall::End(2),
+                RecordedCall::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn interrupt_flush_is_skipped_when_live_epoch_moved() {
+        let epoch = ProcessingEpoch::default();
+        let (sender, receiver) = channel::<ProcessingInputMessage>();
+
+        // Queue the first snapshot, then have its processor queue a
+        // same-epoch snapshot while it bumps the epoch from its first chunk.
+        // That makes the second snapshot stale by the time the worker checks
+        // `try_recv` after the chunk.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (bumped_tx, bumped_rx) = channel::<()>();
+        let mut processor = RecordingProcessor::new(calls.clone());
+        processor.epoch = Some(epoch.clone());
+        processor.bump_on_chunk = 1;
+        processor.bumped_tx = Some(bumped_tx);
+        processor.queued_msg = Some((
+            sender.clone(),
+            process_message_at_epoch(vec![], vec![], test_document(), epoch.current()),
+        ));
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![(0, None, Box::new(processor))],
+                test_document(),
+                epoch.current(),
+            ))
+            .unwrap();
+
+        let worker_epoch = epoch.clone();
+        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+        bumped_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the first pass should invalidate mid-chunk");
+
+        // The restarted pass must run from the new epoch's document.
+        let mut changed = test_document();
+        changed_descriptor_clip(&mut changed, 1);
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![],
+                changed,
+                epoch.current(),
+            ))
+            .unwrap();
+        drop(sender);
+        handle.join().unwrap();
+
+        let calls = calls.lock().unwrap();
+        let reset_at = calls
+            .iter()
+            .position(|call| *call == RecordedCall::Reset)
+            .expect("the changed document must reset the processor");
+        assert_eq!(
+            &calls[..reset_at],
+            &[RecordedCall::Start(1), RecordedCall::Chunk(1, 0)],
+            "an invalidated pass must not flush its stale GPU work"
+        );
+        assert_eq!(
+            &calls[reset_at + 1..],
+            &[
+                RecordedCall::Start(1),
+                RecordedCall::Chunk(1, 0),
+                RecordedCall::Chunk(1, 1),
+                RecordedCall::End(1),
+                RecordedCall::Start(2),
+                RecordedCall::Chunk(2, 0),
+                RecordedCall::Chunk(2, 1),
+                RecordedCall::End(2),
                 RecordedCall::Flush,
             ]
         );
