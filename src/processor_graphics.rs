@@ -39,37 +39,39 @@ impl ProcessorGraphics {
             ui.heading("Processors");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let add_response = ui.menu_button(ui_glyphs::ADD, |ui| {
-                    for (type_name, create_fn) in SpecificProcessorParameters::available_types() {
-                        if ui.button(type_name).clicked() {
-                            let next_id = document.add_processor(create_fn());
-                            let name = document
-                                .document
-                                .processors
-                                .get(&next_id)
-                                .map(|processor| processor.name.clone())
-                                .unwrap_or_default();
+                let add_response =
+                    ui.menu_button(format!("{} Add processor", ui_glyphs::ADD), |ui| {
+                        for (type_name, create_fn) in SpecificProcessorParameters::available_types()
+                        {
+                            if ui.button(type_name).clicked() {
+                                let next_id = document.add_processor(create_fn());
+                                let name = document
+                                    .document
+                                    .processors
+                                    .get(&next_id)
+                                    .map(|processor| processor.name.clone())
+                                    .unwrap_or_default();
 
-                            // Mark this processor for initial editing and setup
-                            ui.data_mut(|d| {
-                                d.insert_temp(
-                                    processors_root_ui_id
-                                        .with(("processor", next_id))
-                                        .with("processor_name_editing"),
-                                    Some(name),
-                                );
-                                d.insert_temp(
-                                    processors_root_ui_id
-                                        .with(("processor", next_id))
-                                        .with("processor_setup_open"),
-                                    true,
-                                );
-                            });
+                                // Mark this processor for initial editing and setup
+                                ui.data_mut(|d| {
+                                    d.insert_temp(
+                                        processors_root_ui_id
+                                            .with(("processor", next_id))
+                                            .with("processor_name_editing"),
+                                        Some(name),
+                                    );
+                                    d.insert_temp(
+                                        processors_root_ui_id
+                                            .with(("processor", next_id))
+                                            .with("processor_setup_open"),
+                                        true,
+                                    );
+                                });
 
-                            ui.close();
+                                ui.close();
+                            }
                         }
-                    }
-                });
+                    });
                 add_response.response.on_hover_text("Add processor");
             });
         });
