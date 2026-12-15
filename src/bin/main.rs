@@ -406,7 +406,60 @@ impl SdrApp {
                 format_megabytes_per_second(rate),
             ))
             .on_hover_text(SPECTROGRAM_MEMORY_BASIS);
+
+            // A settings rebuild runs incrementally across frames; report the
+            // aggregate so a multi-clip change shows one progress figure.
+            let summary = self.document_graphics.rebuild_summary();
+            if summary.is_active() {
+                ui.separator();
+                let noun = if summary.clips == 1 { "clip" } else { "clips" };
+                ui.label(format!(
+                    "Rebuilding spectrogram: {} {noun}, {}% ({} of {} chunks)",
+                    summary.clips,
+                    summary.percent(),
+                    summary.processed,
+                    summary.total,
+                ));
+            }
         });
+        if let Some(error) = &self.document_graphics.last_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Spectrogram error: {error}"),
+            );
+        }
+    }
+
+    /// Per-selected-clip rebuild progress for the clip settings editor. The
+    /// previous tiles keep rendering until each clip finishes.
+    fn selection_rebuild_ui(&self, ui: &mut egui::Ui) {
+        let selection = &self.document_graphics.selected;
+        let progress: Vec<_> = self
+            .document_graphics
+            .rebuild_progress()
+            .into_iter()
+            .filter(|progress| selection.contains(&progress.clip_id))
+            .collect();
+        if progress.is_empty() {
+            return;
+        }
+        ui.label(egui::RichText::new("Rebuilding").strong());
+        for progress in progress {
+            let name = self
+                .core
+                .document
+                .document
+                .clips
+                .get(&progress.clip_id)
+                .map(|clip| clip.descriptor.name.clone())
+                .unwrap_or_else(|| format!("Clip {}", progress.clip_id));
+            ui.label(format!(
+                "{name}: {} of {} chunks ({}%)",
+                progress.processed,
+                progress.total,
+                progress.percent(),
+            ));
+        }
     }
 
     /// Selected-clip spectrogram memory for the clip settings editor. Overall
@@ -438,6 +491,7 @@ impl SdrApp {
         ui.add_space(8.0);
         ui.heading("Clip settings");
         self.selection_memory_ui(ui);
+        self.selection_rebuild_ui(ui);
         ui.separator();
 
         let selection = self.document_graphics.selected.clone();

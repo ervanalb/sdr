@@ -22,6 +22,10 @@ const DB_FLOOR: f32 = -140.0;
 const DB_CEILING: f32 = 0.0;
 /// Maximum number of GPU batches processed for one clip in one UI frame.
 const MAX_BATCHES_PER_FRAME: usize = 64;
+/// Maximum number of retained source chunks encoded across every clip in one
+/// GUI frame. A settings rebuild is spread over frames so the tick returns
+/// promptly regardless of how many chunks must be re-encoded.
+pub const MAX_CHUNKS_PER_FRAME: usize = 64;
 
 /// Number of times spectrogram work has been requested. The GUI increments
 /// this every frame; the core tick must never do so. Tests use it to prove
@@ -36,6 +40,26 @@ fn descriptor_requires_rebuild(previous: &ClipDescriptor, current: &ClipDescript
         || previous.chunk_size != current.chunk_size
         || previous.fft_size != current.fft_size
         || previous.averaging_count != current.averaging_count
+}
+
+/// Whether two descriptors lay out a rebuild identically. Name and frequency
+/// are display-only and can be copied onto an in-flight rebuild; anything that
+/// affects row timing, chunk feeding, or the encoded tile shape must re-anchor
+/// it.
+fn rebuild_layout_matches(previous: &ClipDescriptor, current: &ClipDescriptor) -> bool {
+    previous.sample_rate == current.sample_rate
+        && previous.chunk_size == current.chunk_size
+        && previous.reference_time == current.reference_time
+        && previous.fft_size == current.fft_size
+        && previous.averaging_count == current.averaging_count
+}
+
+/// Number of retained chunks a frame may encode, bounded by the remaining work
+/// and the per-frame budget. Pure so the scheduling decision is testable
+/// without a GPU.
+fn chunks_this_frame(processed: isize, target: isize, budget: usize) -> usize {
+    let remaining = target.saturating_sub(processed).max(0) as usize;
+    remaining.min(budget)
 }
 
 /// Display-row index corresponding to `start_index`, so a rebuilt clip keeps
@@ -53,8 +77,69 @@ fn initial_row(descriptor: &ClipDescriptor, start_index: isize) -> u64 {
     (elapsed / row_period).floor().max(0.0) as u64
 }
 
+/// A clip rebuild being encoded incrementally. The published tiles stay in
+/// [`DocumentGraphics::clips`] and keep rendering until this completes, so the
+/// renderer never sees a mix of old and new FFT sizes.
+struct PendingRebuild {
+    graphics: ClipGraphics,
+}
+
+impl PendingRebuild {
+    fn new(device: &Device, descriptor: ClipDescriptor, start_index: isize) -> Self {
+        PendingRebuild {
+            graphics: ClipGraphics::new(device, descriptor, start_index),
+        }
+    }
+}
+
+/// Per-clip rebuild progress: retained source chunks encoded versus total.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebuildProgress {
+    pub clip_id: ClipId,
+    pub processed: u64,
+    pub total: u64,
+}
+
+impl RebuildProgress {
+    /// Whole-number completion percentage. An empty rebuild is complete.
+    pub fn percent(&self) -> u8 {
+        if self.total == 0 {
+            100
+        } else {
+            ((self.processed.min(self.total) * 100) / self.total) as u8
+        }
+    }
+}
+
+/// Overall progress across every in-flight rebuild, weighted by chunk count so
+/// a multi-clip selection reports a meaningful percentage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebuildSummary {
+    pub clips: usize,
+    pub processed: u64,
+    pub total: u64,
+}
+
+impl RebuildSummary {
+    pub fn is_active(&self) -> bool {
+        self.clips > 0
+    }
+
+    /// Whole-number completion percentage. Zero work reports 100.
+    pub fn percent(&self) -> u8 {
+        if self.total == 0 {
+            100
+        } else {
+            ((self.processed.min(self.total) * 100) / self.total) as u8
+        }
+    }
+}
+
 pub struct DocumentGraphics {
     pub clips: BTreeMap<ClipId, ClipGraphics>,
+    /// Rebuilds in flight, keyed by clip. Their published tiles remain in
+    /// `clips` until the new graphics is fully caught up.
+    pending: BTreeMap<ClipId, PendingRebuild>,
     pub prev_document: Document,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
@@ -62,17 +147,22 @@ pub struct DocumentGraphics {
     /// Number of clip graphics rebuilt from scratch by `process`. Expiry and
     /// normal clip growth must not increment it; tests assert that.
     pub rebuilds: u64,
+    /// Last GPU/compute error reported while encoding a spectrogram. The
+    /// previous valid tiles stay visible when set.
+    pub last_error: Option<String>,
 }
 
 impl DocumentGraphics {
     pub fn new() -> Self {
         DocumentGraphics {
             clips: BTreeMap::new(),
+            pending: BTreeMap::new(),
             prev_document: Document::new(),
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
             draw_order: Vec::new(),
             rebuilds: 0,
+            last_error: None,
         }
     }
 
@@ -85,33 +175,58 @@ impl DocumentGraphics {
     ) {
         SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
 
-        // Remove clip graphics for deleted clips
+        // Remove clip graphics and any in-flight rebuild for deleted clips.
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
             self.clips.remove(&clip_id);
+            self.pending.remove(&clip_id);
             self.draw_order.retain(|&i| i != clip_id);
             self.hovered.remove(&clip_id);
         }
 
-        // Reset the graphics for clips that changed in a meaningful way,
-        // or update graphics for clips that changed in a trivial way
+        // A meaningful settings change starts a rebuild beside the currently
+        // rendered graphics; a trivial change updates both descriptors. The
+        // published tiles keep drawing until the rebuild is fully caught up.
         for (clip_id, prev_clip, new_clip) in self.prev_document.modified_clips(document) {
-            let clip_graphics = self.clips.get_mut(&clip_id).unwrap();
+            let Some(clip_graphics) = self.clips.get_mut(&clip_id) else {
+                continue;
+            };
 
             if descriptor_requires_rebuild(&prev_clip.descriptor, &new_clip.descriptor)
                 || !new_clip.chunks.is_continuation_of(&prev_clip.chunks)
             {
                 self.rebuilds += 1;
-                *clip_graphics = ClipGraphics::new(
-                    device,
-                    new_clip.descriptor.clone(),
-                    new_clip.chunks.start_index(),
-                )
+                // Supersede any older rebuild for this clip: its progress is
+                // discarded and its buffers are released with the old job.
+                self.pending.insert(
+                    clip_id,
+                    PendingRebuild::new(
+                        device,
+                        new_clip.descriptor.clone(),
+                        new_clip.chunks.start_index(),
+                    ),
+                );
             } else {
                 clip_graphics.descriptor = new_clip.descriptor.clone();
+                if let Some(job) = self.pending.get_mut(&clip_id) {
+                    if rebuild_layout_matches(&job.graphics.descriptor, &new_clip.descriptor)
+                        && job.graphics.start_index == new_clip.chunks.start_index()
+                    {
+                        job.graphics.descriptor = new_clip.descriptor.clone();
+                    } else {
+                        // Row timing or retained bounds moved under the
+                        // rebuild; re-anchor it from the current state.
+                        *job = PendingRebuild::new(
+                            device,
+                            new_clip.descriptor.clone(),
+                            new_clip.chunks.start_index(),
+                        );
+                    }
+                }
             }
         }
 
-        // Add clip graphics for new clips
+        // Add clip graphics for new clips. Their rows appear as the bounded
+        // work below encodes them.
         for (clip_id, new_clip) in self.prev_document.added_clips(document) {
             self.clips.insert(
                 clip_id,
@@ -126,28 +241,157 @@ impl DocumentGraphics {
 
         self.prev_document = document.clone();
 
-        // Gather work items
-        let work: Vec<_> = self
-            .clips
-            .iter_mut()
-            .filter_map(|(clip_id, clip_graphics)| {
-                let new_clip = document.clips.get(clip_id).unwrap();
-                (clip_graphics.end_index < new_clip.chunks.end_index())
-                    .then_some((clip_graphics, new_clip))
-            })
-            .collect();
+        // Encode at most `MAX_CHUNKS_PER_FRAME` retained chunks this frame.
+        // Rebuilds get first claim on the budget so a settings change cannot
+        // starve behind a live recording's appended chunks.
+        let mut budget = MAX_CHUNKS_PER_FRAME;
 
-        // Run the work serially: each clip's processing submits and then
-        // blocks on a quantile readback, so a shared device cannot overlap
-        // them and parallel dispatch only adds queue contention.
-        for (clip_graphics, clip) in work {
-            let work_start_index = clip_graphics.end_index;
-            let work_end_index = clip.chunks.end_index();
-            for chunk in clip.chunks.range(work_start_index..work_end_index) {
-                clip_graphics.process(device, queue, chunk.as_ref());
+        // 1. In-flight rebuilds. Rendering continues from `self.clips`.
+        let pending_ids: Vec<ClipId> = self.pending.keys().copied().collect();
+        let mut completed = Vec::new();
+        let mut abandoned = Vec::new();
+        for clip_id in pending_ids {
+            let Some(clip) = document.clips.get(&clip_id) else {
+                abandoned.push(clip_id);
+                continue;
+            };
+            let Some(job) = self.pending.get_mut(&clip_id) else {
+                continue;
+            };
+
+            // Expiry, a content replacement, or a descriptor change while the
+            // job was queued makes the captured start/layout stale. Restart
+            // from the current clip rather than encoding expired chunks (which
+            // no longer exist in the deque).
+            if !rebuild_layout_matches(&job.graphics.descriptor, &clip.descriptor)
+                || job.graphics.start_index != clip.chunks.start_index()
+                || job.graphics.end_index > clip.chunks.end_index()
+            {
+                *job =
+                    PendingRebuild::new(device, clip.descriptor.clone(), clip.chunks.start_index());
+            } else {
+                // Copy display-only fields (name, frequency) so the tiles are
+                // labelled and positioned correctly when published.
+                job.graphics.descriptor = clip.descriptor.clone();
             }
-            assert_eq!(clip_graphics.end_index, work_end_index);
+
+            let target_end = clip.chunks.end_index();
+            let mut take = chunks_this_frame(job.graphics.end_index, target_end, budget);
+            budget -= take;
+            let mut failed = false;
+            while take > 0 {
+                let index = job.graphics.end_index;
+                let Some(chunk) = clip.chunks.get(index) else {
+                    break;
+                };
+                job.graphics.process(device, queue, chunk.as_ref());
+                take -= 1;
+                if let Some(error) = job.graphics.error.take() {
+                    self.last_error = Some(error);
+                    failed = true;
+                    break;
+                }
+            }
+
+            if failed {
+                // Leave the previous valid tiles visible and stop this job.
+                abandoned.push(clip_id);
+            } else if job.graphics.end_index >= target_end {
+                completed.push(clip_id);
+            }
         }
+
+        for clip_id in completed {
+            let Some(job) = self.pending.remove(&clip_id) else {
+                continue;
+            };
+            match document.clips.get(&clip_id) {
+                Some(clip)
+                    if job.graphics.end_index >= clip.chunks.end_index()
+                        && rebuild_layout_matches(&job.graphics.descriptor, &clip.descriptor)
+                        && job.graphics.start_index == clip.chunks.start_index() =>
+                {
+                    // Atomic publish: the renderer sees only complete tiles.
+                    self.clips.insert(clip_id, job.graphics);
+                }
+                // The clip grew while this frame ran; keep the job for the
+                // next frame instead of dropping the encoded rows.
+                _ => {
+                    self.pending.insert(clip_id, job);
+                }
+            }
+        }
+        for clip_id in abandoned {
+            self.pending.remove(&clip_id);
+        }
+
+        // 2. Normal growth and newly added clips, with the remaining budget.
+        let growth: Vec<ClipId> = self
+            .clips
+            .keys()
+            .copied()
+            .filter(|clip_id| !self.pending.contains_key(clip_id))
+            .collect();
+        for clip_id in growth {
+            let Some(clip) = document.clips.get(&clip_id) else {
+                continue;
+            };
+            let Some(graphics) = self.clips.get_mut(&clip_id) else {
+                continue;
+            };
+            let target_end = clip.chunks.end_index();
+            let mut take = chunks_this_frame(graphics.end_index, target_end, budget);
+            budget -= take;
+            while take > 0 {
+                let index = graphics.end_index;
+                let Some(chunk) = clip.chunks.get(index) else {
+                    break;
+                };
+                graphics.process(device, queue, chunk.as_ref());
+                take -= 1;
+                if let Some(error) = graphics.error.take() {
+                    self.last_error = Some(error);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Per-clip progress for every rebuild currently in flight.
+    pub fn rebuild_progress(&self) -> Vec<RebuildProgress> {
+        self.pending
+            .iter()
+            .filter_map(|(clip_id, job)| {
+                let clip = self.prev_document.clips.get(clip_id)?;
+                let start = job.graphics.start_index;
+                let end = clip.chunks.end_index();
+                let total = end.saturating_sub(start).max(0) as u64;
+                let processed = job
+                    .graphics
+                    .end_index
+                    .saturating_sub(start)
+                    .clamp(0, total as isize) as u64;
+                Some(RebuildProgress {
+                    clip_id: *clip_id,
+                    processed,
+                    total,
+                })
+            })
+            .collect()
+    }
+
+    /// Chunk-weighted overall progress across every in-flight rebuild.
+    pub fn rebuild_summary(&self) -> RebuildSummary {
+        let progress = self.rebuild_progress();
+        let mut summary = RebuildSummary {
+            clips: progress.len(),
+            ..Default::default()
+        };
+        for clip in progress {
+            summary.processed = summary.processed.saturating_add(clip.processed);
+            summary.total = summary.total.saturating_add(clip.total);
+        }
+        summary
     }
 
     pub fn bring_to_top(&mut self, clip_id: ClipId) {
@@ -164,9 +408,10 @@ impl DocumentGraphics {
     // index is not mistaken for a discontinuity, which would rebuild every
     // retained tile.
     pub fn process_expiry(&mut self, document: &Document, _retain_time: f64) {
-        // Remove clip graphics for deleted clips
+        // Remove clip graphics and pending rebuilds for deleted clips.
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
             self.clips.remove(&clip_id);
+            self.pending.remove(&clip_id);
             self.draw_order.retain(|&i| i != clip_id);
             self.hovered.remove(&clip_id);
         }
@@ -215,6 +460,13 @@ impl DocumentGraphics {
             memory = memory.saturating_add(clip.memory_usage());
             bytes_per_second = bytes_per_second.saturating_add(clip.steady_bytes_per_second());
         }
+        // An in-flight rebuild allocates its own GPU buffers while the
+        // published tiles still exist. Count both so reporting follows actual
+        // allocation; the retained-row rate stays the steady-state estimate
+        // and is not doubled.
+        for job in self.pending.values() {
+            memory = memory.saturating_add(job.graphics.memory_usage());
+        }
         (memory, bytes_per_second)
     }
 
@@ -226,6 +478,9 @@ impl DocumentGraphics {
             if let Some(clip) = self.clips.get(clip_id) {
                 memory = memory.saturating_add(clip.memory_usage());
                 bytes_per_second = bytes_per_second.saturating_add(clip.steady_bytes_per_second());
+            }
+            if let Some(job) = self.pending.get(clip_id) {
+                memory = memory.saturating_add(job.graphics.memory_usage());
             }
         }
         (memory, bytes_per_second)
@@ -338,6 +593,9 @@ pub struct ClipGraphics {
     raw: Vec<u8>,
     segments: VecDeque<Segment>,
     next_row: u64,
+    /// First compute error seen by this graphics. The owner drains it to
+    /// surface the failure; the already-published tiles remain valid.
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -448,6 +706,7 @@ impl ClipGraphics {
             raw: Vec::new(),
             segments: VecDeque::new(),
             next_row,
+            error: None,
         }
     }
 
@@ -488,7 +747,9 @@ impl ClipGraphics {
         };
         match self.format {
             Some(existing) if existing != format => {
-                log::error!("Waterfall clip received a different IQ sample format");
+                let message = "waterfall clip received a different IQ sample format".to_string();
+                log::error!("{message}");
+                self.error.get_or_insert(message);
                 return;
             }
             None => {
@@ -496,7 +757,9 @@ impl ClipGraphics {
                 match SpectrogramKind::new(device, self.fft_size, format) {
                     Ok(spectrogram) => self.spectrogram = Some(spectrogram),
                     Err(error) => {
-                        log::error!("Could not create waterfall spectrogram: {error}");
+                        let message = format!("could not create waterfall spectrogram: {error}");
+                        log::error!("{message}");
+                        self.error.get_or_insert(message);
                         return;
                     }
                 }
@@ -517,6 +780,9 @@ impl ClipGraphics {
             self.process_batch(device, queue, &raw[offset..offset + batch_bytes]);
             offset += batch_bytes;
             batches += 1;
+            if self.error.is_some() {
+                break;
+            }
         }
         self.raw = raw;
         if offset > 0 {
@@ -557,7 +823,9 @@ impl ClipGraphics {
             ],
             &mut encoder,
         ) {
-            log::error!("Waterfall spectrogram encode failed: {error}");
+            let message = format!("waterfall spectrogram encode failed: {error}");
+            log::error!("{message}");
+            self.error.get_or_insert(message);
             return;
         }
 
@@ -575,7 +843,9 @@ impl ClipGraphics {
             .unwrap(),
             &mut encoder,
         ) {
-            log::error!("Waterfall spectrum averaging failed: {error}");
+            let message = format!("waterfall spectrum averaging failed: {error}");
+            log::error!("{message}");
+            self.error.get_or_insert(message);
             return;
         }
 
@@ -594,7 +864,9 @@ impl ClipGraphics {
             .unwrap(),
             &mut encoder,
         ) {
-            log::error!("Waterfall quantile reduction failed: {error}");
+            let message = format!("waterfall quantile reduction failed: {error}");
+            log::error!("{message}");
+            self.error.get_or_insert(message);
             return;
         }
 
@@ -1015,6 +1287,52 @@ mod tests {
         }
     }
 
+    /// Drive bounded per-frame work until every clip and rebuild has caught up.
+    fn process_until_idle(
+        graphics: &mut DocumentGraphics,
+        device: &Device,
+        queue: &Queue,
+        document: &Document,
+    ) {
+        let active = BTreeSet::new();
+        for _ in 0..10_000 {
+            graphics.process(device, queue, document, &active);
+            let caught_up = graphics.pending.is_empty()
+                && graphics.clips.iter().all(|(clip_id, clip_graphics)| {
+                    document
+                        .clips
+                        .get(clip_id)
+                        .is_none_or(|clip| clip_graphics.end_index >= clip.chunks.end_index())
+                });
+            if caught_up {
+                return;
+            }
+        }
+        panic!("spectrogram work did not converge");
+    }
+
+    fn constant_chunks(descriptor: &ClipDescriptor, count: usize) -> Vec<crate::document::Chunk> {
+        let samples: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
+            .map(|_| Complex::new(0.5, 0.0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let chunk = crate::document::Chunk::new(RawIqSamples::CF32(samples));
+        (0..count).map(|_| chunk.clone()).collect()
+    }
+
+    fn document_with_clip(descriptor: ClipDescriptor, count: usize) -> Document {
+        let mut clip = crate::document::Clip {
+            descriptor,
+            chunks: crate::chunked_deque::ChunkedDeque::new(),
+        };
+        for chunk in constant_chunks(&clip.descriptor, count) {
+            clip.chunks.push_back(chunk);
+        }
+        let mut document = Document::new();
+        document.clips.insert(0, std::sync::Arc::new(clip));
+        document
+    }
+
     #[test]
     fn canvas_instances_age_out_one_frame_after_the_last_use() {
         assert!(canvas_still_used(10, 10), "used this frame");
@@ -1206,6 +1524,223 @@ mod tests {
             expired.chunks.is_continuation_of(&synced.chunks),
             "the synced previous chunks are a continuation of the expired ones"
         );
+    }
+
+    #[test]
+    fn per_frame_chunk_budget_is_bounded_and_never_overshoots() {
+        assert_eq!(chunks_this_frame(0, 10, 4), 4, "budget caps the work");
+        assert_eq!(chunks_this_frame(7, 10, 4), 3, "do not run past the end");
+        assert_eq!(chunks_this_frame(10, 10, 4), 0, "caught up");
+        assert_eq!(chunks_this_frame(12, 10, 4), 0, "never negative");
+        assert_eq!(chunks_this_frame(0, 10, 0), 0, "no budget");
+        assert_eq!(chunks_this_frame(isize::MIN, isize::MAX, 4), 4);
+    }
+
+    #[test]
+    fn settings_rebuild_spreads_across_frames_and_keeps_previous_tiles_visible() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping incremental rebuild test");
+            return;
+        };
+
+        let descriptor = test_descriptor(128, 2);
+        let chunk_count = 2 * MAX_CHUNKS_PER_FRAME;
+        let mut document = document_with_clip(descriptor.clone(), chunk_count);
+        let mut graphics = DocumentGraphics::new();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+        let published_segments = graphics.clips.get(&0).unwrap().segments.len();
+        assert!(published_segments > 0);
+        let memory_before = graphics.document_memory_usage().0.total_bytes();
+
+        // Change the FFT size. One frame must only start the rebuild: the old
+        // tiles stay published and the tick does bounded work.
+        std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap())
+            .descriptor
+            .fft_size = 256;
+        graphics.process(&device, &queue, &document, &BTreeSet::new());
+
+        assert_eq!(graphics.rebuilds, 1);
+        // The in-flight rebuild's buffers are genuinely allocated while the
+        // published tiles still exist, so accounting reports both.
+        assert!(
+            graphics.document_memory_usage().0.total_bytes() > memory_before,
+            "in-progress rebuild allocation must be counted"
+        );
+        {
+            let published = graphics.clips.get(&0).unwrap();
+            assert_eq!(published.fft_size, 128, "previous tiles keep rendering");
+            assert_eq!(published.segments.len(), published_segments);
+        }
+
+        let progress = graphics.rebuild_progress();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[0].clip_id, 0);
+        assert_eq!(progress[0].total, chunk_count as u64);
+        assert_eq!(
+            progress[0].processed, MAX_CHUNKS_PER_FRAME as u64,
+            "one frame encodes exactly the budget"
+        );
+        assert!(progress[0].percent() < 100);
+        let summary = graphics.rebuild_summary();
+        assert!(summary.is_active());
+        assert_eq!(summary.clips, 1);
+        assert_eq!(summary.processed, MAX_CHUNKS_PER_FRAME as u64);
+        assert_eq!(summary.total, chunk_count as u64);
+        assert_eq!(summary.percent(), 50);
+
+        // Keep ticking until the rebuild is published, then the new settings
+        // appear atomically on every tile.
+        process_until_idle(&mut graphics, &device, &queue, &document);
+        assert!(graphics.rebuild_progress().is_empty());
+        assert!(!graphics.rebuild_summary().is_active());
+        let published = graphics.clips.get(&0).unwrap();
+        assert_eq!(published.fft_size, 256);
+        assert_eq!(published.end_index, chunk_count as isize);
+        assert!(!published.segments.is_empty());
+        assert!(
+            published
+                .segments
+                .iter()
+                .all(|segment| { segment.buffer.size() == SEGMENT_HEIGHT as u64 * 256 * 4 }),
+            "no tile mixes old and new FFT sizes"
+        );
+    }
+
+    #[test]
+    fn changing_settings_again_restarts_rebuild_progress() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping rebuild cancellation test");
+            return;
+        };
+
+        let base = test_descriptor(128, 2);
+        let chunk_count = 4 * MAX_CHUNKS_PER_FRAME + 8;
+        let mut document = document_with_clip(base, chunk_count);
+        let mut graphics = DocumentGraphics::new();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+
+        // First change, partially rebuilt.
+        std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap())
+            .descriptor
+            .fft_size = 256;
+        graphics.process(&device, &queue, &document, &BTreeSet::new());
+        assert_eq!(
+            graphics.rebuild_summary().processed,
+            MAX_CHUNKS_PER_FRAME as u64
+        );
+
+        // Supersede it while in flight. The new job must restart from zero, so
+        // this frame again advances by exactly one budget, not two.
+        std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap())
+            .descriptor
+            .averaging_count = 4;
+        graphics.process(&device, &queue, &document, &BTreeSet::new());
+        assert_eq!(
+            graphics.rebuilds, 2,
+            "each settings change starts a rebuild"
+        );
+        let progress = graphics.rebuild_progress();
+        assert_eq!(progress.len(), 1, "only the newest rebuild remains");
+        assert_eq!(progress[0].total, chunk_count as u64);
+        assert_eq!(
+            progress[0].processed, MAX_CHUNKS_PER_FRAME as u64,
+            "superseded progress is discarded"
+        );
+
+        process_until_idle(&mut graphics, &device, &queue, &document);
+        let published = graphics.clips.get(&0).unwrap();
+        assert_eq!(published.fft_size, 256);
+        assert_eq!(published.descriptor.averaging_count, 4);
+        assert_eq!(published.end_index, chunk_count as isize);
+        assert!(
+            published
+                .segments
+                .iter()
+                .all(|segment| segment.buffer.size() == SEGMENT_HEIGHT as u64 * 256 * 4),
+            "all published tiles use the newest settings"
+        );
+    }
+
+    #[test]
+    fn deleting_a_clip_discards_its_pending_rebuild() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping rebuild deletion test");
+            return;
+        };
+
+        let descriptor = test_descriptor(128, 2);
+        let mut document = document_with_clip(descriptor, 2 * MAX_CHUNKS_PER_FRAME);
+        let mut graphics = DocumentGraphics::new();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+
+        // Start a rebuild but leave it incomplete.
+        std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap())
+            .descriptor
+            .fft_size = 256;
+        graphics.process(&device, &queue, &document, &BTreeSet::new());
+        assert!(!graphics.rebuild_progress().is_empty());
+
+        // Deleting the clip releases the published tiles and the pending job.
+        document.clips.clear();
+        graphics.process(&device, &queue, &document, &BTreeSet::new());
+        assert!(graphics.clips.is_empty());
+        assert!(graphics.rebuild_progress().is_empty());
+        assert_eq!(graphics.document_memory_usage().0.total_bytes(), 0);
+    }
+
+    #[test]
+    fn incremental_rebuild_matches_a_fresh_build() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping rebuild equality test");
+            return;
+        };
+
+        let new_descriptor = test_descriptor(256, 4);
+        let chunk_count = 24;
+        let document = document_with_clip(new_descriptor.clone(), chunk_count);
+
+        // Reference: allocate the target settings directly from the start.
+        let clip = document.clips.get(&0).unwrap();
+        let mut reference = ClipGraphics::new(&device, new_descriptor.clone(), 0);
+        for chunk in clip
+            .chunks
+            .range(clip.chunks.start_index()..clip.chunks.end_index())
+        {
+            reference.process(&device, &queue, chunk.as_ref());
+        }
+        assert_eq!(reference.end_index, chunk_count as isize);
+
+        // Incremental: render the old settings, then rebuild through the
+        // bounded per-frame path.
+        let mut document = document_with_clip(test_descriptor(128, 2), chunk_count);
+        let mut graphics = DocumentGraphics::new();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+        std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap()).descriptor =
+            new_descriptor.clone();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+
+        let rebuilt = graphics.clips.get(&0).unwrap();
+        assert_eq!(rebuilt.fft_size, 256);
+        assert_eq!(rebuilt.end_index, chunk_count as isize);
+        assert_eq!(rebuilt.segments.len(), reference.segments.len());
+        for (incremental, fresh) in rebuilt.segments.iter().zip(reference.segments.iter()) {
+            assert_eq!(incremental.first_row, fresh.first_row);
+            assert_eq!(incremental.valid_rows, fresh.valid_rows);
+            assert_eq!(
+                read_buffer(
+                    &device,
+                    &queue,
+                    &incremental.buffer,
+                    incremental.buffer.size()
+                ),
+                read_buffer(&device, &queue, &fresh.buffer, fresh.buffer.size()),
+                "the incremental rebuild must equal a fresh build"
+            );
+        }
     }
 
     fn gpu() -> Option<(Device, Queue)> {
@@ -1508,7 +2043,7 @@ mod tests {
         active.document.clips.insert(0, std::sync::Arc::new(clip));
 
         let mut graphics = DocumentGraphics::new();
-        graphics.process(&device, &queue, &active.document, &BTreeSet::new());
+        process_until_idle(&mut graphics, &device, &queue, &active.document);
         let end_before = graphics.clips.get(&0).unwrap().end_index;
         let segments_before = graphics.clips.get(&0).unwrap().segments.len();
         assert_eq!(segments_before, 2, "the clip should fill two tiles");
@@ -1585,7 +2120,7 @@ mod tests {
         document.clips.insert(0, std::sync::Arc::new(clip));
 
         let mut graphics = DocumentGraphics::new();
-        graphics.process(&device, &queue, &document, &BTreeSet::new());
+        process_until_idle(&mut graphics, &device, &queue, &document);
 
         let before = graphics.clips.get(&0).unwrap();
         assert_eq!(before.fft_size, 128);
@@ -1603,7 +2138,7 @@ mod tests {
         // Change only the FFT size; the chunks themselves are unchanged.
         let clip = document.clips.get_mut(&0).unwrap();
         std::sync::Arc::make_mut(clip).descriptor.fft_size = 256;
-        graphics.process(&device, &queue, &document, &BTreeSet::new());
+        process_until_idle(&mut graphics, &device, &queue, &document);
         assert_eq!(
             graphics.rebuilds, 1,
             "a genuine settings change rebuilds the clip once"
