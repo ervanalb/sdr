@@ -435,6 +435,16 @@ impl Core {
         self.generation
     }
 
+    /// Mark processor analysis as unavailable when GPU initialization failed.
+    ///
+    /// The core keeps running (document, hardware, MCP) but processing is
+    /// disabled and reported as `unavailable` in `app_status`.
+    pub fn mark_analysis_unavailable(&mut self, message: impl Into<String>) {
+        self.report_analysis_error(AnalysisError::Unavailable {
+            message: message.into(),
+        });
+    }
+
     /// Record an analysis worker failure once, logging the original cause.
     /// The core intentionally keeps running with processing disabled.
     fn report_analysis_error(&mut self, error: AnalysisError) {
@@ -792,6 +802,10 @@ impl Core {
     pub fn analysis_status_json(&self) -> Value {
         match &self.last_analysis_error {
             None => json!({ "status": "running" }),
+            Some(AnalysisError::Unavailable { message }) => json!({
+                "status": "unavailable",
+                "error": message,
+            }),
             Some(error) => json!({
                 "status": "failed",
                 "error": error.to_string(),
@@ -1006,6 +1020,25 @@ mod tests {
                 .unwrap()
                 .contains("wgpu validation failed")
         );
+    }
+
+    #[test]
+    fn unavailable_gpu_is_reported_as_unavailable_analysis() {
+        let mut core = Core::without_gpu(None);
+        core.mark_analysis_unavailable("no GPU adapter available for headless mode");
+
+        let status = core.app_status_json();
+        assert_eq!(status["analysis"]["status"], "unavailable");
+        assert!(
+            status["analysis"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("no GPU adapter")
+        );
+
+        // The core must keep ticking without an analysis pipeline.
+        core.tick();
+        assert_eq!(core.app_status_json()["analysis"]["status"], "unavailable");
     }
 
     #[test]

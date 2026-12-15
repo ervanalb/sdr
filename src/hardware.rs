@@ -15,6 +15,22 @@ const STREAM_READ_TIMEOUT: f64 = 1.;
 const STREAM_CHUNK_PERIOD: f64 = 0.005; // 200 per second
 const SHUTDOWN_POLLING_PERIOD: f64 = 0.01;
 
+/// Shared slot for the most recent hardware failure.
+///
+/// Stream worker threads cannot reach `Hardware` directly (and must not block
+/// on it), so they publish failures here. `Hardware::update` drains the slot
+/// into `last_error`, which frontends report through `hardware_state_json`.
+type ErrorSink = Arc<Mutex<Option<String>>>;
+
+fn report_error(sink: &ErrorSink, message: impl Into<String>) {
+    let message = message.into();
+    warn!("{message}");
+    match sink.lock() {
+        Ok(mut slot) => *slot = Some(message),
+        Err(_) => warn!("hardware error slot is poisoned; dropping error"),
+    }
+}
+
 // IDS //
 
 pub type StreamId = usize;
@@ -229,6 +245,7 @@ pub struct Hardware {
     receive_stream_id_factory: Arc<Mutex<IdFactory>>,
     active_receive_streams: BTreeMap<StreamId, (Arc<ReceiveStreamDescriptor>, WeakCanary)>,
     last_error: Option<String>,
+    error_sink: ErrorSink,
 }
 
 impl Hardware {
@@ -242,6 +259,7 @@ impl Hardware {
             receive_stream_id_factory: Arc::new(Mutex::new(IdFactory::default())),
             active_receive_streams: BTreeMap::new(),
             last_error: None,
+            error_sink: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -253,6 +271,9 @@ impl Hardware {
             match soapysdr::enumerate("") {
                 Ok(enumerated_devices) => {
                     self.last_error = None;
+                    if let Ok(mut slot) = self.error_sink.lock() {
+                        *slot = None;
+                    }
                     for enumerated_args in enumerated_devices {
                         let enumerated_id = format!("{}", enumerated_args);
                         if self.devices.iter().any(|(id, _)| id == &enumerated_id) {
@@ -265,6 +286,7 @@ impl Hardware {
                                 enumerated_args,
                                 self.receive_stream_sender.clone(),
                                 self.receive_stream_id_factory.clone(),
+                                self.error_sink.clone(),
                             ),
                         );
                     }
@@ -272,8 +294,10 @@ impl Hardware {
                 Err(error) => {
                     // Headless hosts commonly have no SoapySDR installation;
                     // report it and carry on rather than taking down the app.
-                    warn!("Could not enumerate SoapySDR devices: {error}");
-                    self.last_error = Some(format!("hardware enumerate failed: {error}"));
+                    report_error(
+                        &self.error_sink,
+                        format!("hardware enumerate failed: {error}"),
+                    );
                 }
             }
             params.enumerate = false;
@@ -292,8 +316,16 @@ impl Hardware {
 
         // Call update on each device
         for (id, device_params) in params.devices.iter_mut() {
-            let device = self.devices.get_mut(id).unwrap();
-            device.update(device_params);
+            if let Some(device) = self.devices.get_mut(id) {
+                device.update(device_params);
+            }
+        }
+
+        // Publish failures recorded by device and stream threads.
+        if let Ok(mut slot) = self.error_sink.lock() {
+            if let Some(message) = slot.take() {
+                self.last_error = Some(message);
+            }
         }
 
         // Close out any streams whose canaries have died
@@ -481,6 +513,7 @@ struct HardwareDevice {
     active: HardwareState<ActiveHardwareDevice>,
     receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     receive_stream_id_factory: Arc<Mutex<IdFactory>>,
+    error_sink: ErrorSink,
 }
 
 enum HardwareState<T> {
@@ -515,6 +548,7 @@ impl HardwareDevice {
         args: soapysdr::Args,
         receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
         receive_stream_id_factory: Arc<Mutex<IdFactory>>,
+        error_sink: ErrorSink,
     ) -> Self {
         HardwareDevice {
             device_id,
@@ -522,7 +556,47 @@ impl HardwareDevice {
             active: HardwareState::Inactive,
             receive_stream_sender,
             receive_stream_id_factory,
+            error_sink,
         }
+    }
+
+    /// Open the device and construct its streams.
+    ///
+    /// Any failure is returned to the caller, which reports it through the
+    /// error sink and leaves the device inactive instead of panicking.
+    fn open(&self) -> Result<ActiveHardwareDevice, String> {
+        let device = soapysdr::Device::new(format!("{}", self.args).as_str())
+            .map_err(|error| format!("could not open device: {error}"))?;
+        let num_rx = device
+            .num_channels(soapysdr::Direction::Rx)
+            .map_err(|error| format!("could not query RX channels: {error}"))?;
+        let num_tx = device
+            .num_channels(soapysdr::Direction::Tx)
+            .map_err(|error| format!("could not query TX channels: {error}"))?;
+
+        let mut rx_streams = Vec::with_capacity(num_rx);
+        for i in 0..num_rx {
+            rx_streams.push(
+                HardwareDeviceRxStream::new(
+                    self.device_id.clone(),
+                    device.clone(),
+                    i,
+                    self.receive_stream_sender.clone(),
+                    self.receive_stream_id_factory.clone(),
+                    self.error_sink.clone(),
+                )
+                .map_err(|error| format!("RX channel {i} setup failed: {error}"))?,
+            );
+        }
+
+        let tx_streams = (0..num_tx)
+            .map(|i| HardwareDeviceTxStream::new(i, device.clone()))
+            .collect();
+
+        Ok(ActiveHardwareDevice {
+            rx_streams,
+            tx_streams,
+        })
     }
 
     fn update(&mut self, params: &mut HardwareDeviceParams) {
@@ -531,30 +605,21 @@ impl HardwareDevice {
             HardwareState::Inactive => {
                 if params.active {
                     // Create a new device
-                    let device = soapysdr::Device::new(format!("{}", self.args).as_str()).unwrap();
-                    let num_rx = device.num_channels(soapysdr::Direction::Rx).unwrap();
-                    let num_tx = device.num_channels(soapysdr::Direction::Tx).unwrap();
-
-                    let rx_streams = (0..num_rx)
-                        .map(|i| {
-                            HardwareDeviceRxStream::new(
-                                self.device_id.clone(),
-                                device.clone(),
-                                i,
-                                self.receive_stream_sender.clone(),
-                                self.receive_stream_id_factory.clone(),
-                            )
-                        })
-                        .collect();
-
-                    let tx_streams = (0..num_tx)
-                        .map(|i| HardwareDeviceTxStream::new(i, device.clone()))
-                        .collect();
-
-                    self.active = HardwareState::Active(ActiveHardwareDevice {
-                        rx_streams,
-                        tx_streams,
-                    });
+                    match self.open() {
+                        Ok(active) => self.active = HardwareState::Active(active),
+                        Err(error) => {
+                            report_error(
+                                &self.error_sink,
+                                format!(
+                                    "hardware device {} activation failed: {error}",
+                                    self.device_id
+                                ),
+                            );
+                            // Do not retry every tick; this also keeps the
+                            // error visible instead of spamming a new failure.
+                            params.active = false;
+                        }
+                    }
                 }
             }
             HardwareState::Active(_) => {
@@ -670,6 +735,7 @@ struct HardwareDeviceRxStream {
     bandwidth: f64,
     stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     stream_id_factory: Arc<Mutex<IdFactory>>,
+    error_sink: ErrorSink,
 }
 
 impl HardwareDeviceRxStream {
@@ -679,20 +745,24 @@ impl HardwareDeviceRxStream {
         stream_index: usize,
         stream_sender: SyncSender<ReceiveStreamOutputMessage>,
         stream_id_factory: Arc<Mutex<IdFactory>>,
-    ) -> Self {
+        error_sink: ErrorSink,
+    ) -> Result<Self, String> {
         let sample_rate_range = device
             .get_sample_rate_range(soapysdr::Direction::Rx, stream_index)
-            .unwrap();
+            .map_err(|error| format!("sample rate range unavailable: {error}"))?;
         let frequency_range = device
             .frequency_range(soapysdr::Direction::Rx, stream_index)
-            .unwrap();
+            .map_err(|error| format!("frequency range unavailable: {error}"))?;
         let bandwidth_range = device
             .bandwidth_range(soapysdr::Direction::Rx, stream_index)
-            .unwrap();
+            .map_err(|error| format!("bandwidth range unavailable: {error}"))?;
 
-        let (sample_rate_min, sample_rate_max) = compute_range_min_max(&sample_rate_range).unwrap();
-        let (frequency_min, frequency_max) = compute_range_min_max(&frequency_range).unwrap();
-        let (bandwidth_min, bandwidth_max) = compute_range_min_max(&bandwidth_range).unwrap();
+        let (sample_rate_min, sample_rate_max) =
+            compute_range_min_max(&sample_rate_range).ok_or("no sample rate ranges reported")?;
+        let (frequency_min, frequency_max) =
+            compute_range_min_max(&frequency_range).ok_or("no frequency ranges reported")?;
+        let (bandwidth_min, bandwidth_max) =
+            compute_range_min_max(&bandwidth_range).ok_or("no bandwidth ranges reported")?;
 
         // List available gain elements
         let gain_elements = device
@@ -700,18 +770,16 @@ impl HardwareDeviceRxStream {
             .unwrap_or_default();
 
         // Get gain ranges for each element
-        let gains: HashMap<_, _> = gain_elements
-            .into_iter()
-            .map(|gain_name| {
-                let range = device
-                    .gain_element_range(soapysdr::Direction::Rx, stream_index, gain_name.as_str())
-                    .unwrap();
-                let gain = device
-                    .gain_element(soapysdr::Direction::Rx, stream_index, gain_name.as_str())
-                    .unwrap();
-                (gain_name, HardwareGain { value: gain, range })
-            })
-            .collect();
+        let mut gains = HashMap::new();
+        for gain_name in gain_elements {
+            let range = device
+                .gain_element_range(soapysdr::Direction::Rx, stream_index, gain_name.as_str())
+                .map_err(|error| format!("gain {gain_name:?} range unavailable: {error}"))?;
+            let value = device
+                .gain_element(soapysdr::Direction::Rx, stream_index, gain_name.as_str())
+                .map_err(|error| format!("gain {gain_name:?} value unavailable: {error}"))?;
+            gains.insert(gain_name, HardwareGain { value, range });
+        }
 
         // Set sample_rate and bandwidth to max values
         device
@@ -724,15 +792,15 @@ impl HardwareDeviceRxStream {
         // Read current values (which should now be the max values we just set)
         let sample_rate = device
             .sample_rate(soapysdr::Direction::Rx, stream_index)
-            .unwrap();
+            .map_err(|error| format!("sample rate readback failed: {error}"))?;
         let frequency = device
             .frequency(soapysdr::Direction::Rx, stream_index)
-            .unwrap();
+            .map_err(|error| format!("frequency readback failed: {error}"))?;
         let bandwidth = device
             .bandwidth(soapysdr::Direction::Rx, stream_index)
-            .unwrap();
+            .map_err(|error| format!("bandwidth readback failed: {error}"))?;
 
-        Self {
+        Ok(Self {
             device_id,
             stream_index,
             active: HardwareState::Inactive,
@@ -752,7 +820,8 @@ impl HardwareDeviceRxStream {
             gains,
             stream_sender,
             stream_id_factory,
-        }
+            error_sink,
+        })
     }
 
     fn update(&mut self, params: &mut HardwareDeviceRxStreamParams) {
@@ -772,6 +841,7 @@ impl HardwareDeviceRxStream {
                     let gains = self.gains.clone();
                     let stream_sender = self.stream_sender.clone();
                     let stream_id_factory = self.stream_id_factory.clone();
+                    let error_sink = self.error_sink.clone();
                     let join_handle = spawn(move || {
                         Self::process(
                             device_id,
@@ -784,6 +854,7 @@ impl HardwareDeviceRxStream {
                             gains,
                             stream_sender,
                             stream_id_factory,
+                            error_sink,
                         );
                     });
 
@@ -795,17 +866,28 @@ impl HardwareDeviceRxStream {
             }
             HardwareState::Active(active) => {
                 if !params.active {
-                    active
+                    if let Err(error) = active
                         .control_sender
                         .send(HardwareDeviceRxStreamControlMessage::Shutdown)
-                        .unwrap();
+                    {
+                        report_error(
+                            &self.error_sink,
+                            format!(
+                                "RX stream {} control channel closed during shutdown: {error}",
+                                self.stream_index
+                            ),
+                        );
+                    }
                     self.active.shutdown();
                 } else if active.join_handle.is_finished() {
                     self.active.shutdown();
                     let active = self.active.deactivate();
                     match active.join_handle.join() {
                         Err(e) => {
-                            eprintln!("Radio RX thread panicked: {e:?}");
+                            report_error(
+                                &self.error_sink,
+                                format!("RX stream {} worker panicked: {e:?}", self.stream_index),
+                            );
                         }
                         Ok(()) => {
                             eprintln!("Radio RX thread terminated unexpectedly");
@@ -816,9 +898,15 @@ impl HardwareDeviceRxStream {
             HardwareState::ShuttingDown(active) => {
                 if active.join_handle.is_finished() {
                     let active = self.active.deactivate();
-                    active.join_handle.join().unwrap_or_else(|e| {
-                        eprintln!("Radio RX thread panicked while shutting down: {e:?}");
-                    });
+                    if let Err(e) = active.join_handle.join() {
+                        report_error(
+                            &self.error_sink,
+                            format!(
+                                "RX stream {} worker panicked while shutting down: {e:?}",
+                                self.stream_index
+                            ),
+                        );
+                    }
                 }
             }
         };
@@ -877,34 +965,61 @@ impl HardwareDeviceRxStream {
         if params.sample_rate.unwrap() != self.sample_rate {
             self.sample_rate = params.sample_rate.unwrap();
             if let HardwareState::Active(active) = &self.active {
-                active
-                    .control_sender
-                    .send(HardwareDeviceRxStreamControlMessage::SetSampleRate(
-                        self.sample_rate,
-                    ))
-                    .unwrap();
+                if let Err(error) =
+                    active
+                        .control_sender
+                        .send(HardwareDeviceRxStreamControlMessage::SetSampleRate(
+                            self.sample_rate,
+                        ))
+                {
+                    report_error(
+                        &self.error_sink,
+                        format!(
+                            "RX stream {} control channel closed: {error}",
+                            self.stream_index
+                        ),
+                    );
+                }
             }
         }
         if params.frequency.unwrap() != self.frequency {
             self.frequency = params.frequency.unwrap();
             if let HardwareState::Active(active) = &self.active {
-                active
-                    .control_sender
-                    .send(HardwareDeviceRxStreamControlMessage::SetFrequency(
-                        self.frequency,
-                    ))
-                    .unwrap();
+                if let Err(error) =
+                    active
+                        .control_sender
+                        .send(HardwareDeviceRxStreamControlMessage::SetFrequency(
+                            self.frequency,
+                        ))
+                {
+                    report_error(
+                        &self.error_sink,
+                        format!(
+                            "RX stream {} control channel closed: {error}",
+                            self.stream_index
+                        ),
+                    );
+                }
             }
         }
         if params.bandwidth.unwrap() != self.bandwidth {
             self.bandwidth = params.bandwidth.unwrap();
             if let HardwareState::Active(active) = &self.active {
-                active
-                    .control_sender
-                    .send(HardwareDeviceRxStreamControlMessage::SetBandwidth(
-                        self.bandwidth,
-                    ))
-                    .unwrap();
+                if let Err(error) =
+                    active
+                        .control_sender
+                        .send(HardwareDeviceRxStreamControlMessage::SetBandwidth(
+                            self.bandwidth,
+                        ))
+                {
+                    report_error(
+                        &self.error_sink,
+                        format!(
+                            "RX stream {} control channel closed: {error}",
+                            self.stream_index
+                        ),
+                    );
+                }
             }
         }
 
@@ -927,13 +1042,20 @@ impl HardwareDeviceRxStream {
                         if params.value != hw_gain.value {
                             hw_gain.value = params.value;
                             if let HardwareState::Active(active) = &self.active {
-                                active
-                                    .control_sender
-                                    .send(HardwareDeviceRxStreamControlMessage::SetGain(
+                                if let Err(error) = active.control_sender.send(
+                                    HardwareDeviceRxStreamControlMessage::SetGain(
                                         gain_name.to_string(),
                                         hw_gain.value,
-                                    ))
-                                    .unwrap();
+                                    ),
+                                ) {
+                                    report_error(
+                                        &self.error_sink,
+                                        format!(
+                                            "RX stream {} control channel closed: {error}",
+                                            self.stream_index
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -960,48 +1082,90 @@ impl HardwareDeviceRxStream {
         gains: HashMap<String, HardwareGain>,
         stream_sender: SyncSender<ReceiveStreamOutputMessage>,
         stream_id_factory: Arc<Mutex<IdFactory>>,
+        error_sink: ErrorSink,
     ) {
+        let report = |message: String| report_error(&error_sink, message);
+        let describe = |action: &str| {
+            format!("RX stream {stream_index} on device {device_id:?} {action} failed")
+        };
+
         info!("Started thread for RX stream {stream_index:?} on device {device_id:?}");
         // Apply initial parameters
-        device
-            .set_frequency(soapysdr::Direction::Rx, stream_index, frequency, ())
-            .unwrap();
+        if let Err(error) =
+            device.set_frequency(soapysdr::Direction::Rx, stream_index, frequency, ())
+        {
+            report(format!("{}: {error}", describe("set frequency")));
+            return;
+        }
 
         for (gain_name, gain) in &gains {
-            device
-                .set_gain_element(
-                    soapysdr::Direction::Rx,
-                    stream_index,
-                    gain_name.as_str(),
-                    gain.value,
-                )
-                .unwrap();
+            if let Err(error) = device.set_gain_element(
+                soapysdr::Direction::Rx,
+                stream_index,
+                gain_name.as_str(),
+                gain.value,
+            ) {
+                report(format!("{} ({gain_name}): {error}", describe("set gain")));
+                return;
+            }
         }
-        device
-            .set_bandwidth(soapysdr::Direction::Rx, stream_index, bandwidth)
-            .unwrap();
+        if let Err(error) = device.set_bandwidth(soapysdr::Direction::Rx, stream_index, bandwidth) {
+            report(format!("{}: {error}", describe("set bandwidth")));
+            return;
+        }
 
         'outer: loop {
             // Apply current parameters
-            device
-                .set_sample_rate(soapysdr::Direction::Rx, stream_index, sample_rate)
-                .unwrap();
+            if let Err(error) =
+                device.set_sample_rate(soapysdr::Direction::Rx, stream_index, sample_rate)
+            {
+                report(format!("{}: {error}", describe("set sample rate")));
+                break 'outer;
+            }
 
             info!("Opening stream");
-            let (format, full_scale) = device
-                .native_stream_format(soapysdr::Direction::Rx, stream_index)
-                .unwrap();
+            let (format, full_scale) =
+                match device.native_stream_format(soapysdr::Direction::Rx, stream_index) {
+                    Ok(format) => format,
+                    Err(error) => {
+                        report(format!(
+                            "{}: {error}",
+                            describe("query native stream format")
+                        ));
+                        break 'outer;
+                    }
+                };
 
             let mut stream = match (format, full_scale) {
                 (soapysdr::Format::CS8, 128.) => {
-                    RxStream::CS8(device.rx_stream::<Complex<i8>>(&[stream_index]).unwrap())
+                    match device.rx_stream::<Complex<i8>>(&[stream_index]) {
+                        Ok(stream) => RxStream::CS8(stream),
+                        Err(error) => {
+                            report(format!("{}: {error}", describe("open CS8 stream")));
+                            break 'outer;
+                        }
+                    }
                 }
                 (soapysdr::Format::CF32, 1.) => {
-                    RxStream::CF32(device.rx_stream::<Complex<f32>>(&[stream_index]).unwrap())
+                    match device.rx_stream::<Complex<f32>>(&[stream_index]) {
+                        Ok(stream) => RxStream::CF32(stream),
+                        Err(error) => {
+                            report(format!("{}: {error}", describe("open CF32 stream")));
+                            break 'outer;
+                        }
+                    }
                 }
-                _ => panic!("Unhandled stream format: {format:?}, full-scale={full_scale}"),
+                _ => {
+                    report(describe(&format!(
+                        "open stream (unhandled format {format:?}, full-scale={full_scale})"
+                    )));
+                    break 'outer;
+                }
             };
-            stream.activate(None).unwrap();
+            if let Err(error) = stream.activate(None) {
+                report(format!("{}: {error}", describe("activate stream")));
+                break 'outer;
+            }
 
             'middle: loop {
                 let start_time = Utc::now();
@@ -1023,13 +1187,17 @@ impl HardwareDeviceRxStream {
                     chunk_size,
                 };
 
-                stream_sender
+                if stream_sender
                     .send(ReceiveStreamOutputMessage::NewStream {
                         stream_id,
                         descriptor,
                         canary: Canary::downgrade(&canary),
                     })
-                    .unwrap();
+                    .is_err()
+                {
+                    // The consumer is gone (shutdown); stop quietly.
+                    break 'outer;
+                }
 
                 let buffer_size = (sample_rate * STREAM_CHUNK_PERIOD).round() as usize;
                 info!(
@@ -1052,39 +1220,45 @@ impl HardwareDeviceRxStream {
                                 }
                                 HardwareDeviceRxStreamControlMessage::SetFrequency(x) => {
                                     frequency = x;
-                                    device
-                                        .set_frequency(
-                                            soapysdr::Direction::Rx,
-                                            stream_index,
-                                            frequency,
-                                            (),
-                                        )
-                                        .unwrap();
+                                    if let Err(error) = device.set_frequency(
+                                        soapysdr::Direction::Rx,
+                                        stream_index,
+                                        frequency,
+                                        (),
+                                    ) {
+                                        report(format!("{}: {error}", describe("set frequency")));
+                                        break 'outer;
+                                    }
                                     new_params = true;
                                 }
                                 HardwareDeviceRxStreamControlMessage::SetBandwidth(x) => {
                                     bandwidth = x;
-                                    device
-                                        .set_bandwidth(
-                                            soapysdr::Direction::Rx,
-                                            stream_index,
-                                            bandwidth,
-                                        )
-                                        .unwrap();
+                                    if let Err(error) = device.set_bandwidth(
+                                        soapysdr::Direction::Rx,
+                                        stream_index,
+                                        bandwidth,
+                                    ) {
+                                        report(format!("{}: {error}", describe("set bandwidth")));
+                                        break 'outer;
+                                    }
                                     new_params = true;
                                 }
                                 HardwareDeviceRxStreamControlMessage::SetGain(
                                     gain_name,
                                     gain_value,
                                 ) => {
-                                    device
-                                        .set_gain_element(
-                                            soapysdr::Direction::Rx,
-                                            stream_index,
-                                            gain_name.as_str(),
-                                            gain_value,
-                                        )
-                                        .unwrap();
+                                    if let Err(error) = device.set_gain_element(
+                                        soapysdr::Direction::Rx,
+                                        stream_index,
+                                        gain_name.as_str(),
+                                        gain_value,
+                                    ) {
+                                        report(format!(
+                                            "{} ({gain_name}): {error}",
+                                            describe("set gain")
+                                        ));
+                                        break 'outer;
+                                    }
                                     new_params = true;
                                 }
                                 HardwareDeviceRxStreamControlMessage::Shutdown => {
@@ -1110,7 +1284,7 @@ impl HardwareDeviceRxStream {
                                 // TODO: peak monitoring & offset correction
                                 let chunk =
                                     mem::replace(&mut buffer, stream.create_buffer(buffer_size));
-                                stream_sender
+                                if stream_sender
                                     .send(ReceiveStreamOutputMessage::Chunk {
                                         chunk: ReceiveStreamChunk {
                                             stream_id,
@@ -1119,7 +1293,11 @@ impl HardwareDeviceRxStream {
                                         },
                                         _canary: canary.clone(),
                                     })
-                                    .unwrap();
+                                    .is_err()
+                                {
+                                    // The consumer is gone (shutdown); stop quietly.
+                                    break 'outer;
+                                }
                                 buffer_ix = 0;
                             }
                         }
@@ -1215,8 +1393,69 @@ fn snap_to_ranges(ranges: &[soapysdr::Range], value: f64) -> f64 {
             };
             (range, dist_to_range)
         })
-        .min_by(|(_, dist_a), (_, dist_b)| dist_a.partial_cmp(dist_b).unwrap())
+        .min_by(|(_, dist_a), (_, dist_b)| dist_a.total_cmp(dist_b))
         .unwrap();
 
     snap_to_range(closest_range, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A SoapySDR argument string that cannot resolve to a real driver, so the
+    /// device-open path fails without requiring radio hardware.
+    const MISSING_DEVICE_ARGS: &str = "driver=sdr-headless-ticket-0044-missing";
+
+    fn hardware_with_missing_device() -> (Hardware, HardwareDeviceId) {
+        let mut hardware = Hardware::new();
+        let device_id = MISSING_DEVICE_ARGS.to_string();
+        hardware.devices.insert(
+            device_id.clone(),
+            HardwareDevice::new(
+                device_id.clone(),
+                MISSING_DEVICE_ARGS.into(),
+                hardware.receive_stream_sender.clone(),
+                hardware.receive_stream_id_factory.clone(),
+                hardware.error_sink.clone(),
+            ),
+        );
+        (hardware, device_id)
+    }
+
+    #[test]
+    fn missing_device_activation_reports_an_error_instead_of_panicking() {
+        let (mut hardware, device_id) = hardware_with_missing_device();
+        let mut params = HardwareParams {
+            enumerate: false,
+            devices: HashMap::from([(device_id.clone(), HardwareDeviceParams::default())]),
+        };
+        assert!(params.devices[&device_id].active);
+
+        let result = hardware.update(&mut params);
+
+        assert!(result.chunks.is_empty());
+        assert!(result.active_streams.is_empty());
+        let error = hardware
+            .last_error()
+            .expect("a failed activation must be reported through last_error");
+        assert!(
+            error.contains("activation failed"),
+            "unexpected hardware error: {error}"
+        );
+        assert!(
+            !params.devices[&device_id].active,
+            "a failed device must not stay active and retry every tick"
+        );
+        assert!(params.devices[&device_id].rx_streams.is_empty());
+
+        // A second tick must not panic or spawn a retry storm; the device stays
+        // inactive and the recorded error remains visible.
+        hardware.update(&mut params);
+        assert!(
+            hardware.last_error().is_some(),
+            "the failure should remain visible"
+        );
+        hardware.shutdown();
+    }
 }

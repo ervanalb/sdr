@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         mpsc::{Receiver, Sender, channel},
     },
-    thread::{JoinHandle, spawn},
+    thread::JoinHandle,
 };
 
 pub type ProcessorInstanceId = usize;
@@ -168,6 +168,10 @@ impl Cursor {
 /// Why the analysis worker is no longer accepting work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnalysisError {
+    /// GPU initialization failed before a worker could run, so analysis is
+    /// unavailable for this core. This is reported instead of exiting or
+    /// starting a worker that would immediately fail.
+    Unavailable { message: String },
     /// The worker panicked. `message` is the panic payload, so the original
     /// fault is reported instead of a later `SendError`.
     WorkerPanicked { message: String },
@@ -178,6 +182,9 @@ pub enum AnalysisError {
 impl std::fmt::Display for AnalysisError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AnalysisError::Unavailable { message } => {
+                write!(f, "analysis unavailable: {message}")
+            }
             AnalysisError::WorkerPanicked { message } => {
                 write!(f, "analysis worker panicked: {message}")
             }
@@ -214,21 +221,32 @@ impl WorkerConnection {
         let panic_message = Arc::new(Mutex::new(None));
         let panic_slot = Arc::clone(&panic_message);
 
-        let handle = spawn(move || {
-            // Catch the panic so it can be reported through `AnalysisError`
-            // rather than only disappearing with the thread.
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| worker(receiver))) {
-                if let Ok(mut slot) = panic_slot.lock() {
-                    *slot = Some(panic_payload_message(payload));
+        let handle = std::thread::Builder::new()
+            .name("sdr-analysis".to_string())
+            .spawn(move || {
+                // Catch the panic so it can be reported through `AnalysisError`
+                // rather than only disappearing with the thread.
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| worker(receiver))) {
+                    if let Ok(mut slot) = panic_slot.lock() {
+                        *slot = Some(panic_payload_message(payload));
+                    }
                 }
-            }
-        });
+            });
+        let (handle, error) = match handle {
+            Ok(handle) => (Some(handle), None),
+            Err(error) => (
+                None,
+                Some(AnalysisError::Unavailable {
+                    message: format!("could not start analysis worker thread: {error}"),
+                }),
+            ),
+        };
 
         WorkerConnection {
             sender,
-            handle: Some(handle),
+            handle,
             panic_message,
-            error: None,
+            error,
         }
     }
 
@@ -797,6 +815,7 @@ mod tests {
     };
     use num_complex::Complex;
     use std::sync::{Arc, Mutex};
+    use std::thread::spawn;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum MockCall {
