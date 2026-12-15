@@ -38,7 +38,44 @@ pub struct FeedResult {
 
 pub struct AudioBuffer {
     pub seq_num: isize,
-    pub data: Box<[f32]>,
+    pub data: Arc<[f32]>,
+}
+
+/// Playback's view of the buffer currently being consumed.
+///
+/// The data is shared with the transmission history, so starting a buffer is
+/// a refcount bump rather than a copy.
+struct PlaybackInput {
+    data: Arc<[f32]>,
+    pos: usize,
+}
+
+impl PlaybackInput {
+    fn new() -> Self {
+        Self {
+            data: Arc::from([]),
+            pos: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    fn len(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    fn set(&mut self, data: Arc<[f32]>) {
+        self.data = data;
+        self.pos = 0;
+    }
+
+    fn copy_into(&mut self, out: &mut [f32]) {
+        let len = out.len().min(self.len());
+        out[..len].copy_from_slice(&self.data[self.pos..self.pos + len]);
+        self.pos += len;
+    }
 }
 
 enum AudioResponse {
@@ -54,7 +91,7 @@ enum AudioResponse {
 /// skipped but already-queued audio is still played out.
 fn service_output(
     mut out_data: &mut [f32],
-    in_data: &mut Vec<f32>,
+    in_data: &mut PlaybackInput,
     to_audio_rx: &Receiver<AudioBuffer>,
     from_audio_tx: &Sender<AudioResponse>,
     underrun: &mut bool,
@@ -62,11 +99,11 @@ fn service_output(
     while !out_data.is_empty() {
         // See if we need to read more input data
         if in_data.is_empty() {
-            *in_data = match to_audio_rx.try_recv() {
+            match to_audio_rx.try_recv() {
                 Ok(buffer) => {
                     let _ = from_audio_tx.send(AudioResponse::Played(buffer.seq_num));
                     *underrun = false;
-                    buffer.data.into_vec()
+                    in_data.set(buffer.data);
                 }
                 Err(TryRecvError::Empty) => {
                     // No buffer available - underrun
@@ -88,9 +125,7 @@ fn service_output(
         }
 
         let len = out_data.len().min(in_data.len());
-        for (out_sample, in_sample) in out_data[..len].iter_mut().zip(in_data.drain(..len)) {
-            *out_sample = in_sample;
-        }
+        in_data.copy_into(&mut out_data[..len]);
         out_data = &mut out_data[len..];
     }
 }
@@ -150,7 +185,7 @@ impl AudioOutput {
             // Setting this to true will avoid emitting underruns
             // until the first real audio data arrives
             let mut underrun = true;
-            let mut in_data = vec![];
+            let mut in_data = PlaybackInput::new();
             let data_callback = move |out_data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 service_output(
                     out_data,
@@ -244,11 +279,34 @@ mod tests {
     }
 
     #[test]
+    fn playback_input_shares_and_consumes_the_buffer_in_place() {
+        let data: Arc<[f32]> = Arc::from([0.5, -0.5, 1.0]);
+        let mut input = PlaybackInput::new();
+        assert!(input.is_empty());
+
+        input.set(data.clone());
+        assert_eq!(
+            Arc::strong_count(&data),
+            2,
+            "starting playback must not copy"
+        );
+
+        let mut out = [0.0; 2];
+        input.copy_into(&mut out);
+        assert_eq!(out, [0.5, -0.5]);
+        assert_eq!(input.len(), 1);
+
+        input.copy_into(&mut out[..1]);
+        assert_eq!(out[0], 1.0);
+        assert!(input.is_empty());
+    }
+
+    #[test]
     fn callback_silences_a_disconnected_input() {
         let (input_tx, input_rx) = mpsc::channel::<AudioBuffer>();
         drop(input_tx);
         let (response_tx, _response_rx) = response_channel();
-        let mut in_data = vec![];
+        let mut in_data = PlaybackInput::new();
         let mut underrun = false;
         let mut out_data = [1.0; 8];
 
@@ -269,12 +327,12 @@ mod tests {
         input_tx
             .send(AudioBuffer {
                 seq_num: 7,
-                data: vec![0.25; 4].into_boxed_slice(),
+                data: Arc::from([0.25; 4]),
             })
             .unwrap();
         let (response_tx, response_rx) = response_channel();
         drop(response_rx);
-        let mut in_data = vec![];
+        let mut in_data = PlaybackInput::new();
         let mut underrun = false;
         let mut out_data = [1.0; 4];
 
@@ -304,7 +362,7 @@ mod tests {
 
         let result = output.feed(std::iter::once(AudioBuffer {
             seq_num: 0,
-            data: vec![0.0; 4].into_boxed_slice(),
+            data: Arc::from([0.0; 4]),
         }));
 
         assert!(result.is_err());

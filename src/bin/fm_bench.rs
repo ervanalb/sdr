@@ -1,8 +1,8 @@
 //! Reproducible benchmark for the FM GPU chain (ticket 0003).
 //!
 //! Drives the production `FmProcessor` / `ClipProcessor` path exactly as the
-//! analysis thread does: raw IQ chunks are queued by `process_chunk` in
-//! parallel and flushed serially. All processors share one clip chain, so the
+//! analysis thread does: raw IQ chunks are queued by `process_chunk` serially
+//! and flushed serially. All processors share one clip chain, so the
 //! shared STFT runs once per chunk and each flushed batch costs one submission
 //! regardless of the processor count. `--batch-targets` varies the maximum
 //! span grouped into one submission; `--flush-chunks` varies how much backlog
@@ -41,7 +41,6 @@ use std::{
 };
 
 use num_complex::Complex;
-use rayon::prelude::*;
 use sdr::{
     document::{ActiveDocument, Clip, ClipDescriptor},
     fm_perf::{self, Counter},
@@ -405,9 +404,9 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     // chain submission.
     let first_start = Instant::now();
     let first_data = input.chunk(0);
-    processors.par_iter_mut().for_each(|processor| {
+    for processor in &mut processors {
         processor.process_chunk(1, 0, first_data);
-    });
+    }
     for processor in &mut processors {
         processor.flush();
     }
@@ -425,11 +424,11 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     while next < total_chunks {
         let end = (next + config.flush_chunks).min(total_chunks);
         let data_indices: Vec<usize> = (next..end).collect();
-        processors.par_iter_mut().for_each(|processor| {
+        for processor in &mut processors {
             for &index in &data_indices {
                 processor.process_chunk(1, index as isize, input.chunk(index));
             }
-        });
+        }
         for processor in &mut processors {
             let flush_start = Instant::now();
             processor.flush();

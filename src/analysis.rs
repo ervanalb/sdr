@@ -3,7 +3,6 @@ use crate::{
     id_factory::IdFactory,
     processor::{Processor, ProcessorHistory, ProcessorParameters},
 };
-use rayon::prelude::*;
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
@@ -1131,9 +1130,12 @@ fn processing_thread_loop(
                             })
                             .collect();
 
-                        work.into_par_iter().for_each(|processor| {
+                        // Serial by design: `process_chunk` only queues bytes,
+                        // while every submit and blocking readback is serial
+                        // in `flush`. The pool added contention, not throughput.
+                        for processor in work {
                             processor.process_chunk(clip_id, chunk_index, chunk.as_ref());
-                        });
+                        }
                         chunks_since_flush += 1;
                     }
                 }

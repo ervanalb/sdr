@@ -32,7 +32,6 @@ use std::{
 };
 
 use num_complex::Complex;
-use rayon::prelude::*;
 use sdr::{
     document::ClipDescriptor,
     hardware::RawIqSamples,
@@ -199,9 +198,9 @@ fn main() {
             preprocess_time += start.elapsed();
 
             let start = Instant::now();
-            processors.par_iter_mut().for_each(|processor| {
+            for processor in &mut processors {
                 processor.process_chunk(clip_id, index as isize, &preprocessed);
-            });
+            }
             process_times.push(start.elapsed());
 
             if index % 100 == 99 {
