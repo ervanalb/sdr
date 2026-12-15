@@ -1708,8 +1708,7 @@ impl ProcessorUi for FmUi {
                                 // (playhead) synchronized to the actual audio
                                 // rate.
                                 if let Some(last_played_seq_num) = last_played_seq_num {
-                                    let player_time =
-                                        transmission.time(last_played_seq_num as f64);
+                                    let player_time = transmission.time(last_played_seq_num as f64);
                                     let chunk_time = transmission.time(chunk_index as f64);
                                     // Apply strong LPF since we have relatively poor
                                     // introspection into audio

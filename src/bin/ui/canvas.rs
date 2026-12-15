@@ -67,10 +67,10 @@ fn zoom_around_anchor(
 ) {
     let old_scale_x = viewport.scale_x;
     let old_scale_y = viewport.scale_y;
-    viewport.scale_x = (viewport.scale_x * zoom)
-        .clamp(min_scale.x as f64, (min_scale.x * max_zoom) as f64);
-    viewport.scale_y = (viewport.scale_y * zoom)
-        .clamp(min_scale.y as f64, (min_scale.y * max_zoom) as f64);
+    viewport.scale_x =
+        (viewport.scale_x * zoom).clamp(min_scale.x as f64, (min_scale.x * max_zoom) as f64);
+    viewport.scale_y =
+        (viewport.scale_y * zoom).clamp(min_scale.y as f64, (min_scale.y * max_zoom) as f64);
     viewport.translation_x = anchor.x as f64
         - (anchor.x as f64 - viewport.translation_x) * (viewport.scale_x / old_scale_x);
     viewport.translation_y = anchor.y as f64

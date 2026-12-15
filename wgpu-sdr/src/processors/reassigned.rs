@@ -218,11 +218,12 @@ const PRIOR_PROBABILITY: f64 = 0.5;
 /// the padded invocation count must fit in a `u32`.
 fn confidence_dispatch(cells: u64, maximum: u32) -> Result<(u32, u32)> {
     let workgroups = cells.div_ceil(u64::from(WORKGROUP_SIZE));
-    let invocations = workgroups
-        .checked_mul(u64::from(WORKGROUP_SIZE))
-        .ok_or(Error::AddressOverflow {
-            what: "sample index",
-        })?;
+    let invocations =
+        workgroups
+            .checked_mul(u64::from(WORKGROUP_SIZE))
+            .ok_or(Error::AddressOverflow {
+                what: "sample index",
+            })?;
     if invocations > u64::from(u32::MAX) {
         return Err(Error::AddressOverflow {
             what: "sample index",
@@ -1172,7 +1173,12 @@ mod tests {
         // ceil(u32::MAX / 64) * 64 is u32::MAX + 1, which wraps the shader's
         // linearized index.
         let error = confidence_dispatch(u64::from(u32::MAX), 65_535).unwrap_err();
-        assert!(matches!(error, Error::AddressOverflow { what: "sample index" }));
+        assert!(matches!(
+            error,
+            Error::AddressOverflow {
+                what: "sample index"
+            }
+        ));
     }
 
     #[test]
