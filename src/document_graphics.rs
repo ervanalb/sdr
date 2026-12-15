@@ -43,13 +43,24 @@ pub const REBUILD_BUDGET_MS: f64 = 15.0;
 /// pathological chunk sizes while leaving the production 5 ms path unchanged.
 const MAX_REBUILD_UNIT_CHUNKS: usize = 64;
 
+/// Hard cap on 15 ms-of-audio units submitted by one phase in one GUI frame.
+///
+/// The wall-clock budget alone cannot bound GPU work (`0108`/`0118`): a fast
+/// CPU can queue an arbitrary number of compute submissions in 15 ms, and the
+/// in-order queue executes all of them before the window presents. Between
+/// units the rebuild phase waits for the device (`gpu_caught_up`), and this
+/// cap bounds the submitted span even when every unit completes immediately.
+/// Four units per frame is 60 ms of audio per 15 ms tick: 3.6x realtime at
+/// 60 fps, so the cap does not slow a healthy GPU below realtime.
+const MAX_UNITS_PER_FRAME: usize = 4;
+
 /// Wall-clock work budget for one GUI frame's rebuild effort.
 ///
-/// Rounds of 15 ms-of-audio units repeat until this budget is spent, so a GPU
-/// that encodes faster than realtime processes more than 15 ms of audio per
-/// frame and the rebuild still beats realtime. The first round always runs, so
-/// every in-flight rebuild advances at least one unit per frame even on a
-/// device slower than the target.
+/// Rounds of 15 ms-of-audio units repeat until this budget is spent, the
+/// per-frame unit cap is reached, or the device has not caught up. The first
+/// unit always runs, so an in-flight rebuild makes progress every frame even
+/// on a device slower than the target. The device wait is bounded by the
+/// remaining budget, so `process` never blocks past the frame budget.
 pub const REBUILD_FRAME_BUDGET: Duration = Duration::from_millis(15);
 
 /// Number of times spectrogram work has been requested. The GUI increments
@@ -109,6 +120,33 @@ fn chunks_for_target_ms(sample_rate: f64, chunk_size: usize, target_ms: f64) -> 
     }
     let chunks = (target_ms / 1_000.0 * sample_rate / chunk_size as f64).floor();
     (chunks as usize).clamp(1, MAX_REBUILD_UNIT_CHUNKS)
+}
+
+/// Wait for the most recently submitted device work to finish, but never past
+/// `deadline`.
+///
+/// This is what makes the frame budget GPU-observable (ticket 0118): after
+/// each 15 ms-of-audio unit the rebuild phase waits for the device before
+/// submitting the next one, so a fast CPU cannot queue an unbounded backlog
+/// that the in-order queue executes ahead of the render pass. A timeout is a
+/// normal slower-than-realtime outcome, not an error: the caller stops
+/// submitting and resumes on the next frame. The wait is always bounded by
+/// the remaining frame budget; production never waits indefinitely.
+fn gpu_caught_up(device: &Device, deadline: Instant) -> bool {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() {
+        return false;
+    }
+    match device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(timeout),
+    }) {
+        Ok(_) => true,
+        Err(error) => {
+            log::debug!("spectrogram frame device wait ended early: {error}");
+            false
+        }
+    }
 }
 
 /// Display-row index corresponding to `start_index`, so a rebuilt clip keeps
@@ -219,9 +257,8 @@ impl DocumentGraphics {
     /// [`process`] with an explicit wall-clock work budget.
     ///
     /// Production passes [`REBUILD_FRAME_BUDGET`]. Tests pass
-    /// [`Duration::ZERO`] to make a frame advance exactly one 15 ms-of-audio
-    /// unit per in-flight rebuild, keeping the scheduling assertions
-    /// deterministic.
+    /// [`Duration::ZERO`] to make a frame encode exactly one 15 ms-of-audio
+    /// unit of rebuild work, keeping the scheduling assertions deterministic.
     fn process_with_budget(
         &mut self,
         device: &Device,
@@ -320,10 +357,12 @@ impl DocumentGraphics {
     /// Advance every in-flight rebuild by 15 ms-of-audio units until the frame
     /// budget is spent.
     ///
-    /// The first round always runs so every rebuild advances at least one unit
-    /// per frame even on a device slower than the target. Later rounds stop
-    /// once the wall-clock deadline passes, so the GUI tick returns promptly
-    /// and repaints during a long rebuild.
+    /// The first unit always runs so every frame makes progress even on a
+    /// device slower than the target. After that, a unit is submitted only
+    /// while the deadline has not passed, the per-frame unit cap has not been
+    /// reached, and the device has caught up with the previously submitted
+    /// work. Waiting for the device between units is what bounds the frame's
+    /// GPU work (ticket 0118); the wait itself is bounded by the deadline.
     fn encode_rebuilds(
         &mut self,
         device: &Device,
@@ -331,7 +370,8 @@ impl DocumentGraphics {
         document: &Document,
         deadline: Instant,
     ) {
-        let mut round = 0usize;
+        let mut units_submitted = 0usize;
+        let mut stop = false;
         loop {
             let pending_ids: Vec<ClipId> = self.pending.iter().copied().collect();
             if pending_ids.is_empty() {
@@ -342,7 +382,14 @@ impl DocumentGraphics {
             let mut completed = Vec::new();
             let mut abandoned = Vec::new();
             for clip_id in pending_ids {
-                if round > 0 && Instant::now() >= deadline {
+                // The first unit always runs so an in-flight rebuild advances
+                // at least once per frame. Later units respect the deadline
+                // and the GPU-observable cap (tickets 0118, 0119).
+                if units_submitted > 0
+                    && (Instant::now() >= deadline
+                        || units_submitted >= MAX_UNITS_PER_FRAME)
+                {
+                    stop = true;
                     break;
                 }
                 let Some(clip) = document.clips.get(&clip_id) else {
@@ -408,6 +455,12 @@ impl DocumentGraphics {
                 }
                 if processed_any {
                     worked = true;
+                    units_submitted += 1;
+                    // Do not queue another unit until this one has executed.
+                    if !gpu_caught_up(device, deadline) {
+                        stop = true;
+                        break;
+                    }
                 }
 
                 if failed {
@@ -425,10 +478,9 @@ impl DocumentGraphics {
             for clip_id in abandoned {
                 self.pending.remove(&clip_id);
             }
-            if !worked {
+            if stop || !worked {
                 break;
             }
-            round += 1;
         }
     }
 
@@ -1729,6 +1781,56 @@ mod tests {
         assert_eq!(
             chunks_for_target_ms(20_000_000.0, 100_000, REBUILD_BUDGET_MS),
             3
+        );
+    }
+
+    #[test]
+    fn frame_pacing_cap_still_beats_realtime_at_sixty_fps() {
+        let audio_ms_per_frame = MAX_UNITS_PER_FRAME as f64 * REBUILD_BUDGET_MS;
+        assert!(
+            audio_ms_per_frame * 60.0 / 1_000.0 >= 1.0,
+            "the per-frame unit cap must not make rebuilds slower than realtime at 60 fps"
+        );
+        assert!(
+            audio_ms_per_frame <= 100.0,
+            "one frame must not submit more than a few 15 ms units"
+        );
+    }
+
+    #[test]
+    fn rebuild_submits_a_bounded_audio_span_per_frame() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping rebuild pacing test");
+            return;
+        };
+
+        let descriptor = test_descriptor(128, 2);
+        let unit = one_unit(&descriptor);
+        let chunk_count = (MAX_UNITS_PER_FRAME + 2) * unit;
+        let mut document = document_with_clip(descriptor, chunk_count);
+        let mut graphics = DocumentGraphics::new();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+
+        std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap())
+            .descriptor
+            .fft_size = 256;
+
+        // A huge wall budget must not let one process call queue the whole
+        // rebuild: the unit cap bounds the submitted audio span.
+        graphics.process_with_budget(
+            &device,
+            &queue,
+            &document,
+            &BTreeSet::new(),
+            Duration::from_secs(10),
+        );
+        let encoded = graphics.clips.get(&0).unwrap().end_index as usize;
+        assert!(encoded > 0, "the frame still makes progress");
+        assert!(
+            encoded <= MAX_UNITS_PER_FRAME * unit,
+            "one frame submitted {encoded} chunks, more than {} units",
+            MAX_UNITS_PER_FRAME
         );
     }
 
