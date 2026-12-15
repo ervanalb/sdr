@@ -1,6 +1,9 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{self, Receiver, Sender, TryRecvError},
+};
 
 pub const SAMPLE_RATE: f64 = 48000.;
 
@@ -100,6 +103,10 @@ pub struct AudioOutput {
     /// channels are dropped. Otherwise the callback observes a disconnected
     /// channel during normal playback teardown.
     _stream: Option<cpal::Stream>,
+    /// First error reported by the stream's error callback. A device loss or
+    /// fatal stream error is surfaced from [`Self::feed`] so playback stops
+    /// instead of continuing to claim it is running.
+    stream_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for AudioOutput {
@@ -138,6 +145,7 @@ impl AudioOutput {
         let (from_audio_tx, from_audio_rx) = mpsc::channel::<AudioResponse>();
 
         // Spawn audio thread
+        let stream_error = Arc::new(Mutex::new(None));
         let stream = {
             // Setting this to true will avoid emitting underruns
             // until the first real audio data arrives
@@ -152,13 +160,18 @@ impl AudioOutput {
                     &mut underrun,
                 );
             };
+            let error_sink = Arc::clone(&stream_error);
+            let error_callback = move |err: cpal::StreamError| {
+                log::error!("Audio stream error: {err}");
+                if let Ok(mut slot) = error_sink.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(err.to_string());
+                }
+            };
 
-            let stream = device.build_output_stream(
-                &config,
-                data_callback,
-                |err| log::error!("Audio stream error: {err}"),
-                None,
-            )?;
+            let stream =
+                device.build_output_stream(&config, data_callback, error_callback, None)?;
 
             stream.play()?;
             stream
@@ -169,6 +182,7 @@ impl AudioOutput {
             from_audio_thread: from_audio_rx,
             last_played_seq_num: None,
             _stream: Some(stream),
+            stream_error,
         })
     }
 
@@ -176,6 +190,19 @@ impl AudioOutput {
         &mut self,
         bufs: impl Iterator<Item = AudioBuffer>,
     ) -> Result<FeedResult, Box<dyn std::error::Error>> {
+        // A stream error means the output device changed or failed. Stop the
+        // callback and report it so the owner stops playback instead of
+        // feeding audio into a dead stream.
+        let stream_error = self
+            .stream_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(error) = stream_error {
+            self._stream.take();
+            return Err(format!("audio stream error: {error}").into());
+        }
+
         let mut underrun = false;
 
         // Receive from the audio thread
@@ -272,6 +299,7 @@ mod tests {
             from_audio_thread: from_audio_rx,
             last_played_seq_num: None,
             _stream: None,
+            stream_error: Arc::new(Mutex::new(None)),
         };
 
         let result = output.feed(std::iter::once(AudioBuffer {
@@ -280,6 +308,32 @@ mod tests {
         }));
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn feed_stops_playback_after_a_stream_error() {
+        // A cpal stream error (for example the output device disappearing) is
+        // recorded by the error callback. The next feed must report it so the
+        // frontend stops playback rather than continuing as if audio works.
+        let (to_audio_tx, to_audio_rx) = mpsc::channel::<AudioBuffer>();
+        let (_from_audio_tx, from_audio_rx) = response_channel();
+        let mut output = AudioOutput {
+            to_audio_thread: to_audio_tx,
+            from_audio_thread: from_audio_rx,
+            last_played_seq_num: None,
+            _stream: None,
+            stream_error: Arc::new(Mutex::new(Some("device lost".to_string()))),
+        };
+
+        let error = output.feed(std::iter::empty()).unwrap_err();
+        assert!(
+            error.to_string().contains("device lost"),
+            "stream error is surfaced: {error}"
+        );
+
+        // The sender is still alive, so the error came from the stream state
+        // rather than a disconnected channel.
+        assert!(to_audio_rx.try_recv().is_err());
     }
 
     #[test]
