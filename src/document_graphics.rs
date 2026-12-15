@@ -143,11 +143,7 @@ fn chunks_for_target_ms(sample_rate: f64, chunk_size: usize, target_ms: f64) -> 
 /// When live clips also need growth rows, rebuilds yield the last quarter of
 /// the frame (ticket 0120). The growth phase still uses the full frame
 /// deadline, so a pending rebuild cannot consume the whole tick.
-fn rebuild_phase_deadline(
-    start: Instant,
-    frame_budget: Duration,
-    growth_pending: bool,
-) -> Instant {
+fn rebuild_phase_deadline(start: Instant, frame_budget: Duration, growth_pending: bool) -> Instant {
     if growth_pending {
         start + frame_budget * REBUILD_BUDGET_SHARE_NUM / REBUILD_BUDGET_SHARE_DEN
     } else {
@@ -519,8 +515,7 @@ impl DocumentGraphics {
                 // at least once per frame. Later units respect the deadline
                 // and the GPU-observable cap (tickets 0118, 0119).
                 if units_submitted > 0
-                    && (Instant::now() >= deadline
-                        || units_submitted >= MAX_UNITS_PER_FRAME)
+                    && (Instant::now() >= deadline || units_submitted >= MAX_UNITS_PER_FRAME)
                 {
                     stop = true;
                     break;
@@ -2152,13 +2147,7 @@ mod tests {
 
         // Even with a zero wall budget, the guaranteed growth unit means the
         // live clip advances on the same frame the rebuild starts.
-        graphics.process_with_budget(
-            &device,
-            &queue,
-            &document,
-            &BTreeSet::new(),
-            Duration::ZERO,
-        );
+        graphics.process_with_budget(&device, &queue, &document, &BTreeSet::new(), Duration::ZERO);
         assert_eq!(graphics.rebuilds, 1);
         assert_eq!(
             graphics.clips.get(&0).unwrap().end_index,
@@ -2491,21 +2480,46 @@ mod tests {
         }
     }
 
-    /// Measure the incremental rebuild's throughput. Run explicitly:
-    /// `cargo test -p sdr rebuild_throughput_measurement -- --ignored --nocapture`.
+    /// Documented minimum rebuild throughput on a hardware adapter. `0108`
+    /// requires the rebuild to run faster than realtime.
+    const MIN_REBUILD_REALTIME_FACTOR: f64 = 1.0;
+    /// Documented floor for software/CPU adapters. They are not the target
+    /// GPU, so the measurement only proves the harness is not pathological;
+    /// the target-GPU number is recorded by running the command below.
+    const SOFTWARE_REBUILD_REALTIME_FACTOR: f64 = 0.5;
+
+    /// Measure the incremental rebuild's throughput and per-frame time.
     ///
-    /// Two representative shapes are measured: the 20 MSPS broadcast-FM
-    /// fixture (100 k-sample / 5 ms chunks, default 500 Hz FFT) and a long
-    /// 2.4 MSPS clip at the default 500 Hz FFT. Both start from a published
-    /// spectrogram at half the FFT size and are then rebuilt in place through
-    /// the production 15 ms frame budget. The wall clock includes a final
-    /// device drain, so the printed factor is real GPU throughput rather than
-    /// submission time.
+    /// Run explicitly, on the target GPU:
+    ///
+    /// ```text
+    /// CARGO_TARGET_DIR=/home/eric/sdr/target \
+    ///   cargo test -p sdr --release rebuild_throughput_measurement \
+    ///   -- --ignored --nocapture
+    /// ```
+    ///
+    /// The test selects the high-performance adapter, prints its backend, name
+    /// and device type, and asserts a documented minimum realtime factor
+    /// ([`MIN_REBUILD_REALTIME_FACTOR`] on hardware,
+    /// [`SOFTWARE_REBUILD_REALTIME_FACTOR`] on a CPU adapter). It also asserts
+    /// that no frame submitted more than [`MAX_UNITS_PER_FRAME`] units, which
+    /// is the pacing bound from `0118`. "Frames" here are `process` calls with
+    /// the production 15 ms budget, not presentation frames; the per-frame wall
+    /// time is therefore the CPU plus bounded device-wait time of one tick,
+    /// and the final device drain is excluded from both the wall clock and the
+    /// per-frame times.
+    ///
+    /// Two multi-second shapes are measured: the 20 MSPS broadcast-FM fixture
+    /// (100 k-sample / 5 ms chunks, default 500 Hz FFT, 5 s of audio) and a
+    /// 2.4 MSPS clip at the default 500 Hz FFT (12 k-sample chunks, 5 s).
+    /// Both start from a published spectrogram at half the target FFT size and
+    /// are rebuilt in place through the production frame budget.
     #[test]
     #[ignore = "throughput measurement; run explicitly with --ignored"]
     fn rebuild_throughput_measurement() {
         let _ = env_logger::builder().is_test(true).try_init();
-        let Some((device, queue)) = gpu() else {
+        let Some((device, queue, adapter)) = gpu_with_info(wgpu::PowerPreference::HighPerformance)
+        else {
             eprintln!("no GPU adapter, skipping rebuild throughput measurement");
             return;
         };
@@ -2513,22 +2527,24 @@ mod tests {
         measure_rebuild(
             &device,
             &queue,
+            &adapter,
             "20 MSPS broadcast-FM, 100k chunks",
             20_000_000.0,
             100_000,
             65_536,
             8,
-            40,
+            1_000,
         );
         measure_rebuild(
             &device,
             &queue,
+            &adapter,
             "2.4 MSPS default 500 Hz FFT, 12k chunks",
             2_400_000.0,
             12_000,
             8_192,
             8,
-            100,
+            1_000,
         );
     }
 
@@ -2536,6 +2552,7 @@ mod tests {
     fn measure_rebuild(
         device: &Device,
         queue: &Queue,
+        adapter: &wgpu::AdapterInfo,
         label: &str,
         sample_rate: f64,
         chunk_size: usize,
@@ -2568,14 +2585,19 @@ mod tests {
             target_descriptor;
 
         let audio_seconds = chunk_count as f64 * chunk_size as f64 / sample_rate;
+        let unit = chunks_for_target_ms(sample_rate, chunk_size, REBUILD_BUDGET_MS);
         let start = Instant::now();
         let mut frames = 0u64;
         let mut max_chunks_per_frame = 0u64;
+        let mut frame_times = Vec::new();
         loop {
-            let before = graphics.rebuild_summary().processed;
+            let before = graphics.clips.get(&0).map_or(0, |clip| clip.end_index);
+            let frame_start = Instant::now();
             graphics.process(device, queue, &document, &BTreeSet::new());
-            let after = graphics.rebuild_summary().processed;
-            max_chunks_per_frame = max_chunks_per_frame.max(after.saturating_sub(before));
+            frame_times.push(frame_start.elapsed());
+            let after = graphics.clips.get(&0).map_or(before, |clip| clip.end_index);
+            max_chunks_per_frame =
+                max_chunks_per_frame.max(after.saturating_sub(before).max(0) as u64);
             frames += 1;
             if graphics.rebuild_progress().is_empty() {
                 break;
@@ -2587,27 +2609,68 @@ mod tests {
             .expect("rebuild drain");
         let wall = start.elapsed();
 
+        let mut sorted_times = frame_times.clone();
+        sorted_times.sort();
+        let max_frame = sorted_times.last().copied().unwrap_or_default();
+        let p95_frame = sorted_times[sorted_times.len() * 95 / 100];
         let realtime_factor = audio_seconds / wall.as_secs_f64();
+
         eprintln!(
             "rebuild {label}: {chunk_count} chunks = {audio_seconds:.3} s audio in \
-             {wall:?} ({realtime_factor:.1}x realtime), {frames} frames, \
+             {wall:?} ({realtime_factor:.2}x realtime), {frames} frames, \
+             max {max_frame:?} p95 {p95_frame:?} per frame, \
              max {max_chunks_per_frame} chunks/frame, fft {fft_size}, \
-             averaging {averaging_count}"
+             averaging {averaging_count}, adapter {:?} {} ({:?})",
+            adapter.backend, adapter.name, adapter.device_type
+        );
+
+        // Deterministic pacing bound: no frame may submit more than the hard
+        // unit cap, independent of CPU speed.
+        assert!(
+            max_chunks_per_frame <= (MAX_UNITS_PER_FRAME * unit) as u64,
+            "one frame submitted {max_chunks_per_frame} chunks, more than {} units of {unit}",
+            MAX_UNITS_PER_FRAME
+        );
+        // Throughput assertion. A CPU adapter is not the target GPU, so it
+        // gets a documented lower floor (the test still reports the number).
+        let software = adapter.device_type == wgpu::DeviceType::Cpu;
+        let minimum = if software {
+            SOFTWARE_REBUILD_REALTIME_FACTOR
+        } else {
+            MIN_REBUILD_REALTIME_FACTOR
+        };
+        assert!(
+            realtime_factor >= minimum,
+            "rebuild throughput {realtime_factor:.2}x realtime is below the documented \
+             minimum {minimum:.2}x for adapter {:?} {} ({:?})",
+            adapter.backend,
+            adapter.name,
+            adapter.device_type
         );
     }
 
-    fn gpu() -> Option<(Device, Queue)> {
+    fn gpu_with_info(
+        power_preference: wgpu::PowerPreference,
+    ) -> Option<(Device, Queue, wgpu::AdapterInfo)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference,
+            ..Default::default()
+        }))
+        .ok()?;
+        let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sdr waterfall chain test"),
             required_limits: adapter.limits(),
             ..Default::default()
         }))
         .ok()?;
-        Some((device, queue))
+        Some((device, queue, info))
+    }
+
+    fn gpu() -> Option<(Device, Queue)> {
+        gpu_with_info(wgpu::PowerPreference::default())
+            .map(|(device, queue, _info)| (device, queue))
     }
 
     /// Blocking readback of `bytes` from `buffer`, for tests only.
