@@ -3,6 +3,11 @@
 //! The server intentionally has no async runtime and no MCP SDK dependency:
 //! stdio lines map directly to request/response values. It runs on its own
 //! thread and talks to the single-owner core through a [`CoreHandle`].
+//!
+//! Calls time out after 30 s. A timed-out command that the core had not
+//! started is cancelled; if the core was already executing it, the error says
+//! the outcome is unknown. Clients must re-read document state before retrying
+//! a mutating tool, because the first attempt may still apply.
 
 use crate::core::{CoreCommand, CoreError, CoreHandle};
 use serde_json::{Map, Value, json};
