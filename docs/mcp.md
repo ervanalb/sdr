@@ -86,6 +86,8 @@ explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
 
 Job states are `running`, `completed`, `failed`, `cancelled`, and `timed_out`.
 `record_for` defaults to a timeout of `seconds + 30`; other jobs default to 30 s.
+`seconds` and `timeout_s` must be positive and at most 1,000,000 (about 11.6
+days); out-of-range values fail with `invalid_argument` before a job starts.
 
 ### Rendering
 

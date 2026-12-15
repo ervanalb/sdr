@@ -651,7 +651,7 @@ fn dispatch_tool_call(
                 job_id,
             };
             let (state, result, error) =
-                run_job(&handle, &worker_registry, &cancel, &mut reporter, long_job);
+                run_job_guarded(|| run_job(&handle, &worker_registry, &cancel, &mut reporter, long_job));
             let job = worker_registry.finish(job_id, state, result, error);
             let _ = events.send(ServeEvent::JobDone(json!({
                 "jsonrpc": "2.0",
@@ -801,8 +801,9 @@ fn record_for_blocking(
     name: Option<String>,
     output: Option<PathBuf>,
 ) -> Result<Value, CoreError> {
+    let duration = job_duration("seconds", seconds)?;
     handle.call(CoreCommand::RecordingStart)?;
-    std::thread::sleep(Duration::from_secs_f64(seconds));
+    std::thread::sleep(duration);
     handle.call(CoreCommand::RecordingStop { name, path: output })
 }
 
@@ -813,9 +814,7 @@ fn parse_record_for(
         .get("seconds")
         .and_then(Value::as_f64)
         .ok_or_else(|| CoreError::invalid("missing number argument \"seconds\""))?;
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return Err(CoreError::invalid("seconds must be a positive number"));
-    }
+    job_duration("seconds", seconds)?;
     let name = match arguments.get("name") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -839,6 +838,41 @@ fn parse_record_for(
 const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(30);
 const JOB_POLL: Duration = Duration::from_millis(20);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Largest `seconds`/`timeout_s` a long-running tool accepts (about 11.6
+/// days). This is far below the point where `Duration::try_from_secs_f64` or
+/// `Instant + Duration` could overflow, while still allowing any realistic
+/// capture or playback duration.
+const MAX_JOB_SECONDS: f64 = 1_000_000.0;
+
+/// Validate a positive wall-clock value and convert it to a `Duration`.
+///
+/// The conversion is checked so extreme or non-finite input can never panic
+/// the MCP serve thread or a job thread.
+fn job_duration(field: &str, value: f64) -> Result<Duration, CoreError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(CoreError::invalid(format!(
+            "{field} must be a positive number"
+        )));
+    }
+    if value > MAX_JOB_SECONDS {
+        return Err(CoreError::invalid(format!(
+            "{field} must be at most {MAX_JOB_SECONDS} seconds"
+        )));
+    }
+    Duration::try_from_secs_f64(value).map_err(|_| {
+        CoreError::invalid(format!("{field} is outside the supported duration range"))
+    })
+}
+
+/// Default overall timeout for a job bounded by `seconds`.
+fn default_job_timeout(seconds: f64) -> Result<Duration, CoreError> {
+    job_duration("seconds", seconds)?
+        .checked_add(DEFAULT_JOB_TIMEOUT)
+        .ok_or_else(|| {
+            CoreError::invalid("seconds is outside the supported duration range".to_string())
+        })
+}
 
 /// Parsed arguments for one long-running tool.
 enum JobKind {
@@ -903,8 +937,7 @@ fn optional_start_time(arguments: &Value) -> Result<Option<f64>, CoreError> {
 
 fn optional_timeout(arguments: &Value) -> Result<Option<Duration>, CoreError> {
     match optional_f64(arguments, "timeout_s")? {
-        Some(value) if value.is_finite() && value > 0.0 => Ok(Some(Duration::from_secs_f64(value))),
-        Some(_) => Err(CoreError::invalid("timeout_s must be a positive number")),
+        Some(value) => job_duration("timeout_s", value).map(Some),
         None => Ok(None),
     }
 }
@@ -914,9 +947,7 @@ fn required_seconds(arguments: &Value) -> Result<f64, CoreError> {
         .get("seconds")
         .and_then(Value::as_f64)
         .ok_or_else(|| CoreError::invalid("missing number argument \"seconds\""))?;
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return Err(CoreError::invalid("seconds must be a positive number"));
-    }
+    job_duration("seconds", seconds)?;
     Ok(seconds)
 }
 
@@ -935,8 +966,10 @@ fn parse_long_job(name: &str, arguments: &Value) -> Result<Option<JobKind>, Core
                 name,
                 output,
                 wait_for_processing,
-                timeout: timeout
-                    .unwrap_or_else(|| Duration::from_secs_f64(seconds) + DEFAULT_JOB_TIMEOUT),
+                timeout: match timeout {
+                    Some(timeout) => timeout,
+                    None => default_job_timeout(seconds)?,
+                },
             }))
         }
         "play_for" => {
@@ -944,8 +977,10 @@ fn parse_long_job(name: &str, arguments: &Value) -> Result<Option<JobKind>, Core
             Ok(Some(JobKind::Play {
                 seconds,
                 start_time: optional_start_time(arguments)?,
-                timeout: timeout
-                    .unwrap_or_else(|| Duration::from_secs_f64(seconds) + DEFAULT_JOB_TIMEOUT),
+                timeout: match timeout {
+                    Some(timeout) => timeout,
+                    None => default_job_timeout(seconds)?,
+                },
             }))
         }
         "processor_wait_until_idle" => Ok(Some(JobKind::Wait {
@@ -963,6 +998,26 @@ fn error_value(error: CoreError) -> Value {
 
 fn failed(error: CoreError) -> (JobState, Option<Value>, Option<Value>) {
     (JobState::Failed, None, Some(error_value(error)))
+}
+
+/// Run a job, converting a panic into a structured failure. The worker always
+/// reaches [`JobRegistry::finish`] afterwards, so `running` cannot stay stuck
+/// and later tools are not refused with `busy` forever.
+fn run_job_guarded<F>(run: F) -> (JobState, Option<Value>, Option<Value>)
+where
+    F: FnOnce() -> (JobState, Option<Value>, Option<Value>),
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(outcome) => outcome,
+        Err(_) => (
+            JobState::Failed,
+            None,
+            Some(json!({
+                "code": "internal",
+                "message": "the job panicked before completing",
+            })),
+        ),
+    }
 }
 
 /// Run one job, returning its final state, partial/complete result, and error.
@@ -1005,7 +1060,11 @@ fn run_job(
             target_revision,
             timeout,
         } => {
-            let deadline = Instant::now() + timeout;
+            let Some(deadline) = Instant::now().checked_add(timeout) else {
+                return failed(CoreError::invalid(
+                    "timeout_s is outside the supported duration range",
+                ));
+            };
             wait_until_idle(
                 handle,
                 registry,
@@ -1032,7 +1091,11 @@ fn run_record(
     wait_for_processing: bool,
     timeout: Duration,
 ) -> (JobState, Option<Value>, Option<Value>) {
-    let overall_deadline = Instant::now() + timeout;
+    let Some(overall_deadline) = Instant::now().checked_add(timeout) else {
+        return failed(CoreError::invalid(
+            "timeout_s is outside the supported duration range",
+        ));
+    };
     if let Some(playhead) = start_time
         && let Err(error) = handle.call(CoreCommand::PlaybackSeek { playhead })
     {
@@ -1042,7 +1105,15 @@ fn run_record(
         return failed(error);
     }
 
-    let record_deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let record_duration = match job_duration("seconds", seconds) {
+        Ok(duration) => duration,
+        Err(error) => return failed(error),
+    };
+    let Some(record_deadline) = Instant::now().checked_add(record_duration) else {
+        return failed(CoreError::invalid(
+            "seconds is outside the supported duration range",
+        ));
+    };
     let mut cancelled = false;
     let mut timed_out = false;
     loop {
@@ -1113,12 +1184,24 @@ fn run_play(
     start_time: Option<f64>,
     timeout: Duration,
 ) -> (JobState, Option<Value>, Option<Value>) {
-    let overall_deadline = Instant::now() + timeout;
+    let Some(overall_deadline) = Instant::now().checked_add(timeout) else {
+        return failed(CoreError::invalid(
+            "timeout_s is outside the supported duration range",
+        ));
+    };
     if let Err(error) = handle.call(CoreCommand::PlaybackStart { start_time }) {
         return failed(error);
     }
 
-    let play_deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let play_duration = match job_duration("seconds", seconds) {
+        Ok(duration) => duration,
+        Err(error) => return failed(error),
+    };
+    let Some(play_deadline) = Instant::now().checked_add(play_duration) else {
+        return failed(CoreError::invalid(
+            "seconds is outside the supported duration range",
+        ));
+    };
     let started = Instant::now();
     let mut cancelled = false;
     let mut timed_out = false;
@@ -1539,6 +1622,7 @@ pub fn tools() -> Value {
                     "seconds": {
                         "type": "number",
                         "exclusiveMinimum": 0,
+                        "maximum": MAX_JOB_SECONDS,
                         "description": "Recording duration in seconds.",
                     },
                     "start_time": {
@@ -1555,6 +1639,7 @@ pub fn tools() -> Value {
                     "timeout_s": {
                         "type": "number",
                         "exclusiveMinimum": 0,
+                        "maximum": MAX_JOB_SECONDS,
                         "description": "Overall timeout; defaults to the duration plus 30 s.",
                     },
                 }),
@@ -1569,6 +1654,7 @@ pub fn tools() -> Value {
                     "seconds": {
                         "type": "number",
                         "exclusiveMinimum": 0,
+                        "maximum": MAX_JOB_SECONDS,
                         "description": "Playback duration in seconds.",
                     },
                     "start_time": {
@@ -1579,6 +1665,7 @@ pub fn tools() -> Value {
                     "timeout_s": {
                         "type": "number",
                         "exclusiveMinimum": 0,
+                        "maximum": MAX_JOB_SECONDS,
                         "description": "Overall timeout; defaults to the duration plus 30 s.",
                     },
                 }),
@@ -1595,6 +1682,7 @@ pub fn tools() -> Value {
                     "timeout_s": {
                         "type": "number",
                         "exclusiveMinimum": 0,
+                        "maximum": MAX_JOB_SECONDS,
                         "description": "Timeout in seconds (default 30).",
                     },
                 }),
@@ -2387,6 +2475,78 @@ mod tests {
 
         harness.finish();
         stop_core(stop, core_join);
+    }
+
+    #[test]
+    fn serve_rejects_extreme_job_durations_without_panicking() {
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let mut harness = ServeHarness::start(handle);
+
+        for (id, name, arguments) in [
+            (1, "record_for", json!({ "seconds": 1e20 })),
+            (
+                2,
+                "play_for",
+                json!({ "seconds": 1.0, "timeout_s": 1e19 }),
+            ),
+            (
+                3,
+                "processor_wait_until_idle",
+                json!({ "timeout_s": 1e20 }),
+            ),
+        ] {
+            harness.send(tool_call(id, name, arguments));
+            let response = harness.wait_for_id(id, Duration::from_secs(5));
+            assert_eq!(response["result"]["isError"], true, "{name} must fail");
+            assert_eq!(
+                response["result"]["structuredContent"]["error"]["code"],
+                "invalid_argument",
+                "{name} must reject the out-of-range duration"
+            );
+        }
+
+        // The serve thread survived (a panic would have killed it before the
+        // responses above) and no job was registered, so mutations still work.
+        harness.send(tool_call(4, "document_new", json!({})));
+        let response = harness.wait_for_id(4, Duration::from_secs(5));
+        assert_eq!(response["result"]["isError"], false);
+
+        harness.finish();
+        stop_core(stop, core_join);
+    }
+
+    #[test]
+    fn panicking_job_still_releases_the_registry() {
+        let registry = JobRegistry::default();
+        let (job_id, _cancel) = registry.register("record_for");
+        assert_eq!(registry.running_jobs(), 1);
+
+        let (state, result, error) = run_job_guarded(|| panic!("deliberate test panic"));
+        assert_eq!(state, JobState::Failed);
+        assert!(result.is_none());
+        assert_eq!(error.as_ref().unwrap()["code"], "internal");
+
+        let job = registry.finish(job_id, state, result, error);
+        assert_eq!(job["state"], "failed");
+        assert_eq!(job["error"]["code"], "internal");
+        assert_eq!(registry.running_jobs(), 0);
+
+        // A zero running count is what admits later mutating tools.
+        assert!(registry.snapshot(job_id).is_some());
+    }
+
+    #[test]
+    fn job_duration_accepts_the_maximum_and_rejects_beyond_it() {
+        assert_eq!(
+            job_duration("seconds", MAX_JOB_SECONDS).unwrap(),
+            Duration::from_secs_f64(MAX_JOB_SECONDS)
+        );
+        assert!(job_duration("seconds", MAX_JOB_SECONDS + 1.0).is_err());
+        assert!(job_duration("seconds", 1e20).is_err());
+        assert!(job_duration("timeout_s", 1e19).is_err());
+        assert!(job_duration("timeout_s", f64::INFINITY).is_err());
+        assert!(job_duration("timeout_s", f64::NAN).is_err());
+        assert!(job_duration("seconds", 0.0).is_err());
     }
 
     #[test]
