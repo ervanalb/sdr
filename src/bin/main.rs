@@ -765,10 +765,12 @@ impl eframe::App for SdrApp {
                                                             )
                                                             .text("Frequency (Hz)"),
                                                         );
-                                                        ui.label(format!(
-                                                            "{:.3} MHz",
-                                                            *frequency / 1e6
-                                                        ));
+                                                        ui.label(
+                                                            sdr::format::format_freq_fixed(
+                                                                *frequency,
+                                                                3,
+                                                            ),
+                                                        );
                                                     }
 
                                                     if let Some(sample_rate) =
@@ -799,10 +801,12 @@ impl eframe::App for SdrApp {
                                                             .text("Bandwidth (Hz)")
                                                             .logarithmic(true),
                                                         );
-                                                        ui.label(format!(
-                                                            "{:.3} MHz",
-                                                            *bandwidth / 1e6
-                                                        ));
+                                                        ui.label(
+                                                            sdr::format::format_freq_fixed(
+                                                                *bandwidth,
+                                                                3,
+                                                            ),
+                                                        );
                                                     }
 
                                                     // Gain controls
