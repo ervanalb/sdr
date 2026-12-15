@@ -1,43 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use chrono::{DateTime, Utc};
 use eframe::egui;
-use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
-use sdr::document::{ActiveDocument, ClipId, ProcessorId, RecordingId};
+use sdr::core::{
+    AppMode, Core, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction, PlaybackState,
+    drain_commands,
+};
+use sdr::document::{ClipId, ProcessorId};
 use sdr::document_graphics::DocumentGraphics;
-use sdr::hardware::{Hardware, HardwareParams};
+use sdr::hardware::Hardware;
 use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::spectrogram_config::SpectrogramMemoryDelta;
 use sdr::ui::Viewport;
 use sdr::ui_glyphs;
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
 
 mod ui;
-
-/// Length of the loop buffer in seconds
-const LOOP_LENGTH: f64 = 120.0;
-
-#[derive(Debug, Clone)]
-enum PlaybackAction {
-    Play,
-    Record(Rc<RecordingId>),
-    PlayAndRecord(Rc<RecordingId>),
-}
-
-#[derive(Debug, Clone)]
-struct PlaybackState {
-    r#loop: bool,
-    action: PlaybackAction,
-}
-
-#[derive(Debug, Clone)]
-enum PendingLoopAction {
-    Play,
-    Record,
-}
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -76,22 +58,16 @@ fn main() -> eframe::Result<()> {
 }
 
 struct SdrApp {
-    hardware: Option<Hardware>,
-    hardware_params: HardwareParams,
+    /// The single-owner core. The GUI thread owns it and drains MCP commands
+    /// once per frame.
+    core: Core,
+    command_receiver: Option<Receiver<CoreJob>>,
     viewport_state: Viewport,
-    document: ActiveDocument,
     document_graphics: DocumentGraphics,
-    playback_state: Option<PlaybackState>,
-    loop_enabled: bool,
-    loop_confirmation_pending: Option<PendingLoopAction>,
-    analysis: Analysis,
     processor_graphics: ProcessorGraphics,
-    prev_time: DateTime<Utc>,
     bands_info: BandsInfo,
-    playhead: f64,
+    loop_confirmation_pending: Option<PendingLoopAction>,
     delete_confirmation_processor: Option<(ProcessorId, String)>,
-    preferences: Preferences,
-    preferences_store: Option<PreferencesStore>,
     preferences_window_open: bool,
     preferences_bin_width_text: String,
     preferences_memory_text: String,
@@ -105,42 +81,51 @@ impl SdrApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         sdr::document_graphics::static_init(cc);
         let wgpu_render_state = cc.wgpu_render_state.as_ref().unwrap();
-        let now = Utc::now();
 
         // Load bands info from JSON file included at compile time
         const BANDS_JSON: &str = include_str!("../../bands.json");
         let bands_info: BandsInfo = serde_json::from_str(BANDS_JSON).unwrap();
 
-        // Preferences are system-level: load them once and apply the targets to
-        // clips created from now on.
-        let preferences_store = PreferencesStore::system();
-        let preferences = match &preferences_store {
-            Some(store) => store.load(),
-            None => {
-                log::warn!("no config directory available; using default preferences");
-                Preferences::default()
-            }
-        };
-        let mut document = ActiveDocument::new();
-        document.spectrogram_targets = preferences.spectrogram_targets();
-
-        Self {
-            hardware: Some(Hardware::new()),
-            hardware_params: HardwareParams::default(),
-            viewport_state: Viewport::new(),
-            document,
-            document_graphics: DocumentGraphics::new(),
-            playback_state: None,
-            loop_enabled: false,
-            loop_confirmation_pending: None,
-            analysis: Analysis::new(
+        // Preferences are system-level; the core loads them and applies the
+        // targets to clips created from now on.
+        let core = Core::new(
+            AppMode::Gui,
+            Some(Box::new(Hardware::new())),
+            Some(sdr::analysis::Analysis::new(
                 wgpu_render_state.device.clone(),
                 wgpu_render_state.queue.clone(),
-            ),
+            )),
+            PreferencesStore::system(),
+        );
+
+        // `sdr-gui --mcp stdio` serves MCP on the same live session. The
+        // server thread only submits commands; the core stays on this thread.
+        let mcp_stdio = std::env::args()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|args| args[0] == "--mcp" && args[1] == "stdio");
+        let command_receiver = if mcp_stdio {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let handle = CoreHandle::new(sender);
+            let closed = Arc::new(AtomicBool::new(false));
+            std::thread::Builder::new()
+                .name("sdr-mcp-stdio".to_string())
+                .spawn(move || sdr::mcp::serve_stdio(handle, closed))
+                .expect("could not start MCP server");
+            Some(receiver)
+        } else {
+            None
+        };
+
+        let preferences = core.preferences.clone();
+        Self {
+            core,
+            command_receiver,
+            viewport_state: Viewport::new(),
+            document_graphics: DocumentGraphics::new(),
             processor_graphics: ProcessorGraphics::new(),
-            prev_time: now,
+            loop_confirmation_pending: None,
             bands_info,
-            playhead: 0.,
             delete_confirmation_processor: None,
             preferences_bin_width_text: preferences_text(
                 preferences.spectrogram.target_bin_width_hz,
@@ -148,8 +133,6 @@ impl SdrApp {
             preferences_memory_text: preferences_text(
                 preferences.spectrogram.target_memory_mb_per_s_per_msps,
             ),
-            preferences,
-            preferences_store,
             preferences_window_open: false,
             preferences_error: None,
             clip_settings_error: None,
@@ -157,27 +140,16 @@ impl SdrApp {
         }
     }
 
-    /// Apply the system preferences to clips created from now on. Existing
-    /// clips keep the `fft_size`/`averaging_count` baked at creation.
-    fn apply_preferences_to_document(&mut self) {
-        self.document.spectrogram_targets = self.preferences.spectrogram_targets();
-    }
-
-    fn persist_preferences(&self) {
-        let Some(store) = &self.preferences_store else {
-            return;
-        };
-        if let Err(error) = store.save(&self.preferences) {
-            log::warn!("failed to save preferences: {}", error);
-        }
-    }
-
     fn open_preferences_window(&mut self) {
         self.preferences_window_open = true;
         self.preferences_bin_width_text =
-            preferences_text(self.preferences.spectrogram.target_bin_width_hz);
-        self.preferences_memory_text =
-            preferences_text(self.preferences.spectrogram.target_memory_mb_per_s_per_msps);
+            preferences_text(self.core.preferences.spectrogram.target_bin_width_hz);
+        self.preferences_memory_text = preferences_text(
+            self.core
+                .preferences
+                .spectrogram
+                .target_memory_mb_per_s_per_msps,
+        );
         self.preferences_error = None;
     }
 
@@ -225,10 +197,10 @@ impl SdrApp {
                             spectrogram,
                             ..Preferences::default()
                         };
-                        if updated != self.preferences {
-                            self.preferences = updated;
-                            self.apply_preferences_to_document();
-                            self.persist_preferences();
+                        if updated != self.core.preferences {
+                            self.core.preferences = updated;
+                            self.core.apply_preferences_to_document();
+                            self.core.persist_preferences();
                         }
                     }
                     Err(message) => self.preferences_error = Some(message),
@@ -251,7 +223,7 @@ impl SdrApp {
     ) -> SpectrogramMemoryDelta {
         let mut total = SpectrogramMemoryDelta::default();
         for clip_id in selection {
-            let Some(clip) = self.document.document.clips.get(clip_id) else {
+            let Some(clip) = self.core.document.document.clips.get(clip_id) else {
                 continue;
             };
             let current_fft = clip.descriptor.fft_size;
@@ -284,7 +256,8 @@ impl SdrApp {
             return None;
         }
         let clip_id = self.document_graphics.selected.iter().next()?;
-        self.document
+        self.core
+            .document
             .document
             .clips
             .get(clip_id)
@@ -349,7 +322,7 @@ impl SdrApp {
         let clips: Vec<(usize, usize, usize)> = selection
             .iter()
             .filter_map(|clip_id| {
-                self.document.document.clips.get(clip_id).map(|clip| {
+                self.core.document.document.clips.get(clip_id).map(|clip| {
                     (
                         *clip_id,
                         clip.descriptor.fft_size,
@@ -435,6 +408,7 @@ impl SdrApp {
             .clicked()
         {
             match self
+                .core
                 .document
                 .reset_selected_spectrogram_settings(&selection, max_storage_buffer_binding_size)
             {
@@ -450,7 +424,7 @@ impl SdrApp {
         let mut applied_any = false;
 
         if let Some(fft_size) = requested_fft {
-            match self.document.set_selected_fft_size(
+            match self.core.document.set_selected_fft_size(
                 &selection,
                 fft_size,
                 max_storage_buffer_binding_size,
@@ -464,7 +438,7 @@ impl SdrApp {
         }
 
         if let Some(averaging_count) = requested_averaging {
-            match self.document.set_selected_averaging_count(
+            match self.core.document.set_selected_averaging_count(
                 &selection,
                 averaging_count,
                 max_storage_buffer_binding_size,
@@ -546,10 +520,7 @@ fn parse_spectrogram_preferences(
 
 impl eframe::App for SdrApp {
     fn on_exit(&mut self) {
-        self.persist_preferences();
-        if let Some(hardware) = self.hardware.take() {
-            hardware.shutdown();
-        }
+        self.core.shutdown();
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -557,69 +528,38 @@ impl eframe::App for SdrApp {
         // Request continuous repaints
         ctx.request_repaint();
 
-        let Some(hardware) = &mut self.hardware else {
+        // Execute commands queued by the MCP server for this live session
+        // before ticking, then run one core tick.
+        if let Some(receiver) = &self.command_receiver {
+            drain_commands(receiver, &mut self.core);
+        }
+        let dt = self.core.tick();
+
+        if self.core.shutdown_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
-        };
+        }
+        if self.core.source.is_none() {
+            return;
+        }
 
         let wgpu_render_state = frame.wgpu_render_state().unwrap();
 
-        let now = Utc::now();
-        let dt_duration = now.signed_duration_since(self.prev_time);
-        let dt = dt_duration.as_seconds_f64();
-        self.prev_time = now;
-
-        // Update hardware every frame
-        let hardware_results = hardware.update(&mut self.hardware_params);
-
-        // Add new content to the document
-        if let Some(state) = &self.playback_state {
-            let recording_id = match &state.action {
-                PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => Some(id),
-                PlaybackAction::Play => None,
-            };
-
-            if let Some(id) = recording_id {
-                self.document.update_recording(id, hardware_results);
-            }
-
-            // Advance playhead during any playback state
-            self.playhead += dt;
-        }
-
-        // Update document
-        self.document.update();
-
-        // Process the document into graphical representation
+        // The GUI frontend is the only place that computes spectrogram tiles.
+        // The core tick does not, so headless idling does no spectrogram work.
         self.document_graphics.process(
             &wgpu_render_state.device,
             &wgpu_render_state.queue,
-            &self.document.document,
-            &self.document.active_clips,
+            &self.core.document.document,
+            &self.core.document.active_clips,
         );
-
-        // Analyze the document with all processors
-        self.analysis
-            .process(&self.document.document, &self.document.active_clips);
-
-        // Handle expiration (only in loop mode)
-        if let Some(state) = &self.playback_state {
-            if state.r#loop {
-                let retain_time = self.playhead - LOOP_LENGTH;
-                self.document.expire(retain_time);
-                self.document_graphics
-                    .process_expiry(&self.document.document, retain_time);
-                self.analysis
-                    .process_expiry(&self.document.document, retain_time);
-            }
-        }
 
         egui::Panel::top("menu_bar").show(root_ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
-                        self.document = ActiveDocument::new();
-                        self.apply_preferences_to_document();
-                        self.analysis.reset();
+                        self.core.new_document();
+                        self.document_graphics = DocumentGraphics::new();
                         self.processor_graphics = ProcessorGraphics::new();
                         ui.close();
                     }
@@ -628,16 +568,14 @@ impl eframe::App for SdrApp {
                             .add_filter("SDR Document", &["sdr"])
                             .pick_file()
                         {
-                            match sdr::document::ActiveDocument::load_from_file(&path) {
-                                Ok(document) => {
-                                    self.document = document;
-                                    self.apply_preferences_to_document();
-                                    self.analysis.reset();
+                            match self.core.open_document(&path) {
+                                Ok(()) => {
+                                    self.document_graphics = DocumentGraphics::new();
                                     self.processor_graphics = ProcessorGraphics::new();
                                     ui.close();
                                 }
                                 Err(e) => {
-                                    eprintln!("Failed to load document: {}", e);
+                                    eprintln!("Failed to load document: {e:?}");
                                 }
                             }
                         }
@@ -647,8 +585,8 @@ impl eframe::App for SdrApp {
                             .add_filter("SDR Document", &["sdr"])
                             .save_file()
                         {
-                            if let Err(e) = self.document.save_to_file(&path) {
-                                eprintln!("Failed to save document: {}", e);
+                            if let Err(e) = self.core.save_document(&path) {
+                                eprintln!("Failed to save document: {e:?}");
                             }
                             ui.close();
                         }
@@ -681,19 +619,23 @@ impl eframe::App for SdrApp {
                 ui.separator();
 
                 if ui.button("Enumerate Devices").clicked() {
-                    self.hardware_params.enumerate = true;
+                    self.core.hardware_params.enumerate = true;
                 }
 
                 ui.add_space(10.0);
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let device_ids: Vec<String> =
-                        self.hardware_params.devices.keys().cloned().collect();
+                        self.core.hardware_params.devices.keys().cloned().collect();
                     let has_devices = !device_ids.is_empty();
 
                     for device_id in &device_ids {
-                        let device_params =
-                            self.hardware_params.devices.get_mut(device_id).unwrap();
+                        let device_params = self
+                            .core
+                            .hardware_params
+                            .devices
+                            .get_mut(device_id)
+                            .unwrap();
 
                         egui::Frame::group(ui.style())
                             .fill(ui.visuals().window_fill)
@@ -842,12 +784,19 @@ impl eframe::App for SdrApp {
                     .max_storage_buffer_binding_size;
                 self.clip_settings_ui(ui, max_storage_buffer_binding_size);
                 ui.separator();
-                self.processor_graphics.ui(
+                let Self {
+                    core,
+                    processor_graphics,
+                    delete_confirmation_processor,
+                    ..
+                } = self;
+                let analysis = core.analysis.as_mut().expect("GUI core has analysis");
+                processor_graphics.ui(
                     ui,
-                    &mut self.document,
-                    &mut self.analysis,
+                    &mut core.document,
+                    analysis,
                     dt,
-                    &mut self.delete_confirmation_processor,
+                    delete_confirmation_processor,
                 );
             });
 
@@ -860,7 +809,7 @@ impl eframe::App for SdrApp {
 
                 let button_size = egui::vec2(40.0, 40.0);
 
-                let is_recording = self.playback_state.as_ref().map_or(false, |state| {
+                let is_recording = self.core.playback_state.as_ref().map_or(false, |state| {
                     matches!(
                         state.action,
                         PlaybackAction::Record(_) | PlaybackAction::PlayAndRecord(_)
@@ -873,8 +822,8 @@ impl eframe::App for SdrApp {
                         .clicked()
                     {
                         // Seek to beginning: find earliest clip start time
-                        if let Some(time) = self.document.document.earliest_time() {
-                            self.playhead = time;
+                        if let Some(time) = self.core.document.document.earliest_time() {
+                            self.core.playhead = time;
                             scroll_to_playhead = true;
                         }
                     }
@@ -884,8 +833,8 @@ impl eframe::App for SdrApp {
                         .clicked()
                     {
                         // Seek to end: find latest clip end time
-                        if let Some(time) = self.document.document.latest_time() {
-                            self.playhead = time;
+                        if let Some(time) = self.core.document.document.latest_time() {
+                            self.core.playhead = time;
                             scroll_to_playhead = true;
                         }
                     }
@@ -899,31 +848,33 @@ impl eframe::App for SdrApp {
 
                 if ui.add_sized(button_size, record_button).clicked() {
                     // Toggle record
-                    match &self.playback_state {
+                    match self.core.playback_state.clone() {
                         None => {
                             // Starting new recording from None
-                            if self.loop_enabled && !self.document.document.clips.is_empty() {
+                            if self.core.loop_enabled
+                                && !self.core.document.document.clips.is_empty()
+                            {
                                 // Show confirmation modal only if document has clips
                                 self.loop_confirmation_pending = Some(PendingLoopAction::Record);
                             } else {
-                                let recording_id = self.document.record(now, self.playhead);
-                                self.playback_state = Some(PlaybackState {
-                                    r#loop: self.loop_enabled,
+                                let recording_id = self.core.start_recording();
+                                self.core.playback_state = Some(PlaybackState {
+                                    r#loop: self.core.loop_enabled,
                                     action: PlaybackAction::Record(recording_id),
                                 });
                             }
                         }
                         Some(state) => {
-                            self.playback_state = match &state.action {
+                            let next = match &state.action {
                                 PlaybackAction::Play => {
-                                    let recording_id = self.document.record(now, self.playhead);
+                                    let recording_id = self.core.start_recording();
                                     Some(PlaybackState {
                                         r#loop: state.r#loop,
                                         action: PlaybackAction::PlayAndRecord(recording_id),
                                     })
                                 }
                                 PlaybackAction::Record(_) => {
-                                    self.loop_enabled = false;
+                                    self.core.loop_enabled = false;
                                     None
                                 }
                                 PlaybackAction::PlayAndRecord(_) => Some(PlaybackState {
@@ -931,6 +882,7 @@ impl eframe::App for SdrApp {
                                     action: PlaybackAction::Play,
                                 }),
                             };
+                            self.core.playback_state = next;
                         }
                     };
                 }
@@ -940,11 +892,10 @@ impl eframe::App for SdrApp {
                     .clicked()
                 {
                     // Stop
-                    self.loop_enabled = false;
-                    self.playback_state = None;
+                    self.core.stop();
                 }
 
-                let is_playing = self.playback_state.as_ref().map_or(false, |state| {
+                let is_playing = self.core.playback_state.as_ref().map_or(false, |state| {
                     matches!(
                         state.action,
                         PlaybackAction::Play | PlaybackAction::PlayAndRecord(_)
@@ -959,23 +910,25 @@ impl eframe::App for SdrApp {
 
                 if ui.add_sized(button_size, play_button).clicked() {
                     // Toggle play
-                    match &self.playback_state {
+                    match self.core.playback_state.clone() {
                         None => {
                             // Starting new playback from None
-                            if self.loop_enabled && !self.document.document.clips.is_empty() {
+                            if self.core.loop_enabled
+                                && !self.core.document.document.clips.is_empty()
+                            {
                                 // Show confirmation modal only if document has clips
                                 self.loop_confirmation_pending = Some(PendingLoopAction::Play);
                             } else {
-                                self.playback_state = Some(PlaybackState {
-                                    r#loop: self.loop_enabled,
+                                self.core.playback_state = Some(PlaybackState {
+                                    r#loop: self.core.loop_enabled,
                                     action: PlaybackAction::Play,
                                 });
                             }
                         }
                         Some(state) => {
-                            self.playback_state = match &state.action {
+                            let next = match &state.action {
                                 PlaybackAction::Play => {
-                                    self.loop_enabled = false;
+                                    self.core.loop_enabled = false;
                                     None
                                 }
                                 PlaybackAction::Record(id) => Some(PlaybackState {
@@ -987,13 +940,14 @@ impl eframe::App for SdrApp {
                                     action: PlaybackAction::Record(id.clone()),
                                 }),
                             };
+                            self.core.playback_state = next;
                         }
                     };
                 }
 
-                ui.add_enabled_ui(self.playback_state.is_none(), |ui| {
+                ui.add_enabled_ui(self.core.playback_state.is_none(), |ui| {
                     let loop_button =
-                        egui::Button::new(ui_glyphs::LOOP).fill(if self.loop_enabled {
+                        egui::Button::new(ui_glyphs::LOOP).fill(if self.core.loop_enabled {
                             ui.visuals().selection.bg_fill
                         } else {
                             ui.visuals().widgets.inactive.weak_bg_fill
@@ -1001,31 +955,41 @@ impl eframe::App for SdrApp {
 
                     if ui.add_sized(button_size, loop_button).clicked() {
                         // Toggle loop (only when not playing/recording)
-                        self.loop_enabled = !self.loop_enabled;
+                        self.core.loop_enabled = !self.core.loop_enabled;
                     }
                 });
             });
 
-            let playback_enabled = self.playback_state.is_some();
+            let playback_enabled = self.core.playback_state.is_some();
             let loop_active = self
+                .core
                 .playback_state
                 .as_ref()
                 .map_or(false, |state| state.r#loop);
 
+            let Self {
+                core,
+                viewport_state,
+                document_graphics,
+                processor_graphics,
+                bands_info,
+                ..
+            } = self;
+            let analysis = core.analysis.as_mut().expect("GUI core has analysis");
             self::ui::canvas::ui(
                 ui,
-                &mut self.viewport_state,
-                &mut self.document,
-                &mut self.document_graphics,
-                &mut self.analysis,
-                &mut self.playhead,
+                viewport_state,
+                &mut core.document,
+                document_graphics,
+                analysis,
+                &mut core.playhead,
                 dt,
-                &mut self.hardware_params,
-                &self.bands_info,
+                &mut core.hardware_params,
+                bands_info,
                 playback_enabled,
                 loop_active,
                 scroll_to_playhead,
-                &mut self.processor_graphics,
+                processor_graphics,
             );
         });
 
@@ -1047,20 +1011,19 @@ impl eframe::App for SdrApp {
 
                         if ui.button("Yes").clicked() {
                             // Clear document and reset playhead
-                            self.document = ActiveDocument::new();
-                            self.apply_preferences_to_document();
-                            self.analysis.reset();
+                            self.core.new_document();
+                            self.document_graphics = DocumentGraphics::new();
                             self.processor_graphics = ProcessorGraphics::new();
-                            self.playhead = 0.0;
+                            self.core.playhead = 0.0;
 
                             // Start playback/recording with loop enabled
-                            self.playback_state = match pending_action {
+                            self.core.playback_state = match pending_action {
                                 PendingLoopAction::Play => Some(PlaybackState {
                                     r#loop: true,
                                     action: PlaybackAction::Play,
                                 }),
                                 PendingLoopAction::Record => {
-                                    let recording_id = self.document.record(now, 0.0);
+                                    let recording_id = self.core.start_recording();
                                     Some(PlaybackState {
                                         r#loop: true,
                                         action: PlaybackAction::Record(recording_id),
@@ -1093,7 +1056,8 @@ impl eframe::App for SdrApp {
                         }
 
                         if ui.button("Delete").clicked() {
-                            self.document.remove_processor(processor_id);
+                            self.core.document.remove_processor(processor_id);
+                            self.core.bump_generation();
                             self.delete_confirmation_processor = None;
                         }
                     });

@@ -10,7 +10,7 @@ use sdr::processor_graphics::ProcessorGraphics;
 use sdr::ui::{Viewport, paint_elided_text};
 use std::sync::Arc;
 
-use crate::LOOP_LENGTH;
+use sdr::core::LOOP_LENGTH;
 
 const SCROLL_SPEED: f32 = 1.0;
 const WHEEL_ZOOM_SPEED: f32 = 1.0;
