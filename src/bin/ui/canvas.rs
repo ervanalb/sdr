@@ -619,6 +619,45 @@ fn channel_preset_menu_state(
     }
 }
 
+/// Which of a clip's two overlapping responses received a secondary click.
+///
+/// The name bar is registered after the clip body, so egui routes the click
+/// there whenever the bar is interactive. Both responses must select the clip
+/// and open the same context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipSecondaryClick {
+    None,
+    Body,
+    NameBar,
+}
+
+fn clip_secondary_click(body: bool, name_bar: Option<bool>) -> ClipSecondaryClick {
+    if body {
+        ClipSecondaryClick::Body
+    } else if name_bar == Some(true) {
+        ClipSecondaryClick::NameBar
+    } else {
+        ClipSecondaryClick::None
+    }
+}
+
+/// Entries shared by the clip body and clip name-bar context menus.
+fn clip_context_menu(
+    ui: &mut egui::Ui,
+    channels: &ChannelPlanCatalog,
+    frequency: Option<f64>,
+    document: &mut ActiveDocument,
+    processor_graphics: &mut ProcessorGraphics,
+    open_clip_settings: &mut bool,
+) -> bool {
+    if ui.button("Spectrogram settings...").clicked() {
+        *open_clip_settings = true;
+        ui.close();
+    }
+    ui.separator();
+    channel_preset_menu(ui, channels, frequency, document, processor_graphics)
+}
+
 /// Render the channel-preset entries and create the chosen processor.
 ///
 /// Shared by the canvas-background and clip context menus so both offer the
@@ -1584,13 +1623,29 @@ pub fn ui(
             // context-menu actions apply to the clip under the pointer. The
             // pointer frequency is captured for the channel-preset entries
             // with the same conversion the canvas background uses.
-            if !drag_popup_consumed_pointer && response.secondary_clicked() {
+            // A secondary click reaches the body unless the interactive name
+            // bar overlaps it, in which case egui gives the later widget the
+            // click. Route both responses through the same selection and menu.
+            let secondary_click = clip_secondary_click(
+                response.secondary_clicked(),
+                head_bar_response
+                    .as_ref()
+                    .map(|response| response.secondary_clicked()),
+            );
+            if !drag_popup_consumed_pointer && secondary_click != ClipSecondaryClick::None {
                 document_graphics.bring_to_top(clip_id);
                 if !document_graphics.selected.contains(&clip_id) {
                     document_graphics.selected.clear();
                     document_graphics.selected.insert(clip_id);
                 }
-                if let Some(pos) = response.interact_pointer_pos() {
+                let click_position = match secondary_click {
+                    ClipSecondaryClick::Body => response.interact_pointer_pos(),
+                    ClipSecondaryClick::NameBar => head_bar_response
+                        .as_ref()
+                        .and_then(|response| response.interact_pointer_pos()),
+                    ClipSecondaryClick::None => None,
+                };
+                if let Some(pos) = click_position {
                     let frequency = viewport.canvas_y(pos.y - figure_rect.top());
                     if frequency.is_finite() {
                         ui.ctx().memory_mut(|m| {
@@ -1600,18 +1655,37 @@ pub fn ui(
                 }
             }
             response.context_menu(|ui| {
-                if ui.button("Spectrogram settings...").clicked() {
-                    open_clip_settings = true;
-                    ui.close();
-                }
-                ui.separator();
                 let frequency = ui
                     .ctx()
                     .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-                if channel_preset_menu(ui, channels, frequency, document, processor_graphics) {
+                if clip_context_menu(
+                    ui,
+                    channels,
+                    frequency,
+                    document,
+                    processor_graphics,
+                    &mut open_clip_settings,
+                ) {
                     document_changed = true;
                 }
             });
+            if let Some(head_bar_response) = &head_bar_response {
+                head_bar_response.context_menu(|ui| {
+                    let frequency = ui
+                        .ctx()
+                        .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+                    if clip_context_menu(
+                        ui,
+                        channels,
+                        frequency,
+                        document,
+                        processor_graphics,
+                        &mut open_clip_settings,
+                    ) {
+                        document_changed = true;
+                    }
+                });
+            }
 
             let (start_index, end_index) = {
                 let clip = document_graphics.clips.get(&clip_id).unwrap();
@@ -2136,6 +2210,24 @@ mod tests {
             "#,
             "canvas test",
         )
+    }
+
+    #[test]
+    fn clip_secondary_click_routes_from_body_or_name_bar() {
+        // The body handles the click when it is the widget that received it.
+        assert_eq!(clip_secondary_click(true, None), ClipSecondaryClick::Body);
+        // While the name bar is interactive it is the later overlapping
+        // widget, so egui reports the click there instead of on the body.
+        assert_eq!(
+            clip_secondary_click(false, Some(true)),
+            ClipSecondaryClick::NameBar
+        );
+        // No secondary click, or a bar that exists but did not receive one.
+        assert_eq!(
+            clip_secondary_click(false, Some(false)),
+            ClipSecondaryClick::None
+        );
+        assert_eq!(clip_secondary_click(false, None), ClipSecondaryClick::None);
     }
 
     #[test]
