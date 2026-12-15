@@ -1137,6 +1137,10 @@ struct ClipChain {
     /// shared pass regardless of channel count.
     submissions: u64,
     stft_passes: u64,
+    /// Diagnostics: chunks a channel offered after the live frontier had
+    /// already passed them. A replay joins the frontier, so a coherent replay
+    /// session never increments this.
+    chunks_received_after_flush: u64,
 }
 
 impl ClipChain {
@@ -1189,6 +1193,7 @@ impl ClipChain {
             reset_stft_state: false,
             submissions: 0,
             stft_passes: 0,
+            chunks_received_after_flush: 0,
         }
     }
 
@@ -1200,9 +1205,10 @@ impl ClipChain {
             // The chain is already advanced past the clip start. The new
             // channel replays from the first chunk; the shared front end is
             // reset and rebuilt to the live frontier so its state stays valid
-            // for the channels that were already following it.
+            // for the channels that were already following it. Any live work
+            // already queued by those channels is flushed before the reset
+            // (see `enqueue_chunk`), so no queued peer chunk is discarded.
             self.replaying.insert(id);
-            self.replay_target = Some(self.chunks_processed);
             // Only the first channel of a replay session resets the shared
             // front end; a channel joining the same session shares its reset.
             if self.replaying.len() == 1 {
@@ -1290,6 +1296,28 @@ impl ClipChain {
         }
 
         if self.replaying.contains(&channel_id) {
+            if self.replay_pending_reset {
+                // This is the first enqueue of a replay session. Existing
+                // channels may have live chunks queued but not yet flushed
+                // (an epoch change abandons a pass without flushing it). Run
+                // that work before resetting the shared front end: dropping
+                // it would remove samples those channels have already
+                // advanced past, so nothing would ever re-enqueue them.
+                self.flush();
+                // `flush` drains `pending` and consumes `raw`; clear any
+                // residue so the replay is the only content in the shared
+                // stream, then rebuild the front end from the clip start.
+                self.pending.clear();
+                self.raw.clear();
+                self.raw_consumed = 0;
+                self.assigned_fft_chunks = 0;
+                self.reset_stft_state = true;
+                self.replay_pending_reset = false;
+                // The replay must cover every chunk the shared front end has
+                // processed, including the work just flushed.
+                // `next_chunk_index` already points at that live frontier.
+                self.replay_target = Some(self.chunks_processed);
+            }
             let target = self.replay_target.unwrap_or(self.chunks_processed);
             let frontier = self.first_chunk_index.unwrap() + target as isize;
             if index >= frontier {
@@ -1299,16 +1327,6 @@ impl ClipChain {
                     self.replay_target = None;
                 }
             } else {
-                if self.replay_pending_reset {
-                    // Discard any queued live state and rebuild the shared
-                    // front end from the replay's first chunk.
-                    self.pending.clear();
-                    self.raw.clear();
-                    self.raw_consumed = 0;
-                    self.assigned_fft_chunks = 0;
-                    self.reset_stft_state = true;
-                    self.replay_pending_reset = false;
-                }
                 self.enqueue_raw(index, bytes, format, channel_id, true);
                 return;
             }
@@ -1333,6 +1351,7 @@ impl ClipChain {
                         queued.participants.push(channel_id);
                     }
                 } else if self.next_chunk_index.is_some_and(|next| index < next) {
+                    self.chunks_received_after_flush += 1;
                     log::error!("FM chain received chunk {index} after it was flushed");
                 } else {
                     log::error!(
@@ -4162,6 +4181,96 @@ mod tests {
         assert_eq!(late.1, solo_output.1, "late-join replay changed audio");
         assert!(!existing_a.0.is_empty() && !existing_b.0.is_empty());
     }
+
+    /// Ticket 0099: a processor joining while peers still have live chunks
+    /// queued but unflushed must not discard them. The replay flushes that
+    /// live work before it resets the shared front end, so every channel
+    /// covers the whole clip exactly as a solo run does and the joining
+    /// channel's post-frontier chunks stay live.
+    #[test]
+    fn fm_late_join_with_queued_peer_chunks_keeps_every_chunk() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM late-join queued-chunk test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        let chunks: Vec<_> = (0..9)
+            .map(|index| test_chunk(12_000, index * 17 + 3))
+            .collect();
+        let early_parameters = fm_parameters(99.4e6);
+        let late_parameters = fm_parameters(100.6e6);
+        let last = chunks.len() - 1;
+
+        let group = crate::processor::new_processor_group();
+        let (a_sender, a_receiver) = channel();
+        let mut a = FmProcessor::new(&early_parameters, a_sender, &device, &queue, group);
+        a.start_clip(1, &descriptor);
+        // Flush one chunk so the chain has advanced and the late join starts
+        // a replay.
+        a.process_chunk(1, 0, &chunks[0]);
+        a.flush();
+        // Queue the rest but the final chunk without flushing: abandoning a
+        // pass on an epoch change leaves its chunks live but unflushed.
+        for (index, chunk) in chunks.iter().enumerate().skip(1).take(last - 1) {
+            a.process_chunk(1, index as isize, chunk);
+        }
+
+        // The late processor joins and replays the queued chunks.
+        let (b_sender, b_receiver) = channel();
+        let mut b = FmProcessor::new(&late_parameters, b_sender, &device, &queue, group);
+        b.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate().take(last) {
+            b.process_chunk(1, index as isize, chunk);
+        }
+        // The final chunk is past the replay frontier: both channels must
+        // join it as live participants.
+        a.process_chunk(1, last as isize, &chunks[last]);
+        b.process_chunk(1, last as isize, &chunks[last]);
+        a.flush();
+        b.flush();
+
+        let a_output = collect_output(&a_receiver);
+        let b_output = collect_output(&b_receiver);
+        assert!(!a_output.0.is_empty(), "early processor produced no IQ");
+        assert!(!b_output.0.is_empty(), "late processor produced no IQ");
+
+        // Reference runs cover the whole clip with one processor each.
+        let solo_group = crate::processor::new_processor_group();
+        let (_, solo_a) = run_composite(
+            &device,
+            &queue,
+            solo_group,
+            &descriptor,
+            std::slice::from_ref(&early_parameters),
+            &chunks,
+        );
+        let solo_group = crate::processor::new_processor_group();
+        let (_, solo_b) = run_composite(
+            &device,
+            &queue,
+            solo_group,
+            &descriptor,
+            std::slice::from_ref(&late_parameters),
+            &chunks,
+        );
+
+        assert_eq!(a_output.0, solo_a[0].0, "late join dropped early IQ");
+        assert_eq!(a_output.1, solo_a[0].1, "late join dropped early audio");
+        assert_eq!(b_output.0, solo_b[0].0, "replay IQ differs from solo");
+        assert_eq!(b_output.1, solo_b[0].1, "replay audio differs from solo");
+
+        let chain = a.clips[&1].chain.lock().unwrap();
+        assert_eq!(
+            chain.chunks_received_after_flush, 0,
+            "late join offered chunks after the live frontier had passed them"
+        );
+        assert_eq!(
+            chain.next_chunk_index,
+            Some(chunks.len() as isize),
+            "replay left the chunk index behind the live frontier"
+        );
+    }
+
     /// A processor may queue several chunks before a slower peer queues the
     /// first one, as the benchmark and a long catch-up pass do. Every channel
     /// must still join every queued chunk, and the chunk still costs one
