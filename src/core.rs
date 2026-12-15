@@ -234,6 +234,9 @@ pub struct Core {
         usize,
         std::sync::Arc<crate::hardware::ReceiveStreamDescriptor>,
     )>,
+    /// Clip count at the end of the previous tick. A live recording adds
+    /// clips without a command, so a change bumps the generation.
+    last_clip_count: usize,
 }
 
 impl Core {
@@ -269,6 +272,7 @@ impl Core {
             shutdown_requested: false,
             last_hardware_error: None,
             last_active_streams: Vec::new(),
+            last_clip_count: 0,
         }
     }
 
@@ -312,6 +316,13 @@ impl Core {
         }
 
         self.document.update();
+
+        // A recording creates clips without going through a command; make
+        // that structural change visible to MCP clients.
+        if self.document.document.clips.len() != self.last_clip_count {
+            self.last_clip_count = self.document.document.clips.len();
+            self.bump_generation();
+        }
 
         if let Some(analysis) = &mut self.analysis {
             analysis.process(&self.document.document, &self.document.active_clips);
@@ -842,12 +853,17 @@ mod tests {
             action: PlaybackAction::Record(recording),
         });
 
+        let generation_before = core.generation;
         let start = core.prev_time;
         for i in 1..=5 {
             core.tick_at(start + chrono::Duration::milliseconds(5 * i));
         }
         core.stop();
 
+        assert!(
+            core.generation > generation_before,
+            "live capture must bump the document generation"
+        );
         let clips: Vec<_> = core.document.document.clips.values().collect();
         assert_eq!(
             clips.len(),
