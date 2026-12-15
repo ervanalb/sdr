@@ -509,7 +509,10 @@ mod tests {
 
         // An unchanged frame performs no upload and creates no bind groups.
         renderer.prepare(chunks.clone(), &device, &queue, &uniform_buffer);
-        assert_eq!(renderer.vertex_uploads, 1, "unchanged frame must not upload");
+        assert_eq!(
+            renderer.vertex_uploads, 1,
+            "unchanged frame must not upload"
+        );
         assert_eq!(renderer.draw_calls[0].bind_group, first_bind_group);
         assert_eq!(renderer.draw_calls[1].bind_group, second_bind_group);
 

@@ -1090,11 +1090,7 @@ mod tests {
     fn eviction_tracks_live_canvases() {
         // Frame 20 drew canvases "live" and "previous"; "gone" was last seen
         // on frame 18 and must be evicted.
-        let mut instances = HashMap::from([
-            ("live", 20u64),
-            ("previous", 19),
-            ("gone", 18),
-        ]);
+        let mut instances = HashMap::from([("live", 20u64), ("previous", 19), ("gone", 18)]);
         instances.retain(|_, last_used_frame| canvas_still_used(*last_used_frame, 20));
         assert_eq!(instances.len(), 2, "only live canvases remain");
         assert!(instances.contains_key("live"));
