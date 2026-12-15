@@ -611,6 +611,17 @@ fn apply_clip_settings_edits(
     (changed_any, error)
 }
 
+/// Bump the document generation once for a GUI structural change.
+///
+/// The processor sidebar and the canvas report whether they changed the
+/// document; main owns the revision, so the bump lives here rather than in
+/// either widget. An MCP write carrying the previous generation is rejected.
+fn apply_gui_document_change(core: &mut Core, changed: bool) {
+    if changed {
+        core.bump_generation();
+    }
+}
+
 fn preferences_text(value: f64) -> String {
     format!("{}", value)
 }
@@ -1100,9 +1111,7 @@ impl eframe::App for SdrApp {
                     delete_confirmation_processor,
                     document_epoch,
                 );
-                if changed {
-                    core.bump_generation();
-                }
+                apply_gui_document_change(core, changed);
             });
 
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
@@ -1332,9 +1341,7 @@ impl eframe::App for SdrApp {
                 processor_graphics,
                 core.document_epoch,
             );
-            if canvas_output.document_changed {
-                core.bump_generation();
-            }
+            apply_gui_document_change(core, canvas_output.document_changed);
             if canvas_output.open_clip_settings {
                 *clip_settings_window_open = true;
             }
@@ -1720,6 +1727,28 @@ mod tests {
             (clip.descriptor.fft_size, clip.descriptor.averaging_count),
             (4, 1)
         );
+    }
+
+    #[test]
+    fn gui_structural_change_bumps_generation_before_mcp_writes() {
+        let mut core = Core::without_gpu(None);
+        insert_clip(&mut core, 0, clip_descriptor(8192, 8));
+        let generation = core.generation;
+
+        // A no-op GUI frame must not invalidate MCP clients.
+        apply_gui_document_change(&mut core, false);
+        assert_eq!(core.generation, generation);
+
+        // The real widgets report a structural edit as `true`; main owns the
+        // bump and must advance exactly once.
+        apply_gui_document_change(&mut core, true);
+        assert_eq!(core.generation, generation + 1);
+
+        let stale = core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![0],
+            generation: Some(generation),
+        });
+        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
     }
 
     #[test]

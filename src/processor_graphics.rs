@@ -378,6 +378,239 @@ fn clip_association_ui(
 mod tests {
     use super::*;
 
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr processor graphics test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
+    }
+
+    /// Center of the first drawn text containing `needle`. Driving the real
+    /// widget needs an interaction position; egui exposes widget rects only
+    /// through the shapes it produced.
+    fn text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+    }
+
+    fn press(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    }
+
+    fn release(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]
+    }
+
+    /// Run one real `ProcessorGraphics::ui` frame and return its output plus
+    /// whether it reported a document change.
+    #[allow(clippy::too_many_arguments)]
+    fn run_frame(
+        ctx: &egui::Context,
+        document: &mut ActiveDocument,
+        graphics: &mut ProcessorGraphics,
+        analysis: &mut Analysis,
+        delete_confirmation: &mut Option<(ProcessorId, String)>,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut changed = false;
+        let mut output = ctx.run_ui(input, |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
+                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, delete_confirmation, 0);
+            });
+        });
+        // This harness never uploads textures; discard the deltas instead of
+        // tripping `TexturesDelta::drop`.
+        output.textures_delta.clear();
+        (output, changed)
+    }
+
+    #[test]
+    fn add_processor_through_ui_reports_a_document_change() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping processor add UI test");
+            return;
+        };
+        let mut document = ActiveDocument::new();
+        let mut graphics = ProcessorGraphics::new();
+        let mut analysis = Analysis::new(device, queue);
+        let mut delete_confirmation = None;
+        let ctx = egui::Context::default();
+
+        let (output, changed) = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            Vec::new(),
+        );
+        assert!(!changed);
+        let add_pos =
+            text_center(&output, "Add processor").expect("the real Add processor control is drawn");
+
+        // Open the processor-type menu and click the FM entry. This runs the
+        // same closure that calls `document.add_processor`.
+        let _ = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            press(add_pos),
+        );
+        let _ = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            release(add_pos),
+        );
+        let (output, _) = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            Vec::new(),
+        );
+        let item_pos = text_center(&output, "FM Demodulator")
+            .expect("the processor type menu is open after the click");
+        let _ = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            press(item_pos),
+        );
+        let (_, changed) = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            release(item_pos),
+        );
+
+        assert!(changed, "adding a processor reports a document change");
+        assert_eq!(document.document.processors.len(), 1);
+    }
+
+    #[test]
+    fn processor_rename_through_ui_reports_a_document_change() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping processor rename UI test");
+            return;
+        };
+        let mut document = ActiveDocument::new();
+        let processor_id =
+            document.add_processor((SpecificProcessorParameters::available_types()[0].1)());
+        let name = document
+            .document
+            .processors
+            .get(&processor_id)
+            .unwrap()
+            .name
+            .clone();
+        let mut graphics = ProcessorGraphics::new();
+        let mut analysis = Analysis::new(device, queue);
+        let mut delete_confirmation = None;
+        let ctx = egui::Context::default();
+
+        let (output, changed) = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            Vec::new(),
+        );
+        assert!(!changed);
+        let heading_pos = text_center(&output, &name).expect("the real processor heading is drawn");
+
+        // Clicking the heading starts an inline rename, then Enter accepts it.
+        let _ = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            press(heading_pos),
+        );
+        let (_output, changed) = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            release(heading_pos),
+        );
+        assert!(!changed, "starting an edit does not change the document");
+        let (_, changed) = run_frame(
+            &ctx,
+            &mut document,
+            &mut graphics,
+            &mut analysis,
+            &mut delete_confirmation,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert!(
+            changed,
+            "accepting a rename reports a document change through the real UI"
+        );
+        assert_eq!(
+            document
+                .document
+                .processors
+                .get(&processor_id)
+                .unwrap()
+                .name,
+            name
+        );
+    }
+
     #[test]
     fn processor_temp_ids_are_scoped_to_the_document_epoch() {
         let root = egui::Id::unique("processors");

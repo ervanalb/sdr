@@ -283,6 +283,16 @@ fn drag_commit_value(state: &ClipDragState) -> Option<ClipDescriptor> {
     Some(preview)
 }
 
+/// Delete the selected clips that are not actively recording and report
+/// whether anything was removed. `delete_selection` skips active clips and
+/// keeps them selected, so it owns the decision of what may be removed.
+fn delete_selected_clips(
+    document: &mut ActiveDocument,
+    document_graphics: &mut DocumentGraphics,
+) -> bool {
+    document.delete_selection(&mut document_graphics.selected)
+}
+
 /// Apply the drag's proposed descriptor exactly once. Returns whether the
 /// document changed. A zero delta, invalid input, or a vanished clip is a
 /// no-op and must not invalidate analysis.
@@ -1138,7 +1148,7 @@ pub fn ui(
         });
         if delete_consumed {
             // Delete selected clips (skips active clips and keeps them selected)
-            if document.delete_selection(&mut document_graphics.selected) {
+            if delete_selected_clips(document, document_graphics) {
                 document_changed = true;
             }
         }
@@ -1153,6 +1163,79 @@ pub fn ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr canvas test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
+    }
+
+    fn insert_clip(document: &mut ActiveDocument, clip_id: usize) {
+        document.document.clips.insert(
+            clip_id,
+            Arc::new(sdr::document::Clip {
+                descriptor: drag_original(),
+                chunks: sdr::chunked_deque::ChunkedDeque::new(),
+            }),
+        );
+    }
+
+    #[test]
+    fn canvas_delete_removes_selected_inactive_clips_and_reports_a_change() {
+        let mut document = ActiveDocument::new();
+        insert_clip(&mut document, 1);
+        insert_clip(&mut document, 2);
+        let mut graphics = DocumentGraphics::new();
+        graphics.selected = BTreeSet::from([1, 2]);
+
+        // This is the call the canvas makes when Delete/Backspace is consumed.
+        assert!(delete_selected_clips(&mut document, &mut graphics));
+        assert!(document.document.clips.is_empty());
+        assert!(graphics.selected.is_empty());
+
+        // Nothing left to delete: no document change.
+        assert!(!delete_selected_clips(&mut document, &mut graphics));
+    }
+
+    #[test]
+    fn committing_a_clip_drag_mutates_the_real_document() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping clip drag commit test");
+            return;
+        };
+        let mut analysis = Analysis::new(device, queue);
+        let mut document = ActiveDocument::new();
+        insert_clip(&mut document, 1);
+
+        // This is the function the canvas calls on Accept/ClickAway; its `true`
+        // return becomes `CanvasOutput::document_changed`.
+        assert!(commit_clip_drag(
+            &mut document,
+            &mut analysis,
+            &drag_state(Some(DragAxis::Time), 1.5, false),
+        ));
+        let clip = document.document.clips.get(&1).unwrap();
+        assert_eq!(
+            clip.descriptor.reference_time,
+            drag_original().reference_time + 1.5
+        );
+
+        // A zero delta is a no-op and must not report a change.
+        assert!(!commit_clip_drag(
+            &mut document,
+            &mut analysis,
+            &drag_state(Some(DragAxis::Time), 0.0, false),
+        ));
+    }
 
     fn drag_original() -> ClipDescriptor {
         ClipDescriptor {
