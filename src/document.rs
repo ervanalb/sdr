@@ -723,11 +723,27 @@ impl ActiveDocument {
         recording_id_rc
     }
 
-    pub fn update_recording(&mut self, recording_id: &Rc<RecordingId>, result: HardwareResult) {
-        let recording = self
-            .recordings
-            .get_mut(&**recording_id)
-            .expect("Recording not found");
+    /// Whether `recording_id` still exists in this document. A
+    /// `playback_state` that outlives a document replacement can name an id
+    /// that is no longer present.
+    pub fn is_recording_known(&self, recording_id: RecordingId) -> bool {
+        self.recordings.contains_key(&recording_id)
+    }
+
+    /// Feed hardware results to an active recording. Unknown recording ids are
+    /// a non-fatal error: the caller may be holding playback state that no
+    /// longer matches this document.
+    pub fn update_recording(
+        &mut self,
+        recording_id: &Rc<RecordingId>,
+        result: HardwareResult,
+    ) -> Result<(), RecordingId> {
+        let Some(recording) = self.recordings.get_mut(&**recording_id) else {
+            log::warn!(
+                "dropping hardware results for unknown recording {recording_id} (document changed?)"
+            );
+            return Err(**recording_id);
+        };
 
         // Remove streams from stream_to_clip mapping that are no longer active
         recording.stream_to_clip.retain(|stream_id, _| {
@@ -788,6 +804,8 @@ impl ActiveDocument {
                 .chunks
                 .push_back(Chunk::new(chunk.chunk));
         }
+
+        Ok(())
     }
 
     /// Validate and apply explicit settings to every selected clip that still

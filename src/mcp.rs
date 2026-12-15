@@ -554,4 +554,52 @@ mod tests {
         .unwrap();
         assert_eq!(prefs["spectrogram"]["target_bin_width_hz"], 250.0);
     }
+
+    #[test]
+    fn document_tools_stop_an_active_recording_before_replacing() {
+        use crate::core::{PlaybackAction, PlaybackState};
+        use crate::document::ActiveDocument;
+        use crate::hardware::SyntheticSource;
+
+        let mut core = crate::core::Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+
+        let recording_id = core.start_recording();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording_id),
+        });
+        core.tick();
+        assert!(core.is_recording());
+
+        let state = execute_tool(&mut core, "document_new", &json!({})).unwrap();
+        assert_eq!(state["playback"]["state"], "stopped");
+        assert!(core.playback_state.is_none());
+        // A tick after the MCP replacement must not panic.
+        core.tick();
+
+        let dir = std::env::temp_dir().join(format!("sdr-mcp-doc-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.sdr");
+        ActiveDocument::new().save_to_file(&path).unwrap();
+
+        let recording_id = core.start_recording();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::PlayAndRecord(recording_id),
+        });
+        core.tick();
+        assert!(core.is_recording());
+
+        let state = execute_tool(
+            &mut core,
+            "document_open",
+            &json!({ "path": path.to_string_lossy() }),
+        )
+        .unwrap();
+        assert_eq!(state["playback"]["state"], "stopped");
+        assert!(core.playback_state.is_none());
+        core.tick();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
