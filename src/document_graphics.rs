@@ -768,6 +768,7 @@ impl ClipGraphics {
             figure_rect,
             Callback {
                 id,
+                frame: ui.ctx().cumulative_frame_nr(),
                 viewport_size: figure_rect.size(),
                 waterfall_chunks: draw_list,
             },
@@ -940,6 +941,18 @@ pub struct StaticResources {
 struct CanvasResources {
     viewport_uniform_buffer: wgpu::Buffer,
     waterfall_renderer: WaterfallRenderer,
+    /// Egui frame in which `prepare` last ran for this canvas.
+    last_used_frame: u64,
+}
+
+/// Whether a canvas used at `last_used_frame` is still live at
+/// `current_frame`.
+///
+/// An instance is kept when it was used in the current or the immediately
+/// preceding frame, so a deleted clip's renderer resources are released one
+/// frame after the clip stops being drawn.
+fn canvas_still_used(last_used_frame: u64, current_frame: u64) -> bool {
+    last_used_frame.saturating_add(1) >= current_frame
 }
 
 #[repr(C)]
@@ -964,6 +977,7 @@ pub fn static_init(cc: &eframe::CreationContext<'_>) {
 
 struct Callback {
     id: egui::Id,
+    frame: u64,
     viewport_size: egui::Vec2,
     waterfall_chunks: Vec<WaterfallDrawInfo>,
 }
@@ -979,6 +993,13 @@ impl egui_wgpu::CallbackTrait for Callback {
     ) -> Vec<wgpu::CommandBuffer> {
         let static_resources: &mut StaticResources = callback_resources.get_mut().unwrap();
         let target_format = static_resources.target_format;
+
+        // Release resources for canvases that were not drawn in this frame or
+        // the previous one. A clip that is deleted or scrolled away leaves no
+        // further `prepare` calls, so its entry ages out here.
+        static_resources
+            .instances
+            .retain(|_, resources| canvas_still_used(resources.last_used_frame, self.frame));
 
         // Get or create canvas resources
         let resources = static_resources
@@ -999,8 +1020,10 @@ impl egui_wgpu::CallbackTrait for Callback {
                 CanvasResources {
                     viewport_uniform_buffer,
                     waterfall_renderer,
+                    last_used_frame: self.frame,
                 }
             });
+        resources.last_used_frame = self.frame;
 
         // Update uniform buffer with viewport parameters
         let uniforms = ViewportUniforms {
@@ -1053,6 +1076,26 @@ mod tests {
             fft_size,
             averaging_count,
         }
+    }
+
+    #[test]
+    fn canvas_instances_age_out_one_frame_after_the_last_use() {
+        assert!(canvas_still_used(10, 10), "used this frame");
+        assert!(canvas_still_used(10, 11), "used last frame");
+        assert!(!canvas_still_used(10, 12), "idle for two frames");
+        assert!(canvas_still_used(0, 0), "used in the first frame");
+    }
+
+    #[test]
+    fn eviction_tracks_live_canvases() {
+        // Frame 20 drew canvases "live" and "previous"; "gone" was last seen
+        // on frame 18 and must be evicted.
+        let mut instances = HashMap::from([("live", 20u64), ("previous", 19), ("gone", 18)]);
+        instances.retain(|_, last_used_frame| canvas_still_used(*last_used_frame, 20));
+        assert_eq!(instances.len(), 2, "only live canvases remain");
+        assert!(instances.contains_key("live"));
+        assert!(instances.contains_key("previous"));
+        assert!(!instances.contains_key("gone"));
     }
 
     #[test]

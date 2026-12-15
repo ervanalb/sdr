@@ -1,4 +1,5 @@
 use eframe::wgpu;
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Initial vertex-buffer capacity, in tiles.
@@ -41,7 +42,7 @@ fn tiles_to_draw(total: usize, max_tiles: usize) -> Range<usize> {
 /// Tiles are drawn as non-overlapping quads; the first row of a tile is a
 /// duplicate of the previous tile's last row, so the shared boundary is
 /// continuous without cross-tile filtering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WaterfallDrawInfo {
     pub rect: egui::Rect, // in figure-local pixel coordinates
     pub buffer: wgpu::Buffer,
@@ -68,6 +69,14 @@ pub struct WaterfallRenderer {
     vertex_capacity: usize,
     vertices: Vec<WaterfallVertex>,
     draw_calls: Vec<DrawCall>,
+    /// Geometry from the last `prepare`. Repeating it needs no GPU work.
+    cached_chunks: Vec<WaterfallDrawInfo>,
+    /// Bind groups keyed by the uniform and segment buffers they bind. The dB
+    /// range is a vertex attribute, so it invalidates vertices but not these.
+    bind_groups: HashMap<(wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+    /// Number of full vertex-buffer uploads, for cache tests.
+    #[cfg(test)]
+    vertex_uploads: u64,
     /// Whether the tile limit has already been logged for the current
     /// over-limit streak, so the warning is not repeated every frame.
     tile_limit_reported: bool,
@@ -185,6 +194,10 @@ impl WaterfallRenderer {
             vertex_capacity: BUFFER_LEN,
             vertices: vec![],
             draw_calls: vec![],
+            cached_chunks: vec![],
+            bind_groups: HashMap::new(),
+            #[cfg(test)]
+            vertex_uploads: 0,
             tile_limit_reported: false,
         }
     }
@@ -196,6 +209,12 @@ impl WaterfallRenderer {
         queue: &wgpu::Queue,
         uniform_buffer: &wgpu::Buffer,
     ) {
+        // The same visible geometry as last frame renders identically from the
+        // buffers already uploaded, so skip all driver work.
+        if chunks == self.cached_chunks {
+            return;
+        }
+
         self.draw_calls.clear();
         self.vertices.clear();
 
@@ -229,7 +248,8 @@ impl WaterfallRenderer {
             self.vertex_capacity = new_capacity;
         }
 
-        for chunk in chunks.into_iter().skip(draw_start) {
+        let mut next_bind_groups = HashMap::with_capacity(chunks.len() - draw_start);
+        for chunk in chunks.iter().skip(draw_start) {
             let x_left = chunk.rect.min.x;
             let x_right = chunk.rect.max.x;
             let y_top = chunk.rect.min.y;
@@ -277,26 +297,37 @@ impl WaterfallRenderer {
                 dims,
             });
 
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Waterfall Bind Group"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: chunk.buffer.as_entire_binding(),
-                    },
-                ],
-            });
+            let key = (uniform_buffer.clone(), chunk.buffer.clone());
+            let bind_group = match self.bind_groups.get(&key) {
+                Some(bind_group) => bind_group.clone(),
+                None => {
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Waterfall Bind Group"),
+                        layout: &self.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniform_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    self.bind_groups.insert(key.clone(), bind_group.clone());
+                    bind_group
+                }
+            };
+            next_bind_groups.insert(key, bind_group.clone());
 
             self.draw_calls.push(DrawCall {
                 vertices_range: vertices_start as u32..self.vertices.len() as u32,
                 bind_group,
             });
         }
+        // Retain only the bind groups for the segments drawn this frame.
+        self.bind_groups = next_bind_groups;
 
         debug_assert!(
             self.vertices.len() <= self.vertex_capacity * VERTICES_PER_TILE,
@@ -306,7 +337,12 @@ impl WaterfallRenderer {
         );
         if !self.vertices.is_empty() {
             queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
+            #[cfg(test)]
+            {
+                self.vertex_uploads += 1;
+            }
         }
+        self.cached_chunks = chunks;
     }
 
     pub fn render(&self, render_pass: &mut wgpu::RenderPass) {
@@ -413,6 +449,90 @@ mod tests {
                     <= renderer.vertex_capacity * VERTICES_PER_TILE
             );
         }
+    }
+
+    #[test]
+    fn prepare_reuses_bind_groups_and_skips_unchanged_uploads() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = match pollster::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                eprintln!("no GPU adapter, skipping waterfall cache test: {error}");
+                return;
+            }
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr waterfall cache test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("device");
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test viewport uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tile = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 256,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let draw_info = |buffer: wgpu::Buffer, x: f32, valid_rows: u32| WaterfallDrawInfo {
+            rect: egui::Rect::from_min_max(egui::pos2(x, 0.0), egui::pos2(x + 1.0, 1.0)),
+            buffer,
+            spectrum_len: 64,
+            valid_rows,
+            min_db: -100.0,
+            max_db: -20.0,
+        };
+
+        let tile_a = tile("tile a");
+        let tile_b = tile("tile b");
+        let chunks = vec![
+            draw_info(tile_a.clone(), 0.0, 2),
+            draw_info(tile_b.clone(), 1.0, 3),
+        ];
+
+        let mut renderer = WaterfallRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        renderer.prepare(chunks.clone(), &device, &queue, &uniform_buffer);
+        assert_eq!(renderer.vertex_uploads, 1);
+        let first_bind_group = renderer.draw_calls[0].bind_group.clone();
+        let second_bind_group = renderer.draw_calls[1].bind_group.clone();
+
+        // An unchanged frame performs no upload and creates no bind groups.
+        renderer.prepare(chunks.clone(), &device, &queue, &uniform_buffer);
+        assert_eq!(
+            renderer.vertex_uploads, 1,
+            "unchanged frame must not upload"
+        );
+        assert_eq!(renderer.draw_calls[0].bind_group, first_bind_group);
+        assert_eq!(renderer.draw_calls[1].bind_group, second_bind_group);
+
+        // New rows dirty the vertices but keep both segment bind groups.
+        let mut grown = chunks.clone();
+        grown[1].valid_rows = 4;
+        renderer.prepare(grown, &device, &queue, &uniform_buffer);
+        assert_eq!(renderer.vertex_uploads, 2);
+        assert_eq!(renderer.draw_calls[0].bind_group, first_bind_group);
+        assert_eq!(renderer.draw_calls[1].bind_group, second_bind_group);
+
+        // Replacing a segment creates only the bind group for the new buffer.
+        let tile_c = tile("tile c");
+        let mut replaced = chunks.clone();
+        replaced[0].buffer = tile_c;
+        renderer.prepare(replaced, &device, &queue, &uniform_buffer);
+        assert_eq!(renderer.vertex_uploads, 3);
+        assert_ne!(renderer.draw_calls[0].bind_group, first_bind_group);
+        assert_eq!(renderer.draw_calls[1].bind_group, second_bind_group);
+        assert_eq!(renderer.bind_groups.len(), 2, "removed segment is evicted");
     }
 
     #[test]
