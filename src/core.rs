@@ -2272,7 +2272,9 @@ mod tests {
 
         // A power-of-two FFT size whose waterfall tile exceeds the limit.
         write_document(&path, 1 << 20, 8);
-        let error = core.execute(CoreCommand::DocumentOpen { path }).unwrap_err();
+        let error = core
+            .execute(CoreCommand::DocumentOpen { path })
+            .unwrap_err();
         assert!(
             matches!(error, CoreError::Io { ref message } if message.contains("fft_size")),
             "unexpected error: {error:?}"

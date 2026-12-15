@@ -1030,8 +1030,7 @@ impl ActiveDocument {
                     // clip when the counter cannot advance instead of
                     // panicking in debug or wrapping to duplicate names in
                     // release.
-                    let Some(next_clip_name_counter) = self.clip_name_counter.checked_add(1)
-                    else {
+                    let Some(next_clip_name_counter) = self.clip_name_counter.checked_add(1) else {
                         log::error!(
                             "clip name counter is {}; cannot allocate another clip name",
                             self.clip_name_counter
@@ -1370,7 +1369,8 @@ mod tests {
     fn loader_rejects_a_large_chunk_size_over_a_tiny_sample_rate() {
         let mut huge_chunk = descriptor(1e-308, 4, 1);
         huge_chunk.chunk_size = usize::MAX;
-        let error = ActiveDocument::from_document(document_from_descriptors(&[huge_chunk])).unwrap_err();
+        let error =
+            ActiveDocument::from_document(document_from_descriptors(&[huge_chunk])).unwrap_err();
         assert!(matches!(
             error,
             LoadError::InvalidClipDescriptor {
@@ -1412,13 +1412,13 @@ mod tests {
 
         // The same clip fits a device with the default 128 MiB limit.
         document.document.clips.clear();
-        document
-            .document
-            .clips
-            .insert(0, Arc::new(Clip {
+        document.document.clips.insert(
+            0,
+            Arc::new(Clip {
                 descriptor: descriptor(2.4e6, 1024, 8),
                 chunks: ChunkedDeque::new(),
-            }));
+            }),
+        );
         assert!(document.validate_for_device(128 * 1024 * 1024).is_ok());
     }
 
@@ -1434,7 +1434,6 @@ mod tests {
             }
         ));
     }
-
 
     #[test]
     fn legacy_v1_conversion_rejects_a_tiny_sample_rate() {
