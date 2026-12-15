@@ -31,7 +31,8 @@ MCP_OUT = OUTDIR / "sdr-gui-mcp.out"
 MCP_PID = OUTDIR / "sdr-gui-mcp.pid"
 HEARTBEAT = OUTDIR / "sdr-gui-heartbeat"
 DEFAULT_WORKSPACE = "claude-gui"
-# Close an idle session so a forgotten window cannot hold the GPU or radio.
+# Fallback for a forgotten `start` session. Self-contained commands
+# (`view`, `script`) always stop the app before they return.
 DEFAULT_AUTO_STOP = 120.0
 
 
@@ -245,9 +246,13 @@ def wait_for_window(
         time.sleep(0.2)
 
 
-def start_watchdog(process: subprocess.Popen, timeout: float) -> None:
-    """Spawn a detached process that closes the GUI after `timeout` idle s."""
-    if timeout <= 0.0:
+def start_watchdog(process: subprocess.Popen, idle: float) -> None:
+    """Spawn a detached process that closes the GUI after `idle` quiet s.
+
+    This is a fallback for a forgotten `start` session. `view` and `script`
+    are self-contained and stop the app before they return.
+    """
+    if idle <= 0.0:
         return
     touch_heartbeat()
     subprocess.Popen(
@@ -259,8 +264,8 @@ def start_watchdog(process: subprocess.Popen, timeout: float) -> None:
             str(process.pid),
             "--heartbeat",
             str(HEARTBEAT),
-            "--timeout",
-            str(timeout),
+            "--idle",
+            str(idle),
         ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -418,26 +423,10 @@ def clear_mcp_session() -> None:
             pass
 
 
-def cmd_call(args: argparse.Namespace) -> None:
-    if args.tool is not None:
-        try:
-            arguments = json.loads(args.arguments)
-        except json.JSONDecodeError as exc:
-            die(f"--arguments is not valid JSON: {exc}")
-        request = {
-            "method": "tools/call",
-            "params": {"name": args.tool, "arguments": arguments},
-        }
-    elif args.request is not None:
-        try:
-            request = json.loads(args.request)
-        except json.JSONDecodeError as exc:
-            die(f"request is not valid JSON: {exc}")
-    else:
-        die("provide a JSON-RPC request or --tool NAME [--arguments JSON]")
+def send_mcp_request(request: dict, timeout: float) -> dict:
+    """Send one JSON-RPC request to the active MCP session and return it."""
     if not isinstance(request, dict):
         die("the request must be a JSON object")
-
     try:
         pid = int(MCP_PID.read_text().strip())
     except (FileNotFoundError, ValueError):
@@ -460,7 +449,7 @@ def cmd_call(args: argparse.Namespace) -> None:
         os.close(fd)
     touch_heartbeat()
 
-    deadline = time.monotonic() + args.timeout
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if MCP_OUT.exists():
             for candidate in MCP_OUT.read_text().splitlines():
@@ -469,12 +458,34 @@ def cmd_call(args: argparse.Namespace) -> None:
                 except json.JSONDecodeError:
                     continue
                 if response.get("id") == request_id:
-                    print(json.dumps(response, indent=2))
-                    return
+                    return response
         if not Path(f"/proc/{pid}").exists():
             die(f"MCP session {pid} exited before responding; see {MCP_OUT}")
+        # A long job keeps the session alive while its call is in flight.
+        touch_heartbeat()
         time.sleep(0.05)
-    die(f"no response within {args.timeout:g}s; see {MCP_OUT}")
+    die(f"no response within {timeout:g}s; see {MCP_OUT}")
+
+
+def cmd_call(args: argparse.Namespace) -> None:
+    if args.tool is not None:
+        try:
+            arguments = json.loads(args.arguments)
+        except json.JSONDecodeError as exc:
+            die(f"--arguments is not valid JSON: {exc}")
+        request = {
+            "method": "tools/call",
+            "params": {"name": args.tool, "arguments": arguments},
+        }
+    elif args.request is not None:
+        try:
+            request = json.loads(args.request)
+        except json.JSONDecodeError as exc:
+            die(f"request is not valid JSON: {exc}")
+    else:
+        die("provide a JSON-RPC request or --tool NAME [--arguments JSON]")
+    response = send_mcp_request(request, args.timeout)
+    print(json.dumps(response, indent=2))
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
@@ -536,8 +547,6 @@ def cmd_shot(args: argparse.Namespace) -> None:
     node = select_one(args)
     output = capture(node, args.name)
     print(output)
-    if not args.stop:
-        return
 
     pid = node.get("pid")
     if pid is None:
@@ -557,7 +566,7 @@ def cmd_view(args: argparse.Namespace) -> None:
 
     log_path = OUTDIR / "sdr-gui.log"
     process = spawn_gui(binary, args.mcp, log_path)
-    start_watchdog(process, 0.0 if args.keep else args.auto_stop)
+    start_watchdog(process, args.auto_stop)
     try:
         node = wait_for_window(process, args.wait, binary, log_path)
         if node is None:
@@ -573,33 +582,30 @@ def cmd_view(args: argparse.Namespace) -> None:
 
         output = capture(node, args.name)
         print(output)
-        if args.keep:
-            print(f"kept pid {process.pid}")
     finally:
-        if not args.keep:
-            stopped, alive = stop_pids({process.pid}, force=True)
-            # Reap our own child so `view` does not report the zombie it just
-            # killed as "still running".
-            try:
-                process.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            else:
-                alive.discard(process.pid)
-                stopped.add(process.pid)
-            cleanup_owned_files(process.pid)
-            if alive:
-                print(
-                    "warning: the GUI is still running: "
-                    + ", ".join(map(str, sorted(alive))),
-                    file=sys.stderr,
-                )
-            elif stopped:
-                print("stopped: " + ", ".join(map(str, sorted(stopped))))
+        stopped, alive = stop_pids({process.pid}, force=True)
+        # Reap our own child so `view` does not report the zombie it just
+        # killed as "still running".
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            alive.discard(process.pid)
+            stopped.add(process.pid)
+        cleanup_owned_files(process.pid)
+        if alive:
+            print(
+                "warning: the GUI is still running: "
+                + ", ".join(map(str, sorted(alive))),
+                file=sys.stderr,
+            )
+        elif stopped:
+            print("stopped: " + ", ".join(map(str, sorted(stopped))))
 
 
 def cmd_watchdog(args: argparse.Namespace) -> None:
-    """Close a GUI whose heartbeat has been idle for `timeout` seconds."""
+    """Close a GUI that has been idle too long."""
     pid = args.pid
     heartbeat = Path(args.heartbeat)
     while Path(f"/proc/{pid}").exists():
@@ -607,7 +613,7 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
             idle = time.time() - heartbeat.stat().st_mtime
         except FileNotFoundError:
             idle = 0.0
-        if idle >= args.timeout:
+        if idle >= args.idle:
             signal_process(pid, signal.SIGTERM)
             deadline = time.monotonic() + 5.0
             while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
@@ -616,7 +622,83 @@ def cmd_watchdog(args: argparse.Namespace) -> None:
                 signal_process(pid, signal.SIGKILL)
             cleanup_owned_files(pid)
             return
-        time.sleep(1.0)
+        time.sleep(0.2)
+
+
+def cmd_script(args: argparse.Namespace) -> None:
+    """Run a short JSONL script against a fresh MCP GUI, then stop it.
+
+    Each line is one action:
+      {"tool": "hardware_configure", "arguments": {...}}
+      {"shot": "name.png"}
+      {"sleep": 0.2}
+    The app is stopped before the command returns, so the call is
+    self-contained.
+    """
+    script_path = Path(args.file)
+    try:
+        lines = script_path.read_text().splitlines()
+    except OSError as exc:
+        die(f"cannot read {script_path}: {exc}")
+    actions = []
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            action = json.loads(line)
+        except json.JSONDecodeError as exc:
+            die(f"{script_path}:{number}: invalid JSON: {exc}")
+        if not isinstance(action, dict):
+            die(f"{script_path}:{number}: action must be a JSON object")
+        actions.append(action)
+
+    binary = Path(args.bin).resolve() if args.bin else DEFAULT_BIN
+    if not binary.exists():
+        die(f"{binary} does not exist; run `cargo build --bin sdr-gui` first")
+
+    log_path = OUTDIR / "sdr-gui.log"
+    process = spawn_gui(binary, True, log_path)
+    start_watchdog(process, args.auto_stop)
+    try:
+        node = wait_for_window(process, args.wait, binary, log_path)
+        if node is None:
+            die(f"no window appeared within {args.wait:g}s; see {log_path}")
+        for action in actions:
+            if "sleep" in action:
+                time.sleep(float(action["sleep"]))
+            elif "tool" in action:
+                request = {
+                    "method": "tools/call",
+                    "params": {
+                        "name": action["tool"],
+                        "arguments": action.get("arguments", {}),
+                    },
+                }
+                response = send_mcp_request(request, args.timeout)
+                print(json.dumps(response, indent=2))
+            elif "shot" in action:
+                print(capture(node, action["shot"]))
+            else:
+                die(f"unknown action: {json.dumps(action)}")
+    finally:
+        stopped, alive = stop_pids({process.pid}, force=True)
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            alive.discard(process.pid)
+            stopped.add(process.pid)
+        cleanup_owned_files(process.pid)
+        if alive:
+            print(
+                "warning: the GUI is still running: "
+                + ", ".join(map(str, sorted(alive))),
+                file=sys.stderr,
+            )
+        elif stopped:
+            print("stopped: " + ", ".join(map(str, sorted(stopped))))
 
 
 def main() -> None:
@@ -696,12 +778,33 @@ def main() -> None:
             f"(default: {DEFAULT_AUTO_STOP:g})"
         ),
     )
-    view.add_argument(
-        "--keep",
-        action="store_true",
-        help="leave the GUI running after the capture (debugging only)",
-    )
     view.set_defaults(func=cmd_view)
+
+    script = subparsers.add_parser(
+        "script",
+        help="run a JSONL MCP script against a fresh GUI and stop it",
+    )
+    script.add_argument("file", help="JSONL action file")
+    script.add_argument("--bin", help=f"binary to run (default: {DEFAULT_BIN})")
+    script.add_argument(
+        "--wait",
+        type=float,
+        default=15.0,
+        help="seconds to wait for the window to appear (default: 15)",
+    )
+    script.add_argument(
+        "--timeout",
+        type=float,
+        default=2.0,
+        help="seconds to wait for each MCP response (default: 2)",
+    )
+    script.add_argument(
+        "--auto-stop",
+        type=float,
+        default=DEFAULT_AUTO_STOP,
+        help=f"idle close in seconds (default: {DEFAULT_AUTO_STOP:g})",
+    )
+    script.set_defaults(func=cmd_script)
 
     call = subparsers.add_parser(
         "call",
@@ -744,11 +847,6 @@ def main() -> None:
         help="capture the matching window to testing/scratch/",
     )
     shot.add_argument("name", nargs="?", help="output file name (default: sdr-window.png)")
-    shot.add_argument(
-        "--stop",
-        action="store_true",
-        help="stop the captured window as soon as the screenshot is written",
-    )
     add_selector(shot, default_app_id=True)
     shot.set_defaults(func=cmd_shot)
 
@@ -756,7 +854,7 @@ def main() -> None:
     watchdog = subparsers.add_parser("_watchdog", help="internal: close an idle GUI")
     watchdog.add_argument("--pid", type=int, required=True)
     watchdog.add_argument("--heartbeat", required=True)
-    watchdog.add_argument("--timeout", type=float, required=True)
+    watchdog.add_argument("--idle", type=float, required=True)
     watchdog.set_defaults(func=cmd_watchdog)
 
     args = parser.parse_args()
