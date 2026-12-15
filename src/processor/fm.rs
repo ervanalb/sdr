@@ -1532,14 +1532,10 @@ impl ProcessorUi for FmUi {
                 num_iq_samples / 100
             };
 
-            // Calculate target max value for scaling
-            let target_max_val = chunk
-                .iq_data
-                .iter()
-                .step_by(stride)
-                .map(|c| c.re.abs().max(c.im.abs()))
-                .fold(0.0f32, f32::max)
-                * IQ_PLOT_MARGIN;
+            // Calculate target max value for scaling. This covers every sample
+            // (not just the strided subset that is drawn), so a large point is
+            // never clipped.
+            let target_max_val = iq_plot_half_extent(&chunk.iq_data);
 
             // Store target in memory and animate toward it
             let iq_plot_id = egui::Id::unique((id, inspector.transmission_id, "iq_max"));
@@ -1575,9 +1571,13 @@ impl ProcessorUi for FmUi {
                     .width(200.0)
                     .height(200.0)
                     .auto_bounds(false)
-                    .default_x_bounds(-plot_max, plot_max)
-                    .default_y_bounds(-plot_max, plot_max)
                     .show(ui, |plot_ui| {
+                        // `default_*_bounds` only seeds the stored range, so set
+                        // the runtime bounds every frame to track the data.
+                        plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
+                            [-plot_max, -plot_max],
+                            [plot_max, plot_max],
+                        ));
                         plot_ui.points(Points::new("iq", iq_points).radius(2.0));
                     });
             }
@@ -1613,10 +1613,15 @@ impl ProcessorUi for FmUi {
                     .width(plot_width)
                     .height(plot_height)
                     .auto_bounds(false)
-                    .default_x_bounds(0., audio_points.len() as f64)
-                    .default_y_bounds(-1., 1.)
                     .show_grid(false)
                     .show(ui, |plot_ui| {
+                        // The x range depends on the current chunk length, so set
+                        // the runtime bounds each frame rather than relying on
+                        // the initial default bounds.
+                        plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
+                            [0.0, -1.0],
+                            [audio_points.len() as f64, 1.0],
+                        ));
                         plot_ui.line(Line::new("audio", audio_points));
                     });
             }
@@ -1894,6 +1899,23 @@ pub struct FmTransmissionChunk {
 const IQ_PLOT_MARGIN: f32 = 1.5;
 const AUDIO_LOOKAHEAD_DURATION: f64 = 0.2;
 
+/// Symmetric half-extent (including [`IQ_PLOT_MARGIN`]) that contains every IQ
+/// point. Non-finite samples are ignored; empty and all-zero input yields a
+/// small positive value so the plot bounds stay finite and non-degenerate.
+fn iq_plot_half_extent(iq_data: &[Complex<f32>]) -> f32 {
+    let peak = iq_data
+        .iter()
+        .map(|c| c.re.abs().max(c.im.abs()))
+        .filter(|value| value.is_finite())
+        .fold(0.0f32, f32::max);
+    let extent = peak * IQ_PLOT_MARGIN;
+    if extent.is_finite() {
+        extent.max(1e-6)
+    } else {
+        f32::MAX
+    }
+}
+
 struct Player {
     audio_output: AudioOutput,
     next_seq_num: isize,
@@ -1903,6 +1925,43 @@ struct Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iq_plot_half_extent_tracks_changing_magnitudes() {
+        let small = [Complex::new(0.25, -0.5), Complex::new(0.1, 0.2)];
+        let large = [Complex::new(0.25, -0.5), Complex::new(2.0, 0.2)];
+
+        let small_extent = iq_plot_half_extent(&small);
+        let large_extent = iq_plot_half_extent(&large);
+
+        assert!(large_extent > small_extent);
+        // The margin covers the peak component of every sample.
+        assert!(small_extent >= 0.5 * IQ_PLOT_MARGIN);
+        assert!(large_extent >= 2.0 * IQ_PLOT_MARGIN);
+        for sample in small.iter().chain(large.iter()) {
+            let peak = sample.re.abs().max(sample.im.abs());
+            assert!(peak <= large_extent);
+        }
+    }
+
+    #[test]
+    fn iq_plot_half_extent_is_safe_for_empty_zero_and_non_finite() {
+        assert_eq!(iq_plot_half_extent(&[]), 1e-6);
+        assert_eq!(iq_plot_half_extent(&[Complex::new(0.0, 0.0)]), 1e-6);
+
+        // Non-finite samples are ignored rather than poisoning the bound.
+        let non_finite = iq_plot_half_extent(&[
+            Complex::new(f32::NAN, f32::INFINITY),
+            Complex::new(0.5, 0.0),
+        ]);
+        assert!(non_finite.is_finite());
+        assert!(non_finite >= 0.5 * IQ_PLOT_MARGIN);
+
+        let all_non_finite =
+            iq_plot_half_extent(&[Complex::new(f32::NEG_INFINITY, f32::NAN)]);
+        assert!(all_non_finite.is_finite());
+        assert!(all_non_finite > 0.0);
+    }
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
