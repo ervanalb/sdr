@@ -314,6 +314,12 @@ impl Analysis {
         *self = Analysis::new(self.device.clone(), self.queue.clone());
     }
 
+    /// The device's storage-buffer binding limit, which bounds each waterfall
+    /// tile and spectrogram working buffer created for a clip.
+    pub fn max_storage_buffer_binding_size(&self) -> u64 {
+        u64::from(self.device.limits().max_storage_buffer_binding_size)
+    }
+
     /// Forward the current document to the analysis worker.
     ///
     /// Returns an error if the worker has died. Once failed, processing is

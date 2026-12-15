@@ -4,7 +4,7 @@ use crate::{
     id_factory::IdFactory,
     processor::{ProcessorParameters, SpecificProcessorParameters},
     spectrogram_config::{
-        SpectrogramSettingError, SpectrogramTargets, resolve_fft_size,
+        SpectrogramSettingError, SpectrogramTargets, resolve_fft_size, resolve_for_device,
         validate_spectrogram_settings,
     },
 };
@@ -733,10 +733,16 @@ impl ActiveDocument {
     /// Feed hardware results to an active recording. Unknown recording ids are
     /// a non-fatal error: the caller may be holding playback state that no
     /// longer matches this document.
+    ///
+    /// A new clip resolves the spectrogram targets at its stream's sample rate
+    /// and clamps them to `max_storage_buffer_binding_size` before the clip is
+    /// inserted. If even the minimum FFT tile cannot fit the device, the clip
+    /// is not created and the recording id is returned as an error.
     pub fn update_recording(
         &mut self,
         recording_id: &Rc<RecordingId>,
         result: HardwareResult,
+        max_storage_buffer_binding_size: u64,
     ) -> Result<(), RecordingId> {
         let Some(recording) = self.recordings.get_mut(&**recording_id) else {
             log::warn!(
@@ -756,10 +762,9 @@ impl ActiveDocument {
         // Group chunks by stream_id
         for chunk in result.chunks {
             // Get or create clip for this stream
-            let clip_id = *recording
-                .stream_to_clip
-                .entry(chunk.stream_id)
-                .or_insert_with(|| {
+            let clip_id = match recording.stream_to_clip.get(&chunk.stream_id).copied() {
+                Some(clip_id) => clip_id,
+                None => {
                     // Find the descriptor for this stream_id
                     let descriptor = result
                         .active_streams
@@ -768,6 +773,21 @@ impl ActiveDocument {
                         .expect("Chunk received for stream without descriptor")
                         .1
                         .as_ref();
+
+                    let (fft_size, averaging_count) = match resolve_for_device(
+                        &self.spectrogram_targets,
+                        descriptor.sample_rate,
+                        max_storage_buffer_binding_size,
+                    ) {
+                        Ok(settings) => settings,
+                        Err(error) => {
+                            log::error!(
+                                "cannot create a clip for a {} Hz stream: {error}",
+                                descriptor.sample_rate
+                            );
+                            return Err(**recording_id);
+                        }
+                    };
 
                     // Calculate clip start time: document start + elapsed wall-clock time
                     let elapsed_seconds = chunk
@@ -779,8 +799,6 @@ impl ActiveDocument {
                     let clip_id = self.clip_id_factory.create();
                     let clip_name = format!("Clip {}", self.clip_name_counter);
                     self.clip_name_counter += 1;
-                    let (fft_size, averaging_count) =
-                        self.spectrogram_targets.resolve(descriptor.sample_rate);
                     self.document.clips.insert(
                         clip_id,
                         Arc::new(Clip {
@@ -796,8 +814,10 @@ impl ActiveDocument {
                             chunks: ChunkedDeque::new(),
                         }),
                     );
+                    recording.stream_to_clip.insert(chunk.stream_id, clip_id);
                     clip_id
-                });
+                }
+            };
 
             let clip = self.document.clips.get_mut(&clip_id).unwrap();
             Arc::make_mut(clip)
@@ -928,6 +948,113 @@ impl ActiveDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::{ReceiveStreamChunk, ReceiveStreamDescriptor};
+
+    fn hardware_result(
+        stream_id: StreamId,
+        sample_rate: f64,
+        time: DateTime<Utc>,
+    ) -> HardwareResult {
+        let descriptor = Arc::new(ReceiveStreamDescriptor {
+            device_id: "test".to_string(),
+            stream_index: 0,
+            frequency: 100e6,
+            sample_rate,
+            start_time: time,
+            chunk_size: 128,
+        });
+        HardwareResult {
+            active_streams: vec![(stream_id, descriptor)],
+            chunks: vec![ReceiveStreamChunk {
+                stream_id,
+                time,
+                chunk: RawIqSamples::CF32(
+                    vec![num_complex::Complex::new(0.0, 0.0); 128].into_boxed_slice(),
+                ),
+            }],
+        }
+    }
+
+    fn record_one_clip(
+        document: &mut ActiveDocument,
+        sample_rate: f64,
+        max_storage_buffer_binding_size: u64,
+    ) -> Result<(), RecordingId> {
+        let now = Utc::now();
+        let recording = document.record(now, 0.0);
+        document.update_recording(
+            &recording,
+            hardware_result(1, sample_rate, now),
+            max_storage_buffer_binding_size,
+        )
+    }
+
+    fn only_clip(document: &ActiveDocument) -> &ClipDescriptor {
+        &document.document.clips.values().next().unwrap().descriptor
+    }
+
+    #[test]
+    fn clip_creation_clamps_an_oversized_fft_target() {
+        let mut document = ActiveDocument::new();
+        document.spectrogram_targets = SpectrogramTargets {
+            target_bin_width: 100.0,
+            target_megabytes_per_second_per_msps: 1.0,
+        };
+        let limit = 128 * 1024 * 1024;
+        record_one_clip(&mut document, 20e6, limit).unwrap();
+
+        let descriptor = only_clip(&document);
+        assert_eq!(descriptor.fft_size, 131_072);
+        assert_eq!(descriptor.averaging_count, 8);
+        assert!(
+            validate_spectrogram_settings(descriptor.fft_size, descriptor.averaging_count, limit,)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clip_creation_clamps_a_tiny_memory_target() {
+        let mut document = ActiveDocument::new();
+        document.spectrogram_targets = SpectrogramTargets {
+            target_bin_width: 500.0,
+            target_megabytes_per_second_per_msps: 0.001,
+        };
+        let limit = 128 * 1024 * 1024;
+        record_one_clip(&mut document, 2.4e6, limit).unwrap();
+
+        let descriptor = only_clip(&document);
+        assert_eq!(descriptor.fft_size, 8192);
+        assert_eq!(descriptor.averaging_count, 2048);
+        assert!(descriptor.averaging_count < 8000);
+        assert!(
+            validate_spectrogram_settings(descriptor.fft_size, descriptor.averaging_count, limit,)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clip_creation_preserves_normal_targets() {
+        let mut document = ActiveDocument::new();
+        let limit = 128 * 1024 * 1024;
+        record_one_clip(&mut document, 2.4e6, limit).unwrap();
+
+        let descriptor = only_clip(&document);
+        assert_eq!(descriptor.fft_size, 8192);
+        assert_eq!(descriptor.averaging_count, 8);
+    }
+
+    #[test]
+    fn clip_creation_rejects_a_device_that_cannot_fit_a_tile() {
+        let mut document = ActiveDocument::new();
+        let now = Utc::now();
+        let recording = document.record(now, 0.0);
+        let error = document
+            .update_recording(&recording, hardware_result(1, 2.4e6, now), 1023)
+            .unwrap_err();
+
+        assert_eq!(error, *recording);
+        assert!(document.document.clips.is_empty());
+    }
 
     fn descriptor(sample_rate: f64, fft_size: usize, averaging_count: usize) -> ClipDescriptor {
         ClipDescriptor {

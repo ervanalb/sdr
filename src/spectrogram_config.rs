@@ -116,13 +116,26 @@ impl SpectrogramTargets {
 
 /// Smallest power of two such that `sample_rate / fft_size <= target_bin_width`,
 /// clamped to at least 4.
+///
+/// Non-finite, zero, or negative inputs resolve to [`MIN_FFT_SIZE`]. Ratios
+/// above the largest representable power of two saturate to that power of two,
+/// so an extreme target cannot overflow `next_power_of_two`.
 pub fn resolve_fft_size(sample_rate: f64, target_bin_width: f64) -> usize {
-    let min_fft_size = if sample_rate > 0.0 && target_bin_width > 0.0 {
-        (sample_rate / target_bin_width).ceil() as usize
-    } else {
-        4
-    };
-    min_fft_size.next_power_of_two().max(4)
+    if !sample_rate.is_finite()
+        || !target_bin_width.is_finite()
+        || sample_rate <= 0.0
+        || target_bin_width <= 0.0
+    {
+        return MIN_FFT_SIZE;
+    }
+    let largest_power_of_two = 1usize << (usize::BITS - 1);
+    let min_fft_size = (sample_rate / target_bin_width).ceil();
+    if !min_fft_size.is_finite() || min_fft_size > largest_power_of_two as f64 {
+        return largest_power_of_two;
+    }
+    (min_fft_size as usize)
+        .next_power_of_two()
+        .max(MIN_FFT_SIZE)
 }
 
 /// Number of STFT spectra averaged into one display row.
@@ -134,12 +147,16 @@ pub fn resolve_fft_size(sample_rate: f64, target_bin_width: f64) -> usize {
 /// `averaging_count ≈ 8 / target_MB_per_s_per_MSPS`, rounded to an integer at
 /// least 1.
 pub fn resolve_averaging_count(target_megabytes_per_second_per_msps: f64) -> usize {
-    if !(target_megabytes_per_second_per_msps > 0.0) {
+    if !target_megabytes_per_second_per_msps.is_finite()
+        || target_megabytes_per_second_per_msps <= 0.0
+    {
         return 1;
     }
-    (8.0 / target_megabytes_per_second_per_msps)
-        .round()
-        .max(1.0) as usize
+    let count = 8.0 / target_megabytes_per_second_per_msps;
+    if !count.is_finite() || count >= usize::MAX as f64 {
+        return usize::MAX;
+    }
+    count.round().max(1.0) as usize
 }
 
 /// Batch shape used by `ClipGraphics` for an averaging count: the number of
@@ -155,7 +172,7 @@ pub fn batch_grouping(averaging_count: usize) -> (usize, usize, usize) {
         frames_per_row
     }
     .max(1);
-    let spectra_per_batch = 2 * batch_fft_chunks;
+    let spectra_per_batch = batch_fft_chunks.saturating_mul(2);
     let groups_per_batch = spectra_per_batch / frames_per_row;
     (batch_fft_chunks, spectra_per_batch, groups_per_batch)
 }
@@ -481,6 +498,93 @@ pub fn validate_spectrogram_settings(
     Ok(())
 }
 
+/// Largest averaging count at or below `desired` whose working buffers fit
+/// `max_storage_buffer_binding_size` for `fft_size`.
+///
+/// A count of 1 allocates the smallest working buffers. Even counts `2k`
+/// allocate monotonically more as `k` grows, so their feasible values form a
+/// prefix that can be binary-searched. An odd count needs a full row of FFT
+/// chunks per batch, so when the resolved value is odd and does not fit, the
+/// next even value below it is the largest candidate.
+fn clamp_averaging_count(
+    fft_size: usize,
+    desired: usize,
+    max_storage_buffer_binding_size: u64,
+) -> Result<usize, SpectrogramSettingError> {
+    let desired = desired.max(1);
+    if validate_spectrogram_settings(fft_size, desired, max_storage_buffer_binding_size).is_ok() {
+        return Ok(desired);
+    }
+
+    let max_even = desired & !1;
+    let mut best_even = 0usize;
+    if max_even >= 2 {
+        let (mut low, mut high) = (1usize, max_even / 2);
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            // `mid` is at most `max_even / 2`, so the doubled count fits.
+            let candidate = mid * 2;
+            if validate_spectrogram_settings(fft_size, candidate, max_storage_buffer_binding_size)
+                .is_ok()
+            {
+                best_even = candidate;
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
+        }
+    }
+    if best_even >= 2 {
+        return Ok(best_even);
+    }
+
+    validate_spectrogram_settings(fft_size, 1, max_storage_buffer_binding_size)?;
+    Ok(1)
+}
+
+/// Resolve `targets` at `sample_rate` and clamp the result to settings the
+/// device can allocate.
+///
+/// Resolution alone can produce an FFT whose waterfall tile exceeds the
+/// device's storage-buffer binding limit, or an averaging count whose derived
+/// working buffers do. This clamps the FFT to [`max_fft_size_for_device`] and
+/// the averaging count to the largest value whose buffers fit, so the returned
+/// pair always passes [`validate_spectrogram_settings`]. If even the minimum
+/// FFT tile cannot fit, returns [`SpectrogramSettingError::DeviceLimit`] rather
+/// than allowing a later assert or wgpu validation failure.
+pub fn resolve_for_device(
+    targets: &SpectrogramTargets,
+    sample_rate: f64,
+    max_storage_buffer_binding_size: u64,
+) -> Result<(usize, usize), SpectrogramSettingError> {
+    let (resolved_fft_size, resolved_averaging_count) = targets.resolve(sample_rate);
+    let max_fft_size = max_fft_size_for_device(max_storage_buffer_binding_size);
+    if max_fft_size == 0 {
+        return Err(SpectrogramSettingError::DeviceLimit {
+            resource: "waterfall tile",
+            required: tile_bytes(MIN_FFT_SIZE),
+            limit: max_storage_buffer_binding_size,
+        });
+    }
+
+    let fft_size = resolved_fft_size.min(max_fft_size);
+    let averaging_count = clamp_averaging_count(
+        fft_size,
+        resolved_averaging_count,
+        max_storage_buffer_binding_size,
+    )?;
+    if fft_size != resolved_fft_size || averaging_count != resolved_averaging_count {
+        log::warn!(
+            "spectrogram targets at {sample_rate} Hz resolve to FFT size \
+             {resolved_fft_size} and averaging count {resolved_averaging_count}, \
+             exceeding the device's {max_storage_buffer_binding_size}-byte storage \
+             buffer binding limit; using FFT size {fft_size} and averaging count \
+             {averaging_count}"
+        );
+    }
+    Ok((fft_size, averaging_count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,6 +781,89 @@ mod tests {
         assert_eq!(
             full.total_bytes(),
             full.tile_bytes + full.working_bytes + full.processor_internal_bytes
+        );
+    }
+
+    #[test]
+    fn extreme_resolution_inputs_saturate_without_panicking() {
+        let largest_power_of_two = 1usize << (usize::BITS - 1);
+        assert_eq!(resolve_fft_size(2.4e6, 1e-300), largest_power_of_two);
+        assert_eq!(
+            resolve_fft_size(2.4e6, f64::MIN_POSITIVE),
+            largest_power_of_two
+        );
+        assert_eq!(resolve_fft_size(f64::MAX, 500.0), largest_power_of_two);
+        assert_eq!(resolve_fft_size(2.4e6, f64::MAX), 4);
+        assert_eq!(resolve_fft_size(f64::NAN, 500.0), 4);
+        assert_eq!(resolve_fft_size(0.0, 500.0), 4);
+
+        assert_eq!(resolve_averaging_count(1e-300), usize::MAX);
+        assert_eq!(resolve_averaging_count(f64::MIN_POSITIVE), usize::MAX);
+        assert_eq!(resolve_averaging_count(f64::MAX), 1);
+        assert_eq!(resolve_averaging_count(f64::NAN), 1);
+        assert_eq!(resolve_averaging_count(0.0), 1);
+
+        // A saturated count must not overflow the batch shape or validation.
+        let _ = batch_grouping(usize::MAX);
+        assert_eq!(
+            validate_spectrogram_settings(largest_power_of_two, usize::MAX, u64::MAX),
+            Err(SpectrogramSettingError::SizeOverflow)
+        );
+    }
+
+    #[test]
+    fn device_resolution_clamps_an_oversized_fft_target() {
+        // 100 Hz at 20 MSPS resolves to a 262144-bin FFT, whose 256-row tile
+        // is 268435456 bytes, above a typical 128 MiB binding limit.
+        let targets = SpectrogramTargets {
+            target_bin_width: 100.0,
+            target_megabytes_per_second_per_msps: 1.0,
+        };
+        let limit = 128 * 1024 * 1024;
+        assert_eq!(resolve_fft_size(20e6, 100.0), 262_144);
+
+        let (fft_size, averaging_count) = resolve_for_device(&targets, 20e6, limit).unwrap();
+        assert_eq!(fft_size, 131_072);
+        assert_eq!(averaging_count, 8);
+        assert!(validate_spectrogram_settings(fft_size, averaging_count, limit).is_ok());
+    }
+
+    #[test]
+    fn device_resolution_clamps_a_tiny_memory_target() {
+        let targets = SpectrogramTargets {
+            target_bin_width: 500.0,
+            target_megabytes_per_second_per_msps: 0.001,
+        };
+        let limit = 128 * 1024 * 1024;
+        assert_eq!(resolve_averaging_count(0.001), 8000);
+
+        let (fft_size, averaging_count) = resolve_for_device(&targets, 2.4e6, limit).unwrap();
+        assert_eq!(fft_size, 8192);
+        // 2048 spectra per batch make each 8192-bin scratch buffer exactly
+        // 128 MiB; 2050 would exceed the binding limit.
+        assert_eq!(averaging_count, 2048);
+        assert!(averaging_count < 8000);
+        assert!(validate_spectrogram_settings(fft_size, averaging_count, limit).is_ok());
+    }
+
+    #[test]
+    fn device_resolution_preserves_normal_values() {
+        let targets = SpectrogramTargets::default();
+        let limit = 128 * 1024 * 1024;
+        assert_eq!(resolve_for_device(&targets, 2.4e6, limit), Ok((8192, 8)));
+        assert_eq!(resolve_for_device(&targets, 48_000.0, limit), Ok((128, 8)));
+    }
+
+    #[test]
+    fn device_resolution_rejects_a_device_that_cannot_fit_the_minimum_tile() {
+        let targets = SpectrogramTargets::default();
+        assert_eq!(
+            resolve_for_device(&targets, 2.4e6, 1023),
+            Err(SpectrogramSettingError::DeviceLimit {
+                resource: "waterfall tile",
+                required: tile_bytes(MIN_FFT_SIZE),
+                limit: 1023,
+            })
         );
     }
 }

@@ -250,6 +250,9 @@ pub struct Core {
     /// never touches graphics; a spectrogram-rendering frontend takes this and
     /// passes it to `DocumentGraphics::process_expiry` before `process`.
     pending_expiry: Option<f64>,
+    /// Device storage-buffer binding limit applied when a recording creates a
+    /// clip. GPU-less cores use wgpu's conservative default.
+    pub max_storage_buffer_binding_size: u64,
 }
 
 impl Core {
@@ -268,6 +271,10 @@ impl Core {
         };
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = preferences.spectrogram_targets();
+        let max_storage_buffer_binding_size = match &analysis {
+            Some(analysis) => analysis.max_storage_buffer_binding_size(),
+            None => u64::from(wgpu::Limits::default().max_storage_buffer_binding_size),
+        };
 
         Core {
             mode,
@@ -288,6 +295,7 @@ impl Core {
             last_active_streams: Vec::new(),
             last_clip_count: 0,
             pending_expiry: None,
+            max_storage_buffer_binding_size,
         }
     }
 
@@ -327,7 +335,11 @@ impl Core {
                 if let Some(id) = recording_id {
                     if self
                         .document
-                        .update_recording(&id, hardware_results)
+                        .update_recording(
+                            &id,
+                            hardware_results,
+                            self.max_storage_buffer_binding_size,
+                        )
                         .is_err()
                     {
                         // The document no longer knows this recording (for
