@@ -551,8 +551,18 @@ pub fn ui(
                 analysis,
             );
 
-            // Handle hover
-            if focus_response.hovered() {
+            // Handle hover. The head bar is its own widget above the body, so
+            // while the pointer is on the bar the body no longer reports hover.
+            // Feed the bar's hover (and an active drag) back in, otherwise the
+            // hover set alternates frames and the bar blinks on and off.
+            let head_bar_hovered = head_bar_response
+                .as_ref()
+                .is_some_and(|response| response.hovered());
+            if sdr::document_graphics::clip_keeps_hover(
+                focus_response.hovered(),
+                head_bar_hovered,
+                is_being_dragged,
+            ) {
                 document_graphics.hovered.insert(clip_id);
             }
 

@@ -884,6 +884,21 @@ fn head_bar_is_interactive(is_selected: bool, is_hovered: bool, is_being_dragged
     is_selected || is_hovered || is_being_dragged
 }
 
+/// Whether a clip should keep its hover state into the next frame.
+///
+/// The head bar is a separate widget registered above the body, so while the
+/// pointer rests on the bar egui reports the bar as hovered and the body is
+/// no longer hovered. Feeding the bar's own hover back into the hover set
+/// keeps [`head_bar_is_interactive`] true on every frame instead of letting
+/// the bar alternate between registered and unregistered.
+pub fn clip_keeps_hover(
+    body_hovered: bool,
+    head_bar_hovered: bool,
+    is_being_dragged: bool,
+) -> bool {
+    body_hovered || head_bar_hovered || is_being_dragged
+}
+
 fn read_back(device: &Device, buffer: &Buffer, bytes: u64) -> Option<Vec<u8>> {
     let slice = buffer.slice(0..bytes);
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1050,6 +1065,24 @@ mod tests {
         // An in-progress drag keeps the head bar interactive even if the
         // pointer leaves the clip.
         assert!(head_bar_is_interactive(false, false, true));
+    }
+
+    #[test]
+    fn head_bar_hover_and_drag_keep_the_clip_hovered() {
+        // Body hover alone keeps the clip hovered.
+        assert!(clip_keeps_hover(true, false, false));
+        // Head-bar hover must keep it hovered after the bar takes hover from
+        // the body, otherwise the bar deregisters on the next frame and blinks.
+        assert!(clip_keeps_hover(false, true, false));
+        // An in-progress drag survives the pointer leaving the clip.
+        assert!(clip_keeps_hover(false, false, true));
+        // Idle and unhovered clips drop out of the hover set.
+        assert!(!clip_keeps_hover(false, false, false));
+
+        // The feedback loop is stable: once the bar is hovered, the hover set
+        // keeps the bar registered on the following frames.
+        let hovered = clip_keeps_hover(false, true, false);
+        assert!(head_bar_is_interactive(false, hovered, false));
     }
 
     #[test]
