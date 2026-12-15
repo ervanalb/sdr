@@ -1,9 +1,11 @@
-//! Temporary, opt-in instrumentation for the FM GPU chain (ticket 0003).
+//! Temporary instrumentation for the FM GPU chain (ticket 0003).
 //!
-//! Recording is disabled unless `SDR_FM_PERF` is set in the environment (or a
-//! caller invokes [`set_enabled`] before the first timed section). When
-//! disabled, every entry point is a predictable branch and the DSP path is
-//! unchanged.
+//! Event counters (submissions, readbacks, bytes) are always recorded; they
+//! are a few relaxed atomics per chunk and keep `--perf-off` runs honest about
+//! cadence. Timed fields are disabled unless `SDR_FM_PERF` is set in the
+//! environment (or a caller invokes [`set_enabled`] before the first timed
+//! section). When timings are disabled, every timed entry point is a
+//! predictable branch and the DSP path is unchanged.
 //!
 //! This module exists to measure the investigation benchmark in
 //! `src/bin/fm_bench.rs`; it is `#[doc(hidden)]` and is expected to be removed
@@ -202,25 +204,20 @@ impl Drop for Guard {
     }
 }
 
-/// Record one event of `counter`.
+/// Record one event of `counter`. Counters are cheap and always recorded so a
+/// `--perf-off` run still reports real submission/readback cadence.
 pub fn bump(counter: Counter) {
-    if enabled() {
-        COUNTS[counter as usize].fetch_add(1, Ordering::Relaxed);
-    }
+    COUNTS[counter as usize].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Add `amount` to `counter`.
 pub fn add_to(counter: Counter, amount: u64) {
-    if enabled() {
-        COUNTS[counter as usize].fetch_add(amount, Ordering::Relaxed);
-    }
+    COUNTS[counter as usize].fetch_add(amount, Ordering::Relaxed);
 }
 
 /// Raise `counter` to `amount` if it is larger.
 pub fn max_of(counter: Counter, amount: u64) {
-    if enabled() {
-        COUNTS[counter as usize].fetch_max(amount, Ordering::Relaxed);
-    }
+    COUNTS[counter as usize].fetch_max(amount, Ordering::Relaxed);
 }
 
 /// Totals accumulated since the last [`reset`].

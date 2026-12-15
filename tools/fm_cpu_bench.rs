@@ -3,19 +3,20 @@
 //! This file is not part of the current crate (it is under `tools/`, not
 //! `src/bin/`). Reproduce the comparison with:
 //!
-//! 1. Extract 1 s (200 chunks) of CS8 IQ from the fixture. The fixture's
-//!    document encoding is newer than `2b3ee62^` accepts, so bypass the
-//!    loader; the first chunk's samples start at byte `0x57`:
+//! 1. Dump 1 s (200 chunks) of clean CS8 IQ with the current loader, so the
+//!    CPU and GPU benchmarks see exactly the same bytes:
 //!    ```text
-//!    python3 -c "f=open('test_broadcast_fm.sdr','rb'); f.seek(0x57); \
-//!      open('/tmp/fm_20msps_1s.cs8','wb').write(f.read(40_000_000))"
+//!    cargo run --bin fm_bench -- \
+//!      --input /path/to/test_broadcast_fm.sdr --chunks 200 --dump-cs8 clip.cs8
 //!    ```
+//!    (The fixture's document encoding is newer than `2b3ee62^` accepts, so do
+//!    not try to load it in the pre-rewrite tree.)
 //! 2. Check out the pre-rewrite tree: `git worktree add --detach <path> 2b3ee62^`.
 //! 3. Copy this file to `<path>/src/bin/fm_cpu_bench.rs`.
 //! 4. Build and run there:
 //!    `<path>` cargo build --offline --bin fm_cpu_bench
 //!    `<path>` cargo run --offline --bin fm_cpu_bench -- \
-//!      --input /tmp/fm_20msps_1s.cs8 --seconds 1 --processors 1,3,5,6,8
+//!      --input clip.cs8 --seconds 1 --processors 1,3,5,6,8
 //!
 //! This mirrors the old analysis loop: one `StreamPreprocessor` per clip shares
 //! a single front-end STFT across every `FmProcessor`, and processors consume
@@ -86,7 +87,7 @@ fn station_frequency(center: f64, index: usize) -> f64 {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mut input = PathBuf::from("/tmp/claude-1000/fm_20msps_1s.cs8");
+    let mut input: Option<PathBuf> = None;
     let mut sample_rate = 20e6;
     let mut center_frequency = 97.75879773304106e6;
     let mut chunk_size = 100_000usize;
@@ -94,7 +95,7 @@ fn main() {
     let mut counts = vec![1usize, 3, 5, 6, 8];
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--input" => input = PathBuf::from(args.next().unwrap()),
+            "--input" => input = Some(PathBuf::from(args.next().unwrap())),
             "--sample-rate" => sample_rate = args.next().unwrap().parse().unwrap(),
             "--center-freq" => center_frequency = args.next().unwrap().parse().unwrap(),
             "--chunk-size" => chunk_size = args.next().unwrap().parse().unwrap(),
@@ -111,19 +112,40 @@ fn main() {
         }
     }
 
+    let Some(input) = input else {
+        eprintln!("fm_cpu_bench: pass --input <dump-cs8 file>");
+        std::process::exit(2);
+    };
+
     // The old `create_processor` signature still takes a device and queue even
-    // though the CPU path never touches them.
+    // though the CPU path never touches them. Any adapter works, including GL
+    // or a software fallback; do not require Vulkan.
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: wgpu::Backends::all(),
         ..Default::default()
     });
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .expect("adapter");
+        .or_else(|_| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("fm_cpu_bench: no usable wgpu adapter (GL/software is fine): {error}");
+            std::process::exit(1);
+        });
+    println!("adapter: {:?}", adapter.get_info());
+    let limits = adapter.limits();
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("cpu baseline"),
+        required_limits: limits,
         ..Default::default()
     }))
-    .expect("device");
+    .unwrap_or_else(|error| {
+        eprintln!("fm_cpu_bench: request_device failed: {error}");
+        std::process::exit(1);
+    });
 
     let chunks = read_cs8(&input, chunk_size);
     let descriptor = ClipDescriptor {

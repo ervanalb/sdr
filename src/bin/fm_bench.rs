@@ -10,20 +10,25 @@
 //! ```text
 //! # 20 MSPS broadcast-FM fixture, 1/3/5 processors, 5/15/30 ms flush cadence
 //! cargo run --release --bin fm_bench -- \
-//!     --input /home/eric/sdr/test_broadcast_fm.sdr --seconds 1 \
+//!     --input /path/to/test_broadcast_fm.sdr --seconds 1 \
 //!     --processors 1,3,5 --flush-chunks 1,3,6
 //!
-//! # Front-end STFT cost: N per-processor STFTs vs one shared STFT
+//! # In-chain marginal STFT A/B: N recorded passes vs one, one submit/poll
 //! cargo run --release --bin fm_bench -- \
-//!     --input /home/eric/sdr/test_broadcast_fm.sdr --stft-only \
+//!     --input /path/to/test_broadcast_fm.sdr --stft-only \
 //!     --stft-processors 1,2,4,8 --stft-batches 1,3
+//!
+//! # Dump the first N chunks as contiguous CS8 for the CPU baseline
+//! cargo run --release --bin fm_bench -- \
+//!     --input /path/to/test_broadcast_fm.sdr --chunks 200 --dump-cs8 /tmp/clip.cs8
 //! ```
 //!
 //! Measurements are reported for steady state and for clip start separately.
 
 use std::{
     future::Future,
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     pin::pin,
     sync::Arc,
     task::{Context, Poll, Wake, Waker},
@@ -125,6 +130,26 @@ fn load_sdr(path: &PathBuf) -> Result<Input, String> {
         source: Source::Document(clip.clone()),
         label: format!("{path:?} (clip {clip_id})"),
     })
+}
+
+/// Write the first `total_chunks` CS8 chunks back to back, using the same
+/// loader the GPU benchmark uses so the CPU baseline sees identical bytes.
+fn dump_cs8(input: &Input, path: &Path, total_chunks: usize) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|error| format!("create {path:?}: {error}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    for index in 0..total_chunks {
+        match input.chunk(index) {
+            RawIqSamples::CS8(samples) => writer
+                .write_all(bytemuck::cast_slice(samples))
+                .map_err(|error| format!("write {path:?}: {error}"))?,
+            RawIqSamples::CF32(_) => {
+                return Err("--dump-cs8 currently supports CS8 input only".into());
+            }
+        }
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("flush {path:?}: {error}"))
 }
 
 fn load_raw(
@@ -630,13 +655,15 @@ fn stft_microbench(gpu: &Gpu, input: &Input, processor_counts: &[usize], batches
     let sample_bytes: u64 = if is_cs8 { 2 } else { 8 };
 
     println!(
-        "\n=== front-end STFT microbench: fft_size={} blocks_per_5ms_chunk={} format={} ===",
+        "\n=== in-chain STFT A/B: fft_size={} blocks_per_5ms_chunk={} format={} ===",
         fft_size,
         blocks_per_chunk,
         if is_cs8 { "cs8" } else { "cf32" }
     );
     println!(
-        "adapter: {} sample_rate={:.0} (pipelines built once, encode+submit+poll measured)",
+        "adapter: {} sample_rate={:.0}\n\
+         each measurement records all passes into one encoder, then one submit and one poll;\n\
+         the rest-of-chain work and the submit/poll count are identical on both sides",
         gpu.adapter, descriptor.sample_rate
     );
 
@@ -674,12 +701,15 @@ fn stft_microbench(gpu: &Gpu, input: &Input, processor_counts: &[usize], batches
                 "stft bench shared",
             );
 
+            // Both sides record everything into one encoder and pay one submit
+            // and one poll, so submit/poll overhead cancels. The difference is
+            // the marginal cost of the N-1 duplicated STFT passes in-chain.
             let measure = |fixtures: &mut [StftFixture]| {
                 let mut elapsed = Duration::ZERO;
                 for iteration in 0..(warmup + iterations) {
                     let start = Instant::now();
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
                     for fixture in fixtures.iter_mut() {
-                        let mut encoder = gpu.device.create_command_encoder(&Default::default());
                         fixture.stft.encode(
                             &gpu.device,
                             fft_size,
@@ -690,11 +720,11 @@ fn stft_microbench(gpu: &Gpu, input: &Input, processor_counts: &[usize], batches
                             fixture.scratch_bytes,
                             &mut encoder,
                         );
-                        gpu.queue.submit([encoder.finish()]);
-                        gpu.device
-                            .poll(wgpu::PollType::wait_indefinitely())
-                            .unwrap();
                     }
+                    gpu.queue.submit([encoder.finish()]);
+                    gpu.device
+                        .poll(wgpu::PollType::wait_indefinitely())
+                        .unwrap();
                     if iteration >= warmup {
                         elapsed += start.elapsed();
                     }
@@ -705,15 +735,22 @@ fn stft_microbench(gpu: &Gpu, input: &Input, processor_counts: &[usize], batches
             let current_ms = measure(&mut current);
             let shared_ms = measure(std::slice::from_mut(&mut shared));
             let batch_seconds = batch_chunks as f64 * STREAM_CHUNK_PERIOD;
+            let marginal_total_ms = current_ms - shared_ms;
+            let marginal_per_pass_ms = if count > 1 {
+                marginal_total_ms / (count - 1) as f64
+            } else {
+                0.0
+            };
             println!(
-                "batch={:.0}ms processors={}: current={:.2}ms/batch (RTF {:.4}) shared={:.2}ms/batch (RTF {:.4}) speedup={:.2}x",
+                "batch={:.0}ms processors={}: N passes={:.2}ms/batch, one pass={:.2}ms/batch, \
+                 marginal={:.2}ms/batch ({:.3}ms per duplicated pass; {:.3}ms per pass per 5ms chunk)",
                 batch_seconds * 1e3,
                 count,
                 current_ms,
-                current_ms / 1e3 / batch_seconds,
                 shared_ms,
-                shared_ms / 1e3 / batch_seconds,
-                current_ms / shared_ms
+                marginal_total_ms,
+                marginal_per_pass_ms,
+                marginal_per_pass_ms / batch_chunks as f64
             );
         }
     }
@@ -732,7 +769,8 @@ fn parse_list(value: &str) -> Vec<usize> {
 }
 
 fn main() {
-    let mut input_path = PathBuf::from("/home/eric/sdr/test_broadcast_fm.sdr");
+    let mut input_path: Option<PathBuf> = None;
+    let mut dump_path: Option<PathBuf> = None;
     let mut synthetic_mode = false;
     let mut sample_rate = 20e6;
     let mut center_frequency = 97.75879773304106e6;
@@ -751,7 +789,8 @@ fn main() {
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing argument value");
         match arg.as_str() {
-            "--input" => input_path = PathBuf::from(value()),
+            "--input" => input_path = Some(PathBuf::from(value())),
+            "--dump-cs8" => dump_path = Some(PathBuf::from(value())),
             "--synthetic" => synthetic_mode = true,
             "--sample-rate" => sample_rate = value().parse().expect("sample rate"),
             "--center-freq" => center_frequency = value().parse().expect("center frequency"),
@@ -767,9 +806,9 @@ fn main() {
             "--stft-batches" => stft_batches = parse_list(&value()),
             "--help" | "-h" => {
                 println!(
-                    "fm_bench [--input PATH|--synthetic] [--sample-rate HZ] [--format cs8|cf32]\n\
-                     [--seconds S|--chunks N] [--processors 1,3,5] [--flush-chunks 1,3,6]\n\
-                     [--squelch-db D] [--perf-off] [--stft-only]\n\
+                    "fm_bench (--input PATH | --synthetic) [--sample-rate HZ] [--format cs8|cf32]\n\
+                     [--seconds S|--chunks N] [--dump-cs8 PATH] [--processors 1,3,5]\n\
+                     [--flush-chunks 1,3,6] [--squelch-db D] [--perf-off] [--stft-only]\n\
                      [--stft-processors 1,2,4,8] [--stft-batches 1,3]"
                 );
                 return;
@@ -780,12 +819,38 @@ fn main() {
 
     let input = if synthetic_mode {
         synthetic(sample_rate, center_frequency, seconds, &raw_format)
-    } else if input_path.extension().and_then(|ext| ext.to_str()) == Some("sdr") {
-        load_sdr(&input_path).unwrap_or_else(|error| panic!("{error}"))
     } else {
-        load_raw(&input_path, sample_rate, center_frequency, &raw_format)
-            .unwrap_or_else(|error| panic!("{error}"))
+        let Some(path) = input_path.as_ref() else {
+            eprintln!("fm_bench: pass --input <path> or --synthetic");
+            std::process::exit(2);
+        };
+        if path.extension().and_then(|ext| ext.to_str()) == Some("sdr") {
+            load_sdr(path).unwrap_or_else(|error| panic!("{error}"))
+        } else {
+            load_raw(path, sample_rate, center_frequency, &raw_format)
+                .unwrap_or_else(|error| panic!("{error}"))
+        }
     };
+
+    let max_chunks = chunks
+        .unwrap_or_else(|| {
+            ((seconds * input.descriptor.sample_rate / input.descriptor.chunk_size as f64).ceil()
+                as usize)
+                .max(2)
+        })
+        .min(input.len());
+
+    if let Some(path) = dump_path.as_ref() {
+        dump_cs8(&input, path, max_chunks).unwrap_or_else(|error| panic!("{error}"));
+        println!(
+            "wrote {} chunks ({:.0} ms) to {:?}",
+            max_chunks,
+            max_chunks as f64 * input.descriptor.chunk_size as f64 / input.descriptor.sample_rate
+                * 1e3,
+            path
+        );
+        return;
+    }
 
     let gpu = gpu().unwrap_or_else(|error| panic!("{error}"));
     println!("adapter: {}", gpu.adapter);
@@ -795,11 +860,6 @@ fn main() {
         return;
     }
 
-    let max_chunks = chunks.unwrap_or_else(|| {
-        ((seconds * input.descriptor.sample_rate / input.descriptor.chunk_size as f64).ceil()
-            as usize)
-            .max(2)
-    });
     println!(
         "max_chunks={} ({:.3}s of {:.0} sps)",
         max_chunks,
