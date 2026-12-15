@@ -5,7 +5,10 @@ use sdr::band_info::BandsInfo;
 use sdr::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
 use sdr::document::{ActiveDocument, ClipDescriptor};
 use sdr::document_graphics::DocumentGraphics;
-use sdr::format::{format_freq, format_freq_fixed, format_time};
+use sdr::format::{
+    format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
+    parse_duration, parse_frequency_delta,
+};
 use sdr::hardware::HardwareParams;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::ui::{Viewport, paint_elided_text};
@@ -349,8 +352,15 @@ struct ClipDragState {
     press_pos: egui::Pos2,
     axis: Option<DragAxis>,
     /// Signed delta in document units on the locked axis. The popup's
-    /// unit-aware widget edits this directly.
+    /// unit-aware field edits this directly. It always holds the last value
+    /// that parsed successfully.
     delta: f64,
+    /// Raw text in the delta field. While the field is focused this is the
+    /// user's text, which may be invalid; otherwise it mirrors `delta`.
+    delta_text: String,
+    /// The current `delta_text` could not be parsed. Commit is blocked until
+    /// the text parses again, so malformed input cannot apply a stale delta.
+    invalid: bool,
     phase: DragPhase,
     /// Where the popup should be drawn (last pointer position while dragging).
     anchor: egui::Pos2,
@@ -408,12 +418,30 @@ fn preview_descriptor(original: &ClipDescriptor, axis: DragAxis, delta: f64) -> 
     preview
 }
 
-/// A commit is a no-op when there is no locked axis, the delta is non-finite,
-/// or the delta is exactly zero (which must not touch the document or restart
-/// analysis). The unit-aware field rejects malformed text, so an invalid typed
-/// value can never reach here.
+/// Format a delta for the popup's text field, using the same units the
+/// unit-aware widgets display.
+fn format_drag_delta(axis: DragAxis, delta: f64) -> String {
+    match axis {
+        DragAxis::Time => format_duration_compact(delta),
+        DragAxis::Frequency => format_frequency_delta(delta),
+    }
+}
+
+/// Parse typed text with the unit-aware parser for the locked axis. Invalid
+/// and non-finite text returns `None`; the caller keeps the last valid delta.
+fn parse_drag_delta(axis: DragAxis, text: &str) -> Option<f64> {
+    let delta = match axis {
+        DragAxis::Time => parse_duration(text),
+        DragAxis::Frequency => parse_frequency_delta(text),
+    }?;
+    delta.is_finite().then_some(delta)
+}
+
+/// A commit is a no-op when the popup's text is invalid, there is no locked
+/// axis, the delta is non-finite, or the delta is exactly zero (which must not
+/// touch the document or restart analysis).
 fn drag_commit_decision(state: &ClipDragState) -> DragCommitDecision {
-    if state.axis.is_none() || !state.delta.is_finite() || state.delta == 0.0 {
+    if state.invalid || state.axis.is_none() || !state.delta.is_finite() || state.delta == 0.0 {
         DragCommitDecision::NoOp
     } else {
         DragCommitDecision::Apply
@@ -431,6 +459,29 @@ fn can_start_clip_drag(
     !drag_open && !playback_enabled && !clip_active && owns_press
 }
 
+/// Decide what a drag-popup frame asks for. Invalid text blocks Enter and
+/// click-away (the popup stays open), so a parser rejection can never commit
+/// the previous delta. Escape and Cancel still dismiss the popup.
+fn clip_drag_outcome(
+    escape: bool,
+    cancel: bool,
+    accept: bool,
+    enter: bool,
+    lost_focus: bool,
+    pointer_outside: bool,
+    invalid: bool,
+) -> DragPopupOutcome {
+    if escape || cancel {
+        DragPopupOutcome::Reject
+    } else if invalid {
+        DragPopupOutcome::None
+    } else if accept || enter || (lost_focus && pointer_outside) {
+        DragPopupOutcome::Accept
+    } else {
+        DragPopupOutcome::None
+    }
+}
+
 /// Draw the pointer-following delta editor. The popup is on the tooltip layer,
 /// above the canvas backdrop, so its own widgets keep pointer priority.
 fn clip_drag_popup(
@@ -444,6 +495,13 @@ fn clip_drag_popup(
 
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+    // While the pointer is still down the drag owns the value; keep the text
+    // field mirroring it. After release the user edits the text directly.
+    if state.phase == DragPhase::Dragging {
+        state.delta_text = format_drag_delta(axis, state.delta);
+        state.invalid = false;
+    }
 
     let popup_id = ui.scope_id().with(("clip_drag_popup", state.clip_id));
     let mut accept = false;
@@ -461,19 +519,49 @@ fn clip_drag_popup(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(axis.label());
-                        let response = match axis {
-                            DragAxis::Time => {
-                                ui.add(sdr::ui::duration_delta_drag_value(&mut state.delta))
-                            }
-                            DragAxis::Frequency => {
-                                ui.add(sdr::ui::frequency_delta_drag_value(&mut state.delta))
-                            }
+                        let mut text = if state.phase == DragPhase::Dragging {
+                            format_drag_delta(axis, state.delta)
+                        } else {
+                            state.delta_text.clone()
                         };
-                        if !state.focus_requested {
+                        let mut edit = egui::TextEdit::singleline(&mut text)
+                            .desired_width(120.0)
+                            .id_salt(("clip_drag_delta_field", state.clip_id));
+                        if state.invalid {
+                            edit = edit.text_color(ui.visuals().error_fg_color);
+                        }
+                        let response = ui.add(edit);
+                        if response.changed() {
+                            state.delta_text = text.clone();
+                            match parse_drag_delta(axis, &text) {
+                                Some(delta) => {
+                                    state.delta = delta;
+                                    state.invalid = false;
+                                }
+                                None => state.invalid = true,
+                            }
+                        }
+                        if state.phase == DragPhase::Editing && !state.focus_requested {
                             response.request_focus();
                             state.focus_requested = true;
                         }
+                        if response.gained_focus() {
+                            // Match the number widget: start with everything
+                            // selected so typing replaces the value.
+                            let mut edit_state = egui::TextEdit::load_state(ui.ctx(), response.id)
+                                .unwrap_or_default();
+                            edit_state.cursor.set_char_range(Some(
+                                egui::text::CCursorRange::select_all_str(&text),
+                            ));
+                            edit_state.store(ui.ctx(), response.id);
+                        }
                         lost_focus = response.lost_focus();
+                        // A valid edit that only lost focus is shown in the
+                        // canonical unit format; invalid text stays visible
+                        // (and marked) so the user can correct it.
+                        if lost_focus && !state.invalid {
+                            state.delta_text = format_drag_delta(axis, state.delta);
+                        }
                         accept = ui.button("Apply").clicked();
                         cancel = ui.button("Cancel").clicked();
                     });
@@ -486,18 +574,20 @@ fn clip_drag_popup(
         .input(|i| i.pointer.interact_pos())
         .is_none_or(|pos| !area_response.response.rect.contains(pos));
 
-    if escape || cancel {
-        DragPopupOutcome::Reject
-    } else if accept || enter || (lost_focus && pointer_outside) {
-        DragPopupOutcome::Accept
-    } else {
-        DragPopupOutcome::None
-    }
+    clip_drag_outcome(
+        escape,
+        cancel,
+        accept,
+        enter,
+        lost_focus,
+        pointer_outside,
+        state.invalid,
+    )
 }
 
 /// The descriptor a commit would write, or `None` when the drag is a no-op
-/// (zero or non-finite delta, or no locked axis). This keeps the zero-delta
-/// rule testable without a document or GPU analysis.
+/// (invalid text, zero or non-finite delta, or no locked axis). This keeps the
+/// zero-delta rule testable without a document or GPU analysis.
 fn drag_commit_value(state: &ClipDragState) -> Option<ClipDescriptor> {
     if drag_commit_decision(state) != DragCommitDecision::Apply {
         return None;
@@ -1374,8 +1464,11 @@ pub fn ui(
                     .inner
                     .1
                     .drag_stopped_by(egui::PointerButton::Primary);
+            let invalid_text = state.invalid;
             drag_popup_outcome = clip_drag_popup(ui, ui_rect, state);
-            if clicked_away {
+            // Invalid typed text keeps the popup open; a click-away must not
+            // commit the last valid delta behind it.
+            if clicked_away && !invalid_text && drag_popup_outcome != DragPopupOutcome::Reject {
                 drag_popup_outcome = DragPopupOutcome::ClickAway;
             }
         }
@@ -1384,8 +1477,8 @@ pub fn ui(
         DragPopupOutcome::None => {}
         DragPopupOutcome::Reject => clip_drag_state = None,
         DragPopupOutcome::Accept | DragPopupOutcome::ClickAway => {
-            // The unit-aware field rejects malformed text, so any state here
-            // holds a finite delta. Commit is still a no-op for zero.
+            // Invalid text is filtered by the popup outcome, so any state here
+            // holds a parsed delta. Commit is still a no-op for zero.
             if let Some(state) = clip_drag_state.take()
                 && commit_clip_drag(document, analysis, &state)
             {
@@ -1565,6 +1658,8 @@ pub fn ui(
                         press_pos,
                         axis: None,
                         delta: 0.0,
+                        delta_text: String::new(),
+                        invalid: false,
                         phase: DragPhase::Dragging,
                         anchor: press_pos,
                         focus_requested: false,
@@ -1597,6 +1692,13 @@ pub fn ui(
                     }
                     if !primary_down {
                         state.phase = DragPhase::Editing;
+                        // Hand the last dragged value to the text field in
+                        // canonical units. Anything typed later is parsed
+                        // separately and may be invalid.
+                        if let Some(axis) = state.axis {
+                            state.delta_text = format_drag_delta(axis, state.delta);
+                        }
+                        state.invalid = false;
                     }
                 }
 
@@ -1842,10 +1944,21 @@ mod tests {
             press_pos: egui::pos2(10.0, 10.0),
             axis,
             delta,
+            delta_text: axis
+                .map(|axis| format_drag_delta(axis, delta))
+                .unwrap_or_default(),
+            invalid: false,
             phase: DragPhase::Editing,
             anchor: egui::pos2(10.0, 10.0),
             focus_requested: true,
         }
+    }
+
+    fn invalid_drag_state(axis: DragAxis) -> ClipDragState {
+        let mut state = drag_state(Some(axis), -250e3);
+        state.delta_text = "abc".to_string();
+        state.invalid = true;
+        state
     }
 
     #[test]
@@ -1920,6 +2033,58 @@ mod tests {
 
         // A zero delta produces no value at all, so the document is untouched.
         assert!(drag_commit_value(&drag_state(Some(DragAxis::Time), 0.0)).is_none());
+    }
+
+    #[test]
+    fn invalid_typed_delta_blocks_enter_click_away_and_apply() {
+        // Parser-rejected text leaves `delta` at the last valid value; the
+        // explicit invalid flag is what stops a stale commit.
+        assert_eq!(parse_drag_delta(DragAxis::Frequency, "abc"), None);
+        assert_eq!(parse_drag_delta(DragAxis::Time, ""), None);
+        assert_eq!(parse_drag_delta(DragAxis::Frequency, "inf"), None);
+        let state = invalid_drag_state(DragAxis::Frequency);
+        assert_eq!(state.delta, -250e3, "the last valid delta is kept");
+        assert_eq!(drag_commit_decision(&state), DragCommitDecision::NoOp);
+        assert!(drag_commit_value(&state).is_none());
+
+        // Enter, click-away, and Apply all leave the popup open rather than
+        // committing a stale delta.
+        assert_eq!(
+            clip_drag_outcome(false, false, false, true, false, false, true),
+            DragPopupOutcome::None
+        );
+        assert_eq!(
+            clip_drag_outcome(false, false, false, false, true, true, true),
+            DragPopupOutcome::None
+        );
+        assert_eq!(
+            clip_drag_outcome(false, false, true, false, false, false, true),
+            DragPopupOutcome::None
+        );
+        // Escape and Cancel still dismiss it without committing.
+        assert_eq!(
+            clip_drag_outcome(true, false, false, false, false, false, true),
+            DragPopupOutcome::Reject
+        );
+        assert_eq!(
+            clip_drag_outcome(false, true, false, false, false, false, true),
+            DragPopupOutcome::Reject
+        );
+
+        // Valid typed text on the same paths still commits.
+        assert_eq!(
+            clip_drag_outcome(false, false, false, true, false, false, false),
+            DragPopupOutcome::Accept
+        );
+        assert_eq!(
+            clip_drag_outcome(false, false, false, false, true, true, false),
+            DragPopupOutcome::Accept
+        );
+        assert_eq!(
+            parse_drag_delta(DragAxis::Frequency, "-250 kHz"),
+            Some(-250e3)
+        );
+        assert_eq!(parse_drag_delta(DragAxis::Time, "1.5 s"), Some(1.5));
     }
 
     #[test]
