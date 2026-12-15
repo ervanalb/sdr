@@ -1103,9 +1103,23 @@ impl Core {
                 message: "processor analysis requires a GPU device".to_string(),
             });
         };
+        // Clip deletion bumps the generation but not the document epoch, so a
+        // captured clip can vanish while the wait is in progress. Drop those
+        // targets: the worker no longer publishes a position for them, and
+        // keeping them would make `processed_through` return false until the
+        // wait timed out even though no work remains for them.
+        let mut removed_clips = Vec::new();
+        let mut remaining_ends = BTreeMap::new();
+        for (clip_id, end) in &target.ends {
+            if self.document.document.clips.contains_key(clip_id) {
+                remaining_ends.insert(*clip_id, *end);
+            } else {
+                removed_clips.push(*clip_id);
+            }
+        }
         let idle = analysis.processed_through(
             target.processor_id,
-            &target.ends,
+            &remaining_ends,
             target.generation_at_start,
         );
         Ok(json!({
@@ -1114,7 +1128,8 @@ impl Core {
             "target_revision": target.target_revision,
             "generation": self.generation,
             "processor_id": target.processor_id,
-            "target_clips": target.ends.len(),
+            "target_clips": remaining_ends.len(),
+            "removed_clips": removed_clips,
         }))
     }
 
@@ -2652,6 +2667,101 @@ mod tests {
             .execute(CoreCommand::PlaybackStart { start_time: None })
             .unwrap();
         assert!(headless.execute(CoreCommand::DocumentNew).is_ok());
+    }
+
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr core analysis wait test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
+    }
+
+    #[test]
+    fn analysis_wait_ignores_a_clip_deleted_after_begin() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Chunk, Clip, ClipDescriptor};
+        use crate::hardware::RawIqSamples;
+        use num_complex::Complex;
+
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping analysis wait deletion test");
+            return;
+        };
+
+        let mut core = Core::new(AppMode::Headless, None, Some(Analysis::new(device, queue)), None);
+        for (clip_id, reference_time) in [(1usize, 0.0), (2usize, 10.0)] {
+            let descriptor = ClipDescriptor {
+                name: format!("Clip {clip_id}"),
+                frequency: 100e6,
+                sample_rate: 2.4e6,
+                reference_time,
+                chunk_size: 8,
+                fft_size: 8192,
+                averaging_count: 1,
+            };
+            let mut chunks = ChunkedDeque::new();
+            for seed in 0..2 {
+                let samples = (0..descriptor.chunk_size)
+                    .map(|index| Complex::new((seed * descriptor.chunk_size + index) as f32, 0.0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                chunks.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+            }
+            core.document
+                .document
+                .clips
+                .insert(clip_id, Arc::new(Clip { descriptor, chunks }));
+        }
+        core.document.add_processor(SpecificProcessorParameters::Fm(
+            Default::default(),
+        ));
+        core.bump_generation();
+
+        // Capture the target before the worker has seen the document, then
+        // delete one target clip. Deletion bumps the generation but not the
+        // document epoch, so the wait must notice the clip is gone.
+        core.execute(CoreCommand::AnalysisWaitBegin {
+            processor_id: None,
+            target_revision: None,
+        })
+        .unwrap();
+        let generation = core.generation;
+        core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![2],
+            generation: Some(generation),
+        })
+        .unwrap();
+
+        // The worker publishes positions without clip 2. The filtered target
+        // must become idle once clip 1 is processed; without the fix the wait
+        // stays `processing` until its timeout.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            core.tick();
+            let check = core.execute(CoreCommand::AnalysisWaitCheck).unwrap();
+            if check["idle"].as_bool() == Some(true) {
+                assert_eq!(check["removed_clips"], json!([2]));
+                assert_eq!(check["target_clips"], 1);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wait did not finish after a target clip was deleted: {check}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The worker keeps GPU resources; join it before the test drops the
+        // device so teardown cannot race it.
+        core.analysis.as_mut().unwrap().shutdown_worker();
     }
 
     #[test]
