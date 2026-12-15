@@ -410,6 +410,23 @@ pub fn fft_size_options(max_storage_buffer_binding_size: u64) -> Vec<usize> {
     options
 }
 
+/// Curated averaging counts offered by the per-clip editor. Sparse enough to
+/// compare memory choices without a menu of thousands of integers.
+pub const AVERAGING_COUNT_OPTIONS: &[usize] = &[
+    1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+];
+
+/// Averaging-count options including every supplied current value, so an
+/// existing or reset setting always remains selectable. Sorted ascending and
+/// deduplicated.
+pub fn averaging_count_options(current_values: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let mut options = AVERAGING_COUNT_OPTIONS.to_vec();
+    options.extend(current_values.into_iter().filter(|&value| value >= 1));
+    options.sort_unstable();
+    options.dedup();
+    options
+}
+
 fn checked_bytes(factors: &[usize]) -> Result<u64, SpectrogramSettingError> {
     factors.iter().try_fold(1u64, |total, &factor| {
         total
@@ -852,6 +869,19 @@ mod tests {
         let limit = 128 * 1024 * 1024;
         assert_eq!(resolve_for_device(&targets, 2.4e6, limit), Ok((8192, 8)));
         assert_eq!(resolve_for_device(&targets, 48_000.0, limit), Ok((128, 8)));
+    }
+
+    #[test]
+    fn averaging_options_include_curated_and_current_values() {
+        assert_eq!(averaging_count_options([]), AVERAGING_COUNT_OPTIONS);
+        let options = averaging_count_options([5, 8, 1000, 0]);
+        assert_eq!(
+            options,
+            vec![
+                1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1000
+            ]
+        );
+        assert!(options.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

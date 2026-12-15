@@ -77,7 +77,6 @@ struct SdrApp {
     preferences_error: Option<String>,
     clip_settings_error: Option<String>,
     document_switch_error: Option<String>,
-    last_memory_delta: Option<SpectrogramMemoryDelta>,
 }
 
 impl SdrApp {
@@ -143,7 +142,6 @@ impl SdrApp {
             preferences_error: None,
             clip_settings_error: None,
             document_switch_error: None,
-            last_memory_delta: None,
         }
     }
 
@@ -161,7 +159,6 @@ impl SdrApp {
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.document_switch_error,
-            &mut self.last_memory_delta,
         );
     }
 
@@ -178,7 +175,6 @@ impl SdrApp {
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.document_switch_error,
-            &mut self.last_memory_delta,
         )
     }
 
@@ -306,6 +302,64 @@ impl SdrApp {
             .map(|clip| clip.descriptor.sample_rate)
     }
 
+    /// Bin width (`sample_rate / fft_size`) range across the selection for a
+    /// candidate FFT size. `None` when no selected clip has a usable rate.
+    fn selection_bin_width_range(
+        &self,
+        selection: &BTreeSet<ClipId>,
+        fft_size: usize,
+    ) -> Option<(f64, f64)> {
+        if fft_size == 0 {
+            return None;
+        }
+        self.selected_value_range(selection, |clip| {
+            let sample_rate = clip.descriptor.sample_rate;
+            (sample_rate.is_finite() && sample_rate > 0.0).then_some(sample_rate / fft_size as f64)
+        })
+    }
+
+    /// Row duration (`count * (fft_size / 2) / sample_rate`) range across the
+    /// selection for a candidate averaging count. Each clip contributes with
+    /// its own FFT size and sample rate.
+    fn selection_row_duration_range(
+        &self,
+        selection: &BTreeSet<ClipId>,
+        averaging_count: usize,
+    ) -> Option<(f64, f64)> {
+        if averaging_count == 0 {
+            return None;
+        }
+        self.selected_value_range(selection, |clip| {
+            let sample_rate = clip.descriptor.sample_rate;
+            (sample_rate.is_finite() && sample_rate > 0.0).then_some(
+                averaging_count as f64 * (clip.descriptor.fft_size / 2) as f64 / sample_rate,
+            )
+        })
+    }
+
+    /// Min/max of `value` over the selected clips that produce one.
+    fn selected_value_range(
+        &self,
+        selection: &BTreeSet<ClipId>,
+        value: impl Fn(&sdr::document::Clip) -> Option<f64>,
+    ) -> Option<(f64, f64)> {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        let mut found = false;
+        for clip_id in selection {
+            let Some(clip) = self.core.document.document.clips.get(clip_id) else {
+                continue;
+            };
+            let Some(value) = value(clip) else {
+                continue;
+            };
+            min = min.min(value);
+            max = max.max(value);
+            found = true;
+        }
+        found.then_some((min, max))
+    }
+
     /// Compact overall document spectrogram memory for the persistent bottom
     /// status bar. The accounting basis lives in the tooltip so the bar stays
     /// legible at normal window sizes.
@@ -339,12 +393,6 @@ impl SdrApp {
                     let per_msps = selection_rate as f64 / 1e6 / (sample_rate / 1e6);
                     ui.label(format!("  {per_msps:.2} MB/s per MSPS"));
                 }
-            }
-        }
-
-        if let Some(delta) = self.last_memory_delta {
-            if !delta.is_zero() {
-                ui.label(format!("Last change: {}", format_memory_delta(delta)));
             }
         }
     }
@@ -400,43 +448,58 @@ impl SdrApp {
                 .selected_text(if fft_mixed {
                     "Mixed".to_string()
                 } else {
-                    common_fft.to_string()
+                    format!("{common_fft} bins")
                 })
                 .show_ui(ui, |ui| {
                     for size in
                         sdr::spectrogram_config::fft_size_options(max_storage_buffer_binding_size)
                     {
                         let delta = self.selection_memory_delta(&selection, Some(size), None);
-                        let response = ui.selectable_value(&mut chosen, size, size.to_string());
-                        if !delta.is_zero() {
-                            response
-                                .on_hover_text(format!("Change: {}", format_memory_delta(delta)));
+                        let width = self.selection_bin_width_range(&selection, size);
+                        let label = format_option_label(
+                            &format!("{size} bins"),
+                            &format_frequency_range(width),
+                            delta,
+                        );
+                        let response = ui.selectable_value(&mut chosen, size, label);
+                        let clicked = response.clicked();
+                        response.on_hover_text(format!("Change: {}", format_memory_delta(delta)));
+                        if clicked {
+                            requested_fft = Some(size);
                         }
                     }
                 });
-            if chosen != 0 && (fft_mixed || chosen != common_fft) {
-                requested_fft = Some(chosen);
-            }
         });
 
         ui.horizontal(|ui| {
             ui.label("Averaging count:");
             let mut chosen = common_averaging.max(1);
-            let response = ui.add(
-                egui::DragValue::new(&mut chosen)
-                    .range(1..=1_000_000)
-                    .speed(1.0),
-            );
-            if averaging_mixed {
-                ui.label("Mixed");
-            }
-            let preview_delta = self.selection_memory_delta(&selection, None, Some(chosen));
-            if !preview_delta.is_zero() {
-                ui.small(format!("Change: {}", format_memory_delta(preview_delta)));
-            }
-            if response.changed() && (averaging_mixed || chosen != common_averaging) {
-                requested_averaging = Some(chosen);
-            }
+            egui::ComboBox::from_id_salt("clip_settings_averaging_count")
+                .selected_text(if averaging_mixed {
+                    "Mixed".to_string()
+                } else {
+                    format!("{common_averaging} frames")
+                })
+                .show_ui(ui, |ui| {
+                    let options = sdr::spectrogram_config::averaging_count_options(
+                        clips.iter().map(|(_, _, averaging)| *averaging),
+                    );
+                    for count in options {
+                        let delta = self.selection_memory_delta(&selection, None, Some(count));
+                        let duration = self.selection_row_duration_range(&selection, count);
+                        let label = format_option_label(
+                            &format!("{count} frames"),
+                            &format_duration_range(duration),
+                            delta,
+                        );
+                        let response = ui.selectable_value(&mut chosen, count, label);
+                        let clicked = response.clicked();
+                        response.on_hover_text(format!("Change: {}", format_memory_delta(delta)));
+                        if clicked {
+                            requested_averaging = Some(count);
+                        }
+                    }
+                });
         });
 
         let reset_to_default = ui
@@ -447,13 +510,8 @@ impl SdrApp {
             )
             .clicked();
 
-        // Compute the delta before applying so the label describes the
-        // candidate allocation even though edits take effect immediately.
-        let pending_delta =
-            self.selection_memory_delta(&selection, requested_fft, requested_averaging);
-
         if reset_to_default || requested_fft.is_some() || requested_averaging.is_some() {
-            let (applied_any, error) = apply_clip_settings_edits(
+            let (_applied_any, error) = apply_clip_settings_edits(
                 &mut self.core,
                 &selection,
                 reset_to_default,
@@ -462,9 +520,6 @@ impl SdrApp {
                 max_storage_buffer_binding_size,
             );
             self.clip_settings_error = error;
-            if applied_any && !pending_delta.is_zero() {
-                self.last_memory_delta = Some(pending_delta);
-            }
         }
 
         if let Some(error) = &self.clip_settings_error {
@@ -541,8 +596,7 @@ fn preferences_text(value: f64) -> String {
 /// per-clip working buffers, and the wgpu-sdr processor's window/twiddle/state
 /// buffers. Pipelines, bind groups, shaders, textures, the waterfall renderer,
 /// and every other application GPU resource are excluded.
-const SPECTROGRAM_MEMORY_BASIS: &str =
-    "Lower bound: counts allocated waterfall tiles, per-clip working buffers, \
+const SPECTROGRAM_MEMORY_BASIS: &str = "Lower bound: counts allocated waterfall tiles, per-clip working buffers, \
      and wgpu-sdr window/twiddle/state. Excludes pipelines, bind groups, \
      shaders, textures, the waterfall renderer, and other app GPU resources.";
 
@@ -574,6 +628,87 @@ fn format_memory_delta(delta: SpectrogramMemoryDelta) -> String {
         format_signed_megabytes(delta.working_bytes),
         format_signed_megabytes_per_second(delta.steady_bytes_per_second),
     )
+}
+
+/// Format a candidate's bin-width (Hz) range across the selection. A single
+/// value prints once; differing values print a range; missing or invalid
+/// values print `varies`.
+fn format_frequency_range(range: Option<(f64, f64)>) -> String {
+    let Some((min, max)) = range else {
+        return "varies".to_string();
+    };
+    if !min.is_finite() || !max.is_finite() || min < 0.0 || max < 0.0 {
+        return "varies".to_string();
+    }
+    if approximately_equal(min, max) {
+        sdr::format::format_freq_compact((min + max) / 2.0)
+    } else {
+        format!(
+            "{}–{}",
+            sdr::format::format_freq_compact(min),
+            sdr::format::format_freq_compact(max)
+        )
+    }
+}
+
+/// Format a candidate's row-duration (seconds) range across the selection.
+fn format_duration_range(range: Option<(f64, f64)>) -> String {
+    let Some((min, max)) = range else {
+        return "varies".to_string();
+    };
+    if !min.is_finite() || !max.is_finite() || min < 0.0 || max < 0.0 {
+        return "varies".to_string();
+    }
+    if approximately_equal(min, max) {
+        format_duration_compact(min)
+    } else {
+        format!(
+            "{}–{}",
+            format_duration_compact(min),
+            format_duration_compact(max)
+        )
+    }
+}
+
+fn format_duration_compact(seconds: f64) -> String {
+    if seconds >= 1.0 {
+        format!("{} s", trim_decimal_zeros(&format!("{seconds:.3}")))
+    } else {
+        format!(
+            "{} ms",
+            trim_decimal_zeros(&format!("{:.3}", seconds * 1e3))
+        )
+    }
+}
+
+fn trim_decimal_zeros(text: &str) -> String {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn approximately_equal(a: f64, b: f64) -> bool {
+    let scale = a.abs().max(b.abs());
+    (a - b).abs() <= 1e-9 * scale.max(1.0)
+}
+
+/// Compact allocated-memory delta: allocated tiles plus working set, one
+/// decimal MB. The retained-row rate stays in the tooltip.
+fn format_compact_memory_delta(delta: SpectrogramMemoryDelta) -> String {
+    let bytes = delta.tile_bytes.saturating_add(delta.working_bytes);
+    if bytes == 0 {
+        "0 MB".to_string()
+    } else {
+        format_signed_megabytes(bytes)
+    }
+}
+
+/// Shared option label so the FFT and averaging menus agree on units and
+/// delta formatting.
+fn format_option_label(lead: &str, middle: &str, delta: SpectrogramMemoryDelta) -> String {
+    format!("{lead} / {middle} / {}", format_compact_memory_delta(delta))
 }
 
 /// Parse the two text fields and validate them. Invalid input is rejected
@@ -766,15 +901,12 @@ impl eframe::App for SdrApp {
                                                 |ui| {
                                                     ui.checkbox(&mut stream.active, "Active");
 
-                                                    let frequency_range = stream
-                                                        .frequency_min
-                                                        ..=stream.frequency_max;
-                                                    let sample_rate_range = stream
-                                                        .sample_rate_min
+                                                    let frequency_range =
+                                                        stream.frequency_min..=stream.frequency_max;
+                                                    let sample_rate_range = stream.sample_rate_min
                                                         ..=stream.sample_rate_max;
-                                                    let bandwidth_range = stream
-                                                        .bandwidth_min
-                                                        ..=stream.bandwidth_max;
+                                                    let bandwidth_range =
+                                                        stream.bandwidth_min..=stream.bandwidth_max;
 
                                                     if let Some(frequency) = &mut stream.frequency {
                                                         ui.horizontal(|ui| {
@@ -785,19 +917,14 @@ impl eframe::App for SdrApp {
                                                                 )
                                                                 .text("Frequency (Hz)"),
                                                             );
-                                                            ui.add(
-                                                                sdr::ui::frequency_drag_value(
-                                                                    frequency,
-                                                                    frequency_range,
-                                                                ),
-                                                            );
+                                                            ui.add(sdr::ui::frequency_drag_value(
+                                                                frequency,
+                                                                frequency_range,
+                                                            ));
                                                         });
-                                                        ui.label(
-                                                            sdr::format::format_freq_fixed(
-                                                                *frequency,
-                                                                3,
-                                                            ),
-                                                        );
+                                                        ui.label(sdr::format::format_freq_fixed(
+                                                            *frequency, 3,
+                                                        ));
                                                     }
 
                                                     if let Some(sample_rate) =
@@ -812,12 +939,10 @@ impl eframe::App for SdrApp {
                                                                 .text("Sample Rate (Hz)")
                                                                 .logarithmic(true),
                                                             );
-                                                            ui.add(
-                                                                sdr::ui::frequency_drag_value(
-                                                                    sample_rate,
-                                                                    sample_rate_range,
-                                                                ),
-                                                            );
+                                                            ui.add(sdr::ui::frequency_drag_value(
+                                                                sample_rate,
+                                                                sample_rate_range,
+                                                            ));
                                                         });
                                                         ui.label(format!(
                                                             "{:.3} Msps",
@@ -835,19 +960,14 @@ impl eframe::App for SdrApp {
                                                                 .text("Bandwidth (Hz)")
                                                                 .logarithmic(true),
                                                             );
-                                                            ui.add(
-                                                                sdr::ui::frequency_drag_value(
-                                                                    bandwidth,
-                                                                    bandwidth_range,
-                                                                ),
-                                                            );
+                                                            ui.add(sdr::ui::frequency_drag_value(
+                                                                bandwidth,
+                                                                bandwidth_range,
+                                                            ));
                                                         });
-                                                        ui.label(
-                                                            sdr::format::format_freq_fixed(
-                                                                *bandwidth,
-                                                                3,
-                                                            ),
-                                                        );
+                                                        ui.label(sdr::format::format_freq_fixed(
+                                                            *bandwidth, 3,
+                                                        ));
                                                     }
 
                                                     // Gain controls
@@ -1269,7 +1389,6 @@ fn reset_gui_document_state(
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     document_switch_error: &mut Option<String>,
-    last_memory_delta: &mut Option<SpectrogramMemoryDelta>,
 ) {
     *document_graphics = DocumentGraphics::new();
     *processor_graphics = ProcessorGraphics::new();
@@ -1277,7 +1396,6 @@ fn reset_gui_document_state(
     *loop_confirmation_pending = None;
     *clip_settings_error = None;
     *document_switch_error = None;
-    *last_memory_delta = None;
 }
 
 /// If the core advanced its document epoch since the GUI last reset, clear all
@@ -1295,7 +1413,6 @@ fn sync_document_epoch(
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     document_switch_error: &mut Option<String>,
-    last_memory_delta: &mut Option<SpectrogramMemoryDelta>,
 ) -> bool {
     if *seen_document_epoch == document_epoch {
         return false;
@@ -1308,7 +1425,6 @@ fn sync_document_epoch(
         loop_confirmation_pending,
         clip_settings_error,
         document_switch_error,
-        last_memory_delta,
     );
     true
 }
@@ -1358,7 +1474,6 @@ mod tests {
         let mut loop_confirmation = Some(PendingLoopAction::Play);
         let mut clip_settings_error = Some("old error".to_string());
         let mut document_switch_error = Some("old switch error".to_string());
-        let mut last_memory_delta = Some(SpectrogramMemoryDelta::default());
 
         let mut seen_document_epoch = seen_epoch;
         assert!(sync_document_epoch(
@@ -1370,7 +1485,6 @@ mod tests {
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut document_switch_error,
-            &mut last_memory_delta,
         ));
         assert_eq!(seen_document_epoch, core.document_epoch);
 
@@ -1381,7 +1495,6 @@ mod tests {
         assert!(loop_confirmation.is_none());
         assert!(clip_settings_error.is_none());
         assert!(document_switch_error.is_none());
-        assert!(last_memory_delta.is_none());
 
         // The same epoch must not reset again.
         assert!(!sync_document_epoch(
@@ -1393,7 +1506,6 @@ mod tests {
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut document_switch_error,
-            &mut last_memory_delta,
         ));
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1483,5 +1595,74 @@ mod tests {
             apply_clip_settings_edits(&mut core, &selection, false, Some(1024), None, u64::MAX);
         assert!(!changed);
         assert_eq!(core.generation, generation);
+    }
+
+    #[test]
+    fn compact_delta_uses_allocated_total_with_sign_and_zero() {
+        let positive = SpectrogramMemoryDelta {
+            tile_bytes: 90_000_000,
+            working_bytes: 10_000_000,
+            steady_bytes_per_second: 0,
+        };
+        assert_eq!(format_compact_memory_delta(positive), "+100.0 MB");
+
+        let negative = SpectrogramMemoryDelta {
+            tile_bytes: -15_000_000,
+            working_bytes: -5_000_000,
+            steady_bytes_per_second: 0,
+        };
+        assert_eq!(format_compact_memory_delta(negative), "-20.0 MB");
+
+        // The retained-row rate is not part of the compact allocated number.
+        let rate_only = SpectrogramMemoryDelta {
+            tile_bytes: 0,
+            working_bytes: 0,
+            steady_bytes_per_second: 5_000_000,
+        };
+        assert_eq!(format_compact_memory_delta(rate_only), "0 MB");
+        assert_eq!(
+            format_compact_memory_delta(SpectrogramMemoryDelta::default()),
+            "0 MB"
+        );
+    }
+
+    #[test]
+    fn frequency_range_handles_single_range_and_varies() {
+        assert_eq!(format_frequency_range(Some((15e3, 15e3))), "15 kHz");
+        assert_eq!(format_frequency_range(Some((15e3, 30e3))), "15 kHz–30 kHz");
+        assert_eq!(format_frequency_range(None), "varies");
+        assert_eq!(format_frequency_range(Some((f64::NAN, 1.0))), "varies");
+        assert_eq!(format_frequency_range(Some((-1.0, 1.0))), "varies");
+        assert_eq!(format_frequency_range(Some((500.0, 500.0))), "500 Hz");
+    }
+
+    #[test]
+    fn duration_range_handles_single_range_and_varies() {
+        assert_eq!(format_duration_range(Some((0.1, 0.1))), "100 ms");
+        assert_eq!(format_duration_range(Some((0.1, 0.2))), "100 ms–200 ms");
+        assert_eq!(format_duration_range(Some((1.5, 1.5))), "1.5 s");
+        assert_eq!(format_duration_range(None), "varies");
+        assert_eq!(format_duration_range(Some((f64::INFINITY, 1.0))), "varies");
+    }
+
+    #[test]
+    fn option_labels_put_units_and_delta_inline() {
+        let delta = SpectrogramMemoryDelta {
+            tile_bytes: 100_000_000,
+            working_bytes: 0,
+            steady_bytes_per_second: 0,
+        };
+        assert_eq!(
+            format_option_label(
+                "1024 bins",
+                &format_frequency_range(Some((15e3, 15e3))),
+                delta
+            ),
+            "1024 bins / 15 kHz / +100.0 MB"
+        );
+        assert_eq!(
+            format_option_label("3 frames", &format_duration_range(Some((0.1, 0.1))), delta),
+            "3 frames / 100 ms / +100.0 MB"
+        );
     }
 }
