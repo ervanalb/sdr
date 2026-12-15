@@ -44,6 +44,17 @@ impl SpecificProcessorParameters {
             SpecificProcessorParameters::Fm(_) => "FM Demodulator",
         }
     }
+
+    /// The frequency range this processor wants to process, as
+    /// `(minimum, maximum)` in Hz.
+    pub fn target_frequency_band(&self) -> (f64, f64) {
+        match self {
+            SpecificProcessorParameters::Fm(p) => {
+                let half_bandwidth = 0.5 * p.bandwidth;
+                (p.frequency - half_bandwidth, p.frequency + half_bandwidth)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,9 +62,30 @@ pub struct ProcessorParameters {
     pub name: String,
     pub enabled: bool,
     pub specific_parameters: SpecificProcessorParameters,
-    /// Reserved for ticket 0005 (processor-to-clip association). Always `None`
-    /// in format v2.
+    /// Optional document-scoped clip this processor is bound to. `None` runs
+    /// the processor on every clip whose frequency range contains its target
+    /// region; `Some(clip_id)` restricts it to that clip.
+    #[serde(default)]
     pub associated_clip: Option<ClipId>,
+}
+
+impl ProcessorParameters {
+    /// Whether this processor should receive events for `clip_id`.
+    ///
+    /// An association narrows the candidate set; the processor's own
+    /// frequency-containment check still applies when it starts the clip.
+    pub fn processes_clip(&self, clip_id: ClipId) -> bool {
+        self.associated_clip
+            .map_or(true, |associated| associated == clip_id)
+    }
+
+    /// Whether the clip covers this processor's target frequency band. Only
+    /// meaningful when `associated_clip` names an existing clip. An
+    /// out-of-band association is valid but produces no processor output.
+    pub fn associated_clip_covers_target(&self, descriptor: &ClipDescriptor) -> bool {
+        let (min, max) = self.specific_parameters.target_frequency_band();
+        descriptor.freq_min() <= min && max <= descriptor.freq_max()
+    }
 }
 
 pub trait Processor: Send {
@@ -108,4 +140,52 @@ pub trait ProcessorUi {
         id: egui::Id,
         dt: f64,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parameters(associated_clip: Option<ClipId>) -> ProcessorParameters {
+        ProcessorParameters {
+            name: "FM Demodulator 1".to_string(),
+            enabled: true,
+            specific_parameters: SpecificProcessorParameters::Fm(FmProcessorParameters::default()),
+            associated_clip,
+        }
+    }
+
+    fn descriptor(frequency: f64, sample_rate: f64) -> ClipDescriptor {
+        ClipDescriptor {
+            name: "Clip".to_string(),
+            frequency,
+            sample_rate,
+            reference_time: 0.0,
+            chunk_size: 1024,
+            fft_size: 8192,
+            averaging_count: 1,
+        }
+    }
+
+    #[test]
+    fn processes_clip_honors_the_association() {
+        let all = parameters(None);
+        assert!(all.processes_clip(1));
+        assert!(all.processes_clip(2));
+
+        let associated = parameters(Some(2));
+        assert!(!associated.processes_clip(1));
+        assert!(associated.processes_clip(2));
+        assert!(!associated.processes_clip(99));
+    }
+
+    #[test]
+    fn association_coverage_checks_the_target_band() {
+        let parameters = parameters(Some(1));
+        // 100 MHz clip at 2.4 MSPS covers 98.8-101.2 MHz; the default FM
+        // target band (100 MHz +/- 100 kHz) fits.
+        assert!(parameters.associated_clip_covers_target(&descriptor(100e6, 2.4e6)));
+        // A clip centered at 120 MHz does not cover the target band.
+        assert!(!parameters.associated_clip_covers_target(&descriptor(120e6, 2.4e6)));
+    }
 }

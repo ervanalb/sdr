@@ -1,11 +1,14 @@
 use crate::{
     analysis::Analysis,
-    document::{ActiveDocument, ClipId, Document, ProcessorId},
-    processor::{ProcessorUi, SpecificProcessorParameters},
+    document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
+    processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
     ui::Viewport,
     ui_glyphs,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 type ProcessorInstanceId = usize;
 
@@ -88,10 +91,14 @@ impl ProcessorGraphics {
             ui.label("No processors. Use Add processor to create one.");
         }
 
+        let document_data = &mut document.document;
+        let clips = &document_data.clips;
+        let processors = &mut document_data.processors;
+
         let mut active_instance_ids = BTreeSet::new();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (processor_id, parameters) in document.document.processors.iter_mut() {
+            for (processor_id, parameters) in processors.iter_mut() {
                 let id = processors_root_ui_id.with(("processor", processor_id));
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
@@ -177,6 +184,9 @@ impl ProcessorGraphics {
 
                             ui.data_mut(|d| d.insert_temp(setup_id, show_setup));
 
+                            // Clip association applies to every processor type.
+                            clip_association_ui(ui, id, parameters, clips);
+
                             // Draw setup UI if toggle is on
                             if show_setup {
                                 egui::Frame::new()
@@ -229,7 +239,11 @@ impl ProcessorGraphics {
         document: &Document,
         analysis: &mut Analysis,
     ) {
-        for (processor_id, _parameters) in document.processors.iter() {
+        for (processor_id, parameters) in document.processors.iter() {
+            // Associated processors overlay only the clip they are bound to.
+            if !parameters.processes_clip(clip_id) {
+                continue;
+            }
             if let Some((instance_id, history)) =
                 analysis.get_processor_instance_and_history_mut(*processor_id)
                 && let Some(processor_ui) = self.uis.get_mut(&instance_id)
@@ -248,5 +262,74 @@ impl ProcessorGraphics {
                 });
             }
         }
+    }
+}
+
+/// Per-processor clip association selector. "All matching clips" maps to
+/// `None`; a specific clip maps to its document-scoped `ClipId`.
+///
+/// A dangling association is shown as missing and can only be cleared
+/// explicitly; it never silently falls back to another clip.
+fn clip_association_ui(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    parameters: &mut ProcessorParameters,
+    clips: &BTreeMap<ClipId, Arc<Clip>>,
+) {
+    ui.horizontal(|ui| {
+        ui.label("Clip:");
+        let selected_text = match parameters.associated_clip {
+            None => "All matching clips".to_string(),
+            Some(clip_id) => match clips.get(&clip_id) {
+                Some(clip) => format!("{clip_id}: {}", clip.descriptor.name),
+                None => format!("{clip_id}: (missing)"),
+            },
+        };
+        egui::ComboBox::from_id_salt(id.with("associated_clip"))
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(parameters.associated_clip.is_none(), "All matching clips")
+                    .clicked()
+                {
+                    parameters.associated_clip = None;
+                }
+                for (clip_id, clip) in clips.iter() {
+                    let selected = parameters.associated_clip == Some(*clip_id);
+                    let label = format!("{clip_id}: {}", clip.descriptor.name);
+                    if ui.selectable_label(selected, label).clicked() {
+                        parameters.associated_clip = Some(*clip_id);
+                    }
+                }
+            });
+    });
+
+    match parameters.associated_clip {
+        Some(clip_id) => match clips.get(&clip_id) {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Associated clip {clip_id} is missing."),
+                    );
+                    if ui.button("Clear association").clicked() {
+                        parameters.associated_clip = None;
+                    }
+                });
+            }
+            Some(clip) => {
+                if !parameters.associated_clip_covers_target(&clip.descriptor) {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "Clip {} does not cover this processor's target band, so it will \
+                             produce no data.",
+                            clip.descriptor.name
+                        ),
+                    );
+                }
+            }
+        },
+        None => {}
     }
 }

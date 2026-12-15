@@ -2093,4 +2093,37 @@ mod tests {
             assert_eq!(audio_5, audio_30, "audio differs at 30ms cadence");
         }
     }
+
+    #[test]
+    fn clip_processor_rejects_out_of_band_target() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM containment test");
+            return;
+        };
+        let descriptor = ClipDescriptor {
+            name: "Containment".into(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 0.0,
+            chunk_size: 12_000,
+            fft_size: 8192,
+            averaging_count: 8,
+        };
+        let mut parameters = FmProcessorParameters {
+            frequency: 100e6,
+            bandwidth: 200e3,
+            squelch_db: -200.0,
+            squelch_hysteresis_db: 0.0,
+        };
+        parameters.frequency = 120e6;
+        assert!(
+            ClipProcessor::new(&device, &queue, 1, &descriptor, &parameters).is_none(),
+            "a target outside the clip band must be rejected"
+        );
+        parameters.frequency = 100e6;
+        assert!(
+            ClipProcessor::new(&device, &queue, 1, &descriptor, &parameters).is_some(),
+            "an in-band target must create a clip processor"
+        );
+    }
 }
