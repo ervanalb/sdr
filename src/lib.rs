@@ -12,6 +12,7 @@ pub mod hardware;
 mod id_factory;
 pub mod processor;
 pub mod processor_graphics;
+pub mod spectrogram_config;
 pub mod ui;
 pub mod ui_glyphs;
 pub mod waterfall_renderer;
