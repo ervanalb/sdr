@@ -65,6 +65,17 @@ explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
 | `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `active?` | Validated hardware state. All values are checked before any field changes. |
 | `hardware_set_active` | `device_id?`, `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
 
+### Viewport
+
+The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
+`viewport_set` returns `unavailable`, and center/span fields are omitted from
+`viewport_get` because no canvas is drawn.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `viewport_get` | none | `mode`, the raw transform (`translation_x/y`, `scale_x/y`), and `center_time`, `time_span`, `center_frequency`, `frequency_span` once the GUI canvas has drawn. |
+| `viewport_set` | `center_frequency?`, `frequency_span?`, `center_time?`, `time_span?` | Updated viewport. Omitted fields keep their current values, so zooming does not retune and retuning does not zoom. Spans are positive document-unit ranges across the canvas. |
+
 ### Document
 
 | Tool | Arguments | Result |
@@ -164,8 +175,8 @@ picker).
 | Clip body/head drag (time shift) | canvas | none | Gap: no clip move/reschedule tool. |
 | Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
 | Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |
-| Pan: wheel scroll, middle-drag, two-finger | canvas | none | Intentional gap: viewport only. |
-| Zoom: ctrl-wheel, right-drag, pinch | canvas | none | Intentional gap: viewport only. |
+| Pan: wheel scroll, middle-drag, two-finger | canvas | `viewport_set` (center and span) | Covered as a final view, not a continuous gesture. |
+| Zoom: ctrl-wheel, right-drag, pinch | canvas | `viewport_set` (center and span) | Covered as a final view, not a continuous gesture. |
 | Background click clears selection | canvas | none | Intentional gap: view state. |
 | Drag delta popup Apply/Cancel, Enter/Escape | canvas | none | Intentional gap: UI for the uncovered clip move action. |
 | Spectrogram GPU memory status bar | status bar | `app_status` / `document_get_state` expose settings, not live allocation | Gap: allocation counters are GUI diagnostics. |

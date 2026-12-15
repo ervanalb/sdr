@@ -25,6 +25,7 @@ use crate::hardware::{HardwareParams, SignalSource};
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
 use crate::spectrogram_config::resolve_averaging_count;
+use crate::ui::Viewport;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -157,6 +158,17 @@ pub enum CoreCommand {
         device_id: Option<String>,
         stream_index: Option<usize>,
         active: bool,
+    },
+    /// Read the GUI canvas viewport. Center and span fields are present once a
+    /// GUI canvas has reported its size; headless has no canvas.
+    ViewportGet,
+    /// Set the GUI canvas viewport by center and span in document units.
+    /// Omitted fields keep their current values. Headless has no canvas.
+    ViewportSet {
+        center_frequency: Option<f64>,
+        frequency_span: Option<f64>,
+        center_time: Option<f64>,
+        time_span: Option<f64>,
     },
     /// Start playback from the playhead (or `start_time`). Refused while a
     /// transport action is already active.
@@ -373,6 +385,13 @@ pub struct Core {
     pub playback_state: Option<PlaybackState>,
     pub loop_enabled: bool,
     pub playhead: f64,
+    /// GUI canvas transform. It is document-independent and persists across
+    /// document replacement; `viewport_set` updates it through the command
+    /// path so the GUI and MCP see the same value.
+    pub viewport: Viewport,
+    /// Canvas figure size in pixels, reported by the GUI after each draw.
+    /// `None` until a GUI frame has run; headless cores never set it.
+    viewport_canvas_size: Option<(f32, f32)>,
     pub preferences: Preferences,
     pub preferences_store: Option<PreferencesStore>,
     pub prev_time: DateTime<Utc>,
@@ -450,6 +469,8 @@ impl Core {
             playback_state: None,
             loop_enabled: false,
             playhead: 0.0,
+            viewport: Viewport::new(),
+            viewport_canvas_size: None,
             preferences,
             preferences_store,
             prev_time: Utc::now(),
@@ -855,6 +876,13 @@ impl Core {
                 stream_index,
                 active,
             } => self.set_hardware_active(device_id, stream_index, active),
+            CoreCommand::ViewportGet => Ok(self.viewport_json()),
+            CoreCommand::ViewportSet {
+                center_frequency,
+                frequency_span,
+                center_time,
+                time_span,
+            } => self.set_viewport(center_frequency, frequency_span, center_time, time_span),
             CoreCommand::RecordingStart => self.start_recording_command(),
             CoreCommand::RecordingStop {
                 name,
@@ -1003,6 +1031,108 @@ impl Core {
                 db_range,
             ),
         }
+    }
+
+    /// Record the canvas figure size so [`CoreCommand::ViewportSet`] can
+    /// express center and span in document units. The GUI calls this after
+    /// drawing the canvas each frame.
+    pub fn note_viewport_canvas_size(&mut self, width: f32, height: f32) {
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.viewport_canvas_size = Some((width, height));
+        }
+    }
+
+    fn viewport_json(&self) -> Value {
+        let mut value = json!({
+            "mode": self.mode.as_str(),
+            "translation_x": self.viewport.translation_x,
+            "translation_y": self.viewport.translation_y,
+            "scale_x": self.viewport.scale_x,
+            "scale_y": self.viewport.scale_y,
+        });
+        if let Some((width, height)) = self.viewport_canvas_size
+            && self.viewport.scale_x > 0.0
+            && self.viewport.scale_y > 0.0
+        {
+            let width = width as f64;
+            let height = height as f64;
+            value["center_time"] =
+                json!((width / 2.0 - self.viewport.translation_x) / self.viewport.scale_x);
+            value["time_span"] = json!(width / self.viewport.scale_x);
+            value["center_frequency"] =
+                json!((self.viewport.translation_y - height / 2.0) / self.viewport.scale_y);
+            value["frequency_span"] = json!(height / self.viewport.scale_y);
+        }
+        value
+    }
+
+    /// Apply a GUI viewport edit. Omitted center/span fields keep their
+    /// current values, so a caller can zoom without retuning or vice versa.
+    fn set_viewport(
+        &mut self,
+        center_frequency: Option<f64>,
+        frequency_span: Option<f64>,
+        center_time: Option<f64>,
+        time_span: Option<f64>,
+    ) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "the viewport is only available in the GUI".to_string(),
+            });
+        }
+        let Some((width, height)) = self.viewport_canvas_size else {
+            return Err(CoreError::Unavailable {
+                message: "the GUI canvas has not been drawn yet".to_string(),
+            });
+        };
+        if center_frequency.is_none()
+            && frequency_span.is_none()
+            && center_time.is_none()
+            && time_span.is_none()
+        {
+            return Err(CoreError::invalid(
+                "no viewport fields were provided to set",
+            ));
+        }
+        for (name, value) in [
+            ("center_frequency", center_frequency),
+            ("center_time", center_time),
+        ] {
+            if let Some(value) = value
+                && !value.is_finite()
+            {
+                return Err(CoreError::invalid(format!("{name} must be finite")));
+            }
+        }
+        for (name, value) in [("frequency_span", frequency_span), ("time_span", time_span)] {
+            if let Some(value) = value
+                && (!value.is_finite() || value <= 0.0)
+            {
+                return Err(CoreError::invalid(format!(
+                    "{name} must be a positive number"
+                )));
+            }
+        }
+
+        let width = width as f64;
+        let height = height as f64;
+        let old_center_time = (width / 2.0 - self.viewport.translation_x) / self.viewport.scale_x;
+        let old_center_frequency =
+            (self.viewport.translation_y - height / 2.0) / self.viewport.scale_y;
+
+        if let Some(span) = time_span {
+            self.viewport.scale_x = width / span;
+        }
+        let center_time = center_time.unwrap_or(old_center_time);
+        self.viewport.translation_x = width / 2.0 - center_time * self.viewport.scale_x;
+
+        if let Some(span) = frequency_span {
+            self.viewport.scale_y = height / span;
+        }
+        let center_frequency = center_frequency.unwrap_or(old_center_frequency);
+        self.viewport.translation_y = center_frequency * self.viewport.scale_y + height / 2.0;
+
+        Ok(self.viewport_json())
     }
 
     /// Conservative GUI/MCP concurrency policy (decision D8).

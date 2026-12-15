@@ -685,6 +685,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "app_status"
             | "hardware_list"
             | "hardware_get_state"
+            | "viewport_get"
             | "document_get_state"
             | "document_list_clips"
             | "document_get_clip"
@@ -1338,6 +1339,13 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             stream_index: optional_usize(arguments, "stream_index")?,
             active: required_bool(arguments, "active")?,
         },
+        "viewport_get" => CoreCommand::ViewportGet,
+        "viewport_set" => CoreCommand::ViewportSet {
+            center_frequency: optional_f64(arguments, "center_frequency")?,
+            frequency_span: optional_f64(arguments, "frequency_span")?,
+            center_time: optional_f64(arguments, "center_time")?,
+            time_span: optional_f64(arguments, "time_span")?,
+        },
         "document_new" => CoreCommand::DocumentNew,
         "document_open" => CoreCommand::DocumentOpen {
             path: PathBuf::from(required_str(arguments, "path")?),
@@ -1636,6 +1644,38 @@ pub fn tools() -> Value {
                     "active": { "type": "boolean", "description": "Desired active state." },
                 }),
                 json!(["active"]),
+            ),
+        },
+        {
+            "name": "viewport_get",
+            "description": "Return the GUI canvas viewport. Center and span fields are present once the GUI canvas has drawn; headless has no canvas.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "viewport_set",
+            "description": "Set the GUI canvas viewport by center and span in document units. Omitted fields keep their current values. Fails with unavailable in headless mode.",
+            "inputSchema": schema_object(
+                json!({
+                    "center_frequency": {
+                        "type": "number",
+                        "description": "Frequency at the vertical center of the canvas, in Hz.",
+                    },
+                    "frequency_span": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Frequency range across the canvas height, in Hz.",
+                    },
+                    "center_time": {
+                        "type": "number",
+                        "description": "Time at the horizontal center of the canvas, in document seconds.",
+                    },
+                    "time_span": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Time range across the canvas width, in seconds.",
+                    },
+                }),
+                json!([]),
             ),
         },
         {
@@ -1943,6 +1983,8 @@ mod tests {
             "hardware_get_state",
             "hardware_configure",
             "hardware_set_active",
+            "viewport_get",
+            "viewport_set",
             "record_for",
             "play_for",
             "processor_wait_until_idle",

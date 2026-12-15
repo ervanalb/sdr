@@ -13,7 +13,6 @@ use sdr::hardware::Hardware;
 use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::spectrogram_config::SpectrogramMemoryDelta;
-use sdr::ui::Viewport;
 use sdr::ui_glyphs;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -66,7 +65,6 @@ struct SdrApp {
     /// Core document epoch the GUI state was last reset for. A change means an
     /// MCP (or menu) command replaced the document.
     seen_document_epoch: u64,
-    viewport_state: Viewport,
     document_graphics: DocumentGraphics,
     processor_graphics: ProcessorGraphics,
     bands_info: BandsInfo,
@@ -133,7 +131,6 @@ impl SdrApp {
             core,
             command_receiver,
             seen_document_epoch,
-            viewport_state: Viewport::new(),
             document_graphics: DocumentGraphics::new(),
             processor_graphics: ProcessorGraphics::new(),
             loop_confirmation_pending: None,
@@ -1410,7 +1407,6 @@ impl eframe::App for SdrApp {
 
             let Self {
                 core,
-                viewport_state,
                 document_graphics,
                 processor_graphics,
                 bands_info,
@@ -1421,7 +1417,7 @@ impl eframe::App for SdrApp {
             let analysis = core.analysis.as_mut().expect("GUI core has analysis");
             let canvas_output = self::ui::canvas::ui(
                 ui,
-                viewport_state,
+                &mut core.viewport,
                 &mut core.document,
                 document_graphics,
                 analysis,
@@ -1435,6 +1431,10 @@ impl eframe::App for SdrApp {
                 scroll_to_playhead,
                 processor_graphics,
                 core.document_epoch,
+            );
+            core.note_viewport_canvas_size(
+                canvas_output.figure_size.x,
+                canvas_output.figure_size.y,
             );
             apply_gui_document_change(core, canvas_output.document_changed);
             if canvas_output.open_clip_settings {
@@ -1694,7 +1694,6 @@ mod tests {
             core,
             command_receiver,
             seen_document_epoch,
-            viewport_state: Viewport::new(),
             document_graphics: DocumentGraphics::new(),
             processor_graphics: ProcessorGraphics::new(),
             bands_info,
