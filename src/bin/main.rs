@@ -306,30 +306,34 @@ impl SdrApp {
             .map(|clip| clip.descriptor.sample_rate)
     }
 
-    /// Current spectrogram GPU usage and the documented accounting basis.
-    ///
-    /// The numbers are a lower bound: they count the allocated waterfall
-    /// tiles, the per-clip working buffers, and the wgpu-sdr processor's
-    /// window/twiddle/state buffers. Pipelines, bind groups, shaders,
-    /// textures, the waterfall renderer, and every other application GPU
-    /// resource are excluded.
-    fn spectrogram_memory_ui(&self, ui: &mut egui::Ui) {
-        let (document_memory, document_rate) = self.document_graphics.document_memory_usage();
-        ui.label(egui::RichText::new("Spectrogram GPU memory").strong());
-        ui.label(format!(
-            "Document: {} allocated, {}/s retained rows",
-            format_megabytes(document_memory.total_bytes()),
-            format_megabytes_per_second(document_rate),
-        ));
+    /// Compact overall document spectrogram memory for the persistent bottom
+    /// status bar. The accounting basis lives in the tooltip so the bar stays
+    /// legible at normal window sizes.
+    fn document_memory_status_ui(&self, ui: &mut egui::Ui) {
+        let (memory, rate) = self.document_graphics.document_memory_usage();
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Spectrogram GPU memory: {} allocated, {}/s retained rows",
+                format_megabytes(memory.total_bytes()),
+                format_megabytes_per_second(rate),
+            ))
+            .on_hover_text(SPECTROGRAM_MEMORY_BASIS);
+        });
+    }
 
+    /// Selected-clip spectrogram memory for the clip settings editor. Overall
+    /// document memory is shown in the bottom status bar instead.
+    fn selection_memory_ui(&self, ui: &mut egui::Ui) {
         if !self.document_graphics.selected.is_empty() {
             let (selection_memory, selection_rate) =
                 self.document_graphics.selection_memory_usage();
+            ui.label(egui::RichText::new("Spectrogram GPU memory").strong());
             ui.label(format!(
                 "Selected: {} allocated, {}/s retained rows",
                 format_megabytes(selection_memory.total_bytes()),
                 format_megabytes_per_second(selection_rate),
-            ));
+            ))
+            .on_hover_text(SPECTROGRAM_MEMORY_BASIS);
             if let Some(sample_rate) = self.single_selected_sample_rate() {
                 if sample_rate > 0.0 {
                     let per_msps = selection_rate as f64 / 1e6 / (sample_rate / 1e6);
@@ -343,12 +347,6 @@ impl SdrApp {
                 ui.label(format!("Last change: {}", format_memory_delta(delta)));
             }
         }
-
-        ui.small(
-            "Lower bound: counts allocated waterfall tiles, per-clip working buffers, \
-             and wgpu-sdr window/twiddle/state. Excludes pipelines, bind groups, \
-             shaders, textures, the waterfall renderer, and other app GPU resources.",
-        );
     }
 
     /// Per-clip spectrogram override editor for the current selection.
@@ -357,7 +355,7 @@ impl SdrApp {
     fn clip_settings_ui(&mut self, ui: &mut egui::Ui, max_storage_buffer_binding_size: u64) {
         ui.add_space(8.0);
         ui.heading("Clip settings");
-        self.spectrogram_memory_ui(ui);
+        self.selection_memory_ui(ui);
         ui.separator();
 
         let selection = self.document_graphics.selected.clone();
@@ -535,6 +533,18 @@ fn apply_clip_settings_edits(
 fn preferences_text(value: f64) -> String {
     format!("{}", value)
 }
+
+/// Accounting basis shared by every spectrogram-memory surface so the status
+/// bar and the clip editor cannot describe the numbers differently.
+///
+/// The numbers are a lower bound: they count allocated waterfall tiles, the
+/// per-clip working buffers, and the wgpu-sdr processor's window/twiddle/state
+/// buffers. Pipelines, bind groups, shaders, textures, the waterfall renderer,
+/// and every other application GPU resource are excluded.
+const SPECTROGRAM_MEMORY_BASIS: &str =
+    "Lower bound: counts allocated waterfall tiles, per-clip working buffers, \
+     and wgpu-sdr window/twiddle/state. Excludes pipelines, bind groups, \
+     shaders, textures, the waterfall renderer, and other app GPU resources.";
 
 /// Decimal megabytes (1 MB = 1,000,000 bytes), matching the units used by the
 /// spectrogram memory targets.
@@ -940,6 +950,10 @@ impl eframe::App for SdrApp {
                     core.bump_generation();
                 }
             });
+
+        egui::Panel::bottom("status_bar").show(root_ui, |ui| {
+            self.document_memory_status_ui(ui);
+        });
 
         egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
