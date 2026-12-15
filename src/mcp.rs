@@ -15,6 +15,11 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Maximum bytes in one newline-delimited request. Anything larger is rejected
+/// without being fully buffered, so a peer cannot exhaust memory with a huge
+/// newline-free blob.
+pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct RpcError {
     pub code: i64,
@@ -61,15 +66,93 @@ impl RpcError {
 pub fn serve_stdio(handle: CoreHandle, closed: Arc<AtomicBool>) {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut output = stdout.lock();
+    let input = stdin.lock();
+    let output = stdout.lock();
+    serve(input, output, &handle, &closed);
+}
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(line) => line,
+enum BoundedLine {
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Read one newline-delimited request, capped at `max` bytes (excluding the
+/// newline). An over-limit line is drained to the next newline so the following
+/// request still parses; the caller gets `TooLong` and can answer with an error.
+fn read_bounded_line(
+    input: &mut impl BufRead,
+    max: usize,
+) -> io::Result<Option<BoundedLine>> {
+    let mut line = Vec::new();
+    // Read one byte past the cap so a line of exactly `max` bytes plus a
+    // newline is accepted while a longer line is detected.
+    let read = std::io::Read::take(&mut *input, max as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        return Ok(Some(BoundedLine::Line(line)));
+    }
+    if read > max {
+        // Drain the rest of this overlong line so it cannot spill into the
+        // next request.
+        let mut drain = Vec::new();
+        loop {
+            drain.clear();
+            let read = std::io::Read::take(&mut *input, 64 * 1024)
+                .read_until(b'\n', &mut drain)?;
+            if read == 0 || drain.last() == Some(&b'\n') {
+                break;
+            }
+        }
+        return Ok(Some(BoundedLine::TooLong));
+    }
+    // EOF without a trailing newline: accept the final request.
+    Ok(Some(BoundedLine::Line(line)))
+}
+
+fn serve(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    handle: &CoreHandle,
+    closed: &AtomicBool,
+) {
+    loop {
+        let line = match read_bounded_line(&mut input, MAX_REQUEST_BYTES) {
+            Ok(Some(BoundedLine::Line(line))) => line,
+            Ok(Some(BoundedLine::TooLong)) => {
+                write_response(
+                    &mut output,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": RpcError::invalid_request(format!(
+                            "request exceeds the {MAX_REQUEST_BYTES}-byte limit"
+                        ))
+                        .to_json(),
+                    }),
+                );
+                continue;
+            }
+            Ok(None) => break,
             Err(error) => {
                 log::warn!("MCP stdio read error: {error}");
                 break;
             }
+        };
+
+        let Ok(line) = std::str::from_utf8(&line) else {
+            write_response(
+                &mut output,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": RpcError::parse("parse error: request is not valid UTF-8").to_json(),
+                }),
+            );
+            continue;
         };
         let line = line.trim();
         if line.is_empty() {
@@ -91,20 +174,39 @@ pub fn serve_stdio(handle: CoreHandle, closed: Arc<AtomicBool>) {
             }
         };
 
-        let id = request.get("id").cloned();
+        let Some(object) = request.as_object() else {
+            // JSON-RPC batches are not supported; a scalar or array is never a
+            // notification, so answer explicitly instead of dropping it.
+            let message = if request.is_array() {
+                "JSON-RPC batch requests are not supported"
+            } else {
+                "request must be a JSON object"
+            };
+            write_response(
+                &mut output,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": RpcError::invalid_request(message).to_json(),
+                }),
+            );
+            continue;
+        };
+
+        let id = object.get("id").cloned();
         let Some(id) = id else {
             // Notification (e.g. notifications/initialized): no response.
             continue;
         };
-        let method = request
+        let method = object
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
+        let params = object.get("params").cloned().unwrap_or(Value::Null);
 
         let terminating = is_shutdown_request(&method, &params);
-        let response = match handle_request(&handle, &method, &params) {
+        let response = match handle_request(handle, &method, &params) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(error) => json!({
                 "jsonrpc": "2.0",
@@ -744,6 +846,56 @@ pub fn tools() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_rejects_oversized_and_non_object_requests() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let handle = CoreHandle::new(sender);
+
+        let mut input = Vec::new();
+        input.extend(std::iter::repeat_n(b'x', MAX_REQUEST_BYTES + 1));
+        input.push(b'\n');
+        input.extend_from_slice(b"42\n");
+        input.extend_from_slice(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n");
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+
+        let mut output = Vec::new();
+        let closed = AtomicBool::new(false);
+        serve(std::io::Cursor::new(input), &mut output, &handle, &closed);
+
+        assert!(closed.load(Ordering::SeqCst));
+        let responses: Vec<Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 4, "got {responses:?}");
+        for (index, response) in responses[..3].iter().enumerate() {
+            assert_eq!(response["id"], Value::Null, "response {index}: {response}");
+            assert_eq!(response["error"]["code"], -32600, "response {index}");
+        }
+        assert_eq!(responses[3]["id"], 7);
+        assert_eq!(responses[3]["result"], json!({}));
+    }
+
+    #[test]
+    fn serve_answers_malformed_json_with_a_parse_error() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let handle = CoreHandle::new(sender);
+        let mut output = Vec::new();
+        let closed = AtomicBool::new(false);
+        serve(
+            std::io::Cursor::new(b"not json\n".to_vec()),
+            &mut output,
+            &handle,
+            &closed,
+        );
+
+        let response: Value = serde_json::from_str(std::str::from_utf8(&output).unwrap().trim())
+            .unwrap();
+        assert_eq!(response["id"], Value::Null);
+        assert_eq!(response["error"]["code"], -32700);
+    }
 
     #[test]
     fn tools_list_includes_the_required_surface() {
