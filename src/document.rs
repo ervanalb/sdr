@@ -224,6 +224,15 @@ const IO_BUFFER_SIZE: usize = 1024 * 1024;
 /// `usize`. Larger ids are rejected with [`LoadError::IdTooLarge`].
 pub const MAX_LOADED_ID: usize = 1 << 24;
 
+/// Largest loaded `averaging_count` the spectrum averager can represent.
+///
+/// `SpectrumAverager::new` takes the group size as a `u32` and rejects larger
+/// values; `ClipGraphics` unwraps that result. The device-aware check in
+/// [`ActiveDocument::validate_for_device`] is the primary guard, but a loader
+/// without a device must still never accept a value that would panic on the
+/// first graphics frame.
+pub const MAX_LOADED_AVERAGING_COUNT: usize = u32::MAX as usize;
+
 fn v2_header(payload_len: u64) -> [u8; HEADER_LEN as usize] {
     let mut header = [0u8; HEADER_LEN as usize];
     header[..4].copy_from_slice(&MAGIC);
@@ -265,6 +274,12 @@ pub enum LoadError {
         clip_id: ClipId,
         field: &'static str,
         reason: &'static str,
+    },
+    /// A loaded clip's baked spectrogram settings do not fit this device.
+    InvalidClipSpectrogramSettings {
+        clip_id: ClipId,
+        field: &'static str,
+        error: SpectrogramSettingError,
     },
     /// A clip or processor id is larger than [`MAX_LOADED_ID`].
     IdTooLarge {
@@ -328,6 +343,14 @@ impl std::fmt::Display for LoadError {
             } => write!(
                 f,
                 "clip {clip_id} has an invalid descriptor: {field} {reason}"
+            ),
+            LoadError::InvalidClipSpectrogramSettings {
+                clip_id,
+                field,
+                error,
+            } => write!(
+                f,
+                "clip {clip_id} has {field} that cannot be rendered on this device: {error}"
             ),
             LoadError::IdTooLarge { kind, id, limit } => {
                 write!(f, "{kind} id {id} exceeds the loader limit of {limit}")
@@ -558,6 +581,12 @@ fn validate_clip_descriptor(clip_id: ClipId, descriptor: &ClipDescriptor) -> Res
     if descriptor.averaging_count < 1 {
         return Err(invalid("averaging_count", "must be at least 1"));
     }
+    if descriptor.averaging_count > MAX_LOADED_AVERAGING_COUNT {
+        return Err(invalid(
+            "averaging_count",
+            "must not exceed the spectrum averager's u32 group size",
+        ));
+    }
     Ok(())
 }
 
@@ -658,6 +687,46 @@ impl ActiveDocument {
             recordings: BTreeMap::new(),
             clip_name_counter,
         })
+    }
+
+    /// Validate every loaded clip's baked spectrogram settings against the
+    /// device storage-buffer limit that `ClipGraphics` allocates under.
+    ///
+    /// The static descriptor validation only checks format rules; this is the
+    /// boundary that keeps a crafted `fft_size`/`averaging_count` from reaching
+    /// `ClipGraphics::new` and panicking there.
+    pub fn validate_for_device(
+        &self,
+        max_storage_buffer_binding_size: u64,
+    ) -> Result<(), LoadError> {
+        for (clip_id, clip) in &self.document.clips {
+            let descriptor = &clip.descriptor;
+            // Attribute a failure to `fft_size` when the FFT tile alone cannot
+            // fit; otherwise the working buffers sized by the averaging count
+            // are responsible.
+            let field = if validate_spectrogram_settings(
+                descriptor.fft_size,
+                1,
+                max_storage_buffer_binding_size,
+            )
+            .is_err()
+            {
+                "fft_size"
+            } else {
+                "averaging_count"
+            };
+            validate_spectrogram_settings(
+                descriptor.fft_size,
+                descriptor.averaging_count,
+                max_storage_buffer_binding_size,
+            )
+            .map_err(|error| LoadError::InvalidClipSpectrogramSettings {
+                clip_id: *clip_id,
+                field,
+                error,
+            })?;
+        }
+        Ok(())
     }
 
     /// Add an enabled processor with default parameters and a unique name.
@@ -1291,6 +1360,62 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn loader_rejects_an_averaging_count_above_the_spectrum_averager_limit() {
+        let error = ActiveDocument::from_document(document_from_descriptors(&[descriptor(
+            2.4e6,
+            4,
+            MAX_LOADED_AVERAGING_COUNT + 1,
+        )]))
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LoadError::InvalidClipDescriptor {
+                field: "averaging_count",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn device_validation_rejects_an_out_of_range_fft_size() {
+        let mut document = document_with_clips(&[descriptor(2.4e6, 1024, 8)]);
+        // A 1024-bin tile is 256 * 1024 * 4 = 1 MiB, above the 128 KiB limit.
+        let error = document.validate_for_device(131_072).unwrap_err();
+        assert!(matches!(
+            error,
+            LoadError::InvalidClipSpectrogramSettings {
+                field: "fft_size",
+                ..
+            }
+        ));
+
+        // The same clip fits a device with the default 128 MiB limit.
+        document.document.clips.clear();
+        document
+            .document
+            .clips
+            .insert(0, Arc::new(Clip {
+                descriptor: descriptor(2.4e6, 1024, 8),
+                chunks: ChunkedDeque::new(),
+            }));
+        assert!(document.validate_for_device(128 * 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn device_validation_rejects_an_oversized_averaging_count() {
+        let document = document_with_clips(&[descriptor(2.4e6, 4, 1_000_000)]);
+        let error = document.validate_for_device(131_072).unwrap_err();
+        assert!(matches!(
+            error,
+            LoadError::InvalidClipSpectrogramSettings {
+                field: "averaging_count",
+                ..
+            }
+        ));
+    }
+
 
     #[test]
     fn legacy_v1_conversion_rejects_a_tiny_sample_rate() {

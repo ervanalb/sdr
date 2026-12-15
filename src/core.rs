@@ -657,6 +657,14 @@ impl Core {
         let document = ActiveDocument::load_from_file(path).map_err(|error| CoreError::Io {
             message: format!("failed to open {}: {error}", path.display()),
         })?;
+        // The loader cannot know the device. Reject descriptors whose baked
+        // spectrogram settings would panic in `ClipGraphics` before installing
+        // the document.
+        document
+            .validate_for_device(self.max_storage_buffer_binding_size)
+            .map_err(|error| CoreError::Io {
+                message: format!("failed to open {}: {error}", path.display()),
+            })?;
         self.finalize_recording_before_document_switch()?;
         self.replace_document(document);
         Ok(())
@@ -2217,6 +2225,62 @@ mod tests {
 
         core.tick_at(start + chrono::Duration::milliseconds(10));
         assert!(core.playback_state.is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_document_rejects_settings_that_would_panic_graphics() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Clip, ClipDescriptor};
+        use std::sync::Arc;
+
+        fn write_document(path: &std::path::Path, fft_size: usize, averaging_count: usize) {
+            let mut document = ActiveDocument::new();
+            document.document.clips.insert(
+                0,
+                Arc::new(Clip {
+                    descriptor: ClipDescriptor {
+                        name: "Clip 0".into(),
+                        frequency: 100e6,
+                        sample_rate: 2.4e6,
+                        reference_time: 0.0,
+                        chunk_size: 128,
+                        fft_size,
+                        averaging_count,
+                    },
+                    chunks: ChunkedDeque::new(),
+                }),
+            );
+            document.save_to_file(path).unwrap();
+        }
+
+        let dir = temp_document_dir("open-bad-settings");
+        let path = dir.join("document.sdr");
+        let mut core = Core::without_gpu(None);
+
+        // A count that passes the static loader bound but needs more working
+        // buffer than the default device limit allows.
+        write_document(&path, 4, 8_000_000);
+        let error = core
+            .execute(CoreCommand::DocumentOpen { path: path.clone() })
+            .unwrap_err();
+        assert!(
+            matches!(error, CoreError::Io { ref message } if message.contains("averaging_count")),
+            "unexpected error: {error:?}"
+        );
+
+        // A power-of-two FFT size whose waterfall tile exceeds the limit.
+        write_document(&path, 1 << 20, 8);
+        let error = core.execute(CoreCommand::DocumentOpen { path }).unwrap_err();
+        assert!(
+            matches!(error, CoreError::Io { ref message } if message.contains("fft_size")),
+            "unexpected error: {error:?}"
+        );
+
+        // Neither document was installed.
+        assert_eq!(core.document_epoch, 0);
+        assert!(core.document.document.clips.is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
