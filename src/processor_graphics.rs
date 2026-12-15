@@ -12,6 +12,14 @@ use std::{
 
 type ProcessorInstanceId = usize;
 
+/// UI id for a processor's temporary egui data (name-edit buffer and Setup
+/// flag). The document epoch is part of the key because processor ids restart
+/// at 1 in every document: without it, a replaced document's processor 1 would
+/// read the previous document's edit state.
+fn processor_ui_id(root: egui::Id, document_epoch: u64, processor_id: ProcessorId) -> egui::Id {
+    root.with(("processor", document_epoch, processor_id))
+}
+
 pub struct ProcessorGraphics {
     uis: BTreeMap<ProcessorInstanceId, Box<dyn ProcessorUi>>,
     filter_enabled: bool,
@@ -25,7 +33,11 @@ impl ProcessorGraphics {
         }
     }
 
-    /// Render the entire right sidebar with all processors
+    /// Render the entire right sidebar with all processors.
+    ///
+    /// `document_epoch` scopes the per-processor temporary egui data so a
+    /// document replacement never shows or applies the old document's pending
+    /// name edit or Setup toggle.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -33,6 +45,7 @@ impl ProcessorGraphics {
         analysis: &mut Analysis,
         dt: f64,
         delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
+        document_epoch: u64,
     ) -> bool {
         let mut document_changed = false;
         ui.add_space(8.0);
@@ -60,15 +73,21 @@ impl ProcessorGraphics {
                                 // Mark this processor for initial editing and setup
                                 ui.data_mut(|d| {
                                     d.insert_temp(
-                                        processors_root_ui_id
-                                            .with(("processor", next_id))
-                                            .with("processor_name_editing"),
+                                        processor_ui_id(
+                                            processors_root_ui_id,
+                                            document_epoch,
+                                            next_id,
+                                        )
+                                        .with("processor_name_editing"),
                                         Some(name),
                                     );
                                     d.insert_temp(
-                                        processors_root_ui_id
-                                            .with(("processor", next_id))
-                                            .with("processor_setup_open"),
+                                        processor_ui_id(
+                                            processors_root_ui_id,
+                                            document_epoch,
+                                            next_id,
+                                        )
+                                        .with("processor_setup_open"),
                                         true,
                                     );
                                 });
@@ -101,7 +120,7 @@ impl ProcessorGraphics {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (processor_id, parameters) in processors.iter_mut() {
-                let id = processors_root_ui_id.with(("processor", processor_id));
+                let id = processor_ui_id(processors_root_ui_id, document_epoch, *processor_id);
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
 
@@ -353,4 +372,22 @@ fn clip_association_ui(
     }
 
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn processor_temp_ids_are_scoped_to_the_document_epoch() {
+        let root = egui::Id::unique("processors");
+
+        // Stable within one document.
+        assert_eq!(processor_ui_id(root, 1, 7), processor_ui_id(root, 1, 7));
+        // A replaced document (new epoch) can never read the old edit buffer or
+        // Setup flag, even though processor ids restart at 1.
+        assert_ne!(processor_ui_id(root, 1, 7), processor_ui_id(root, 2, 7));
+        // Distinct processors in the same document stay distinct.
+        assert_ne!(processor_ui_id(root, 1, 7), processor_ui_id(root, 1, 8));
+    }
 }

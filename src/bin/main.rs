@@ -892,12 +892,14 @@ impl eframe::App for SdrApp {
                     ..
                 } = self;
                 let analysis = core.analysis.as_mut().expect("GUI core has analysis");
+                let document_epoch = core.document_epoch;
                 let changed = processor_graphics.ui(
                     ui,
                     &mut core.document,
                     analysis,
                     dt,
                     delete_confirmation_processor,
+                    document_epoch,
                 );
                 if changed {
                     core.bump_generation();
