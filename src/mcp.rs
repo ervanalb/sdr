@@ -1277,6 +1277,7 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 arguments,
                 "target_memory_mb_per_s_per_msps",
             )?,
+            processing_batch_target_ms: optional_f64(arguments, "processing_batch_target_ms")?,
         },
         "spectrogram_render_png" => CoreCommand::SpectrogramRenderPng {
             clip_id: required_usize(arguments, "clip_id")?,
@@ -1751,6 +1752,7 @@ pub fn tools() -> Value {
                 json!({
                     "target_bin_width_hz": { "type": "number", "description": "Target spectrogram bin width in Hz." },
                     "target_memory_mb_per_s_per_msps": { "type": "number", "description": "Retained-row target memory in MB/s per MSPS." },
+                    "processing_batch_target_ms": { "type": "number", "description": "Maximum IQ span grouped into one GPU submission, in milliseconds (5-200). Scheduling only; never changes DSP output." },
                 }),
                 json!([]),
             ),

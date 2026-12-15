@@ -10,10 +10,11 @@
 //! Examples:
 //!
 //! ```text
-//! # 20 MSPS broadcast-FM fixture, 1/3/5 processors, 5/15/30 ms flush cadence
+//! # 20 MSPS broadcast-FM fixture, 1/3/5 processors, 5/15/30 ms cadence and
+//! # 5/15/30 ms batch targets
 //! cargo run --release --bin fm_bench -- \
 //!     --input /path/to/test_broadcast_fm.sdr --seconds 1 \
-//!     --processors 1,3,5 --flush-chunks 1,3,6
+//!     --processors 1,3,5 --flush-chunks 1,3,6 --batch-targets 5,15,30
 //!
 //! # In-chain marginal STFT A/B: N recorded passes vs one, one submit/poll
 //! cargo run --release --bin fm_bench -- \
@@ -355,6 +356,7 @@ fn summarize(label: &str, mut durations: Vec<Duration>) -> String {
 struct RunConfig {
     processors: usize,
     flush_chunks: usize,
+    batch_target_ms: f64,
     squelch_db: f64,
     perf: bool,
 }
@@ -368,6 +370,7 @@ fn station_frequency(descriptor: &ClipDescriptor, index: usize) -> f64 {
 fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) -> String {
     fm_perf::set_enabled(config.perf);
     fm_perf::reset();
+    sdr::processor::fm::set_processing_batch_target_ms(config.batch_target_ms);
 
     let descriptor = &input.descriptor;
     let chunk_seconds = descriptor.chunk_size as f64 / descriptor.sample_rate;
@@ -448,6 +451,7 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
             / total_seconds;
 
     let submissions = steady.counter(Counter::Submissions);
+    let batches = steady.counter(Counter::Batches);
     let fft_chunks = steady.counter(Counter::FftChunks);
     let max_sub_chunks = steady.counter(Counter::MaxFftChunksPerSubmission);
     let readbacks = steady.counter(Counter::Readbacks);
@@ -459,10 +463,12 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
 
     let mut out = String::new();
     out.push_str(&format!(
-        "\n=== config: processors={} flush_chunks={} ({:.0}ms target) squelch={}dB perf={} ===\n",
+        "\n=== config: processors={} flush_chunks={} ({:.0}ms cadence) batch_target={:.0}ms \
+         squelch={}dB perf={} ===\n",
         config.processors,
         config.flush_chunks,
         config.flush_chunks as f64 * STREAM_CHUNK_PERIOD * 1e3,
+        config.batch_target_ms,
         config.squelch_db,
         config.perf
     ));
@@ -493,10 +499,17 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     ));
     out.push_str(&format!("total including startup: RTF={:.3}\n", total_rtf));
     out.push_str(&format!(
-        "submissions={} ({:.1}/s, {:.2}/chunk) frames_per_submission={:.1} max_span={:.2}ms\n",
+        "submissions={} ({:.1}/s, {:.2}/chunk) batches={} submissions/batch={:.2} \
+         frames_per_submission={:.1} max_span={:.2}ms\n",
         submissions,
         submissions as f64 / steady_seconds,
         submissions as f64 / steady_chunks as f64,
+        batches,
+        if batches > 0 {
+            submissions as f64 / batches as f64
+        } else {
+            0.0
+        },
         if submissions > 0 {
             fft_chunks as f64 / submissions as f64
         } else {
@@ -510,9 +523,14 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
         steady.counter(Counter::SharedStftPasses) as f64 / steady_chunks as f64
     ));
     out.push_str(&format!(
-        "readbacks={} ({:.1}/s) readback={:.1}MB ({:.1}MB/s) input={:.1}MB\n",
+        "readbacks={} ({:.1}/s, {:.2}/batch) readback={:.1}MB ({:.1}MB/s) input={:.1}MB\n",
         readbacks,
         readbacks as f64 / steady_seconds,
+        if batches > 0 {
+            readbacks as f64 / batches as f64
+        } else {
+            0.0
+        },
         readback_bytes as f64 / 1e6,
         readback_bytes as f64 / 1e6 / steady_seconds,
         input_bytes as f64 / 1e6
@@ -797,6 +815,7 @@ fn main() {
     let mut chunks = None;
     let mut processor_counts = vec![1, 3, 5];
     let mut flush_chunks = vec![1, 3, 6];
+    let mut batch_targets = vec![15.0];
     let mut squelch_db = -100.0;
     let mut perf = true;
     let mut stft_only = false;
@@ -817,6 +836,13 @@ fn main() {
             "--chunks" => chunks = Some(value().parse::<usize>().expect("chunk count")),
             "--processors" => processor_counts = parse_list(&value()),
             "--flush-chunks" => flush_chunks = parse_list(&value()),
+            "--batch-targets" => {
+                batch_targets = value()
+                    .split(',')
+                    .filter(|part| !part.trim().is_empty())
+                    .map(|part| part.trim().parse().expect("batch target ms"))
+                    .collect()
+            }
             "--squelch-db" => squelch_db = value().parse().expect("squelch level"),
             "--perf-off" => perf = false,
             "--stft-only" => stft_only = true,
@@ -826,8 +852,8 @@ fn main() {
                 println!(
                     "fm_bench (--input PATH | --synthetic) [--sample-rate HZ] [--format cs8|cf32]\n\
                      [--seconds S|--chunks N] [--dump-cs8 PATH] [--processors 1,3,5]\n\
-                     [--flush-chunks 1,3,6] [--squelch-db D] [--perf-off] [--stft-only]\n\
-                     [--stft-processors 1,2,4,8] [--stft-batches 1,3]"
+                     [--flush-chunks 1,3,6] [--batch-targets 5,15,30] [--squelch-db D]\n\
+                     [--perf-off] [--stft-only] [--stft-processors 1,2,4,8] [--stft-batches 1,3]"
                 );
                 return;
             }
@@ -886,20 +912,23 @@ fn main() {
     );
     for count in processor_counts {
         for cadence in &flush_chunks {
-            println!(
-                "{}",
-                run_config(
-                    &input,
-                    &gpu,
-                    RunConfig {
-                        processors: count,
-                        flush_chunks: *cadence,
-                        squelch_db,
-                        perf,
-                    },
-                    max_chunks,
-                )
-            );
+            for target in &batch_targets {
+                println!(
+                    "{}",
+                    run_config(
+                        &input,
+                        &gpu,
+                        RunConfig {
+                            processors: count,
+                            flush_chunks: *cadence,
+                            batch_target_ms: *target,
+                            squelch_db,
+                            perf,
+                        },
+                        max_chunks,
+                    )
+                );
+            }
         }
     }
 }

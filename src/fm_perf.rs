@@ -102,6 +102,7 @@ const FIELD_NAMES: [&str; FIELD_COUNT] = [
 #[repr(usize)]
 pub enum Counter {
     Submissions = 0,
+    Batches,
     Flushes,
     PendingChunks,
     FftChunks,
@@ -119,6 +120,7 @@ const COUNTER_COUNT: usize = Counter::SharedStftPasses as usize + 1;
 /// All counters, in enum order.
 pub const ALL_COUNTERS: [Counter; COUNTER_COUNT] = [
     Counter::Submissions,
+    Counter::Batches,
     Counter::Flushes,
     Counter::PendingChunks,
     Counter::FftChunks,
@@ -133,6 +135,7 @@ pub const ALL_COUNTERS: [Counter; COUNTER_COUNT] = [
 
 const COUNTER_NAMES: [&str; COUNTER_COUNT] = [
     "submissions",
+    "batches",
     "flushes",
     "pending_chunks",
     "fft_chunks",

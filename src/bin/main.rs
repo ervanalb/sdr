@@ -239,7 +239,7 @@ impl SdrApp {
                         ));
                         let updated = Preferences {
                             spectrogram,
-                            ..Preferences::default()
+                            ..self.core.preferences.clone()
                         };
                         if updated != self.core.preferences {
                             self.core.preferences = updated;
@@ -252,6 +252,29 @@ impl SdrApp {
 
                 if let Some(message) = &self.preferences_error {
                     ui.colored_label(ui.visuals().error_fg_color, message);
+                }
+
+                ui.separator();
+                ui.heading("Processing batch");
+                ui.label(
+                    "Maximum IQ span grouped into one GPU submission. Larger batches \
+                     reduce submission and readback overhead at the cost of latency and \
+                     per-batch GPU memory; signal quality is unchanged.",
+                );
+                let mut batch_target = self.core.preferences.processing_batch_target_ms;
+                let response = ui.add(
+                    egui::Slider::new(
+                        &mut batch_target,
+                        sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS
+                            ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS,
+                    )
+                    .suffix(" ms")
+                    .step_by(1.0),
+                );
+                if response.changed() {
+                    self.core.preferences.processing_batch_target_ms = batch_target;
+                    self.core.apply_preferences_to_document();
+                    self.core.persist_preferences();
                 }
             });
         self.preferences_window_open = open;

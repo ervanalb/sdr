@@ -218,6 +218,7 @@ pub enum CoreCommand {
     PreferencesSet {
         target_bin_width_hz: Option<f64>,
         target_memory_mb_per_s_per_msps: Option<f64>,
+        processing_batch_target_ms: Option<f64>,
     },
     /// Render a clip's classic spectrogram to a PNG on the headless GPU.
     SpectrogramRenderPng {
@@ -415,6 +416,9 @@ impl Core {
         };
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = preferences.spectrogram_targets();
+        crate::processor::fm::set_processing_batch_target_ms(
+            preferences.effective_processing_batch_target_ms(),
+        );
         let max_storage_buffer_binding_size = match &analysis {
             Some(analysis) => analysis.max_storage_buffer_binding_size(),
             None => u64::from(wgpu::Limits::default().max_storage_buffer_binding_size),
@@ -631,6 +635,12 @@ impl Core {
     /// clips keep the settings baked at creation.
     pub fn apply_preferences_to_document(&mut self) {
         self.document.spectrogram_targets = self.preferences.spectrogram_targets();
+        // The batch target is a system scheduling preference, not document
+        // state: it applies to subsequent batches without touching the
+        // document or resetting processing.
+        crate::processor::fm::set_processing_batch_target_ms(
+            self.preferences.effective_processing_batch_target_ms(),
+        );
     }
 
     pub fn persist_preferences(&self) {
@@ -895,6 +905,7 @@ impl Core {
             CoreCommand::PreferencesSet {
                 target_bin_width_hz,
                 target_memory_mb_per_s_per_msps,
+                processing_batch_target_ms,
             } => {
                 let mut spectrogram = self.preferences.spectrogram;
                 if let Some(value) = target_bin_width_hz {
@@ -906,7 +917,19 @@ impl Core {
                 spectrogram.validate().map_err(|error| {
                     CoreError::invalid(format!("invalid spectrogram preference: {error}"))
                 })?;
+                if let Some(value) = processing_batch_target_ms {
+                    if !value.is_finite() {
+                        return Err(CoreError::invalid(
+                            "processing_batch_target_ms must be a finite number",
+                        ));
+                    }
+                    self.preferences.processing_batch_target_ms =
+                        crate::preferences::normalize_processing_batch_target_ms(value);
+                }
                 self.preferences.spectrogram = spectrogram;
+                self.preferences
+                    .validate()
+                    .map_err(|error| CoreError::invalid(format!("invalid preference: {error}")))?;
                 self.apply_preferences_to_document();
                 self.persist_preferences();
                 Ok(preferences_json(&self.preferences))
@@ -1733,6 +1756,11 @@ pub fn preferences_json(preferences: &Preferences) -> Value {
                 preferences.spectrogram.target_memory_mb_per_s_per_msps,
             "resolved_averaging_count": averaging_count,
         },
+        "processing_batch_target_ms": preferences.effective_processing_batch_target_ms(),
+        "processing_batch_target_bounds_ms": {
+            "min": crate::preferences::MIN_PROCESSING_BATCH_TARGET_MS,
+            "max": crate::preferences::MAX_PROCESSING_BATCH_TARGET_MS,
+        },
     })
 }
 
@@ -2190,13 +2218,16 @@ mod tests {
         let reply = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(250.0),
             target_memory_mb_per_s_per_msps: Some(2.0),
+            processing_batch_target_ms: Some(30.0),
         });
         assert!(reply.is_ok());
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
+        assert_eq!(core.preferences.processing_batch_target_ms, 30.0);
 
         let bad = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(0.0),
             target_memory_mb_per_s_per_msps: None,
+            processing_batch_target_ms: None,
         });
         assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);

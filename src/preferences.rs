@@ -23,12 +23,39 @@ pub const CONFIG_DIR_NAME: &str = "sdr";
 /// Preferences file name, shared by all preference-owning tickets.
 pub const PREFERENCES_FILE_NAME: &str = "preferences.json";
 
+/// Default maximum span of IQ grouped into one GPU submission.
+///
+/// This is a scheduling parameter only: it groups fixed-size FFT frames and
+/// never changes FFT size, hop, window, averaging, or processor output.
+pub const DEFAULT_PROCESSING_BATCH_TARGET_MS: f64 = 15.0;
+/// Lower bound: one hardware capture chunk (`STREAM_CHUNK_PERIOD`).
+pub const MIN_PROCESSING_BATCH_TARGET_MS: f64 = 5.0;
+/// Upper bound: forty hardware chunks. Larger targets buy fewer submissions
+/// at the cost of latency and per-batch GPU memory.
+pub const MAX_PROCESSING_BATCH_TARGET_MS: f64 = 200.0;
+
 fn default_target_bin_width_hz() -> f64 {
     DEFAULT_TARGET_BIN_WIDTH
 }
 
 fn default_target_memory_mb_per_s_per_msps() -> f64 {
     DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS
+}
+
+fn default_processing_batch_target_ms() -> f64 {
+    DEFAULT_PROCESSING_BATCH_TARGET_MS
+}
+
+/// Clamp a batch target into the supported range.
+///
+/// The configured value is always a maximum, so rounding happens later when
+/// frames are grouped; this keeps the stored preference in whole milliseconds
+/// but does not quantize the frame count.
+pub fn normalize_processing_batch_target_ms(value: f64) -> f64 {
+    value.clamp(
+        MIN_PROCESSING_BATCH_TARGET_MS,
+        MAX_PROCESSING_BATCH_TARGET_MS,
+    )
 }
 
 /// Default spectrogram targets, exposed as preferences.
@@ -121,6 +148,8 @@ pub enum PreferenceValidationError {
     TargetBinWidthNotPositive,
     TargetMemoryNotFinite,
     TargetMemoryNotPositive,
+    ProcessingBatchTargetNotFinite,
+    ProcessingBatchTargetNotPositive,
 }
 
 impl fmt::Display for PreferenceValidationError {
@@ -137,6 +166,12 @@ impl fmt::Display for PreferenceValidationError {
             }
             PreferenceValidationError::TargetMemoryNotPositive => {
                 write!(f, "target memory usage must be greater than zero")
+            }
+            PreferenceValidationError::ProcessingBatchTargetNotFinite => {
+                write!(f, "processing batch target must be a finite number")
+            }
+            PreferenceValidationError::ProcessingBatchTargetNotPositive => {
+                write!(f, "processing batch target must be greater than zero")
             }
         }
     }
@@ -156,6 +191,11 @@ pub struct Preferences {
     pub version: u32,
     /// Default spectrogram settings for newly created clips.
     pub spectrogram: SpectrogramPreferences,
+    /// Maximum span of IQ grouped into one GPU submission, in milliseconds.
+    ///
+    /// This is a system-level scheduling preference; it is never serialized
+    /// into a document.
+    pub processing_batch_target_ms: f64,
 }
 
 impl Default for Preferences {
@@ -163,13 +203,51 @@ impl Default for Preferences {
         Preferences {
             version: CURRENT_VERSION,
             spectrogram: SpectrogramPreferences::default(),
+            processing_batch_target_ms: default_processing_batch_target_ms(),
         }
     }
 }
 
 impl Preferences {
     pub fn validate(&self) -> Result<(), PreferenceValidationError> {
-        self.spectrogram.validate()
+        self.spectrogram.validate()?;
+        if !self.processing_batch_target_ms.is_finite() {
+            return Err(PreferenceValidationError::ProcessingBatchTargetNotFinite);
+        }
+        if self.processing_batch_target_ms <= 0.0 {
+            return Err(PreferenceValidationError::ProcessingBatchTargetNotPositive);
+        }
+        Ok(())
+    }
+
+    /// The effective batch target: finite and clamped to the supported range.
+    pub fn effective_processing_batch_target_ms(&self) -> f64 {
+        normalize_processing_batch_target_ms(self.processing_batch_target_ms)
+    }
+
+    /// Repair invalid values loaded from disk, keeping valid siblings.
+    fn sanitize(&mut self) {
+        self.spectrogram.sanitize();
+        if !self.processing_batch_target_ms.is_finite() || self.processing_batch_target_ms <= 0.0 {
+            log::warn!(
+                "invalid processing_batch_target_ms {} in preferences; using default {}",
+                self.processing_batch_target_ms,
+                DEFAULT_PROCESSING_BATCH_TARGET_MS
+            );
+            self.processing_batch_target_ms = DEFAULT_PROCESSING_BATCH_TARGET_MS;
+        } else {
+            let clamped = normalize_processing_batch_target_ms(self.processing_batch_target_ms);
+            if clamped != self.processing_batch_target_ms {
+                log::warn!(
+                    "processing_batch_target_ms {} is outside {}..={}; clamping to {}",
+                    self.processing_batch_target_ms,
+                    MIN_PROCESSING_BATCH_TARGET_MS,
+                    MAX_PROCESSING_BATCH_TARGET_MS,
+                    clamped
+                );
+                self.processing_batch_target_ms = clamped;
+            }
+        }
     }
 
     /// Targets passed to `ActiveDocument` for clips created from now on.
@@ -295,7 +373,7 @@ impl PreferencesStore {
 
         // Normalize a missing/legacy version and repair invalid values.
         preferences.version = CURRENT_VERSION;
-        preferences.spectrogram.sanitize();
+        preferences.sanitize();
         LoadedPreferences {
             preferences,
             status: PreferencesLoadStatus::Loaded,
@@ -409,6 +487,65 @@ mod tests {
         assert_eq!(preferences, Preferences::default());
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
         assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 1.0);
+        assert_eq!(preferences.processing_batch_target_ms, 15.0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn processing_batch_target_falls_back_and_clamps() {
+        let dir = temp_dir("batch-target");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+
+        // Partial files get the default target.
+        fs::write(&path, br#"{"spectrogram":{"target_bin_width_hz":250.0}}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.processing_batch_target_ms,
+            15.0
+        );
+
+        // Non-positive values fall back to the default.
+        fs::write(&path, br#"{"processing_batch_target_ms":0.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.processing_batch_target_ms,
+            15.0
+        );
+        fs::write(&path, br#"{"processing_batch_target_ms":-4.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.processing_batch_target_ms,
+            15.0
+        );
+
+        // Values outside the documented bounds clamp rather than disable.
+        fs::write(&path, br#"{"processing_batch_target_ms":1.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.processing_batch_target_ms,
+            5.0
+        );
+        fs::write(&path, br#"{"processing_batch_target_ms":5000.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.processing_batch_target_ms,
+            200.0
+        );
+
+        // A valid target round-trips without touching the document format.
+        fs::write(&path, br#"{"processing_batch_target_ms":30.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.processing_batch_target_ms,
+            30.0
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_file_keeps_default_processing_target() {
+        let dir = temp_dir("corrupt-batch");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        fs::write(&path, b"{ not json").unwrap();
+        let preferences = store_in(&dir).load().preferences;
+        assert_eq!(
+            preferences.processing_batch_target_ms,
+            DEFAULT_PROCESSING_BATCH_TARGET_MS
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -480,6 +617,7 @@ mod tests {
                 target_bin_width_hz: 125.0,
                 target_memory_mb_per_s_per_msps: 4.0,
             },
+            ..Preferences::default()
         };
 
         store.save(&preferences).unwrap();
