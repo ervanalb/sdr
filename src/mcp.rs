@@ -8,15 +8,32 @@
 //! started is cancelled; if the core was already executing it, the error says
 //! the outcome is unknown. Clients must re-read document state before retrying
 //! a mutating tool, because the first attempt may still apply.
+//!
+//! ## Jobs and concurrency
+//!
+//! Time-based calls (`record_for`, `play_for`, `processor_wait_until_idle`) are
+//! jobs. The call waits for completion by default; `job_status` and
+//! `job_cancel` expose the registry, and `notifications/cancelled` is honored.
+//! Every job has a timeout and returns a structured status (job ID plus state)
+//! instead of hanging.
+//!
+//! Concurrency policy (decision D8, conservative): while any job is running,
+//! mutating MCP tools are refused with `busy` and read-only tools are allowed.
+//! Separately, when the core runs in the GUI (`AppMode::Gui`) with a transport
+//! action active, the core refuses state-changing commands with `busy` so an
+//! agent cannot interleave edits with a human recording/playback session. The
+//! headless runner has no human, so it keeps the non-interactive behavior.
 
 use crate::core::{CoreCommand, CoreError, CoreHandle};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -69,11 +86,195 @@ impl RpcError {
 /// Serve MCP until stdin closes, `app_shutdown` runs, or the peer disconnects.
 /// `closed` is set when the loop ends so the runner can exit with it.
 pub fn serve_stdio(handle: CoreHandle, closed: Arc<AtomicBool>) {
-    let stdin = io::stdin();
+    // `BufReader<Stdin>` (not `StdinLock`) is `Send`, so the reader can move
+    // to its own thread while the main loop owns stdout.
+    let input = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
-    let input = stdin.lock();
     let output = stdout.lock();
     serve(input, output, &handle, &closed);
+}
+
+/// State of one long-running MCP call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+struct JobEntry {
+    action: String,
+    state: JobState,
+    progress: Option<f64>,
+    started: Instant,
+    result: Option<Value>,
+    error: Option<Value>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    next_id: u64,
+    jobs: BTreeMap<u64, JobEntry>,
+    running: usize,
+}
+
+/// Registry of long-running MCP calls. Cloning is cheap and shares the state
+/// with the worker threads that update progress and finish jobs.
+#[derive(Clone, Default)]
+pub struct JobRegistry {
+    inner: Arc<Mutex<RegistryInner>>,
+}
+
+impl JobRegistry {
+    fn register(&self, action: &str) -> (u64, Arc<AtomicBool>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.next_id += 1;
+        let job_id = inner.next_id;
+        inner.running += 1;
+        inner.jobs.insert(
+            job_id,
+            JobEntry {
+                action: action.to_string(),
+                state: JobState::Running,
+                progress: Some(0.0),
+                started: Instant::now(),
+                result: None,
+                error: None,
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        (job_id, cancel)
+    }
+
+    fn set_progress(&self, job_id: u64, progress: f64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = inner.jobs.get_mut(&job_id)
+            && entry.state == JobState::Running
+        {
+            entry.progress = Some(progress.clamp(0.0, 1.0));
+        }
+    }
+
+    /// Mark a running job finished and return its snapshot. A job that was
+    /// already cancelled keeps the `cancelled` state.
+    fn finish(
+        &self,
+        job_id: u64,
+        state: JobState,
+        result: Option<Value>,
+        error: Option<Value>,
+    ) -> Value {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = inner.jobs.get_mut(&job_id) {
+            entry.state = if entry.state == JobState::Cancelled {
+                JobState::Cancelled
+            } else {
+                state
+            };
+            if entry.state == JobState::Completed {
+                entry.progress = Some(1.0);
+            }
+            entry.result = result;
+            entry.error = error;
+            let value = job_json(job_id, entry);
+            inner.running = inner.running.saturating_sub(1);
+            value
+        } else {
+            json!({ "job_id": job_id, "state": "failed", "error": { "code": "not_found" } })
+        }
+    }
+
+    fn cancel(&self, job_id: u64) -> Option<Value> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = inner.jobs.get_mut(&job_id)?;
+        if entry.state == JobState::Running {
+            entry.cancel.store(true, Ordering::SeqCst);
+            // Report cancellation immediately; the worker finalizes with the
+            // GUI's stop behavior (a partial recording is kept) and sends the
+            // response.
+            entry.state = JobState::Cancelled;
+        }
+        Some(job_json(job_id, entry))
+    }
+
+    fn cancel_all(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in inner.jobs.values_mut() {
+            if entry.state == JobState::Running {
+                entry.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn running_jobs(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running
+    }
+
+    fn snapshot(&self, job_id: u64) -> Option<Value> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.jobs.get(&job_id).map(|entry| job_json(job_id, entry))
+    }
+
+    fn list(&self) -> Value {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let jobs: Vec<Value> = inner
+            .jobs
+            .iter()
+            .map(|(job_id, entry)| job_json(*job_id, entry))
+            .collect();
+        Value::Array(jobs)
+    }
+}
+
+fn job_json(job_id: u64, entry: &JobEntry) -> Value {
+    json!({
+        "job_id": job_id,
+        "action": entry.action,
+        "state": entry.state,
+        "progress": entry.progress,
+        "elapsed_seconds": entry.started.elapsed().as_secs_f64(),
+        "result": entry.result,
+        "error": entry.error,
+    })
+}
+
+fn job_tool_result(job: Value) -> Value {
+    let state = job["state"].as_str().unwrap_or_default();
+    let is_error = matches!(state, "failed" | "timed_out");
+    json!({
+        "content": [{ "type": "text", "text": job.to_string() }],
+        "structuredContent": { "job": job },
+        "isError": is_error,
+    })
 }
 
 enum BoundedLine {
@@ -113,17 +314,82 @@ fn read_bounded_line(input: &mut impl BufRead, max: usize) -> io::Result<Option<
     Ok(Some(BoundedLine::Line(line)))
 }
 
+enum Incoming {
+    Line(Vec<u8>),
+    TooLong,
+    Eof,
+    ReadError(io::Error),
+}
+
+enum ServeEvent {
+    Incoming(Incoming),
+    /// A response or notification value to write. Sent by worker threads and
+    /// by the main loop, so all writes stay serialized.
+    Write(Value),
+    /// A finished job's response. Kept separate from `Write` so the loop does
+    /// not exit on EOF before every job response has been written.
+    JobDone(Value),
+}
+
+/// Read requests on a helper thread so the main loop can answer cancellations
+/// and `job_status` while a long call runs.
+fn spawn_reader(mut input: impl BufRead + Send + 'static, sender: Sender<ServeEvent>) {
+    let _ = std::thread::Builder::new()
+        .name("sdr-mcp-reader".to_string())
+        .spawn(move || {
+            loop {
+                let event = match read_bounded_line(&mut input, MAX_REQUEST_BYTES) {
+                    Ok(Some(BoundedLine::Line(line))) => Incoming::Line(line),
+                    Ok(Some(BoundedLine::TooLong)) => Incoming::TooLong,
+                    Ok(None) => Incoming::Eof,
+                    Err(error) => Incoming::ReadError(error),
+                };
+                let eof = matches!(event, Incoming::Eof | Incoming::ReadError(_));
+                if sender.send(ServeEvent::Incoming(event)).is_err() || eof {
+                    break;
+                }
+            }
+        });
+}
+
 fn serve(
-    mut input: impl BufRead,
+    input: impl BufRead + Send + 'static,
     mut output: impl Write,
     handle: &CoreHandle,
     closed: &AtomicBool,
 ) {
+    let (event_sender, event_receiver) = mpsc::channel::<ServeEvent>();
+    spawn_reader(input, event_sender.clone());
+    let registry = JobRegistry::default();
+    // Request ID -> job ID, for `notifications/cancelled`.
+    let mut pending: BTreeMap<String, u64> = BTreeMap::new();
+    let mut eof_deadline: Option<Instant> = None;
+    let mut terminating = false;
+    // Job responses spawned but not yet written; EOF waits for them.
+    let mut unreported_jobs = 0usize;
+
     loop {
-        let line = match read_bounded_line(&mut input, MAX_REQUEST_BYTES) {
-            Ok(Some(BoundedLine::Line(line))) => line,
-            Ok(Some(BoundedLine::TooLong)) => {
-                write_response(
+        match event_receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok(ServeEvent::Write(value)) => write_response(&mut output, value),
+            Ok(ServeEvent::JobDone(value)) => {
+                write_response(&mut output, value);
+                unreported_jobs = unreported_jobs.saturating_sub(1);
+            }
+            Ok(ServeEvent::Incoming(incoming)) => match incoming {
+                Incoming::Line(line) => {
+                    if handle_line(
+                        &mut output,
+                        handle,
+                        &registry,
+                        &event_sender,
+                        &mut pending,
+                        &mut unreported_jobs,
+                        &line,
+                    ) {
+                        terminating = true;
+                    }
+                }
+                Incoming::TooLong => write_response(
                     &mut output,
                     json!({
                         "jsonrpc": "2.0",
@@ -133,95 +399,299 @@ fn serve(
                         ))
                         .to_json(),
                     }),
-                );
-                continue;
-            }
-            Ok(None) => break,
-            Err(error) => {
-                log::warn!("MCP stdio read error: {error}");
-                break;
-            }
-        };
-
-        let Ok(line) = std::str::from_utf8(&line) else {
-            write_response(
-                &mut output,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": RpcError::parse("parse error: request is not valid UTF-8").to_json(),
-                }),
-            );
-            continue;
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+                ),
+                Incoming::Eof => {
+                    // Give running jobs a moment to stop and report. Their
+                    // transport cleanup still runs through the core.
+                    registry.cancel_all();
+                    eof_deadline = Some(Instant::now() + Duration::from_secs(2));
+                }
+                Incoming::ReadError(error) => {
+                    log::warn!("MCP stdio read error: {error}");
+                    registry.cancel_all();
+                    eof_deadline = Some(Instant::now() + Duration::from_secs(2));
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        let request: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(error) => {
-                write_response(
-                    &mut output,
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": RpcError::parse(format!("parse error: {error}")).to_json(),
-                    }),
-                );
-                continue;
-            }
-        };
+        if terminating {
+            break;
+        }
+        let eof = eof_deadline.is_some();
+        if eof && registry.running_jobs() == 0 && unreported_jobs == 0 {
+            break;
+        }
+        if eof_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+    }
 
-        let Some(object) = request.as_object() else {
-            // JSON-RPC batches are not supported; a scalar or array is never a
-            // notification, so answer explicitly instead of dropping it.
-            let message = if request.is_array() {
-                "JSON-RPC batch requests are not supported"
-            } else {
-                "request must be a JSON object"
-            };
+    closed.store(true, Ordering::SeqCst);
+}
+
+/// Handle one raw request line. Returns true when the session must end.
+fn handle_line(
+    output: &mut impl Write,
+    handle: &CoreHandle,
+    registry: &JobRegistry,
+    events: &Sender<ServeEvent>,
+    pending: &mut BTreeMap<String, u64>,
+    unreported_jobs: &mut usize,
+    line: &[u8],
+) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        write_response(
+            output,
+            json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": RpcError::parse("parse error: request is not valid UTF-8").to_json(),
+            }),
+        );
+        return false;
+    };
+    let line = line.trim();
+    if line.is_empty() {
+        return false;
+    }
+
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
             write_response(
-                &mut output,
+                output,
                 json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": RpcError::invalid_request(message).to_json(),
+                    "error": RpcError::parse(format!("parse error: {error}")).to_json(),
                 }),
             );
-            continue;
-        };
+            return false;
+        }
+    };
 
-        let id = object.get("id").cloned();
-        let Some(id) = id else {
-            // Notification (e.g. notifications/initialized): no response.
-            continue;
+    let Some(object) = request.as_object() else {
+        // JSON-RPC batches are not supported; a scalar or array is never a
+        // notification, so answer explicitly instead of dropping it.
+        let message = if request.is_array() {
+            "JSON-RPC batch requests are not supported"
+        } else {
+            "request must be a JSON object"
         };
-        let method = object
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let params = object.get("params").cloned().unwrap_or(Value::Null);
+        write_response(
+            output,
+            json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": RpcError::invalid_request(message).to_json(),
+            }),
+        );
+        return false;
+    };
 
-        let terminating = is_shutdown_request(&method, &params);
-        let response = match handle_request(handle, &method, &params) {
+    let id = object.get("id").cloned();
+    let method = object
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+
+    let Some(id) = id else {
+        // Notification (e.g. notifications/initialized): no response.
+        if method == "notifications/cancelled"
+            && let Some(request_id) = params.get("requestId")
+            && let Some(job_id) = pending.get(&request_key(request_id))
+        {
+            registry.cancel(*job_id);
+        }
+        return false;
+    };
+
+    let terminating = is_shutdown_request(&method, &params);
+    let response = if method == "tools/call" {
+        dispatch_tool_call(
+            handle,
+            registry,
+            events,
+            pending,
+            unreported_jobs,
+            &id,
+            &params,
+        )
+    } else {
+        Some(match handle_request(handle, &method, &params) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(error) => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": error.to_json(),
             }),
-        };
-        write_response(&mut output, response);
+        })
+    };
+    if let Some(response) = response {
+        write_response(output, response);
+    }
+    terminating
+}
 
-        if terminating {
-            break;
+fn request_key(id: &Value) -> String {
+    id.to_string()
+}
+
+/// Dispatch `tools/call`. Returns `None` when a long-running job was started;
+/// its response is written when the job finishes.
+fn dispatch_tool_call(
+    handle: &CoreHandle,
+    registry: &JobRegistry,
+    events: &Sender<ServeEvent>,
+    pending: &mut BTreeMap<String, u64>,
+    unreported_jobs: &mut usize,
+    id: &Value,
+    params: &Value,
+) -> Option<Value> {
+    let name = match params.get("name").and_then(Value::as_str) {
+        Some(name) => name,
+        None => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": RpcError::invalid_params("tools/call requires a string name").to_json(),
+            }));
         }
+    };
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    if name == "job_status" {
+        let result = match optional_u64(&arguments, "job_id") {
+            Ok(Some(job_id)) => match registry.snapshot(job_id) {
+                Some(job) => Ok(json!({ "job": job })),
+                None => Err(CoreError::not_found("job", job_id)),
+            },
+            Ok(None) => Ok(json!({ "jobs": registry.list() })),
+            Err(error) => Err(error),
+        };
+        return Some(tool_call_response(id, name, result));
+    }
+    if name == "job_cancel" {
+        let result = match optional_u64(&arguments, "job_id") {
+            Ok(Some(job_id)) => match registry.cancel(job_id) {
+                Some(job) => Ok(json!({ "job": job })),
+                None => Err(CoreError::not_found("job", job_id)),
+            },
+            _ => Err(CoreError::invalid("job_cancel requires job_id")),
+        };
+        return Some(tool_call_response(id, name, result));
     }
 
-    closed.store(true, Ordering::SeqCst);
+    let long_job = match parse_long_job(name, &arguments) {
+        Ok(Some(job)) => job,
+        Ok(None) => {
+            // A short tool: refuse mutations while a job is running.
+            if registry.running_jobs() > 0 && !is_read_only_tool(name) {
+                return Some(tool_call_response(
+                    id,
+                    name,
+                    Err(CoreError::Busy {
+                        message: "a long-running job is active; only read-only tools \
+                                  are allowed until it completes or is cancelled"
+                            .to_string(),
+                    }),
+                ));
+            }
+            let result = if name == "app_status" {
+                handle.call(CoreCommand::AppStatus).map(|mut value| {
+                    value["running_jobs"] = registry.list();
+                    value
+                })
+            } else {
+                command_for_tool(name, &arguments).and_then(|command| handle.call(command))
+            };
+            return Some(tool_call_response(id, name, result));
+        }
+        Err(error) => {
+            return Some(tool_call_response(id, name, Err(error)));
+        }
+    };
+
+    // Long job: one at a time (conservative policy).
+    if registry.running_jobs() > 0 {
+        return Some(tool_call_response(
+            id,
+            name,
+            Err(CoreError::Busy {
+                message: "another long-running job is active".to_string(),
+            }),
+        ));
+    }
+
+    let progress_token = params
+        .get("_meta")
+        .and_then(|meta| meta.get("progressToken"))
+        .cloned();
+    let (job_id, cancel) = registry.register(name);
+    let key = request_key(id);
+    pending.insert(key.clone(), job_id);
+    let handle = handle.clone();
+    let worker_registry = registry.clone();
+    let events = events.clone();
+    let id_for_worker = id.clone();
+    let spawn = std::thread::Builder::new()
+        .name(format!("sdr-job-{job_id}"))
+        .spawn(move || {
+            let mut reporter = ProgressReporter {
+                token: progress_token,
+                events: events.clone(),
+                last: Instant::now() - Duration::from_secs(1),
+                job_id,
+            };
+            let (state, result, error) =
+                run_job(&handle, &worker_registry, &cancel, &mut reporter, long_job);
+            let job = worker_registry.finish(job_id, state, result, error);
+            let _ = events.send(ServeEvent::JobDone(json!({
+                "jsonrpc": "2.0",
+                "id": id_for_worker,
+                "result": job_tool_result(job),
+            })));
+        });
+    if spawn.is_err() {
+        let job = registry.finish(
+            job_id,
+            JobState::Failed,
+            None,
+            Some(json!({ "code": "unavailable", "message": "could not start job thread" })),
+        );
+        let _ = pending.remove(&key);
+        return Some(json!({ "jsonrpc": "2.0", "id": id, "result": job_tool_result(job) }));
+    }
+    *unreported_jobs += 1;
+    None
+}
+
+fn tool_call_response(id: &Value, name: &str, reply: Result<Value, CoreError>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": tool_reply(name, reply) })
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "ping"
+            | "app_status"
+            | "hardware_list"
+            | "hardware_get_state"
+            | "document_get_state"
+            | "document_list_clips"
+            | "document_get_clip"
+            | "document_get_processors"
+            | "preferences_get"
+            | "job_status"
+            | "job_cancel"
+    )
 }
 
 fn write_response(output: &mut impl Write, response: Value) {
@@ -364,6 +834,381 @@ fn parse_record_for(
         }
     };
     Ok((seconds, name, output))
+}
+
+const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(30);
+const JOB_POLL: Duration = Duration::from_millis(20);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Parsed arguments for one long-running tool.
+enum JobKind {
+    Record {
+        seconds: f64,
+        start_time: Option<f64>,
+        name: Option<String>,
+        output: Option<PathBuf>,
+        wait_for_processing: bool,
+        timeout: Duration,
+    },
+    Play {
+        seconds: f64,
+        start_time: Option<f64>,
+        timeout: Duration,
+    },
+    Wait {
+        processor_id: Option<usize>,
+        target_revision: Option<u64>,
+        timeout: Duration,
+    },
+}
+
+struct ProgressReporter {
+    token: Option<Value>,
+    events: Sender<ServeEvent>,
+    last: Instant,
+    job_id: u64,
+}
+
+impl ProgressReporter {
+    /// Record progress in the registry and, when the client supplied a
+    /// progress token, send at most one notification per interval.
+    fn report(&mut self, registry: &JobRegistry, progress: f64) {
+        registry.set_progress(self.job_id, progress);
+        if self.token.is_none() {
+            return;
+        }
+        if self.last.elapsed() < PROGRESS_INTERVAL {
+            return;
+        }
+        self.last = Instant::now();
+        if let Some(token) = &self.token {
+            let _ = self.events.send(ServeEvent::Write(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": { "progressToken": token, "progress": progress },
+            })));
+        }
+    }
+}
+
+fn optional_start_time(arguments: &Value) -> Result<Option<f64>, CoreError> {
+    match optional_f64(arguments, "start_time")? {
+        Some(value) if value.is_finite() && value >= 0.0 => Ok(Some(value)),
+        Some(_) => Err(CoreError::invalid(
+            "start_time must be a non-negative number of seconds",
+        )),
+        None => Ok(None),
+    }
+}
+
+fn optional_timeout(arguments: &Value) -> Result<Option<Duration>, CoreError> {
+    match optional_f64(arguments, "timeout_s")? {
+        Some(value) if value.is_finite() && value > 0.0 => Ok(Some(Duration::from_secs_f64(value))),
+        Some(_) => Err(CoreError::invalid("timeout_s must be a positive number")),
+        None => Ok(None),
+    }
+}
+
+fn required_seconds(arguments: &Value) -> Result<f64, CoreError> {
+    let seconds = arguments
+        .get("seconds")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| CoreError::invalid("missing number argument \"seconds\""))?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(CoreError::invalid("seconds must be a positive number"));
+    }
+    Ok(seconds)
+}
+
+/// Parse a long-running tool. Returns `Ok(None)` for short tools.
+fn parse_long_job(name: &str, arguments: &Value) -> Result<Option<JobKind>, CoreError> {
+    let timeout = optional_timeout(arguments)?;
+    match name {
+        "record_for" => {
+            let seconds = required_seconds(arguments)?;
+            let (_, name, output) = parse_record_for(arguments)?;
+            let wait_for_processing =
+                optional_bool(arguments, "wait_for_processing")?.unwrap_or(false);
+            Ok(Some(JobKind::Record {
+                seconds,
+                start_time: optional_start_time(arguments)?,
+                name,
+                output,
+                wait_for_processing,
+                timeout: timeout
+                    .unwrap_or_else(|| Duration::from_secs_f64(seconds) + DEFAULT_JOB_TIMEOUT),
+            }))
+        }
+        "play_for" => {
+            let seconds = required_seconds(arguments)?;
+            Ok(Some(JobKind::Play {
+                seconds,
+                start_time: optional_start_time(arguments)?,
+                timeout: timeout
+                    .unwrap_or_else(|| Duration::from_secs_f64(seconds) + DEFAULT_JOB_TIMEOUT),
+            }))
+        }
+        "processor_wait_until_idle" => Ok(Some(JobKind::Wait {
+            processor_id: optional_usize(arguments, "processor_id")?,
+            target_revision: optional_u64(arguments, "target_revision")?,
+            timeout: timeout.unwrap_or(DEFAULT_JOB_TIMEOUT),
+        })),
+        _ => Ok(None),
+    }
+}
+
+fn error_value(error: CoreError) -> Value {
+    serde_json::to_value(&error).unwrap_or_else(|_| json!({ "code": "error" }))
+}
+
+fn failed(error: CoreError) -> (JobState, Option<Value>, Option<Value>) {
+    (JobState::Failed, None, Some(error_value(error)))
+}
+
+/// Run one job, returning its final state, partial/complete result, and error.
+fn run_job(
+    handle: &CoreHandle,
+    registry: &JobRegistry,
+    cancel: &AtomicBool,
+    reporter: &mut ProgressReporter,
+    kind: JobKind,
+) -> (JobState, Option<Value>, Option<Value>) {
+    match kind {
+        JobKind::Record {
+            seconds,
+            start_time,
+            name,
+            output,
+            wait_for_processing,
+            timeout,
+        } => run_record(
+            handle,
+            registry,
+            cancel,
+            reporter,
+            seconds,
+            start_time,
+            name,
+            output,
+            wait_for_processing,
+            timeout,
+        ),
+        JobKind::Play {
+            seconds,
+            start_time,
+            timeout,
+        } => run_play(
+            handle, registry, cancel, reporter, seconds, start_time, timeout,
+        ),
+        JobKind::Wait {
+            processor_id,
+            target_revision,
+            timeout,
+        } => {
+            let deadline = Instant::now() + timeout;
+            wait_until_idle(
+                handle,
+                registry,
+                reporter,
+                cancel,
+                processor_id,
+                target_revision,
+                deadline,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_record(
+    handle: &CoreHandle,
+    registry: &JobRegistry,
+    cancel: &AtomicBool,
+    reporter: &mut ProgressReporter,
+    seconds: f64,
+    start_time: Option<f64>,
+    name: Option<String>,
+    output: Option<PathBuf>,
+    wait_for_processing: bool,
+    timeout: Duration,
+) -> (JobState, Option<Value>, Option<Value>) {
+    let overall_deadline = Instant::now() + timeout;
+    if let Some(playhead) = start_time
+        && let Err(error) = handle.call(CoreCommand::PlaybackSeek { playhead })
+    {
+        return failed(error);
+    }
+    if let Err(error) = handle.call(CoreCommand::RecordingStart) {
+        return failed(error);
+    }
+
+    let record_deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let mut cancelled = false;
+    let mut timed_out = false;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        let now = Instant::now();
+        if now >= record_deadline {
+            break;
+        }
+        if now >= overall_deadline {
+            timed_out = true;
+            break;
+        }
+        let progress = (seconds - (record_deadline - now).as_secs_f64()) / seconds;
+        reporter.report(registry, progress);
+        let sleep = (record_deadline - now)
+            .min(JOB_POLL)
+            .min(overall_deadline - now)
+            .max(Duration::from_millis(1));
+        std::thread::sleep(sleep);
+    }
+
+    // Always stop and finalize: matching the GUI's stop behavior keeps a
+    // partial capture on cancellation.
+    let stop = handle.call(CoreCommand::RecordingStop { name, path: output });
+    let value = match stop {
+        Ok(value) => value,
+        Err(error) => return (JobState::Failed, None, Some(error_value(error))),
+    };
+
+    if wait_for_processing && !cancelled && !timed_out {
+        let (state, _, error) = wait_until_idle(
+            handle,
+            registry,
+            reporter,
+            cancel,
+            None,
+            None,
+            overall_deadline,
+        );
+        match state {
+            JobState::Completed => {}
+            JobState::Cancelled => cancelled = true,
+            JobState::TimedOut => timed_out = true,
+            JobState::Failed => return (JobState::Failed, Some(value), error),
+            JobState::Running => {}
+        }
+    }
+
+    let state = if cancelled {
+        JobState::Cancelled
+    } else if timed_out {
+        JobState::TimedOut
+    } else {
+        JobState::Completed
+    };
+    (state, Some(value), None)
+}
+
+fn run_play(
+    handle: &CoreHandle,
+    registry: &JobRegistry,
+    cancel: &AtomicBool,
+    reporter: &mut ProgressReporter,
+    seconds: f64,
+    start_time: Option<f64>,
+    timeout: Duration,
+) -> (JobState, Option<Value>, Option<Value>) {
+    let overall_deadline = Instant::now() + timeout;
+    if let Err(error) = handle.call(CoreCommand::PlaybackStart { start_time }) {
+        return failed(error);
+    }
+
+    let play_deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let started = Instant::now();
+    let mut cancelled = false;
+    let mut timed_out = false;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        let now = Instant::now();
+        if now >= play_deadline {
+            break;
+        }
+        if now >= overall_deadline {
+            timed_out = true;
+            break;
+        }
+        let progress = (seconds - (play_deadline - now).as_secs_f64()) / seconds;
+        reporter.report(registry, progress);
+        let sleep = (play_deadline - now)
+            .min(JOB_POLL)
+            .min(overall_deadline - now)
+            .max(Duration::from_millis(1));
+        std::thread::sleep(sleep);
+    }
+
+    // The GUI's stop cleanup (stop(), not just dropping playback state).
+    let mut value = match handle.call(CoreCommand::PlaybackStop) {
+        Ok(value) => value,
+        Err(error) => return (JobState::Failed, None, Some(error_value(error))),
+    };
+    value["requested_seconds"] = json!(seconds);
+    value["elapsed_seconds"] = json!(started.elapsed().as_secs_f64());
+
+    let state = if cancelled {
+        JobState::Cancelled
+    } else if timed_out {
+        JobState::TimedOut
+    } else {
+        JobState::Completed
+    };
+    (state, Some(value), None)
+}
+
+/// Wait for the analysis cursors to process the target revision and flush.
+/// The captured target bounds the wait during continuous live capture.
+fn wait_until_idle(
+    handle: &CoreHandle,
+    registry: &JobRegistry,
+    reporter: &mut ProgressReporter,
+    cancel: &AtomicBool,
+    processor_id: Option<usize>,
+    target_revision: Option<u64>,
+    deadline: Instant,
+) -> (JobState, Option<Value>, Option<Value>) {
+    let begin = match handle.call(CoreCommand::AnalysisWaitBegin {
+        processor_id,
+        target_revision,
+    }) {
+        Ok(value) => value,
+        Err(error) => return failed(error),
+    };
+    let started = Instant::now();
+    let budget = deadline.saturating_duration_since(started);
+    let mut last = begin;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return (JobState::Cancelled, Some(last), None);
+        }
+        match handle.call(CoreCommand::AnalysisWaitCheck) {
+            Ok(value) => {
+                if value["idle"].as_bool() == Some(true) {
+                    return (JobState::Completed, Some(value), None);
+                }
+                last = value;
+            }
+            Err(error) => return (JobState::Failed, Some(last), Some(error_value(error))),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return (JobState::TimedOut, Some(last), None);
+        }
+        if !budget.is_zero() {
+            reporter.report(
+                registry,
+                (started.elapsed().as_secs_f64() / budget.as_secs_f64()).min(1.0),
+            );
+        }
+        let sleep = JOB_POLL.min(deadline - now).max(Duration::from_millis(1));
+        std::thread::sleep(sleep);
+    }
 }
 
 fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreError> {
@@ -687,7 +1532,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "record_for",
-            "description": "Record from the active hardware for a wall-clock duration, then stop. Returns the resulting clips, time range, and document generation; optionally saves the document.",
+            "description": "Record from the active hardware for a wall-clock duration, then stop. Returns the resulting clips, time range, and document generation; optionally saves the document. Waits for completion by default.",
             "inputSchema": schema_object(
                 json!({
                     "seconds": {
@@ -695,10 +1540,80 @@ pub fn tools() -> Value {
                         "exclusiveMinimum": 0,
                         "description": "Recording duration in seconds.",
                     },
+                    "start_time": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Optional playhead position in document seconds before recording.",
+                    },
                     "name": { "type": "string", "description": "Optional clip name." },
                     "output": path_property("Optional .sdr path to save after recording."),
+                    "wait_for_processing": {
+                        "type": "boolean",
+                        "description": "Also wait for processor analysis to catch up (default false).",
+                    },
+                    "timeout_s": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Overall timeout; defaults to the duration plus 30 s.",
+                    },
                 }),
                 json!(["seconds"]),
+            ),
+        },
+        {
+            "name": "play_for",
+            "description": "Play from the playhead for a wall-clock duration, then stop with the GUI's stop cleanup. Waits for completion by default.",
+            "inputSchema": schema_object(
+                json!({
+                    "seconds": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Playback duration in seconds.",
+                    },
+                    "start_time": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Optional playhead position in document seconds before playing.",
+                    },
+                    "timeout_s": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Overall timeout; defaults to the duration plus 30 s.",
+                    },
+                }),
+                json!(["seconds"]),
+            ),
+        },
+        {
+            "name": "processor_wait_until_idle",
+            "description": "Wait until analysis cursors have processed every chunk present when the wait began and queued GPU work is flushed. The captured target bounds the wait during continuous live capture. Waits for completion by default.",
+            "inputSchema": schema_object(
+                json!({
+                    "processor_id": u64_property("Optional processor to wait for; omit for all processors."),
+                    "target_revision": u64_property("Document generation to wait for; defaults to the current one and may not be newer."),
+                    "timeout_s": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Timeout in seconds (default 30).",
+                    },
+                }),
+                json!([]),
+            ),
+        },
+        {
+            "name": "job_status",
+            "description": "Return one job by ID, or all known jobs when job_id is omitted.",
+            "inputSchema": schema_object(
+                json!({ "job_id": u64_property("Job ID; omit to list jobs.") }),
+                json!([]),
+            ),
+        },
+        {
+            "name": "job_cancel",
+            "description": "Request cancellation of a running job. The job still finalizes through the core's stop path and returns a structured status with any partial result.",
+            "inputSchema": schema_object(
+                json!({ "job_id": u64_property("Job ID to cancel.") }),
+                json!(["job_id"]),
             ),
         },
         {
@@ -915,6 +1830,10 @@ mod tests {
             "hardware_configure",
             "hardware_set_active",
             "record_for",
+            "play_for",
+            "processor_wait_until_idle",
+            "job_status",
+            "job_cancel",
             "document_new",
             "document_open",
             "document_save",
@@ -1213,5 +2132,289 @@ mod tests {
         core.tick();
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Job registry / long-running call tests (synthetic source, no hardware)
+    // ------------------------------------------------------------------
+
+    fn spawn_synthetic_core() -> (CoreHandle, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        use crate::hardware::SyntheticSource;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let (handle_sender, handle_receiver) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let mut core =
+                crate::core::Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+            let (job_sender, job_receiver) = std::sync::mpsc::channel();
+            handle_sender
+                .send(CoreHandle::new(job_sender))
+                .expect("test holds the receiver");
+            while !stop_thread.load(Ordering::SeqCst) {
+                crate::core::drain_commands(&job_receiver, &mut core);
+                core.tick();
+                std::thread::sleep(core.tick_interval());
+            }
+            core.shutdown();
+        });
+        (handle_receiver.recv().unwrap(), stop, join)
+    }
+
+    #[derive(Clone)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ServeHarness {
+        writer: std::os::unix::net::UnixStream,
+        buffer: Arc<Mutex<Vec<u8>>>,
+        serve: std::thread::JoinHandle<()>,
+    }
+
+    impl ServeHarness {
+        fn start(handle: CoreHandle) -> Self {
+            let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let closed = Arc::new(AtomicBool::new(false));
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let output = SharedBuffer(buffer.clone());
+            let serve = std::thread::spawn(move || {
+                serve(io::BufReader::new(reader), output, &handle, &closed);
+            });
+            ServeHarness {
+                writer,
+                buffer,
+                serve,
+            }
+        }
+
+        fn send(&mut self, value: Value) {
+            writeln!(self.writer, "{value}").unwrap();
+            self.writer.flush().unwrap();
+        }
+
+        fn responses(&self) -> Vec<Value> {
+            let bytes = self.buffer.lock().unwrap().clone();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            // The writer is another thread: ignore a trailing partial line.
+            let complete = match text.rfind('\n') {
+                Some(index) => &text[..=index],
+                None => "",
+            };
+            complete
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn wait_for_id(&self, id: u64, timeout: Duration) -> Value {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if let Some(response) = self
+                    .responses()
+                    .into_iter()
+                    .find(|response| response["id"] == id)
+                {
+                    return response;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no response for id {id} within {timeout:?}");
+        }
+
+        fn finish(self) {
+            drop(self.writer);
+            self.serve.join().unwrap();
+        }
+    }
+
+    fn stop_core(stop: Arc<AtomicBool>, join: std::thread::JoinHandle<()>) {
+        stop.store(true, Ordering::SeqCst);
+        join.join().unwrap();
+    }
+
+    fn tool_call(id: u64, name: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        })
+    }
+
+    #[test]
+    fn job_registry_tracks_progress_completion_and_cancel() {
+        let registry = JobRegistry::default();
+        let (job_id, cancel) = registry.register("record_for");
+        assert_eq!(registry.running_jobs(), 1);
+
+        registry.set_progress(job_id, 0.5);
+        let running = registry.snapshot(job_id).unwrap();
+        assert_eq!(running["state"], "running");
+        assert_eq!(running["progress"], 0.5);
+
+        let cancelled = registry.cancel(job_id).unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(cancel.load(Ordering::SeqCst));
+
+        // The worker finalizes and must keep the cancelled state.
+        let finished = registry.finish(
+            job_id,
+            JobState::Completed,
+            Some(json!({ "partial": true })),
+            None,
+        );
+        assert_eq!(finished["state"], "cancelled");
+        assert_eq!(finished["result"]["partial"], true);
+        assert_eq!(registry.running_jobs(), 0);
+        assert!(registry.snapshot(999).is_none());
+    }
+
+    #[test]
+    fn serve_play_for_completes_and_reports_job_status() {
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let mut harness = ServeHarness::start(handle);
+
+        harness.send(tool_call(
+            1,
+            "play_for",
+            json!({ "seconds": 0.15, "start_time": 0.0 }),
+        ));
+        let completed = harness.wait_for_id(1, Duration::from_secs(5));
+        assert_eq!(completed["result"]["isError"], false);
+        let job = &completed["result"]["structuredContent"]["job"];
+        assert_eq!(job["state"], "completed");
+        assert_eq!(job["action"], "play_for");
+        assert_eq!(job["result"]["state"], "stopped");
+        assert!(job["result"]["elapsed_seconds"].as_f64().unwrap() >= 0.1);
+
+        // Registry polling and app_status expose the finished job.
+        harness.send(tool_call(
+            2,
+            "job_status",
+            json!({ "job_id": job["job_id"] }),
+        ));
+        let status = harness.wait_for_id(2, Duration::from_secs(5));
+        assert_eq!(
+            status["result"]["structuredContent"]["job"]["state"],
+            "completed"
+        );
+
+        harness.send(tool_call(3, "job_status", json!({})));
+        let all = harness.wait_for_id(3, Duration::from_secs(5));
+        assert_eq!(
+            all["result"]["structuredContent"]["jobs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        harness.finish();
+        stop_core(stop, core_join);
+    }
+
+    #[test]
+    fn serve_honors_cancellation_notification_with_partial_result() {
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let mut harness = ServeHarness::start(handle);
+
+        harness.send(tool_call(
+            1,
+            "play_for",
+            json!({ "seconds": 5.0, "start_time": 0.0 }),
+        ));
+        // Give the worker time to start playback, then cancel the request.
+        std::thread::sleep(Duration::from_millis(80));
+        harness.send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1, "reason": "test cancellation" },
+        }));
+
+        let response = harness.wait_for_id(1, Duration::from_secs(5));
+        let job = &response["result"]["structuredContent"]["job"];
+        assert_eq!(job["state"], "cancelled");
+        // Playback was stopped and a partial result is still returned.
+        assert_eq!(job["result"]["state"], "stopped");
+        assert!(job["result"]["elapsed_seconds"].as_f64().unwrap() < 2.0);
+
+        harness.finish();
+        stop_core(stop, core_join);
+    }
+
+    #[test]
+    fn serve_returns_a_structured_timeout_instead_of_hanging() {
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let mut harness = ServeHarness::start(handle);
+
+        harness.send(tool_call(
+            1,
+            "play_for",
+            json!({ "seconds": 5.0, "timeout_s": 0.1 }),
+        ));
+        let started = Instant::now();
+        let response = harness.wait_for_id(1, Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must not wait for the full duration"
+        );
+        let job = &response["result"]["structuredContent"]["job"];
+        assert_eq!(job["state"], "timed_out");
+        assert_eq!(job["result"]["state"], "stopped");
+
+        harness.finish();
+        stop_core(stop, core_join);
+    }
+
+    #[test]
+    fn serve_rejects_a_conflicting_write_while_a_job_runs() {
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let mut harness = ServeHarness::start(handle);
+
+        harness.send(tool_call(
+            1,
+            "play_for",
+            json!({ "seconds": 2.0, "start_time": 0.0 }),
+        ));
+        // The job is running; a mutating tool must get `busy`.
+        std::thread::sleep(Duration::from_millis(50));
+        harness.send(tool_call(2, "document_new", json!({})));
+        let response = harness.wait_for_id(2, Duration::from_secs(5));
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["structuredContent"]["error"]["code"],
+            "busy"
+        );
+
+        // Reads are still allowed.
+        harness.send(tool_call(3, "app_status", json!({})));
+        let status = harness.wait_for_id(3, Duration::from_secs(5));
+        assert_eq!(status["result"]["isError"], false);
+        assert_eq!(status["result"]["structuredContent"]["mode"], "headless");
+        assert!(
+            !status["result"]["structuredContent"]["running_jobs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Cancel so the session can finish promptly.
+        harness.send(tool_call(4, "job_cancel", json!({ "job_id": 1 })));
+        let _ = harness.wait_for_id(4, Duration::from_secs(5));
+        let _ = harness.wait_for_id(1, Duration::from_secs(5));
+
+        harness.finish();
+        stop_core(stop, core_join);
     }
 }
