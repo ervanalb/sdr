@@ -137,6 +137,6 @@ pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
     FmDemodulator, Istft, RealIstft, RealResampler, RealStft, ReassignedSpectrogram, Resampler,
-    RowPowerSum, RowQuantiles, Spectrogram, SpectrumAverager, Stft,
+    RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, Stft,
 };
 pub use slice::{TypedBufferSlice, TypedElement};

@@ -47,26 +47,24 @@ pub struct SpectrogramLevels {
     pipeline: wgpu::ComputePipeline,
 }
 
-impl SpectrogramLevels {
-    /// Build the smoothing pass for a clip.
+/// Device pipeline shared by every clip with the same smoothing coefficient
+/// and dB bounds.
+///
+/// The coefficient and bounds are baked into the shader, so the pipeline is
+/// keyed by them. Each [`SpectrogramLevels`] still owns its level buffer, which
+/// carries the per-clip smoothing state.
+#[derive(Debug)]
+pub struct SpectrogramLevelsPipeline {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl SpectrogramLevelsPipeline {
+    /// Build the smoothing pipeline for a coefficient and dB bounds.
     ///
     /// `alpha` is the per-row EMA coefficient and the dB bounds define the
     /// clamp range.
-    pub fn new(device: &Device, alpha: f32, db_floor: f32, db_ceiling: f32) -> SpectrogramLevels {
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Waterfall Levels Buffer"),
-            size: LEVEL_BUFFER_BYTES,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        let initial = [f32::NAN, f32::NAN, DEFAULT_MIN_DB, DEFAULT_MAX_DB];
-        buffer
-            .slice(..)
-            .get_mapped_range_mut()
-            .expect("levels buffer map")
-            .copy_from_slice(bytemuck::cast_slice(&initial));
-        buffer.unmap();
-
+    pub fn new(device: &Device, alpha: f32, db_floor: f32, db_ceiling: f32) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Waterfall Levels Bind Group Layout"),
             entries: &[
@@ -109,11 +107,48 @@ impl SpectrogramLevels {
             compilation_options: Default::default(),
             cache: None,
         });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+}
+
+impl SpectrogramLevels {
+    /// Build the smoothing pass for a clip.
+    ///
+    /// `alpha` is the per-row EMA coefficient and the dB bounds define the
+    /// clamp range.
+    pub fn new(device: &Device, alpha: f32, db_floor: f32, db_ceiling: f32) -> SpectrogramLevels {
+        Self::with_pipeline(
+            device,
+            &SpectrogramLevelsPipeline::new(device, alpha, db_floor, db_ceiling),
+        )
+    }
+
+    /// Build a per-clip levels buffer around a shared device pipeline.
+    pub fn with_pipeline(
+        device: &Device,
+        pipeline: &SpectrogramLevelsPipeline,
+    ) -> SpectrogramLevels {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Waterfall Levels Buffer"),
+            size: LEVEL_BUFFER_BYTES,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        let initial = [f32::NAN, f32::NAN, DEFAULT_MIN_DB, DEFAULT_MAX_DB];
+        buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("levels buffer map")
+            .copy_from_slice(bytemuck::cast_slice(&initial));
+        buffer.unmap();
 
         SpectrogramLevels {
             buffer,
-            bind_group_layout,
-            pipeline,
+            bind_group_layout: pipeline.bind_group_layout.clone(),
+            pipeline: pipeline.pipeline.clone(),
         }
     }
 

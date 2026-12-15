@@ -106,6 +106,6 @@ pub use reassigned::ReassignedSpectrogram;
 pub use resampler::{RealResampler, Resampler};
 pub use row_power::RowPowerSum;
 pub use row_quantiles::RowQuantiles;
-pub use spectrogram::Spectrogram;
+pub use spectrogram::{Spectrogram, SpectrogramPipelines};
 pub use spectrum_average::SpectrumAverager;
 pub use stft::Stft;

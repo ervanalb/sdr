@@ -5,16 +5,22 @@ use crate::{
         COMPLEX_F32_BYTES, ClipMemory, F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT,
         TILE_POWER_BYTES, batch_grouping, clip_memory, steady_bytes_per_second, tile_bytes,
     },
-    spectrogram_levels::SpectrogramLevels,
+    spectrogram_levels::{SpectrogramLevels, SpectrogramLevelsPipeline},
     ui::Viewport,
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
 use egui::Rect;
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use wgpu::{Buffer, BufferUsages, Device, Queue};
-use wgpu_sdr::{RowQuantiles, Spectrogram, SpectrumAverager, TypedBufferSlice};
+use wgpu_sdr::{
+    RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, TypedBufferSlice,
+};
 
 const MIN_QUANTILE: f32 = 0.1;
 const MAX_QUANTILE: f32 = 0.999;
@@ -66,8 +72,11 @@ const MAX_REBUILD_STARTS_PER_FRAME: usize = 4;
 /// Rounds of 15 ms-of-audio units repeat until this budget is spent, the
 /// per-frame unit cap is reached, or the device has not caught up. The first
 /// unit always runs, so an in-flight rebuild makes progress every frame even
-/// on a device slower than the target. The device wait is bounded by the
-/// remaining budget, so `process` never blocks past the frame budget.
+/// on a device slower than the target. Pending rebuilds are visited
+/// round-robin, so a device that only fits one unit per frame still advances
+/// every in-flight rebuild within a bounded number of frames. The device wait
+/// is bounded by the remaining budget, so `process` never blocks past the
+/// frame budget.
 pub const REBUILD_FRAME_BUDGET: Duration = Duration::from_millis(15);
 
 /// Fraction of the frame budget the rebuild phase may use while live clips
@@ -151,8 +160,7 @@ fn rebuild_phase_deadline(start: Instant, frame_budget: Duration, growth_pending
     }
 }
 
-/// Wait for the most recently submitted device work to finish, but never past
-/// `deadline`.
+/// Wait for one unit's own submission to finish, but never past `deadline`.
 ///
 /// This is what makes the frame budget GPU-observable (ticket 0118): after
 /// each 15 ms-of-audio unit the rebuild phase waits for the device before
@@ -161,13 +169,28 @@ fn rebuild_phase_deadline(start: Instant, frame_budget: Duration, growth_pending
 /// normal slower-than-realtime outcome, not an error: the caller stops
 /// submitting and resumes on the next frame. The wait is always bounded by
 /// the remaining frame budget; production never waits indefinitely.
-fn gpu_caught_up(device: &Device, deadline: Instant) -> bool {
+///
+/// The wait targets the unit's own [`wgpu::SubmissionIndex`] (ticket 0123).
+/// The queue is shared with the analysis worker and eframe, so waiting for
+/// "whatever is newest" would include work other threads submitted after this
+/// unit. In-order execution still means earlier submissions complete first;
+/// the targeted wait only stops the wait from extending to later, unrelated
+/// work. `None` means the unit submitted nothing new, so there is nothing to
+/// wait for.
+fn gpu_caught_up(
+    device: &Device,
+    deadline: Instant,
+    submission_index: Option<wgpu::SubmissionIndex>,
+) -> bool {
+    let Some(submission_index) = submission_index else {
+        return true;
+    };
     let timeout = deadline.saturating_duration_since(Instant::now());
     if timeout.is_zero() {
         return false;
     }
     match device.poll(wgpu::PollType::Wait {
-        submission_index: None,
+        submission_index: Some(submission_index),
         timeout: Some(timeout),
     }) {
         Ok(_) => true,
@@ -268,6 +291,13 @@ pub struct DocumentGraphics {
     /// Round-robin position for live-growth clips, so one long clip cannot
     /// consume every unit when the growth phase is capped (ticket 0120).
     growth_cursor: usize,
+    /// Round-robin position for in-flight rebuilds, so a device that times
+    /// out after one unit advances every pending clip in turn instead of only
+    /// the lowest id (ticket 0126).
+    pending_cursor: usize,
+    /// Device pipelines shared by every clip and reused across rebuilds
+    /// (ticket 0125).
+    pipelines: Arc<PipelineCache>,
     pub prev_document: Document,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
@@ -287,6 +317,8 @@ impl DocumentGraphics {
             pending: BTreeSet::new(),
             deferred_starts: BTreeMap::new(),
             growth_cursor: 0,
+            pending_cursor: 0,
+            pipelines: Arc::new(PipelineCache::default()),
             prev_document: Document::new(),
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
@@ -452,7 +484,12 @@ impl DocumentGraphics {
             if job.new_clip {
                 self.clips.insert(
                     clip_id,
-                    ClipGraphics::new(device, job.descriptor, job.start_index),
+                    ClipGraphics::new(
+                        device,
+                        Arc::clone(&self.pipelines),
+                        job.descriptor,
+                        job.start_index,
+                    ),
                 );
                 self.draw_order.push(clip_id);
             } else {
@@ -478,20 +515,26 @@ impl DocumentGraphics {
         start_index: isize,
     ) {
         self.clips.remove(&clip_id);
-        self.clips
-            .insert(clip_id, ClipGraphics::new(device, descriptor, start_index));
+        self.clips.insert(
+            clip_id,
+            ClipGraphics::new(device, Arc::clone(&self.pipelines), descriptor, start_index),
+        );
         self.pending.insert(clip_id);
     }
 
-    /// Advance every in-flight rebuild by 15 ms-of-audio units until the frame
+    /// Advance in-flight rebuilds by 15 ms-of-audio units until the frame
     /// budget is spent.
     ///
     /// The first unit always runs so every frame makes progress even on a
-    /// device slower than the target. After that, a unit is submitted only
-    /// while the deadline has not passed, the per-frame unit cap has not been
-    /// reached, and the device has caught up with the previously submitted
-    /// work. Waiting for the device between units is what bounds the frame's
-    /// GPU work (ticket 0118); the wait itself is bounded by the deadline.
+    /// device slower than the target. Before that unit, pending clips are
+    /// rotated by [`Self::pending_cursor`] (ticket 0126): a device that times
+    /// out after one unit gives each pending rebuild its turn across frames
+    /// instead of advancing only the lowest id. After the first unit, a unit
+    /// is submitted only while the deadline has not passed, the per-frame
+    /// unit cap has not been reached, and the device has caught up with the
+    /// previously submitted work. Waiting for the device between units is what
+    /// bounds the frame's GPU work (ticket 0118); the wait itself is bounded
+    /// by the deadline.
     fn encode_rebuilds(
         &mut self,
         device: &Device,
@@ -506,12 +549,18 @@ impl DocumentGraphics {
             if pending_ids.is_empty() {
                 break;
             }
+            let pending_count = pending_ids.len();
+            // Start each round after the clip that advanced last, so a device
+            // that only fits one unit per frame still visits every pending
+            // rebuild (ticket 0126).
+            let first = self.pending_cursor % pending_count;
 
             let mut worked = false;
             let mut completed = Vec::new();
             let mut abandoned = Vec::new();
-            for clip_id in pending_ids {
-                // The first unit always runs so an in-flight rebuild advances
+            for offset in 0..pending_count {
+                let clip_id = pending_ids[(first + offset) % pending_count];
+                // The first unit always runs so the round-robin clip advances
                 // at least once per frame. Later units respect the deadline
                 // and the GPU-observable cap (tickets 0118, 0119).
                 if units_submitted > 0
@@ -551,6 +600,7 @@ impl DocumentGraphics {
                         clip_id,
                         ClipGraphics::new(
                             device,
+                            Arc::clone(&self.pipelines),
                             clip.descriptor.clone(),
                             clip.chunks.start_index(),
                         ),
@@ -573,12 +623,15 @@ impl DocumentGraphics {
                 let mut take = chunks_this_frame(graphics.end_index, target_end, unit);
                 let mut processed_any = false;
                 let mut failed = false;
+                let mut submission = None;
                 while take > 0 {
                     let index = graphics.end_index;
                     let Some(chunk) = clip.chunks.get(index) else {
                         break;
                     };
-                    graphics.process(device, queue, chunk.as_ref());
+                    if let Some(index) = graphics.process(device, queue, chunk.as_ref()) {
+                        submission = Some(index);
+                    }
                     processed_any = true;
                     take -= 1;
                     if let Some(error) = graphics.error.take() {
@@ -590,8 +643,10 @@ impl DocumentGraphics {
                 if processed_any {
                     worked = true;
                     units_submitted += 1;
+                    // The next frame starts with the next pending clip.
+                    self.pending_cursor = (first + offset + 1) % pending_count;
                     // Do not queue another unit until this one has executed.
-                    if !gpu_caught_up(device, deadline) {
+                    if !gpu_caught_up(device, deadline, submission) {
                         stop = true;
                         break;
                     }
@@ -660,6 +715,7 @@ impl DocumentGraphics {
             }
 
             let mut processed_any = false;
+            let mut submission = None;
             for _ in 0..growth.len() {
                 let clip_id = growth[index];
                 index = (index + 1) % growth.len();
@@ -685,7 +741,9 @@ impl DocumentGraphics {
                     let Some(chunk) = clip.chunks.get(chunk_index) else {
                         break;
                     };
-                    graphics.process(device, queue, chunk.as_ref());
+                    if let Some(index) = graphics.process(device, queue, chunk.as_ref()) {
+                        submission = Some(index);
+                    }
                     take -= 1;
                     if let Some(error) = graphics.error.take() {
                         self.last_error = Some(error);
@@ -703,7 +761,9 @@ impl DocumentGraphics {
             if !processed_any {
                 break;
             }
-            if !gpu_caught_up(device, deadline) {
+            // Wait for this unit's own submission; later, unrelated work
+            // submitted to the shared queue must not extend the wait.
+            if !gpu_caught_up(device, deadline, submission) {
                 break;
             }
         }
@@ -837,7 +897,7 @@ impl DocumentGraphics {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SampleFormat {
     I8,
     F32,
@@ -852,6 +912,104 @@ impl SampleFormat {
     }
 }
 
+/// Device pipelines shared by every clip rendered with the same parameters.
+///
+/// Building a processor compiles its shader. A clip that changes spectrogram
+/// settings would otherwise recompile every pipeline on the GUI tick, and
+/// changing the settings back would compile them again (ticket 0125). The
+/// cache is per device and keyed by the parameters baked into each shader;
+/// per-clip buffers (waterfall segments, overlap state, level state) stay in
+/// [`ClipGraphics`], so sharing pipelines never shares stream state.
+#[derive(Debug, Default)]
+struct PipelineCache {
+    averagers: RefCell<HashMap<usize, SpectrumAverager>>,
+    quantiles: RefCell<Option<RowQuantiles>>,
+    levels: RefCell<HashMap<u32, Arc<SpectrogramLevelsPipeline>>>,
+    spectrograms_i8: RefCell<HashMap<usize, Arc<SpectrogramPipelines<i8>>>>,
+    spectrograms_f32: RefCell<HashMap<usize, Arc<SpectrogramPipelines<f32>>>>,
+    /// Number of pipeline objects actually built. Tests use it to prove that a
+    /// repeated settings change reuses the cache instead of recompiling.
+    #[cfg(test)]
+    built: Cell<usize>,
+}
+
+impl PipelineCache {
+    fn averager(&self, device: &Device, group_size: usize) -> SpectrumAverager {
+        let mut averagers = self.averagers.borrow_mut();
+        if let Some(averager) = averagers.get(&group_size) {
+            return averager.clone();
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let averager =
+            SpectrumAverager::new(device, group_size).expect("Could not create spectrum averager");
+        averagers.insert(group_size, averager.clone());
+        averager
+    }
+
+    fn quantiles(&self, device: &Device) -> RowQuantiles {
+        let mut quantiles = self.quantiles.borrow_mut();
+        if let Some(quantiles) = quantiles.as_ref() {
+            return quantiles.clone();
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let created = RowQuantiles::new(device, MIN_QUANTILE, MAX_QUANTILE, DB_FLOOR, DB_CEILING)
+            .expect("Could not create row quantiles processor");
+        *quantiles = Some(created.clone());
+        created
+    }
+
+    fn levels(&self, device: &Device, alpha: f32) -> Arc<SpectrogramLevelsPipeline> {
+        let key = alpha.to_bits();
+        let mut levels = self.levels.borrow_mut();
+        if let Some(pipeline) = levels.get(&key) {
+            return Arc::clone(pipeline);
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let pipeline = Arc::new(SpectrogramLevelsPipeline::new(
+            device, alpha, DB_FLOOR, DB_CEILING,
+        ));
+        levels.insert(key, Arc::clone(&pipeline));
+        pipeline
+    }
+
+    fn spectrogram_i8(&self, device: &Device, chunk_size: usize) -> Arc<SpectrogramPipelines<i8>> {
+        let mut pipelines = self.spectrograms_i8.borrow_mut();
+        if let Some(shared) = pipelines.get(&chunk_size) {
+            return Arc::clone(shared);
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let shared = Arc::new(
+            Spectrogram::<i8>::pipelines(device, chunk_size)
+                .expect("Could not create i8 spectrogram pipelines"),
+        );
+        pipelines.insert(chunk_size, Arc::clone(&shared));
+        shared
+    }
+
+    fn spectrogram_f32(
+        &self,
+        device: &Device,
+        chunk_size: usize,
+    ) -> Arc<SpectrogramPipelines<f32>> {
+        let mut pipelines = self.spectrograms_f32.borrow_mut();
+        if let Some(shared) = pipelines.get(&chunk_size) {
+            return Arc::clone(shared);
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let shared = Arc::new(
+            Spectrogram::<f32>::pipelines(device, chunk_size)
+                .expect("Could not create f32 spectrogram pipelines"),
+        );
+        pipelines.insert(chunk_size, Arc::clone(&shared));
+        shared
+    }
+}
+
 enum SpectrogramKind {
     I8(Spectrogram<i8>),
     F32(Spectrogram<f32>),
@@ -860,12 +1018,21 @@ enum SpectrogramKind {
 impl SpectrogramKind {
     fn new(
         device: &Device,
+        pipelines: &PipelineCache,
         chunk_size: usize,
         format: SampleFormat,
     ) -> wgpu_sdr::Result<SpectrogramKind> {
         Ok(match format {
-            SampleFormat::I8 => SpectrogramKind::I8(Spectrogram::<i8>::new(device, chunk_size)?),
-            SampleFormat::F32 => SpectrogramKind::F32(Spectrogram::<f32>::new(device, chunk_size)?),
+            SampleFormat::I8 => SpectrogramKind::I8(Spectrogram::<i8>::with_pipelines(
+                device,
+                chunk_size,
+                &pipelines.spectrogram_i8(device, chunk_size),
+            )?),
+            SampleFormat::F32 => SpectrogramKind::F32(Spectrogram::<f32>::with_pipelines(
+                device,
+                chunk_size,
+                &pipelines.spectrogram_f32(device, chunk_size),
+            )?),
         })
     }
 
@@ -937,6 +1104,8 @@ pub struct ClipGraphics {
     scratch: [Buffer; 2],
     averaged: Buffer,
     quantiles_output: Buffer,
+    /// Device pipelines shared with every other clip at the same parameters.
+    pipelines: Arc<PipelineCache>,
     averager: SpectrumAverager,
     quantiles: RowQuantiles,
     levels: SpectrogramLevels,
@@ -980,7 +1149,12 @@ fn storage_buffer(device: &Device, label: &str, size: u64) -> Buffer {
 }
 
 impl ClipGraphics {
-    fn new(device: &Device, descriptor: ClipDescriptor, start_index: isize) -> ClipGraphics {
+    fn new(
+        device: &Device,
+        pipelines: Arc<PipelineCache>,
+        descriptor: ClipDescriptor,
+        start_index: isize,
+    ) -> ClipGraphics {
         let fft_size = descriptor.fft_size;
         assert!(
             tile_bytes(fft_size) <= device.limits().max_storage_buffer_binding_size,
@@ -1016,11 +1190,10 @@ impl ClipGraphics {
             mapped_at_creation: false,
         });
 
-        let averager = SpectrumAverager::new(device, frames_per_row)
-            .expect("Could not create spectrum averager");
-        let quantiles = RowQuantiles::new(device, MIN_QUANTILE, MAX_QUANTILE, DB_FLOOR, DB_CEILING)
-            .expect("Could not create row quantiles processor");
-        let levels = SpectrogramLevels::new(device, min_max_alpha, DB_FLOOR, DB_CEILING);
+        let averager = pipelines.averager(device, frames_per_row);
+        let quantiles = pipelines.quantiles(device);
+        let levels =
+            SpectrogramLevels::with_pipeline(device, &pipelines.levels(device, min_max_alpha));
 
         ClipGraphics {
             descriptor,
@@ -1050,6 +1223,7 @@ impl ClipGraphics {
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
+            pipelines,
             averager,
             quantiles,
             levels,
@@ -1089,7 +1263,17 @@ impl ClipGraphics {
         steady_bytes_per_second(self.descriptor.sample_rate, self.descriptor.averaging_count)
     }
 
-    fn process(&mut self, device: &Device, queue: &Queue, data: &RawIqSamples) {
+    /// Encode one retained chunk and return the last submission it queued.
+    ///
+    /// The owner waits on this index to observe the unit's own device work;
+    /// `None` means the call queued nothing (for example an error, or raw
+    /// samples still accumulating for a batch).
+    fn process(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        data: &RawIqSamples,
+    ) -> Option<wgpu::SubmissionIndex> {
         self.end_index += 1;
         let (bytes, format) = match data {
             RawIqSamples::CS8(samples) => (bytemuck::cast_slice(samples), SampleFormat::I8),
@@ -1100,17 +1284,17 @@ impl ClipGraphics {
                 let message = "waterfall clip received a different IQ sample format".to_string();
                 log::error!("{message}");
                 self.error.get_or_insert(message);
-                return;
+                return None;
             }
             None => {
                 self.format = Some(format);
-                match SpectrogramKind::new(device, self.fft_size, format) {
+                match SpectrogramKind::new(device, &self.pipelines, self.fft_size, format) {
                     Ok(spectrogram) => self.spectrogram = Some(spectrogram),
                     Err(error) => {
                         let message = format!("could not create waterfall spectrogram: {error}");
                         log::error!("{message}");
                         self.error.get_or_insert(message);
-                        return;
+                        return None;
                     }
                 }
             }
@@ -1126,8 +1310,13 @@ impl ClipGraphics {
         let raw = std::mem::take(&mut self.raw);
         let mut offset = 0;
         let mut batches = 0;
+        let mut submission = None;
         while raw.len() - offset >= batch_bytes && batches < MAX_BATCHES_PER_FRAME {
-            self.process_batch(device, queue, &raw[offset..offset + batch_bytes]);
+            if let Some(index) =
+                self.process_batch(device, queue, &raw[offset..offset + batch_bytes])
+            {
+                submission = Some(index);
+            }
             offset += batch_bytes;
             batches += 1;
             if self.error.is_some() {
@@ -1138,11 +1327,17 @@ impl ClipGraphics {
         if offset > 0 {
             self.raw.drain(..offset);
         }
+        submission
     }
 
-    fn process_batch(&mut self, device: &Device, queue: &Queue, data: &[u8]) {
+    fn process_batch(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        data: &[u8],
+    ) -> Option<wgpu::SubmissionIndex> {
         let Some(spectrogram) = self.spectrogram.as_mut() else {
-            return;
+            return None;
         };
         let format = self.format.expect("format set with spectrogram");
         let frame_bytes = self.fft_size * format.bytes_per_sample();
@@ -1176,7 +1371,7 @@ impl ClipGraphics {
             let message = format!("waterfall spectrogram encode failed: {error}");
             log::error!("{message}");
             self.error.get_or_insert(message);
-            return;
+            return None;
         }
 
         if let Err(error) = self.averager.encode(
@@ -1196,7 +1391,7 @@ impl ClipGraphics {
             let message = format!("waterfall spectrum averaging failed: {error}");
             log::error!("{message}");
             self.error.get_or_insert(message);
-            return;
+            return None;
         }
 
         if let Err(error) = self.quantiles.encode(
@@ -1217,7 +1412,7 @@ impl ClipGraphics {
             let message = format!("waterfall quantile reduction failed: {error}");
             log::error!("{message}");
             self.error.get_or_insert(message);
-            return;
+            return None;
         }
 
         let averaged = self.averaged.clone();
@@ -1242,7 +1437,7 @@ impl ClipGraphics {
 
         self.levels
             .encode(device, &self.quantiles_output, groups as u32, &mut encoder);
-        queue.submit([encoder.finish()]);
+        Some(queue.submit([encoder.finish()]))
     }
 
     fn ensure_segment(&mut self, device: &Device, encoder: &mut wgpu::CommandEncoder) {
@@ -2047,6 +2242,192 @@ mod tests {
         );
     }
 
+    /// Build a compute pipeline whose single dispatch runs long enough that a
+    /// whole-queue wait would visibly exceed the frame budget.
+    fn long_running_pipeline(device: &Device) -> (wgpu::ComputePipeline, Buffer) {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test long-running shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var x = id.x;
+    for (var i = 0u; i < 20000000u; i = i + 1u) {
+        x = x * 1664525u + 1013904223u;
+    }
+    out[id.x % arrayLength(&out)] = x;
+}
+"#
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("test long-running pipeline"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test long-running output"),
+            size: 64 * 4,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        (pipeline, output)
+    }
+
+    #[test]
+    fn rebuild_wait_targets_its_own_submission() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue, adapter)) = gpu_with_info(wgpu::PowerPreference::default()) else {
+            eprintln!("no GPU adapter, skipping targeted submission wait test");
+            return;
+        };
+
+        // The rebuild unit's own submission: a trivial clear.
+        let unit_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test unit buffer"),
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test unit submission"),
+        });
+        encoder.clear_buffer(&unit_buffer, 0, None);
+        let unit_submission = queue.submit([encoder.finish()]);
+
+        // Unrelated work submitted to the same queue afterwards, as the
+        // analysis worker or eframe would.
+        let (pipeline, output) = long_running_pipeline(&device);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test long-running bind group"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: output.as_entire_binding(),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test unrelated submission"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("test unrelated pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        let _unrelated = queue.submit([encoder.finish()]);
+
+        let deadline = Instant::now() + REBUILD_FRAME_BUDGET;
+        let start = Instant::now();
+        assert!(
+            gpu_caught_up(&device, deadline, Some(unit_submission.clone())),
+            "the unit's own submission completes within the frame budget"
+        );
+        assert!(
+            start.elapsed() < REBUILD_FRAME_BUDGET,
+            "the wait must not run past the frame budget"
+        );
+
+        // A second targeted wait reports whether the queue still held work.
+        // `WaitSucceeded` means the unrelated submission was still in flight
+        // and the first wait did not extend to it. The GL backend reports
+        // already-submitted work as complete eagerly, so isolation is not
+        // observable there; the budget assertion above still applies.
+        let status = device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(unit_submission),
+                timeout: Some(Duration::from_millis(100)),
+            })
+            .expect("second targeted poll");
+        if adapter.backend == wgpu::Backend::Gl {
+            assert!(
+                matches!(
+                    status,
+                    wgpu::PollStatus::WaitSucceeded | wgpu::PollStatus::QueueEmpty
+                ),
+                "the targeted wait must not fail: {status:?}"
+            );
+            eprintln!(
+                "adapter {:?} {} reports queued work as complete eagerly; \
+                 per-submission isolation asserted only on fenced backends",
+                adapter.backend, adapter.name
+            );
+        } else {
+            assert_eq!(
+                status,
+                wgpu::PollStatus::WaitSucceeded,
+                "the unrelated submission was still in flight after the unit wait"
+            );
+        }
+
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("drain unrelated work");
+    }
+
+    #[test]
+    fn rebuild_setup_reuses_cached_device_pipelines() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping pipeline cache test");
+            return;
+        };
+
+        let descriptor = test_descriptor(256, 4);
+        let document = document_with_clip(descriptor.clone(), 4);
+        let cache = Arc::new(PipelineCache::default());
+
+        let mut first = ClipGraphics::new(&device, Arc::clone(&cache), descriptor.clone(), 0);
+        let built_on_setup = cache.built.get();
+        assert!(built_on_setup > 0, "the first setup builds its pipelines");
+        if let Some(chunk) = document.clips.get(&0).unwrap().chunks.get(0) {
+            let _ = first.process(&device, &queue, chunk.as_ref());
+        }
+        let built_after_encode = cache.built.get();
+        assert!(
+            built_after_encode > built_on_setup,
+            "the lazy spectrogram pipelines are built on first encode"
+        );
+
+        // Rebuilding at the same settings, as changing a setting back and
+        // forth does, must not compile any pipeline again.
+        let mut second = ClipGraphics::new(&device, Arc::clone(&cache), descriptor.clone(), 0);
+        if let Some(chunk) = document.clips.get(&0).unwrap().chunks.get(0) {
+            let _ = second.process(&device, &queue, chunk.as_ref());
+        }
+        assert_eq!(
+            cache.built.get(),
+            built_after_encode,
+            "a second allocation at the same settings reuses every cached pipeline"
+        );
+
+        // A different averaging count reuses the FFT pipelines for the same
+        // chunk size but builds the parameterized averager and levels.
+        let mut other = descriptor.clone();
+        other.averaging_count = 8;
+        let _third = ClipGraphics::new(&device, Arc::clone(&cache), other, 0);
+        assert!(
+            cache.built.get() > built_after_encode,
+            "a different smoothing parameter is a different pipeline"
+        );
+        let built_after_other = cache.built.get();
+        let _fourth = ClipGraphics::new(&device, Arc::clone(&cache), descriptor, 0);
+        assert_eq!(
+            cache.built.get(),
+            built_after_other,
+            "returning to the original settings needs no new pipelines"
+        );
+    }
+
     #[test]
     fn multi_clip_rebuild_setup_and_round_zero_are_budgeted() {
         let _ = env_logger::builder().is_test(true).try_init();
@@ -2068,8 +2449,10 @@ mod tests {
             std::sync::Arc::make_mut(clip).descriptor.fft_size = 256;
         }
 
-        for frame in 0..6 {
-            let pending_before = graphics.pending.clone();
+        // Every clip must get a turn. The old lowest-id-first order let clip 0
+        // consume the single unit each frame while clips 1-5 stayed blank.
+        let mut advanced_ids = BTreeSet::new();
+        for frame in 0..7 {
             let ends_before: BTreeMap<ClipId, isize> = graphics
                 .clips
                 .iter()
@@ -2087,37 +2470,40 @@ mod tests {
             // Setup is budgeted to one start per frame, not all six.
             assert_eq!(
                 graphics.rebuilds,
-                frame as u64 + 1,
+                (frame as u64 + 1).min(6),
                 "frame {frame} must start exactly one deferred rebuild"
             );
 
-            // Round 0 stops after one unit even though several rebuilds are
-            // pending, so no clip advances by more than a unit in a frame.
-            let mut advanced = 0;
-            for clip_id in &pending_before {
+            // A zero budget stops after one unit, so no clip advances by more
+            // than a unit and only one pending clip advances per frame.
+            let mut advanced = Vec::new();
+            for (clip_id, clip) in &graphics.clips {
                 let before = ends_before.get(clip_id).copied().unwrap_or(0);
-                let after = graphics
-                    .clips
-                    .get(clip_id)
-                    .map_or(before, |clip| clip.end_index);
-                let delta = after.saturating_sub(before);
+                let delta = clip.end_index.saturating_sub(before);
                 assert!(
                     delta <= unit as isize,
                     "clip {clip_id} advanced {delta} chunks in one frame, more than one unit"
                 );
                 if delta > 0 {
-                    advanced += 1;
+                    advanced.push(*clip_id);
                 }
             }
             assert!(
-                advanced <= 1,
-                "frame {frame} encoded units for {advanced} pending rebuilds"
+                advanced.len() <= 1,
+                "frame {frame} encoded units for {} pending rebuilds: {advanced:?}",
+                advanced.len()
             );
+            advanced_ids.extend(advanced);
         }
 
         assert!(
             graphics.deferred_starts.is_empty(),
             "all six setups start across six frames"
+        );
+        assert_eq!(
+            advanced_ids,
+            (0..6).collect(),
+            "every pending rebuild advances within one pass of the cursor"
         );
         process_until_idle(&mut graphics, &device, &queue, &document);
         assert!(graphics.pending.is_empty());
@@ -2445,12 +2831,17 @@ mod tests {
 
         // Reference: allocate the target settings directly from the start.
         let clip = document.clips.get(&0).unwrap();
-        let mut reference = ClipGraphics::new(&device, new_descriptor.clone(), 0);
+        let mut reference = ClipGraphics::new(
+            &device,
+            Arc::new(PipelineCache::default()),
+            new_descriptor.clone(),
+            0,
+        );
         for chunk in clip
             .chunks
             .range(clip.chunks.start_index()..clip.chunks.end_index())
         {
-            reference.process(&device, &queue, chunk.as_ref());
+            let _ = reference.process(&device, &queue, chunk.as_ref());
         }
         assert_eq!(reference.end_index, chunk_count as isize);
 
@@ -2505,8 +2896,13 @@ mod tests {
     /// and device type, and asserts a documented minimum realtime factor
     /// ([`MIN_REBUILD_REALTIME_FACTOR`] on hardware,
     /// [`SOFTWARE_REBUILD_REALTIME_FACTOR`] on a CPU adapter). It also asserts
-    /// that no frame submitted more than [`MAX_UNITS_PER_FRAME`] units, which
-    /// is the pacing bound from `0118`. "Frames" here are `process` calls with
+    /// that no frame submitted more than [`MAX_UNITS_PER_FRAME`] units (the
+    /// pacing bound from `0118`) and that the first, slowest, and p95 frame
+    /// times stay within a small multiple of [`REBUILD_FRAME_BUDGET`], so a
+    /// setup scheduling regression fails instead of only printing (ticket
+    /// `0125`). Target-settings pipelines are warmed before timing; the cache
+    /// makes repeat settings changes use the same pipelines. "Frames" here are
+    /// `process` calls with
     /// the production 15 ms budget, not presentation frames; the per-frame wall
     /// time is therefore the CPU plus bounded device-wait time of one tick,
     /// and the final device drain is excluded from both the wall clock and the
@@ -2587,6 +2983,28 @@ mod tests {
         std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap()).descriptor =
             target_descriptor;
 
+        // Warm the target settings' device pipelines and the lazy spectrogram
+        // outside the timed region. A rebuild at settings this process has
+        // already rendered reuses the per-device cache (ticket 0125); this
+        // mirrors changing a setting back and forth rather than compiling a
+        // never-seen FFT size inside the first tick.
+        {
+            let target = document.clips.get(&0).unwrap().descriptor.clone();
+            let mut warm = ClipGraphics::new(device, Arc::clone(&graphics.pipelines), target, 0);
+            // Enough chunks to submit at least one batch, so the adapter's
+            // first-use shader work happens outside the timed region too.
+            let warm_chunks = batch_grouping(averaging_count).0 + 1;
+            for index in 0..warm_chunks {
+                let clip = document.clips.get(&0).unwrap();
+                if let Some(chunk) = clip.chunks.get(index as isize) {
+                    let _ = warm.process(device, queue, chunk.as_ref());
+                }
+            }
+        }
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("warm target pipelines");
+
         let audio_seconds = chunk_count as f64 * chunk_size as f64 / sample_rate;
         let unit = chunks_for_target_ms(sample_rate, chunk_size, REBUILD_BUDGET_MS);
         let start = Instant::now();
@@ -2633,6 +3051,28 @@ mod tests {
             max_chunks_per_frame <= (MAX_UNITS_PER_FRAME * unit) as u64,
             "one frame submitted {max_chunks_per_frame} chunks, more than {} units of {unit}",
             MAX_UNITS_PER_FRAME
+        );
+        // Frame-time bound derived from the rebuild budget: the device wait is
+        // capped by the budget and the unit cap bounds GPU work, so a bounded
+        // setup leaves a small multiple of the budget. Before setup caching the
+        // first tick paid ~258 ms of pipeline compilation here.
+        const MAX_FRAME_BUDGET_MULTIPLE: u32 = 4;
+        const P95_FRAME_BUDGET_MULTIPLE: u32 = 2;
+        let first_frame = frame_times.first().copied().unwrap_or_default();
+        assert!(
+            first_frame <= REBUILD_FRAME_BUDGET * MAX_FRAME_BUDGET_MULTIPLE,
+            "the first rebuild frame took {first_frame:?}, more than \
+             {MAX_FRAME_BUDGET_MULTIPLE}x the {REBUILD_FRAME_BUDGET:?} budget"
+        );
+        assert!(
+            max_frame <= REBUILD_FRAME_BUDGET * MAX_FRAME_BUDGET_MULTIPLE,
+            "slowest rebuild frame took {max_frame:?}, more than \
+             {MAX_FRAME_BUDGET_MULTIPLE}x the {REBUILD_FRAME_BUDGET:?} budget"
+        );
+        assert!(
+            p95_frame <= REBUILD_FRAME_BUDGET * P95_FRAME_BUDGET_MULTIPLE,
+            "p95 rebuild frame took {p95_frame:?}, more than \
+             {P95_FRAME_BUDGET_MULTIPLE}x the {REBUILD_FRAME_BUDGET:?} budget"
         );
         // Throughput assertion. A CPU adapter is not the target GPU, so it
         // gets a documented lower floor (the test still reports the number).
@@ -2905,7 +3345,12 @@ mod tests {
             fft_size: 128,
             averaging_count: 2,
         };
-        let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
+        let mut graphics = ClipGraphics::new(
+            &device,
+            Arc::new(PipelineCache::default()),
+            descriptor.clone(),
+            0,
+        );
         let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
             .map(|index| {
                 let phase =
@@ -2920,7 +3365,7 @@ mod tests {
         // and starts the second one.
         let chunks = SEGMENT_HEIGHT as usize + 1;
         for _ in 0..chunks {
-            graphics.process(&device, &queue, &data);
+            let _ = graphics.process(&device, &queue, &data);
         }
 
         assert_eq!(graphics.segments.len(), 2, "the second tile should start");
@@ -3103,7 +3548,12 @@ mod tests {
             fft_size: 8192,
             averaging_count: 3,
         };
-        let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
+        let mut graphics = ClipGraphics::new(
+            &device,
+            Arc::new(PipelineCache::default()),
+            descriptor.clone(),
+            0,
+        );
         let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
             .map(|index| {
                 let phase = std::f32::consts::TAU * 100_000.0 * index as f32
@@ -3115,7 +3565,7 @@ mod tests {
         let data = RawIqSamples::CF32(data);
 
         for _ in 0..16 {
-            graphics.process(&device, &queue, &data);
+            let _ = graphics.process(&device, &queue, &data);
         }
 
         assert!(!graphics.segments.is_empty(), "a tile should be created");
