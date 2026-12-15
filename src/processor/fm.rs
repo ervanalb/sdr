@@ -882,21 +882,28 @@ impl ClipChain {
                 self.enqueue_raw(index, bytes, format, channel_id, false);
                 self.next_chunk_index = Some(index + 1);
             }
-            Some(expected) if index == expected - 1 => {
-                // Another processor joined this chunk before it was flushed.
-                match self.pending.back_mut() {
-                    Some(last) if last.chunk_index == index && !last.replay => {
-                        if !last.participants.contains(&channel_id) {
-                            last.participants.push(channel_id);
-                        }
+            _ => {
+                // Another processor joined a chunk that is still queued. A
+                // processor may enqueue several chunks before a slower peer
+                // reaches the first one, so search the whole pending queue.
+                if let Some(queued) = self
+                    .pending
+                    .iter_mut()
+                    .rev()
+                    .find(|queued| queued.chunk_index == index && !queued.replay)
+                {
+                    if !queued.participants.contains(&channel_id) {
+                        queued.participants.push(channel_id);
                     }
-                    _ => log::error!("FM chain received chunk {index} after it was flushed"),
+                } else if self.next_chunk_index.is_some_and(|next| index < next) {
+                    log::error!("FM chain received chunk {index} after it was flushed");
+                } else {
+                    log::error!(
+                        "FM chain expected chunk {:?} but received {index}",
+                        self.next_chunk_index
+                    );
                 }
             }
-            _ => log::error!(
-                "FM chain expected chunk {:?} but received {index}",
-                self.next_chunk_index
-            ),
         }
     }
 
@@ -1015,6 +1022,7 @@ impl ClipChain {
         );
         fm_perf::add(Field::EncodeStft, encode_start);
         self.stft_passes += 1;
+        fm_perf::bump(Counter::SharedStftPasses);
         if let Err(error) = stft_result {
             log::error!("FM shared STFT encode failed: {error}");
             self.finish_chunk_errors(&pending);
@@ -3039,5 +3047,61 @@ mod tests {
         assert_eq!(late.0, solo_output.0, "late-join replay changed IQ");
         assert_eq!(late.1, solo_output.1, "late-join replay changed audio");
         assert!(!existing_a.0.is_empty() && !existing_b.0.is_empty());
+    }
+    /// A processor may queue several chunks before a slower peer queues the
+    /// first one, as the benchmark and a long catch-up pass do. Every channel
+    /// must still join every queued chunk, and the chunk still costs one
+    /// submission.
+    #[test]
+    fn fm_composite_keeps_every_channel_when_processors_batch_per_processor() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM processor-outer batching test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        let chunks: Vec<_> = (0..3)
+            .map(|index| test_chunk(12_000, index * 13 + 1))
+            .collect();
+        let parameters: Vec<_> = [99.1e6, 99.5e6, 100.0e6, 100.5e6, 100.9e6]
+            .iter()
+            .map(|frequency| fm_parameters(*frequency))
+            .collect();
+        let group = crate::processor::new_processor_group();
+
+        let mut processors = Vec::new();
+        let mut receivers = Vec::new();
+        for parameters in &parameters {
+            let (sender, receiver) = channel();
+            let mut processor = FmProcessor::new(parameters, sender, &device, &queue, group);
+            processor.start_clip(1, &descriptor);
+            receivers.push(receiver);
+            processors.push(Box::new(processor));
+        }
+        // Processor-outer order: each processor queues all chunks before the
+        // next processor queues anything.
+        for processor in &mut processors {
+            for (index, chunk) in chunks.iter().enumerate() {
+                processor.process_chunk(1, index as isize, chunk);
+            }
+        }
+        for processor in &mut processors {
+            processor.flush();
+        }
+
+        let outputs: Vec<_> = receivers.iter().map(collect_output).collect();
+        let first_len = outputs[0].0.len();
+        assert!(first_len > 0, "no output from the first channel");
+        for (index, (iq, audio)) in outputs.iter().enumerate() {
+            assert_eq!(
+                iq.len(),
+                first_len,
+                "channel {index} lost chunks when processors batched"
+            );
+            assert!(!audio.is_empty(), "channel {index} produced no audio");
+        }
+
+        let chain = processors[0].clips[&1].chain.lock().unwrap();
+        assert_eq!(chain.submissions, chunks.len() as u64);
+        assert_eq!(chain.stft_passes, chunks.len() as u64);
     }
 }

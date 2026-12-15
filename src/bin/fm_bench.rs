@@ -506,8 +506,8 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     ));
     out.push_str(&format!(
         "shared STFT passes={} ({:.2}/chunk)\n",
-        fft_chunks,
-        fft_chunks as f64 / steady_chunks as f64
+        steady.counter(Counter::SharedStftPasses),
+        steady.counter(Counter::SharedStftPasses) as f64 / steady_chunks as f64
     ));
     out.push_str(&format!(
         "readbacks={} ({:.1}/s) readback={:.1}MB ({:.1}MB/s) input={:.1}MB\n",

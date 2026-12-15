@@ -111,9 +111,10 @@ pub enum Counter {
     InputBytes,
     ReadbackBytes,
     MaxFftChunksPerSubmission,
+    SharedStftPasses,
 }
 
-const COUNTER_COUNT: usize = Counter::MaxFftChunksPerSubmission as usize + 1;
+const COUNTER_COUNT: usize = Counter::SharedStftPasses as usize + 1;
 
 /// All counters, in enum order.
 pub const ALL_COUNTERS: [Counter; COUNTER_COUNT] = [
@@ -127,6 +128,7 @@ pub const ALL_COUNTERS: [Counter; COUNTER_COUNT] = [
     Counter::InputBytes,
     Counter::ReadbackBytes,
     Counter::MaxFftChunksPerSubmission,
+    Counter::SharedStftPasses,
 ];
 
 const COUNTER_NAMES: [&str; COUNTER_COUNT] = [
@@ -140,6 +142,7 @@ const COUNTER_NAMES: [&str; COUNTER_COUNT] = [
     "input_bytes",
     "readback_bytes",
     "max_fft_chunks_per_submission",
+    "shared_stft_passes",
 ];
 
 static NANOS: [AtomicU64; FIELD_COUNT] = [const { AtomicU64::new(0) }; FIELD_COUNT];
