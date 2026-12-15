@@ -178,6 +178,29 @@ impl Preferences {
     }
 }
 
+/// Why [`PreferencesStore::load`] returned the preferences it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreferencesLoadStatus {
+    /// The file was read and its schema version is supported.
+    Loaded,
+    /// No file exists; defaults were returned.
+    Missing,
+    /// The file could not be read; defaults were returned.
+    Unreadable,
+    /// The file was not valid JSON; defaults were returned.
+    Malformed,
+    /// The file was written by a newer build; defaults were returned, and
+    /// [`PreferencesStore::save`] refuses to overwrite it.
+    UnsupportedVersion { found: u32 },
+}
+
+/// Preferences loaded from disk together with the reason for any fallback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedPreferences {
+    pub preferences: Preferences,
+    pub status: PreferencesLoadStatus,
+}
+
 /// Loads and atomically saves `preferences.json`.
 ///
 /// The explicit path makes the store testable without touching the real user
@@ -207,8 +230,16 @@ impl PreferencesStore {
     /// Load preferences, falling back to defaults on any problem.
     ///
     /// A missing file, unreadable file, malformed JSON, unsupported future
-    /// version, or invalid value logs a warning and never fails.
-    pub fn load(&self) -> Preferences {
+    /// version, or invalid value logs a warning and never fails. The returned
+    /// status distinguishes a normal load from a fallback; in particular,
+    /// [`PreferencesLoadStatus::UnsupportedVersion`] means a newer build wrote
+    /// the file and [`save`](Self::save) will refuse to overwrite it.
+    pub fn load(&self) -> LoadedPreferences {
+        let defaults = || LoadedPreferences {
+            preferences: Preferences::default(),
+            status: PreferencesLoadStatus::Missing,
+        };
+
         let data = match fs::read_to_string(&self.path) {
             Ok(data) => data,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -216,7 +247,7 @@ impl PreferencesStore {
                     "preferences file {} not found; using defaults",
                     self.path.display()
                 );
-                return Preferences::default();
+                return defaults();
             }
             Err(error) => {
                 log::warn!(
@@ -224,7 +255,10 @@ impl PreferencesStore {
                     self.path.display(),
                     error
                 );
-                return Preferences::default();
+                return LoadedPreferences {
+                    preferences: Preferences::default(),
+                    status: PreferencesLoadStatus::Unreadable,
+                };
             }
         };
 
@@ -236,32 +270,61 @@ impl PreferencesStore {
                     self.path.display(),
                     error
                 );
-                return Preferences::default();
+                return LoadedPreferences {
+                    preferences: Preferences::default(),
+                    status: PreferencesLoadStatus::Malformed,
+                };
             }
         };
 
         if preferences.version > CURRENT_VERSION {
             log::warn!(
-                "preferences file {} has unsupported version {} (supported {}); using defaults",
+                "preferences file {} has unsupported version {} (supported {}); using defaults \
+                 and refusing to overwrite it",
                 self.path.display(),
                 preferences.version,
                 CURRENT_VERSION
             );
-            return Preferences::default();
+            return LoadedPreferences {
+                preferences: Preferences::default(),
+                status: PreferencesLoadStatus::UnsupportedVersion {
+                    found: preferences.version,
+                },
+            };
         }
 
         // Normalize a missing/legacy version and repair invalid values.
         preferences.version = CURRENT_VERSION;
         preferences.spectrogram.sanitize();
-        preferences
+        LoadedPreferences {
+            preferences,
+            status: PreferencesLoadStatus::Loaded,
+        }
     }
 
     /// Persist preferences with a temporary file followed by a rename, so a
     /// crash mid-write never leaves a truncated `preferences.json`.
+    ///
+    /// If the existing file declares a version newer than [`CURRENT_VERSION`],
+    /// the write is suppressed with a warning. This build loaded defaults from
+    /// such a file; writing them would silently discard the newer settings.
     pub fn save(&self, preferences: &Preferences) -> io::Result<()> {
         preferences
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
+        if let Some(version) = on_disk_version(&self.path) {
+            if version > CURRENT_VERSION {
+                log::warn!(
+                    "refusing to overwrite preferences file {} written by version {} \
+                     (this build writes version {}); leaving it unchanged",
+                    self.path.display(),
+                    version,
+                    CURRENT_VERSION
+                );
+                return Ok(());
+            }
+        }
 
         let mut normalized = preferences.clone();
         normalized.version = CURRENT_VERSION;
@@ -297,6 +360,21 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
 }
 
+/// Only the schema version, used to decide whether an existing file may be
+/// replaced. Unreadable or unparseable files return `None`, so a corrupt file
+/// can still be repaired by a normal save.
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u32,
+}
+
+fn on_disk_version(path: &Path) -> Option<u32> {
+    let data = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<VersionProbe>(&data)
+        .ok()
+        .map(|probe| probe.version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,7 +405,7 @@ mod tests {
     #[test]
     fn missing_file_loads_defaults() {
         let dir = temp_dir("missing");
-        let preferences = store_in(&dir).load();
+        let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences, Preferences::default());
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
         assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 1.0);
@@ -339,7 +417,7 @@ mod tests {
         let dir = temp_dir("corrupt");
         let path = dir.join(PREFERENCES_FILE_NAME);
         fs::write(&path, b"{ this is not json").unwrap();
-        assert_eq!(store_in(&dir).load(), Preferences::default());
+        assert_eq!(store_in(&dir).load().preferences, Preferences::default());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -348,7 +426,7 @@ mod tests {
         let dir = temp_dir("partial");
         let path = dir.join(PREFERENCES_FILE_NAME);
         fs::write(&path, br#"{"spectrogram":{"target_bin_width_hz":250.0}}"#).unwrap();
-        let preferences = store_in(&dir).load();
+        let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences.version, CURRENT_VERSION);
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 250.0);
         assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 1.0);
@@ -364,7 +442,7 @@ mod tests {
             br#"{"version":1,"future_section":{"x":1},"spectrogram":{"target_bin_width_hz":250.0,"target_memory_mb_per_s_per_msps":2.0,"extra":true}}"#,
         )
         .unwrap();
-        let preferences = store_in(&dir).load();
+        let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 250.0);
         assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 2.0);
 
@@ -373,7 +451,7 @@ mod tests {
             br#"{"version":999,"spectrogram":{"target_bin_width_hz":250.0}}"#,
         )
         .unwrap();
-        assert_eq!(store_in(&dir).load(), Preferences::default());
+        assert_eq!(store_in(&dir).load().preferences, Preferences::default());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -386,7 +464,7 @@ mod tests {
             br#"{"spectrogram":{"target_bin_width_hz":-5.0,"target_memory_mb_per_s_per_msps":2.0}}"#,
         )
         .unwrap();
-        let preferences = store_in(&dir).load();
+        let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
         assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 2.0);
         fs::remove_dir_all(&dir).unwrap();
@@ -405,7 +483,7 @@ mod tests {
         };
 
         store.save(&preferences).unwrap();
-        assert_eq!(store.load(), preferences);
+        assert_eq!(store.load().preferences, preferences);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -434,7 +512,7 @@ mod tests {
             vec![std::ffi::OsString::from(PREFERENCES_FILE_NAME)],
             "temporary file must be renamed away"
         );
-        assert_eq!(store.load(), updated);
+        assert_eq!(store.load().preferences, updated);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -548,5 +626,43 @@ mod tests {
         let targets = preferences.spectrogram_targets();
         assert_eq!(targets.target_bin_width, 125.0);
         assert_eq!(targets.target_megabytes_per_second_per_msps, 4.0);
+    }
+
+    #[test]
+    fn newer_version_file_is_preserved_instead_of_overwritten() {
+        let dir = temp_dir("newer-version");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        let newer = br#"{"version":2,"spectrogram":{"target_bin_width_hz":250.0,"target_memory_mb_per_s_per_msps":4.0}}"#;
+        fs::write(&path, newer).unwrap();
+
+        let store = store_in(&dir);
+        let loaded = store.load();
+        assert_eq!(loaded.preferences, Preferences::default());
+        assert_eq!(
+            loaded.status,
+            PreferencesLoadStatus::UnsupportedVersion { found: 2 }
+        );
+
+        // A save (for example the shutdown save) must leave the newer file
+        // untouched rather than writing defaults over it.
+        store.save(&loaded.preferences).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), newer);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_status_distinguishes_current_missing_and_malformed_files() {
+        let dir = temp_dir("load-status");
+        let store = store_in(&dir);
+        assert_eq!(store.load().status, PreferencesLoadStatus::Missing);
+
+        store.save(&Preferences::default()).unwrap();
+        assert_eq!(store.load().status, PreferencesLoadStatus::Loaded);
+
+        fs::write(store.path(), b"not json").unwrap();
+        assert_eq!(store.load().status, PreferencesLoadStatus::Malformed);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

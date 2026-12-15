@@ -298,7 +298,7 @@ impl Core {
         preferences_store: Option<PreferencesStore>,
     ) -> Core {
         let preferences = match &preferences_store {
-            Some(store) => store.load(),
+            Some(store) => store.load().preferences,
             None => {
                 log::warn!("no config directory available; using default preferences");
                 Preferences::default()
