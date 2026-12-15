@@ -1653,50 +1653,86 @@ impl ProcessorUi for FmUi {
             let time = inspector.time;
 
             if playing {
-                let player = self.player.get_or_insert_with(|| Player {
-                    audio_output: AudioOutput::new().unwrap(),
-                    next_seq_num: chunk_index,
-                    time_adj: 0.,
-                });
-                // Feed new audio data to the audio player
-                let start = player.next_seq_num;
-                let end = (transmission.index(time + AUDIO_LOOKAHEAD_DURATION) as isize)
-                    .min(transmission.chunks.end_index());
-                if end > start {
-                    let bufs =
-                        transmission
-                            .chunks
-                            .range(start..end)
-                            .enumerate()
-                            .map(|(i, chunk)| {
-                                let seq_num = start + i as isize;
-                                AudioBuffer {
-                                    seq_num,
-                                    data: chunk.audio_data.clone(),
-                                }
+                if self.player.is_none() {
+                    match AudioOutput::new() {
+                        Ok(audio_output) => {
+                            self.player = Some(Player {
+                                audio_output,
+                                next_seq_num: chunk_index,
+                                time_adj: 0.,
                             });
-
-                    let FeedResult {
-                        last_played_seq_num,
-                        underrun,
-                    } = player.audio_output.feed(bufs).unwrap(); // TODO replace unwrap
-                    if underrun {
-                        eprintln!("Audio underrun!");
+                        }
+                        Err(error) => {
+                            // No output device (or the stream failed to
+                            // start). Stop playback instead of panicking the
+                            // UI thread; the user can press play again after
+                            // fixing the device.
+                            log::error!("Audio playback unavailable: {error}");
+                            inspector.play_state = PlayState::Paused;
+                        }
                     }
-                    player.next_seq_num = end;
+                }
 
-                    // Look up last_played_seq_num and set_time based on it,
-                    // to keep the inspector time (playhead)
-                    // synchronized to the actual audio rate
-                    if let Some(last_played_seq_num) = last_played_seq_num {
-                        let player_time = transmission.time(last_played_seq_num as f64);
-                        let chunk_time = transmission.time(chunk_index as f64);
-                        // Apply strong LPF since we have relatively poor introspection into audio
-                        let new_adj = (player_time - chunk_time) as f32;
-                        let alpha = 0.0001;
-                        player.time_adj += alpha * (new_adj - player.time_adj);
-                        inspector.time += player.time_adj as f64;
+                let mut audio_failed = false;
+                if let Some(player) = &mut self.player {
+                    // Feed new audio data to the audio player
+                    let start = player.next_seq_num;
+                    let end = (transmission.index(time + AUDIO_LOOKAHEAD_DURATION) as isize)
+                        .min(transmission.chunks.end_index());
+                    if end > start {
+                        let bufs =
+                            transmission
+                                .chunks
+                                .range(start..end)
+                                .enumerate()
+                                .map(|(i, chunk)| {
+                                    let seq_num = start + i as isize;
+                                    AudioBuffer {
+                                        seq_num,
+                                        data: chunk.audio_data.clone(),
+                                    }
+                                });
+
+                        match player.audio_output.feed(bufs) {
+                            Ok(FeedResult {
+                                last_played_seq_num,
+                                underrun,
+                            }) => {
+                                if underrun {
+                                    eprintln!("Audio underrun!");
+                                }
+                                player.next_seq_num = end;
+
+                                // Look up last_played_seq_num and set_time
+                                // based on it, to keep the inspector time
+                                // (playhead) synchronized to the actual audio
+                                // rate.
+                                if let Some(last_played_seq_num) = last_played_seq_num {
+                                    let player_time =
+                                        transmission.time(last_played_seq_num as f64);
+                                    let chunk_time = transmission.time(chunk_index as f64);
+                                    // Apply strong LPF since we have relatively poor
+                                    // introspection into audio
+                                    let new_adj = (player_time - chunk_time) as f32;
+                                    let alpha = 0.0001;
+                                    player.time_adj += alpha * (new_adj - player.time_adj);
+                                    inspector.time += player.time_adj as f64;
+                                }
+                            }
+                            Err(error) => {
+                                // Device loss or a dropped output. Treat it as
+                                // "stop playing" rather than panicking on the
+                                // next feed.
+                                log::error!("Audio playback stopped: {error}");
+                                audio_failed = true;
+                            }
+                        }
                     }
+                }
+
+                if audio_failed {
+                    self.player = None;
+                    inspector.play_state = PlayState::Paused;
                 }
             } else {
                 // Not playing - clear the player
