@@ -20,7 +20,7 @@ use crate::{
     processor::{Processor, ProcessorHistory, ProcessorUi},
     ui::{
         PlayState, StreamTransmissionResponse, TransmissionInspectorState, Viewport,
-        stream_transmission_ui,
+        frequency_drag_value, stream_transmission_ui,
     },
     ui_glyphs,
 };
@@ -75,14 +75,20 @@ impl FmProcessorParameters {
     pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
 
-        ui.label("Frequency (Hz):");
+        ui.label("Frequency:");
         changed |= ui
-            .add(egui::DragValue::new(&mut self.frequency).suffix(" Hz"))
+            .add(frequency_drag_value(
+                &mut self.frequency,
+                0.0..=f64::MAX,
+            ))
             .changed();
 
-        ui.label("Bandwidth (Hz):");
+        ui.label("Bandwidth:");
         changed |= ui
-            .add(egui::DragValue::new(&mut self.bandwidth).suffix(" Hz"))
+            .add(frequency_drag_value(
+                &mut self.bandwidth,
+                0.0..=f64::MAX,
+            ))
             .changed();
 
         ui.label("Squelch (dB):");

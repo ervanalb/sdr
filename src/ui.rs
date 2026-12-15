@@ -1,3 +1,37 @@
+use crate::format::{format_freq_compact, frequency_unit_scale, parse_frequency};
+
+/// Fraction of the currently displayed frequency unit moved per logical pixel
+/// of drag. At 0.01, roughly 100 px moves one displayed unit, and the step
+/// scales by 1000x as the displayed prefix changes.
+pub const FREQUENCY_DRAG_UNIT_FRACTION: f64 = 0.01;
+
+/// A unit-aware frequency entry widget for a value stored in Hz.
+///
+/// The committed value is shown through the shared compact formatter (shared
+/// unit thresholds, at most three decimals, trailing zeros trimmed). Typed
+/// input accepts unit suffixes such as `1090M`, `1.09 GHz`, or `500k` and
+/// rejects negative, malformed, and non-finite values without changing the
+/// committed value. The drag step is derived from the displayed unit, so it
+/// changes by 1000x between Hz/kHz/MHz/GHz.
+pub fn frequency_drag_value<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+) -> egui::DragValue<'a> {
+    let speed = frequency_drag_speed(*value);
+    egui::DragValue::new(value)
+        .range(range)
+        .speed(speed)
+        .max_decimals(3)
+        .custom_formatter(|value, _| format_freq_compact(value))
+        .custom_parser(parse_frequency)
+}
+
+/// Drag speed in Hz per logical pixel for a frequency stored in `freq` Hz.
+/// Derived from the displayed unit so the step tracks the prefix shown.
+pub fn frequency_drag_speed(freq: f64) -> f64 {
+    frequency_unit_scale(freq) * FREQUENCY_DRAG_UNIT_FRACTION
+}
+
 pub fn paint_elided_text(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -193,5 +227,30 @@ impl Viewport {
     }
     pub fn canvas_y(&self, y: f32) -> f64 {
         -(y as f64 - self.translation_y) / self.scale_y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_speed_tracks_the_displayed_unit() {
+        let hz = frequency_drag_speed(500.0);
+        let khz = frequency_drag_speed(20_000.0);
+        let mhz = frequency_drag_speed(20_000_000.0);
+        let ghz = frequency_drag_speed(20_000_000_000.0);
+
+        assert_eq!(hz, 0.01);
+        assert!((khz / hz - 1e3).abs() < 1e-9);
+        assert!((mhz / khz - 1e3).abs() < 1e-9);
+        assert!((ghz / mhz - 1e3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn drag_speed_falls_back_for_invalid_values() {
+        assert_eq!(frequency_drag_speed(-1.0), FREQUENCY_DRAG_UNIT_FRACTION);
+        assert_eq!(frequency_drag_speed(f64::NAN), FREQUENCY_DRAG_UNIT_FRACTION);
+        assert_eq!(frequency_drag_speed(1e12), FREQUENCY_DRAG_UNIT_FRACTION);
     }
 }

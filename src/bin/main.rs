@@ -756,15 +756,32 @@ impl eframe::App for SdrApp {
                                                 |ui| {
                                                     ui.checkbox(&mut stream.active, "Active");
 
+                                                    let frequency_range = stream
+                                                        .frequency_min
+                                                        ..=stream.frequency_max;
+                                                    let sample_rate_range = stream
+                                                        .sample_rate_min
+                                                        ..=stream.sample_rate_max;
+                                                    let bandwidth_range = stream
+                                                        .bandwidth_min
+                                                        ..=stream.bandwidth_max;
+
                                                     if let Some(frequency) = &mut stream.frequency {
-                                                        ui.add(
-                                                            egui::Slider::new(
-                                                                frequency,
-                                                                stream.frequency_min
-                                                                    ..=stream.frequency_max,
-                                                            )
-                                                            .text("Frequency (Hz)"),
-                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add(
+                                                                egui::Slider::new(
+                                                                    frequency,
+                                                                    frequency_range.clone(),
+                                                                )
+                                                                .text("Frequency (Hz)"),
+                                                            );
+                                                            ui.add(
+                                                                sdr::ui::frequency_drag_value(
+                                                                    frequency,
+                                                                    frequency_range,
+                                                                ),
+                                                            );
+                                                        });
                                                         ui.label(
                                                             sdr::format::format_freq_fixed(
                                                                 *frequency,
@@ -776,15 +793,22 @@ impl eframe::App for SdrApp {
                                                     if let Some(sample_rate) =
                                                         &mut stream.sample_rate
                                                     {
-                                                        ui.add(
-                                                            egui::Slider::new(
-                                                                sample_rate,
-                                                                stream.sample_rate_min
-                                                                    ..=stream.sample_rate_max,
-                                                            )
-                                                            .text("Sample Rate (Hz)")
-                                                            .logarithmic(true),
-                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add(
+                                                                egui::Slider::new(
+                                                                    sample_rate,
+                                                                    sample_rate_range.clone(),
+                                                                )
+                                                                .text("Sample Rate (Hz)")
+                                                                .logarithmic(true),
+                                                            );
+                                                            ui.add(
+                                                                sdr::ui::frequency_drag_value(
+                                                                    sample_rate,
+                                                                    sample_rate_range,
+                                                                ),
+                                                            );
+                                                        });
                                                         ui.label(format!(
                                                             "{:.3} Msps",
                                                             *sample_rate / 1e6
@@ -792,15 +816,22 @@ impl eframe::App for SdrApp {
                                                     }
 
                                                     if let Some(bandwidth) = &mut stream.bandwidth {
-                                                        ui.add(
-                                                            egui::Slider::new(
-                                                                bandwidth,
-                                                                stream.bandwidth_min
-                                                                    ..=stream.bandwidth_max,
-                                                            )
-                                                            .text("Bandwidth (Hz)")
-                                                            .logarithmic(true),
-                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add(
+                                                                egui::Slider::new(
+                                                                    bandwidth,
+                                                                    bandwidth_range.clone(),
+                                                                )
+                                                                .text("Bandwidth (Hz)")
+                                                                .logarithmic(true),
+                                                            );
+                                                            ui.add(
+                                                                sdr::ui::frequency_drag_value(
+                                                                    bandwidth,
+                                                                    bandwidth_range,
+                                                                ),
+                                                            );
+                                                        });
                                                         ui.label(
                                                             sdr::format::format_freq_fixed(
                                                                 *bandwidth,
