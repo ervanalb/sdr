@@ -5,6 +5,7 @@ use crate::{
         COMPLEX_F32_BYTES, ClipMemory, F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT,
         TILE_POWER_BYTES, batch_grouping, clip_memory, steady_bytes_per_second, tile_bytes,
     },
+    spectrogram_levels::SpectrogramLevels,
     ui::Viewport,
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
@@ -323,9 +324,6 @@ pub struct ClipGraphics {
     spectra_per_batch: usize,
     groups_per_batch: usize,
     row_period: f64,
-    min_max_alpha: f32,
-    min_db: f32,
-    max_db: f32,
     spectrogram: Option<SpectrogramKind>,
     format: Option<SampleFormat>,
     input_buffer: Buffer,
@@ -333,9 +331,9 @@ pub struct ClipGraphics {
     scratch: [Buffer; 2],
     averaged: Buffer,
     quantiles_output: Buffer,
-    quantiles_staging: Buffer,
     averager: SpectrumAverager,
     quantiles: RowQuantiles,
+    levels: SpectrogramLevels,
     raw: Vec<u8>,
     segments: VecDeque<Segment>,
     next_row: u64,
@@ -413,6 +411,7 @@ impl ClipGraphics {
             .expect("Could not create spectrum averager");
         let quantiles = RowQuantiles::new(device, MIN_QUANTILE, MAX_QUANTILE, DB_FLOOR, DB_CEILING)
             .expect("Could not create row quantiles processor");
+        let levels = SpectrogramLevels::new(device, min_max_alpha, DB_FLOOR, DB_CEILING);
 
         ClipGraphics {
             descriptor,
@@ -423,9 +422,6 @@ impl ClipGraphics {
             spectra_per_batch,
             groups_per_batch,
             row_period,
-            min_max_alpha,
-            min_db: f32::NAN,
-            max_db: f32::NAN,
             spectrogram: None,
             format: None,
             input_buffer,
@@ -445,14 +441,9 @@ impl ClipGraphics {
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
-            quantiles_staging: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Waterfall Quantiles Readback"),
-                size: quantiles_size.max(4),
-                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
             averager,
             quantiles,
+            levels,
             raw: Vec::new(),
             segments: VecDeque::new(),
             next_row,
@@ -623,35 +614,9 @@ impl ClipGraphics {
             self.next_row = first_row + local_row as u64 + 1;
         }
 
-        let quantiles_bytes = groups * QUANTILE_VALUES_PER_GROUP * F32_BYTES;
-        encoder.copy_buffer_to_buffer(
-            &self.quantiles_output,
-            0,
-            &self.quantiles_staging,
-            0,
-            quantiles_bytes,
-        );
+        self.levels
+            .encode(device, &self.quantiles_output, groups as u32, &mut encoder);
         queue.submit([encoder.finish()]);
-
-        let Some(data) = read_back(device, &self.quantiles_staging, quantiles_bytes) else {
-            return;
-        };
-        for group in 0..self.groups_per_batch {
-            let offset = group * (QUANTILE_VALUES_PER_GROUP * F32_BYTES) as usize;
-            let new_min = f32::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]);
-            let new_max = f32::from_le_bytes([
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]);
-            self.update_levels(new_min, new_max);
-        }
     }
 
     fn ensure_segment(&mut self, device: &Device, encoder: &mut wgpu::CommandEncoder) {
@@ -684,21 +649,6 @@ impl ClipGraphics {
         self.segments.push_back(segment);
     }
 
-    fn update_levels(&mut self, new_min: f32, new_max: f32) {
-        let new_min = new_min.clamp(DB_FLOOR, DB_CEILING);
-        let new_max = new_max.clamp(DB_FLOOR, DB_CEILING);
-        if self.min_db.is_finite() && self.max_db.is_finite() && self.min_db <= self.max_db {
-            self.min_db += self.min_max_alpha * (new_min - self.min_db);
-            self.max_db += self.min_max_alpha * (new_max - self.max_db);
-        } else {
-            self.min_db = new_min;
-            self.max_db = new_max;
-        }
-        if self.max_db - self.min_db < 1.0 {
-            self.max_db = self.min_db + 1.0;
-        }
-    }
-
     pub fn draw(
         &self,
         ui: &mut egui::Ui,
@@ -711,17 +661,6 @@ impl ClipGraphics {
     ) -> (egui::Response, Option<egui::Response>) {
         let y_top = viewport.screen_space_y(self.descriptor.freq_max());
         let y_bottom = viewport.screen_space_y(self.descriptor.freq_min());
-
-        let min_db = if self.min_db.is_finite() {
-            self.min_db
-        } else {
-            -100.0
-        };
-        let max_db = if self.max_db.is_finite() && self.max_db > min_db {
-            self.max_db
-        } else {
-            -20.0
-        };
 
         // Tile rectangles are figure-local, so cull fully off-screen tiles
         // against the figure size before they reach the vertex buffer.
@@ -755,8 +694,7 @@ impl ClipGraphics {
                     buffer: segment.buffer.clone(),
                     spectrum_len: self.fft_size as u32,
                     valid_rows: segment.valid_rows,
-                    min_db,
-                    max_db,
+                    levels: self.levels.buffer().clone(),
                 })
             })
             .collect();
@@ -909,37 +847,6 @@ pub fn clip_keeps_hover(
     body_hovered || head_bar_hovered || is_being_dragged
 }
 
-fn read_back(device: &Device, buffer: &Buffer, bytes: u64) -> Option<Vec<u8>> {
-    let slice = buffer.slice(0..bytes);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        sender.send(result).ok();
-    });
-    if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
-        log::error!("Waterfall readback poll failed: {error}");
-        return None;
-    }
-    match receiver.recv() {
-        Ok(Ok(())) => {
-            let view = slice
-                .get_mapped_range()
-                .expect("waterfall readback mapped range unavailable");
-            let data = view.to_vec();
-            drop(view);
-            buffer.unmap();
-            Some(data)
-        }
-        Ok(Err(error)) => {
-            log::error!("Waterfall readback map failed: {error}");
-            None
-        }
-        Err(error) => {
-            log::error!("Waterfall readback callback dropped: {error}");
-            None
-        }
-    }
-}
-
 ///////////////////////////////////////////////////////////////////////////////
 
 pub struct StaticResources {
@@ -1087,7 +994,10 @@ impl egui_wgpu::CallbackTrait for Callback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spectrogram_config::LEVEL_BUFFER_BYTES;
+    use crate::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB, SpectrogramLevels};
     use num_complex::Complex;
+    use std::time::Instant;
 
     fn test_descriptor(fft_size: usize, averaging_count: usize) -> ClipDescriptor {
         ClipDescriptor {
@@ -1306,6 +1216,218 @@ mod tests {
         }))
         .ok()?;
         Some((device, queue))
+    }
+
+    /// Blocking readback of `bytes` from `buffer`, for tests only.
+    fn read_buffer(device: &Device, queue: &Queue, buffer: &Buffer, bytes: u64) -> Vec<u8> {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test readback"),
+            size: bytes,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test readback"),
+        });
+        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
+        queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).ok();
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("readback poll");
+        receiver.recv().expect("readback callback").expect("map");
+        let data = slice
+            .get_mapped_range()
+            .expect("readback mapped range")
+            .to_vec();
+        staging.unmap();
+        data
+    }
+
+    fn read_levels(device: &Device, queue: &Queue, buffer: &Buffer) -> [f32; 4] {
+        let data = read_buffer(device, queue, buffer, LEVEL_BUFFER_BYTES);
+        let values: &[f32] = bytemuck::cast_slice(&data);
+        [values[0], values[1], values[2], values[3]]
+    }
+
+    /// Sequential CPU reference for the GPU level pass.
+    fn cpu_levels(alpha: f32, rows: &[(f32, f32)]) -> [f32; 4] {
+        let mut min_db = f32::NAN;
+        let mut max_db = f32::NAN;
+        for &(new_min, new_max) in rows {
+            let new_min = new_min.clamp(DB_FLOOR, DB_CEILING);
+            let new_max = new_max.clamp(DB_FLOOR, DB_CEILING);
+            if min_db.is_finite() && max_db.is_finite() && min_db <= max_db {
+                min_db += alpha * (new_min - min_db);
+                max_db += alpha * (new_max - max_db);
+            } else {
+                min_db = new_min;
+                max_db = new_max;
+            }
+            if max_db - min_db < 1.0 {
+                max_db = min_db + 1.0;
+            }
+        }
+        let display_min = if min_db.is_finite() {
+            min_db
+        } else {
+            DEFAULT_MIN_DB
+        };
+        let display_max = if max_db.is_finite() && max_db > display_min {
+            max_db
+        } else {
+            DEFAULT_MAX_DB
+        };
+        [min_db, max_db, display_min, display_max]
+    }
+
+    /// Runs batches of two quantile pairs through [SpectrogramLevels].
+    fn gpu_levels(
+        device: &Device,
+        queue: &Queue,
+        alpha: f32,
+        batches: &[[(f32, f32); 2]],
+    ) -> [f32; 4] {
+        let levels = SpectrogramLevels::new(device, alpha, DB_FLOOR, DB_CEILING);
+        let quantiles = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test quantiles"),
+            size: 2 * 2 * F32_BYTES,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for batch in batches {
+            let values: Vec<f32> = batch.iter().flat_map(|pair| [pair.0, pair.1]).collect();
+            queue.write_buffer(&quantiles, 0, bytemuck::cast_slice(&values));
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test levels"),
+            });
+            levels.encode(device, &quantiles, 2, &mut encoder);
+            queue.submit([encoder.finish()]);
+        }
+        read_levels(device, queue, levels.buffer())
+    }
+
+    #[test]
+    fn level_smoothing_matches_the_sequential_cpu_reference() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping level equivalence test");
+            return;
+        };
+
+        // A fixed sequence covering initialization, EMA convergence, the 1 dB
+        // span, and out-of-range clamping.
+        let batches: [[(f32, f32); 2]; 6] = [
+            [(-120.0, -30.0), (-118.0, -28.0)],
+            [(-100.0, -20.0), (-80.0, -10.0)],
+            [(-200.0, 5.0), (-50.1, -50.05)],
+            [(-60.0, -60.0), (-59.0, -58.0)],
+            [(-140.0, 0.0), (-139.5, -0.5)],
+            [(-90.0, -40.0), (-89.0, -39.0)],
+        ];
+        let alpha = 0.125f32;
+        let gpu = gpu_levels(&device, &queue, alpha, &batches);
+        let rows: Vec<(f32, f32)> = batches.iter().flatten().copied().collect();
+        let cpu = cpu_levels(alpha, &rows);
+
+        // Both sides run the same ordered f32 operations. WGSL forbids
+        // reassociation, but a backend may still contract the multiply-add, so
+        // allow 1e-4 dB; the values are bit-identical on the software adapter
+        // used by the test suite.
+        const TOLERANCE: f32 = 1e-4;
+        for (index, (gpu_value, cpu_value)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert!(
+                (gpu_value - cpu_value).abs() <= TOLERANCE,
+                "level {index} differs: GPU {gpu_value} vs CPU {cpu_value} (tolerance {TOLERANCE})"
+            );
+        }
+        assert!(gpu[2].is_finite() && gpu[3].is_finite());
+        assert!(gpu[3] - gpu[2] >= 1.0 - TOLERANCE);
+    }
+
+    #[test]
+    fn level_state_starts_at_the_draw_fallback() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping level fallback test");
+            return;
+        };
+        let levels = SpectrogramLevels::new(&device, 0.25, DB_FLOOR, DB_CEILING);
+        let values = read_levels(&device, &queue, levels.buffer());
+        assert!(values[0].is_nan() && values[1].is_nan());
+        assert_eq!(values[2], DEFAULT_MIN_DB);
+        assert_eq!(values[3], DEFAULT_MAX_DB);
+    }
+
+    #[test]
+    #[ignore = "timing measurement; run explicitly with --ignored"]
+    fn level_readback_wait_measurement() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping level wait measurement");
+            return;
+        };
+
+        // The removed path forced a device-wide wait per batch: submit, then
+        // map and block. The current path only submits, so a run of batches
+        // queues without a round trip. Measure both on the same device.
+        let source = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wait measurement source"),
+            size: 16,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wait measurement staging"),
+            size: 16,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let batches = 64u32;
+
+        let start = Instant::now();
+        for _ in 0..batches {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wait measurement"),
+            });
+            encoder.copy_buffer_to_buffer(&source, 0, &staging, 0, 16);
+            queue.submit([encoder.finish()]);
+            let slice = staging.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                sender.send(result).ok();
+            });
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            receiver.recv().expect("callback").expect("map");
+            drop(slice.get_mapped_range().expect("mapped range"));
+            staging.unmap();
+        }
+        let with_wait = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..batches {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wait measurement"),
+            });
+            encoder.copy_buffer_to_buffer(&source, 0, &staging, 0, 16);
+            queue.submit([encoder.finish()]);
+        }
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("drain");
+        let without_wait = start.elapsed();
+
+        eprintln!(
+            "levels: {batches} batches with per-batch readback wait {with_wait:?}; \
+             submit only {without_wait:?}"
+        );
     }
 
     #[test]
@@ -1545,13 +1667,14 @@ mod tests {
             segment.valid_rows <= SEGMENT_HEIGHT,
             "rows must fit in one tile"
         );
+        let levels = read_levels(&device, &queue, graphics.levels.buffer());
         assert!(
-            graphics.min_db.is_finite() && graphics.max_db.is_finite(),
+            levels[0].is_finite() && levels[1].is_finite(),
             "adaptive levels should be initialized"
         );
         assert!(
-            graphics.max_db > graphics.min_db,
-            "adaptive range should be non-empty"
+            levels[3] > levels[2],
+            "adaptive display range should be non-empty"
         );
         assert_eq!(graphics.end_index, 16);
     }

@@ -2798,6 +2798,7 @@ dependencies = [
  "env_logger",
  "hound",
  "log",
+ "naga",
  "num-complex",
  "png",
  "pollster 1.0.3",

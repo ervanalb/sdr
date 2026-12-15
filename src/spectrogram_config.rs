@@ -28,6 +28,9 @@ pub const F32_BYTES: u64 = 4;
 pub const COMPLEX_F32_BYTES: u64 = 8;
 /// Min and max values written per averaged row by the quantile reduction.
 pub const QUANTILE_VALUES_PER_GROUP: u64 = 2;
+/// Bytes in the GPU-resident adaptive level buffer: `f32` state and rendered
+/// min/max values. See [`crate::spectrogram_levels`].
+pub const LEVEL_BUFFER_BYTES: u64 = 4 * F32_BYTES;
 
 /// Errors from validating explicit per-clip spectrogram settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,8 +200,8 @@ pub fn max_fft_size_for_device(max_storage_buffer_binding_size: u64) -> usize {
 /// category.
 ///
 /// Basis: the storage buffers `ClipGraphics` allocates (waterfall tiles plus
-/// the input, spectrum, two scratch, averaged, quantile output, and quantile
-/// readback buffers) and the buffers internal to the wgpu-sdr `Spectrogram`
+/// the input, spectrum, two scratch, averaged, quantile output, and adaptive
+/// level buffers) and the buffers internal to the wgpu-sdr `Spectrogram`
 /// processor (window, twiddle table, and overlap state) when it exists.
 ///
 /// Excluded: pipelines, bind groups, shader modules, textures, the CPU-side
@@ -248,8 +251,9 @@ pub fn tile_bytes(fft_size: usize) -> u64 {
 /// Mirrors `ClipGraphics::new`: input (`batch_fft_chunks * fft * complex`),
 /// spectrum output (`spectra_per_batch * fft * f32`), two scratch buffers
 /// (`spectra_per_batch * fft * complex` each), averaged rows
-/// (`groups_per_batch * fft * f32`), and the quantile output plus its staging
-/// readback (`groups_per_batch * 2 * f32` each).
+/// (`groups_per_batch * fft * f32`), the quantile output
+/// (`groups_per_batch * 2 * f32`), and the GPU-resident level buffer
+/// ([`LEVEL_BUFFER_BYTES`]).
 pub fn working_buffer_bytes(fft_size: usize, averaging_count: usize) -> u64 {
     let (batch_fft_chunks, spectra_per_batch, groups_per_batch) =
         batch_grouping(averaging_count.max(1));
@@ -267,8 +271,7 @@ pub fn working_buffer_bytes(fft_size: usize, averaging_count: usize) -> u64 {
     let averaged = (groups_per_batch as u64)
         .saturating_mul(fft)
         .saturating_mul(F32_BYTES);
-    let quantiles = 2u64
-        .saturating_mul(groups_per_batch as u64)
+    let quantiles = (groups_per_batch as u64)
         .saturating_mul(QUANTILE_VALUES_PER_GROUP)
         .saturating_mul(F32_BYTES);
     input
@@ -276,6 +279,7 @@ pub fn working_buffer_bytes(fft_size: usize, averaging_count: usize) -> u64 {
         .saturating_add(scratch)
         .saturating_add(averaged)
         .saturating_add(quantiles)
+        .saturating_add(LEVEL_BUFFER_BYTES)
 }
 
 /// Assemble a [`ClipMemory`] from a clip's settings, the number of currently
@@ -740,7 +744,8 @@ mod tests {
             + 8 * 8192 * F32_BYTES
             + 2 * 8 * 8192 * COMPLEX_F32_BYTES
             + 8192 * F32_BYTES
-            + 2 * QUANTILE_VALUES_PER_GROUP * F32_BYTES;
+            + QUANTILE_VALUES_PER_GROUP * F32_BYTES
+            + LEVEL_BUFFER_BYTES;
         assert_eq!(working_buffer_bytes(8192, 8), expected);
         // The tile is allocated at full SEGMENT_HEIGHT regardless of valid
         // rows, so an empty clip has no tile bytes while a partial tile counts
