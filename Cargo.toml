@@ -1,3 +1,7 @@
+[workspace]
+members = ["wgpu-sdr"]
+resolver = "3"
+
 [package]
 name = "sdr"
 version = "0.1.0"
@@ -14,7 +18,7 @@ path = "src/bin/main.rs"
 [dependencies]
 soapysdr = "0.4.5"
 num-complex = { version = "0.4", features = ["serde", "bytemuck"] }
-wgpu-sdr = { path = "../wgpu-sdr" }
+wgpu-sdr = { path = "wgpu-sdr" }
 eframe = { version = "0.38.0", default-features = false, features = [
     "default_fonts",
     "wgpu",
