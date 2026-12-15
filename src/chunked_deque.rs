@@ -128,14 +128,20 @@ impl<T> ChunkedDeque<T> {
         let chunk = Arc::make_mut(self.chunks.back_mut().unwrap());
         chunk[end_offset_in_chunk] = Some(value);
 
-        self.end_index += 1;
+        self.end_index = self
+            .end_index
+            .checked_add(1)
+            .expect("ChunkedDeque end index overflow");
     }
 
     pub fn push_front(&mut self, value: T)
     where
         T: Clone,
     {
-        let new_start_idx = self.start_index - 1;
+        let new_start_idx = self
+            .start_index
+            .checked_sub(1)
+            .expect("ChunkedDeque start index underflow");
         let new_start_offset_in_chunk = new_start_idx.rem_euclid(CHUNK_SIZE as isize) as usize;
 
         if self.is_empty() || new_start_offset_in_chunk == CHUNK_SIZE - 1 {
@@ -145,7 +151,7 @@ impl<T> ChunkedDeque<T> {
         let chunk = Arc::make_mut(self.chunks.front_mut().unwrap());
         chunk[new_start_offset_in_chunk] = Some(value);
 
-        self.start_index -= 1;
+        self.start_index = new_start_idx;
     }
 
     pub fn pop_back(&mut self) -> Option<T>
@@ -536,6 +542,45 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(actual, vec![7, 42]);
     }
+
+    /// Mirrors the serialized field layout so a test can craft an index range
+    /// no in-memory `ChunkedDeque` can represent without overflowing.
+    #[derive(Serialize)]
+    struct RawDeque<T> {
+        elements: Vec<T>,
+        start_index: isize,
+    }
+
+    #[test]
+    fn deserializer_rejects_an_index_range_that_would_overflow() {
+        let raw = RawDeque {
+            elements: vec![1i32],
+            start_index: isize::MAX,
+        };
+
+        let bytes = postcard::to_stdvec(&raw).unwrap();
+        assert!(postcard::from_bytes::<ChunkedDeque<i32>>(&bytes).is_err());
+
+        // The legacy v1 reader uses bincode, which takes the same seq visitor.
+        let bytes = bincode::serialize(&raw).unwrap();
+        assert!(bincode::deserialize::<ChunkedDeque<i32>>(&bytes).is_err());
+    }
+
+    #[test]
+    fn deserializer_accepts_an_index_range_that_fits() {
+        // `isize::MAX - 1` plus one element ends at `isize::MAX`; it must not
+        // be treated as corrupt.
+        let raw = RawDeque {
+            elements: vec![7i32],
+            start_index: isize::MAX - 1,
+        };
+
+        let bytes = postcard::to_stdvec(&raw).unwrap();
+        let restored: ChunkedDeque<i32> = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.start_index(), isize::MAX - 1);
+        assert_eq!(restored.end_index(), isize::MAX);
+        assert_eq!(restored.get(isize::MAX - 1), Some(&7));
+    }
 }
 
 impl<T: Serialize> Serialize for ChunkedDeque<T> {
@@ -564,8 +609,23 @@ impl<'de, T: Deserialize<'de> + Clone> Deserialize<'de> for ChunkedDeque<T> {
         struct ChunkedDequeVisitor<T>(std::marker::PhantomData<T>);
 
         impl<T: Clone> ChunkedDequeVisitor<T> {
-            fn from_parts(elements: Vec<T>, start_index: isize) -> ChunkedDeque<T> {
-                // Reconstruct the ChunkedDeque by pushing elements
+            /// Rebuild from the serialized parts. The index range is checked
+            /// before any `push_back`, so a hostile `start_index` cannot
+            /// overflow (and panic in debug builds) during decoding. The
+            /// serialized range must satisfy
+            /// `start_index.checked_add(elements.len())`.
+            fn from_parts(
+                elements: Vec<T>,
+                start_index: isize,
+            ) -> Result<ChunkedDeque<T>, &'static str> {
+                let element_count = isize::try_from(elements.len())
+                    .map_err(|_| "ChunkedDeque element count exceeds isize")?;
+                start_index
+                    .checked_add(element_count)
+                    .ok_or("ChunkedDeque index range overflows isize")?;
+
+                // Reconstruct the ChunkedDeque by pushing elements. The
+                // checked range above makes these increments safe.
                 let mut deque = ChunkedDeque::new();
                 deque.start_index = start_index;
                 deque.end_index = start_index;
@@ -574,7 +634,7 @@ impl<'de, T: Deserialize<'de> + Clone> Deserialize<'de> for ChunkedDeque<T> {
                     deque.push_back(element);
                 }
 
-                deque
+                Ok(deque)
             }
         }
 
@@ -610,7 +670,7 @@ impl<'de, T: Deserialize<'de> + Clone> Deserialize<'de> for ChunkedDeque<T> {
                 let start_index =
                     start_index.ok_or_else(|| de::Error::missing_field("start_index"))?;
 
-                Ok(Self::from_parts(elements, start_index))
+                Ok(Self::from_parts(elements, start_index).map_err(de::Error::custom)?)
             }
 
             // Formats such as bincode encode structs as a sequence of fields
@@ -626,7 +686,7 @@ impl<'de, T: Deserialize<'de> + Clone> Deserialize<'de> for ChunkedDeque<T> {
                     .next_element::<isize>()?
                     .ok_or_else(|| de::Error::invalid_length(1, &self))?;
 
-                Ok(Self::from_parts(elements, start_index))
+                Ok(Self::from_parts(elements, start_index).map_err(de::Error::custom)?)
             }
         }
 
