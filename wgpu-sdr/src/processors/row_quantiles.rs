@@ -71,7 +71,7 @@ const BINS: u32 = WORKGROUP_SIZE;
 /// See the [module documentation](self) for the algorithm, an example, and the
 /// buffer contract, and the
 /// [processor conventions](crate::processors) for the shared API shape.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RowQuantiles {
     low_quantile: f32,
     high_quantile: f32,

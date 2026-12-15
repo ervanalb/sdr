@@ -30,6 +30,13 @@ wgpu = "30"
 Each processor's module documentation contains an overview, a complete example,
 and its exact buffer contract. Run `cargo doc --open` to read it.
 
+Pipelines bake their parameters into the shader, so building one compiles.
+`Spectrogram::<T>::pipelines` builds the FFT and state-update pipelines for a
+chunk size once; `Spectrogram::<T>::with_pipelines` then creates independent
+streams (each with its own window, twiddle, and overlap-state buffers) that
+share them. `SpectrumAverager` and `RowQuantiles` are `Clone` for the same
+reason: a configured instance can be reused across streams.
+
 ## Example: a spectrogram
 
 Processors record work into a command encoder that the caller submits. They

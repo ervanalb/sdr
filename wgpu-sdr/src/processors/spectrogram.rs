@@ -149,31 +149,35 @@ pub struct Spectrogram<T> {
     _input: PhantomData<T>,
 }
 
-impl<T> Spectrogram<T> {
+/// Device pipelines shared by every [`Spectrogram`] with the same chunk size
+/// and input type.
+///
+/// Building the FFT stage and state-update pipelines compiles their shaders.
+/// A caller that runs several streams at one settings combination builds these
+/// once and passes them to [`Spectrogram::<f32>::with_pipelines`] or
+/// [`Spectrogram::<i8>::with_pipelines`] for each instance. Each
+/// [`Spectrogram`] still owns its window, twiddle, and overlap-state buffers,
+/// so instances remain independent.
+#[derive(Debug)]
+pub struct SpectrogramPipelines<T> {
+    chunk_size: u32,
+    input_sample_bytes: u64,
+    window: Vec<f32>,
+    twiddles: Vec<f32>,
+    bind_group_layout: wgpu::BindGroupLayout,
+    stages: Vec<shared::StagePipeline>,
+    state_pipeline: wgpu::ComputePipeline,
+    state_workgroups: u32,
+    buffer_alignment: u64,
+    max_frames: u32,
+    max_binding_size: u64,
+    _input: PhantomData<T>,
+}
+
+impl<T> SpectrogramPipelines<T> {
     fn build(device: &wgpu::Device, chunk_size: usize, input: InputKind) -> Result<Self> {
         let (chunk_size, plan) = shared::plan(chunk_size)?;
         let limits = shared::device_limits(device, &plan, chunk_size)?;
-
-        let window = shared::hann_window(chunk_size);
-
-        let window_buffer = shared::storage_buffer(
-            device,
-            "wgpu-sdr spectrogram window",
-            bytemuck::cast_slice(&window),
-            wgpu::BufferUsages::STORAGE,
-        );
-        let twiddle_buffer = shared::storage_buffer(
-            device,
-            "wgpu-sdr spectrogram twiddles",
-            bytemuck::cast_slice(plan.twiddles()),
-            wgpu::BufferUsages::STORAGE,
-        );
-        let state_buffer = shared::storage_buffer(
-            device,
-            "wgpu-sdr spectrogram overlap state",
-            &vec![0u8; chunk_size as usize * 4],
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
 
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let write = wgpu::BufferBindingType::Storage { read_only: false };
@@ -208,10 +212,9 @@ impl<T> Spectrogram<T> {
 
         Ok(Self {
             chunk_size,
-            chunk_bytes: u64::from(chunk_size) * input.sample_bytes,
-            window: window_buffer,
-            twiddles: twiddle_buffer,
-            state: state_buffer,
+            input_sample_bytes: input.sample_bytes,
+            window: shared::hann_window(chunk_size),
+            twiddles: plan.twiddles().to_vec(),
             bind_group_layout,
             stages,
             state_pipeline,
@@ -219,6 +222,60 @@ impl<T> Spectrogram<T> {
             buffer_alignment: limits.buffer_alignment,
             max_frames: limits.max_frames,
             max_binding_size: limits.max_binding_size,
+            _input: PhantomData,
+        })
+    }
+}
+
+impl<T> Spectrogram<T> {
+    fn build(device: &wgpu::Device, chunk_size: usize, input: InputKind) -> Result<Self> {
+        let pipelines = SpectrogramPipelines::build(device, chunk_size, input)?;
+        Self::from_pipelines(device, chunk_size, &pipelines)
+    }
+
+    fn from_pipelines(
+        device: &wgpu::Device,
+        chunk_size: usize,
+        pipelines: &SpectrogramPipelines<T>,
+    ) -> Result<Self> {
+        if chunk_size != pipelines.chunk_size as usize {
+            return Err(Error::InvalidParameter {
+                name: "chunk_size",
+                reason: "must match the shared pipelines' chunk size",
+            });
+        }
+        let window_buffer = shared::storage_buffer(
+            device,
+            "wgpu-sdr spectrogram window",
+            bytemuck::cast_slice(&pipelines.window),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let twiddle_buffer = shared::storage_buffer(
+            device,
+            "wgpu-sdr spectrogram twiddles",
+            bytemuck::cast_slice(&pipelines.twiddles),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let state_buffer = shared::storage_buffer(
+            device,
+            "wgpu-sdr spectrogram overlap state",
+            &vec![0u8; chunk_size * 4],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+
+        Ok(Self {
+            chunk_size: pipelines.chunk_size,
+            chunk_bytes: u64::from(pipelines.chunk_size) * pipelines.input_sample_bytes,
+            window: window_buffer,
+            twiddles: twiddle_buffer,
+            state: state_buffer,
+            bind_group_layout: pipelines.bind_group_layout.clone(),
+            stages: pipelines.stages.clone(),
+            state_pipeline: pipelines.state_pipeline.clone(),
+            state_workgroups: pipelines.state_workgroups,
+            buffer_alignment: pipelines.buffer_alignment,
+            max_frames: pipelines.max_frames,
+            max_binding_size: pipelines.max_binding_size,
             _input: PhantomData,
         })
     }
@@ -489,6 +546,27 @@ impl Spectrogram<f32> {
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
         Self::build(device, chunk_size, shared::F32_INPUT)
     }
+
+    /// Build the pipelines shared by every `f32` spectrogram with this chunk
+    /// size.
+    pub fn pipelines(
+        device: &wgpu::Device,
+        chunk_size: usize,
+    ) -> Result<SpectrogramPipelines<f32>> {
+        SpectrogramPipelines::build(device, chunk_size, shared::F32_INPUT)
+    }
+
+    /// Build a spectrogram around device pipelines from [`Self::pipelines`].
+    ///
+    /// `chunk_size` must equal the pipelines' chunk size. The instance owns
+    /// its own window, twiddle, and overlap-state buffers.
+    pub fn with_pipelines(
+        device: &wgpu::Device,
+        chunk_size: usize,
+        pipelines: &SpectrogramPipelines<f32>,
+    ) -> Result<Self> {
+        Self::from_pipelines(device, chunk_size, pipelines)
+    }
 }
 
 impl Spectrogram<i8> {
@@ -497,6 +575,24 @@ impl Spectrogram<i8> {
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
         Self::build(device, chunk_size, shared::I8_INPUT)
+    }
+
+    /// Build the pipelines shared by every `i8` spectrogram with this chunk
+    /// size.
+    pub fn pipelines(device: &wgpu::Device, chunk_size: usize) -> Result<SpectrogramPipelines<i8>> {
+        SpectrogramPipelines::build(device, chunk_size, shared::I8_INPUT)
+    }
+
+    /// Build a spectrogram around device pipelines from [`Self::pipelines`].
+    ///
+    /// `chunk_size` must equal the pipelines' chunk size. The instance owns
+    /// its own window, twiddle, and overlap-state buffers.
+    pub fn with_pipelines(
+        device: &wgpu::Device,
+        chunk_size: usize,
+        pipelines: &SpectrogramPipelines<i8>,
+    ) -> Result<Self> {
+        Self::from_pipelines(device, chunk_size, pipelines)
     }
 }
 

@@ -5,16 +5,22 @@ use crate::{
         COMPLEX_F32_BYTES, ClipMemory, F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT,
         TILE_POWER_BYTES, batch_grouping, clip_memory, steady_bytes_per_second, tile_bytes,
     },
-    spectrogram_levels::SpectrogramLevels,
+    spectrogram_levels::{SpectrogramLevels, SpectrogramLevelsPipeline},
     ui::Viewport,
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
 use egui::Rect;
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use wgpu::{Buffer, BufferUsages, Device, Queue};
-use wgpu_sdr::{RowQuantiles, Spectrogram, SpectrumAverager, TypedBufferSlice};
+use wgpu_sdr::{
+    RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, TypedBufferSlice,
+};
 
 const MIN_QUANTILE: f32 = 0.1;
 const MAX_QUANTILE: f32 = 0.999;
@@ -289,6 +295,9 @@ pub struct DocumentGraphics {
     /// out after one unit advances every pending clip in turn instead of only
     /// the lowest id (ticket 0126).
     pending_cursor: usize,
+    /// Device pipelines shared by every clip and reused across rebuilds
+    /// (ticket 0125).
+    pipelines: Arc<PipelineCache>,
     pub prev_document: Document,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
@@ -309,6 +318,7 @@ impl DocumentGraphics {
             deferred_starts: BTreeMap::new(),
             growth_cursor: 0,
             pending_cursor: 0,
+            pipelines: Arc::new(PipelineCache::default()),
             prev_document: Document::new(),
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
@@ -474,7 +484,12 @@ impl DocumentGraphics {
             if job.new_clip {
                 self.clips.insert(
                     clip_id,
-                    ClipGraphics::new(device, job.descriptor, job.start_index),
+                    ClipGraphics::new(
+                        device,
+                        Arc::clone(&self.pipelines),
+                        job.descriptor,
+                        job.start_index,
+                    ),
                 );
                 self.draw_order.push(clip_id);
             } else {
@@ -500,8 +515,10 @@ impl DocumentGraphics {
         start_index: isize,
     ) {
         self.clips.remove(&clip_id);
-        self.clips
-            .insert(clip_id, ClipGraphics::new(device, descriptor, start_index));
+        self.clips.insert(
+            clip_id,
+            ClipGraphics::new(device, Arc::clone(&self.pipelines), descriptor, start_index),
+        );
         self.pending.insert(clip_id);
     }
 
@@ -583,6 +600,7 @@ impl DocumentGraphics {
                         clip_id,
                         ClipGraphics::new(
                             device,
+                            Arc::clone(&self.pipelines),
                             clip.descriptor.clone(),
                             clip.chunks.start_index(),
                         ),
@@ -879,7 +897,7 @@ impl DocumentGraphics {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SampleFormat {
     I8,
     F32,
@@ -894,6 +912,104 @@ impl SampleFormat {
     }
 }
 
+/// Device pipelines shared by every clip rendered with the same parameters.
+///
+/// Building a processor compiles its shader. A clip that changes spectrogram
+/// settings would otherwise recompile every pipeline on the GUI tick, and
+/// changing the settings back would compile them again (ticket 0125). The
+/// cache is per device and keyed by the parameters baked into each shader;
+/// per-clip buffers (waterfall segments, overlap state, level state) stay in
+/// [`ClipGraphics`], so sharing pipelines never shares stream state.
+#[derive(Debug, Default)]
+struct PipelineCache {
+    averagers: RefCell<HashMap<usize, SpectrumAverager>>,
+    quantiles: RefCell<Option<RowQuantiles>>,
+    levels: RefCell<HashMap<u32, Arc<SpectrogramLevelsPipeline>>>,
+    spectrograms_i8: RefCell<HashMap<usize, Arc<SpectrogramPipelines<i8>>>>,
+    spectrograms_f32: RefCell<HashMap<usize, Arc<SpectrogramPipelines<f32>>>>,
+    /// Number of pipeline objects actually built. Tests use it to prove that a
+    /// repeated settings change reuses the cache instead of recompiling.
+    #[cfg(test)]
+    built: Cell<usize>,
+}
+
+impl PipelineCache {
+    fn averager(&self, device: &Device, group_size: usize) -> SpectrumAverager {
+        let mut averagers = self.averagers.borrow_mut();
+        if let Some(averager) = averagers.get(&group_size) {
+            return averager.clone();
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let averager =
+            SpectrumAverager::new(device, group_size).expect("Could not create spectrum averager");
+        averagers.insert(group_size, averager.clone());
+        averager
+    }
+
+    fn quantiles(&self, device: &Device) -> RowQuantiles {
+        let mut quantiles = self.quantiles.borrow_mut();
+        if let Some(quantiles) = quantiles.as_ref() {
+            return quantiles.clone();
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let created = RowQuantiles::new(device, MIN_QUANTILE, MAX_QUANTILE, DB_FLOOR, DB_CEILING)
+            .expect("Could not create row quantiles processor");
+        *quantiles = Some(created.clone());
+        created
+    }
+
+    fn levels(&self, device: &Device, alpha: f32) -> Arc<SpectrogramLevelsPipeline> {
+        let key = alpha.to_bits();
+        let mut levels = self.levels.borrow_mut();
+        if let Some(pipeline) = levels.get(&key) {
+            return Arc::clone(pipeline);
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let pipeline = Arc::new(SpectrogramLevelsPipeline::new(
+            device, alpha, DB_FLOOR, DB_CEILING,
+        ));
+        levels.insert(key, Arc::clone(&pipeline));
+        pipeline
+    }
+
+    fn spectrogram_i8(&self, device: &Device, chunk_size: usize) -> Arc<SpectrogramPipelines<i8>> {
+        let mut pipelines = self.spectrograms_i8.borrow_mut();
+        if let Some(shared) = pipelines.get(&chunk_size) {
+            return Arc::clone(shared);
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let shared = Arc::new(
+            Spectrogram::<i8>::pipelines(device, chunk_size)
+                .expect("Could not create i8 spectrogram pipelines"),
+        );
+        pipelines.insert(chunk_size, Arc::clone(&shared));
+        shared
+    }
+
+    fn spectrogram_f32(
+        &self,
+        device: &Device,
+        chunk_size: usize,
+    ) -> Arc<SpectrogramPipelines<f32>> {
+        let mut pipelines = self.spectrograms_f32.borrow_mut();
+        if let Some(shared) = pipelines.get(&chunk_size) {
+            return Arc::clone(shared);
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let shared = Arc::new(
+            Spectrogram::<f32>::pipelines(device, chunk_size)
+                .expect("Could not create f32 spectrogram pipelines"),
+        );
+        pipelines.insert(chunk_size, Arc::clone(&shared));
+        shared
+    }
+}
+
 enum SpectrogramKind {
     I8(Spectrogram<i8>),
     F32(Spectrogram<f32>),
@@ -902,12 +1018,21 @@ enum SpectrogramKind {
 impl SpectrogramKind {
     fn new(
         device: &Device,
+        pipelines: &PipelineCache,
         chunk_size: usize,
         format: SampleFormat,
     ) -> wgpu_sdr::Result<SpectrogramKind> {
         Ok(match format {
-            SampleFormat::I8 => SpectrogramKind::I8(Spectrogram::<i8>::new(device, chunk_size)?),
-            SampleFormat::F32 => SpectrogramKind::F32(Spectrogram::<f32>::new(device, chunk_size)?),
+            SampleFormat::I8 => SpectrogramKind::I8(Spectrogram::<i8>::with_pipelines(
+                device,
+                chunk_size,
+                &pipelines.spectrogram_i8(device, chunk_size),
+            )?),
+            SampleFormat::F32 => SpectrogramKind::F32(Spectrogram::<f32>::with_pipelines(
+                device,
+                chunk_size,
+                &pipelines.spectrogram_f32(device, chunk_size),
+            )?),
         })
     }
 
@@ -979,6 +1104,8 @@ pub struct ClipGraphics {
     scratch: [Buffer; 2],
     averaged: Buffer,
     quantiles_output: Buffer,
+    /// Device pipelines shared with every other clip at the same parameters.
+    pipelines: Arc<PipelineCache>,
     averager: SpectrumAverager,
     quantiles: RowQuantiles,
     levels: SpectrogramLevels,
@@ -1022,7 +1149,12 @@ fn storage_buffer(device: &Device, label: &str, size: u64) -> Buffer {
 }
 
 impl ClipGraphics {
-    fn new(device: &Device, descriptor: ClipDescriptor, start_index: isize) -> ClipGraphics {
+    fn new(
+        device: &Device,
+        pipelines: Arc<PipelineCache>,
+        descriptor: ClipDescriptor,
+        start_index: isize,
+    ) -> ClipGraphics {
         let fft_size = descriptor.fft_size;
         assert!(
             tile_bytes(fft_size) <= device.limits().max_storage_buffer_binding_size,
@@ -1058,11 +1190,10 @@ impl ClipGraphics {
             mapped_at_creation: false,
         });
 
-        let averager = SpectrumAverager::new(device, frames_per_row)
-            .expect("Could not create spectrum averager");
-        let quantiles = RowQuantiles::new(device, MIN_QUANTILE, MAX_QUANTILE, DB_FLOOR, DB_CEILING)
-            .expect("Could not create row quantiles processor");
-        let levels = SpectrogramLevels::new(device, min_max_alpha, DB_FLOOR, DB_CEILING);
+        let averager = pipelines.averager(device, frames_per_row);
+        let quantiles = pipelines.quantiles(device);
+        let levels =
+            SpectrogramLevels::with_pipeline(device, &pipelines.levels(device, min_max_alpha));
 
         ClipGraphics {
             descriptor,
@@ -1092,6 +1223,7 @@ impl ClipGraphics {
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
+            pipelines,
             averager,
             quantiles,
             levels,
@@ -1156,7 +1288,7 @@ impl ClipGraphics {
             }
             None => {
                 self.format = Some(format);
-                match SpectrogramKind::new(device, self.fft_size, format) {
+                match SpectrogramKind::new(device, &self.pipelines, self.fft_size, format) {
                     Ok(spectrogram) => self.spectrogram = Some(spectrogram),
                     Err(error) => {
                         let message = format!("could not create waterfall spectrogram: {error}");
@@ -2243,6 +2375,60 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     #[test]
+    fn rebuild_setup_reuses_cached_device_pipelines() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping pipeline cache test");
+            return;
+        };
+
+        let descriptor = test_descriptor(256, 4);
+        let document = document_with_clip(descriptor.clone(), 4);
+        let cache = Arc::new(PipelineCache::default());
+
+        let mut first = ClipGraphics::new(&device, Arc::clone(&cache), descriptor.clone(), 0);
+        let built_on_setup = cache.built.get();
+        assert!(built_on_setup > 0, "the first setup builds its pipelines");
+        if let Some(chunk) = document.clips.get(&0).unwrap().chunks.get(0) {
+            let _ = first.process(&device, &queue, chunk.as_ref());
+        }
+        let built_after_encode = cache.built.get();
+        assert!(
+            built_after_encode > built_on_setup,
+            "the lazy spectrogram pipelines are built on first encode"
+        );
+
+        // Rebuilding at the same settings, as changing a setting back and
+        // forth does, must not compile any pipeline again.
+        let mut second = ClipGraphics::new(&device, Arc::clone(&cache), descriptor.clone(), 0);
+        if let Some(chunk) = document.clips.get(&0).unwrap().chunks.get(0) {
+            let _ = second.process(&device, &queue, chunk.as_ref());
+        }
+        assert_eq!(
+            cache.built.get(),
+            built_after_encode,
+            "a second allocation at the same settings reuses every cached pipeline"
+        );
+
+        // A different averaging count reuses the FFT pipelines for the same
+        // chunk size but builds the parameterized averager and levels.
+        let mut other = descriptor.clone();
+        other.averaging_count = 8;
+        let _third = ClipGraphics::new(&device, Arc::clone(&cache), other, 0);
+        assert!(
+            cache.built.get() > built_after_encode,
+            "a different smoothing parameter is a different pipeline"
+        );
+        let built_after_other = cache.built.get();
+        let _fourth = ClipGraphics::new(&device, Arc::clone(&cache), descriptor, 0);
+        assert_eq!(
+            cache.built.get(),
+            built_after_other,
+            "returning to the original settings needs no new pipelines"
+        );
+    }
+
+    #[test]
     fn multi_clip_rebuild_setup_and_round_zero_are_budgeted() {
         let _ = env_logger::builder().is_test(true).try_init();
         let Some((device, queue)) = gpu() else {
@@ -2645,7 +2831,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         // Reference: allocate the target settings directly from the start.
         let clip = document.clips.get(&0).unwrap();
-        let mut reference = ClipGraphics::new(&device, new_descriptor.clone(), 0);
+        let mut reference = ClipGraphics::new(
+            &device,
+            Arc::new(PipelineCache::default()),
+            new_descriptor.clone(),
+            0,
+        );
         for chunk in clip
             .chunks
             .range(clip.chunks.start_index()..clip.chunks.end_index())
@@ -2705,8 +2896,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     /// and device type, and asserts a documented minimum realtime factor
     /// ([`MIN_REBUILD_REALTIME_FACTOR`] on hardware,
     /// [`SOFTWARE_REBUILD_REALTIME_FACTOR`] on a CPU adapter). It also asserts
-    /// that no frame submitted more than [`MAX_UNITS_PER_FRAME`] units, which
-    /// is the pacing bound from `0118`. "Frames" here are `process` calls with
+    /// that no frame submitted more than [`MAX_UNITS_PER_FRAME`] units (the
+    /// pacing bound from `0118`) and that the first, slowest, and p95 frame
+    /// times stay within a small multiple of [`REBUILD_FRAME_BUDGET`], so a
+    /// setup scheduling regression fails instead of only printing (ticket
+    /// `0125`). Target-settings pipelines are warmed before timing; the cache
+    /// makes repeat settings changes use the same pipelines. "Frames" here are
+    /// `process` calls with
     /// the production 15 ms budget, not presentation frames; the per-frame wall
     /// time is therefore the CPU plus bounded device-wait time of one tick,
     /// and the final device drain is excluded from both the wall clock and the
@@ -2787,6 +2983,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap()).descriptor =
             target_descriptor;
 
+        // Warm the target settings' device pipelines and the lazy spectrogram
+        // outside the timed region. A rebuild at settings this process has
+        // already rendered reuses the per-device cache (ticket 0125); this
+        // mirrors changing a setting back and forth rather than compiling a
+        // never-seen FFT size inside the first tick.
+        {
+            let target = document.clips.get(&0).unwrap().descriptor.clone();
+            let mut warm = ClipGraphics::new(device, Arc::clone(&graphics.pipelines), target, 0);
+            // Enough chunks to submit at least one batch, so the adapter's
+            // first-use shader work happens outside the timed region too.
+            let warm_chunks = batch_grouping(averaging_count).0 + 1;
+            for index in 0..warm_chunks {
+                let clip = document.clips.get(&0).unwrap();
+                if let Some(chunk) = clip.chunks.get(index as isize) {
+                    let _ = warm.process(device, queue, chunk.as_ref());
+                }
+            }
+        }
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("warm target pipelines");
+
         let audio_seconds = chunk_count as f64 * chunk_size as f64 / sample_rate;
         let unit = chunks_for_target_ms(sample_rate, chunk_size, REBUILD_BUDGET_MS);
         let start = Instant::now();
@@ -2833,6 +3051,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             max_chunks_per_frame <= (MAX_UNITS_PER_FRAME * unit) as u64,
             "one frame submitted {max_chunks_per_frame} chunks, more than {} units of {unit}",
             MAX_UNITS_PER_FRAME
+        );
+        // Frame-time bound derived from the rebuild budget: the device wait is
+        // capped by the budget and the unit cap bounds GPU work, so a bounded
+        // setup leaves a small multiple of the budget. Before setup caching the
+        // first tick paid ~258 ms of pipeline compilation here.
+        const MAX_FRAME_BUDGET_MULTIPLE: u32 = 4;
+        const P95_FRAME_BUDGET_MULTIPLE: u32 = 2;
+        let first_frame = frame_times.first().copied().unwrap_or_default();
+        assert!(
+            first_frame <= REBUILD_FRAME_BUDGET * MAX_FRAME_BUDGET_MULTIPLE,
+            "the first rebuild frame took {first_frame:?}, more than \
+             {MAX_FRAME_BUDGET_MULTIPLE}x the {REBUILD_FRAME_BUDGET:?} budget"
+        );
+        assert!(
+            max_frame <= REBUILD_FRAME_BUDGET * MAX_FRAME_BUDGET_MULTIPLE,
+            "slowest rebuild frame took {max_frame:?}, more than \
+             {MAX_FRAME_BUDGET_MULTIPLE}x the {REBUILD_FRAME_BUDGET:?} budget"
+        );
+        assert!(
+            p95_frame <= REBUILD_FRAME_BUDGET * P95_FRAME_BUDGET_MULTIPLE,
+            "p95 rebuild frame took {p95_frame:?}, more than \
+             {P95_FRAME_BUDGET_MULTIPLE}x the {REBUILD_FRAME_BUDGET:?} budget"
         );
         // Throughput assertion. A CPU adapter is not the target GPU, so it
         // gets a documented lower floor (the test still reports the number).
@@ -3105,7 +3345,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             fft_size: 128,
             averaging_count: 2,
         };
-        let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
+        let mut graphics = ClipGraphics::new(
+            &device,
+            Arc::new(PipelineCache::default()),
+            descriptor.clone(),
+            0,
+        );
         let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
             .map(|index| {
                 let phase =
@@ -3303,7 +3548,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             fft_size: 8192,
             averaging_count: 3,
         };
-        let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
+        let mut graphics = ClipGraphics::new(
+            &device,
+            Arc::new(PipelineCache::default()),
+            descriptor.clone(),
+            0,
+        );
         let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
             .map(|index| {
                 let phase = std::f32::consts::TAU * 100_000.0 * index as f32

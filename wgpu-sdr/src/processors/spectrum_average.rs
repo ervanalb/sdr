@@ -69,7 +69,7 @@ const F32_BYTES: u64 = 4;
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
 /// [processor conventions](crate::processors) for the shared API shape.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SpectrumAverager {
     group_size: u32,
     bind_group_layout: wgpu::BindGroupLayout,
