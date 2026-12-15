@@ -2,7 +2,7 @@ use egui::epaint::MarginF32;
 use egui::vec2;
 use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
-use sdr::document::ActiveDocument;
+use sdr::document::{ActiveDocument, ClipDescriptor};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::format::{format_freq, format_time};
 use sdr::hardware::HardwareParams;
@@ -44,14 +44,271 @@ struct RxStreamDragState {
     proposed_frequency: f64,
 }
 
-#[derive(Clone)]
+/// Screen-pixel movement required before the drag axis is chosen.
+const CLIP_DRAG_DEAD_ZONE_PX: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragAxis {
+    Time,
+    Frequency,
+}
+
+impl DragAxis {
+    fn label(self) -> &'static str {
+        match self {
+            DragAxis::Time => "Δ time (s):",
+            DragAxis::Frequency => "Δ frequency (Hz):",
+        }
+    }
+
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            DragAxis::Time => egui::CursorIcon::ResizeHorizontal,
+            DragAxis::Frequency => egui::CursorIcon::ResizeVertical,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragPhase {
+    /// The primary button is still down; pointer movement drives the delta.
+    Dragging,
+    /// The pointer was released; the popup stays open and the numeric field
+    /// drives the delta until the drag is accepted or rejected.
+    Editing,
+}
+
+#[derive(Clone, Debug)]
 struct ClipDragState {
     clip_id: usize,
-    proposed_reference_time: f64,
     /// Document epoch the drag started in. A drag from a replaced document is
-    /// discarded instead of applying its time to whichever new clip reuses the
-    /// old id.
+    /// discarded instead of applying its delta to whichever new clip reuses
+    /// the old id.
     document_epoch: u64,
+    /// Descriptor as it was when the drag started. The document is never
+    /// mutated until commit.
+    original: ClipDescriptor,
+    /// Pointer position where the primary press started.
+    press_pos: egui::Pos2,
+    axis: Option<DragAxis>,
+    /// Signed delta in document units on the locked axis.
+    delta: f64,
+    phase: DragPhase,
+    /// Numeric editor contents.
+    text: String,
+    /// The numeric field currently holds text that is not a finite number.
+    invalid: bool,
+    /// Where the popup should be drawn (last pointer position while dragging).
+    anchor: egui::Pos2,
+    focus_requested: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragPopupOutcome {
+    None,
+    Accept,
+    Reject,
+    /// A press outside the popup was consumed and should commit.
+    ClickAway,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragCommitDecision {
+    NoOp,
+    Apply,
+}
+
+/// Choose the drag axis from the total screen-space delta since the press.
+/// The dead zone keeps a click from choosing an axis; once outside it, the
+/// dominant screen axis wins. The caller keeps the first result for the rest
+/// of the drag, so direction changes cannot switch axes.
+fn axis_for_drag(total: egui::Vec2) -> Option<DragAxis> {
+    if total.length() < CLIP_DRAG_DEAD_ZONE_PX {
+        return None;
+    }
+    if total.x.abs() >= total.y.abs() {
+        Some(DragAxis::Time)
+    } else {
+        Some(DragAxis::Frequency)
+    }
+}
+
+/// Convert total pointer movement into document units for one axis.
+fn drag_delta_for_axis(axis: DragAxis, total: egui::Vec2, scale_x: f64, scale_y: f64) -> f64 {
+    match axis {
+        DragAxis::Time => total.x as f64 / scale_x,
+        // The frequency axis is drawn bottom-up, so upward movement is
+        // positive frequency.
+        DragAxis::Frequency => -(total.y as f64) / scale_y,
+    }
+}
+
+/// Copy `original` with only the locked axis moved. The other field is left
+/// bit-for-bit unchanged.
+fn preview_descriptor(original: &ClipDescriptor, axis: DragAxis, delta: f64) -> ClipDescriptor {
+    let mut preview = original.clone();
+    match axis {
+        DragAxis::Time => preview.reference_time += delta,
+        DragAxis::Frequency => preview.frequency += delta,
+    }
+    preview
+}
+
+fn parse_drag_delta(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
+/// A commit is a no-op when there is no locked axis, the input is invalid or
+/// non-finite, or the delta is exactly zero (which must not touch the document
+/// or restart analysis).
+fn drag_commit_decision(state: &ClipDragState) -> DragCommitDecision {
+    if state.invalid || state.axis.is_none() || !state.delta.is_finite() || state.delta == 0.0 {
+        DragCommitDecision::NoOp
+    } else {
+        DragCommitDecision::Apply
+    }
+}
+
+/// Whether a new clip drag may start. Drags are modal (one popup at a time)
+/// and unavailable during playback/recording or for active clips.
+fn can_start_clip_drag(
+    drag_open: bool,
+    playback_enabled: bool,
+    clip_active: bool,
+    owns_press: bool,
+) -> bool {
+    !drag_open && !playback_enabled && !clip_active && owns_press
+}
+
+fn format_drag_delta(delta: f64) -> String {
+    let mut text = format!("{delta:.6}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    if text == "-0" {
+        text = "0".to_string();
+    }
+    text
+}
+
+/// Draw the pointer-following delta editor. The popup is on the tooltip layer,
+/// above the canvas backdrop, so its own widgets keep pointer priority.
+fn clip_drag_popup(
+    ui: &mut egui::Ui,
+    canvas_rect: egui::Rect,
+    state: &mut ClipDragState,
+) -> DragPopupOutcome {
+    let Some(axis) = state.axis else {
+        return DragPopupOutcome::None;
+    };
+
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+    let popup_id = ui.scope_id().with(("clip_drag_popup", state.clip_id));
+    let text_id = ui.scope_id().with(("clip_drag_popup_text", state.clip_id));
+    let mut accept = false;
+    let mut cancel = false;
+    let mut lost_focus = false;
+
+    let area_response = egui::Area::new(popup_id)
+        .order(egui::Order::Tooltip)
+        .fixed_pos(state.anchor + egui::vec2(16.0, 16.0))
+        .constrain_to(canvas_rect)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(axis.label());
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut state.text)
+                        .id(text_id)
+                        .desired_width(110.0),
+                );
+                if !state.focus_requested {
+                    response.request_focus();
+                    state.focus_requested = true;
+                }
+                if response.changed() {
+                    match parse_drag_delta(&state.text) {
+                        Some(value) => {
+                            state.delta = value;
+                            state.invalid = false;
+                        }
+                        None => state.invalid = true,
+                    }
+                }
+                lost_focus = response.lost_focus();
+                accept = ui.button("Apply").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            if state.invalid {
+                ui.colored_label(ui.visuals().error_fg_color, "Enter a finite number.");
+            }
+        });
+
+    // Defocus commits, but only when the pointer genuinely left the popup.
+    // Clicking the popup's own label is not a click-away.
+    let pointer_outside = ui
+        .input(|i| i.pointer.interact_pos())
+        .is_none_or(|pos| !area_response.response.rect.contains(pos));
+
+    if escape || cancel {
+        DragPopupOutcome::Reject
+    } else if accept || enter || (lost_focus && pointer_outside) {
+        DragPopupOutcome::Accept
+    } else {
+        DragPopupOutcome::None
+    }
+}
+
+/// The descriptor a commit would write, or `None` when the drag is a no-op
+/// (zero delta, invalid input, or no locked axis). This keeps the zero-delta
+/// rule testable without a document or GPU analysis.
+fn drag_commit_value(state: &ClipDragState) -> Option<ClipDescriptor> {
+    if drag_commit_decision(state) != DragCommitDecision::Apply {
+        return None;
+    }
+    let axis = state.axis?;
+    let preview = preview_descriptor(&state.original, axis, state.delta);
+    if !preview.reference_time.is_finite() || !preview.frequency.is_finite() {
+        return None;
+    }
+    Some(preview)
+}
+
+/// Apply the drag's proposed descriptor exactly once. Returns whether the
+/// document changed. A zero delta, invalid input, or a vanished clip is a
+/// no-op and must not invalidate analysis.
+fn commit_clip_drag(
+    document: &mut ActiveDocument,
+    analysis: &mut Analysis,
+    state: &ClipDragState,
+) -> bool {
+    let Some(preview) = drag_commit_value(state) else {
+        return false;
+    };
+    let Some(axis) = state.axis else {
+        return false;
+    };
+    let Some(clip) = document.document.clips.get_mut(&state.clip_id) else {
+        return false;
+    };
+    match axis {
+        DragAxis::Time => Arc::make_mut(clip).descriptor.reference_time = preview.reference_time,
+        DragAxis::Frequency => Arc::make_mut(clip).descriptor.frequency = preview.frequency,
+    }
+    // Stop stale processing now so the worker does not finish old work before
+    // the next core tick forwards the changed document. This happens once, on
+    // commit, never during the preview.
+    analysis.invalidate("clip drag committed");
+    true
 }
 
 /// Per-axis scale factors for right-drag zoom. The vertical factor is inverted
@@ -538,6 +795,53 @@ pub fn ui(
         }
     });
 
+    // A drag whose clip vanished or became active, or whose playback started,
+    // is discarded without committing: the document was never modified.
+    let drag_cancelled = clip_drag_state.as_ref().is_some_and(|state| {
+        playback_enabled
+            || !document.document.clips.contains_key(&state.clip_id)
+            || document.active_clips.contains(&state.clip_id)
+    });
+    if drag_cancelled {
+        clip_drag_state = None;
+    }
+
+    // Draw the drag popup before the clips. Its backdrop consumes presses
+    // outside the popup, so clicking away cannot also select a clip or start
+    // another drag. The popup itself is on the tooltip layer above it.
+    let mut drag_popup_outcome = DragPopupOutcome::None;
+    if let Some(state) = clip_drag_state.as_mut() {
+        if state.axis.is_some() {
+            let backdrop = egui::Area::new(ui.scope_id().with("clip_drag_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(ui_rect.min)
+                .show(ui.ctx(), |ui| {
+                    ui.allocate_exact_size(ui_rect.size(), egui::Sense::click_and_drag())
+                });
+            let clicked_away = backdrop.inner.1.clicked() || backdrop.inner.1.drag_stopped();
+            drag_popup_outcome = clip_drag_popup(ui, ui_rect, state);
+            if clicked_away {
+                drag_popup_outcome = DragPopupOutcome::ClickAway;
+            }
+        }
+    }
+    match drag_popup_outcome {
+        DragPopupOutcome::None => {}
+        DragPopupOutcome::Reject => clip_drag_state = None,
+        DragPopupOutcome::Accept | DragPopupOutcome::ClickAway => {
+            // Invalid input blocks commit and keeps the popup open. The
+            // click-away was still consumed by the backdrop.
+            let can_commit = clip_drag_state.as_ref().is_some_and(|state| !state.invalid);
+            if can_commit {
+                let state = clip_drag_state.take().expect("checked above");
+                if commit_clip_drag(document, analysis, &state) {
+                    document_changed = true;
+                }
+            }
+        }
+    }
+    let drag_popup_consumed_pointer = matches!(drag_popup_outcome, DragPopupOutcome::ClickAway);
+
     // Sort draw_order by hover state (non-hovered first, hovered last)
     let mut sorted_draw_order: Vec<_> = document_graphics
         .draw_order
@@ -599,7 +903,7 @@ pub fn ui(
             let head_bar_clicked = head_bar_response
                 .as_ref()
                 .is_some_and(|response| response.clicked());
-            if focus_response.clicked() || head_bar_clicked {
+            if !drag_popup_consumed_pointer && (focus_response.clicked() || head_bar_clicked) {
                 // Clicking on a clip should focus the canvas
                 ui_response.request_focus();
 
@@ -627,7 +931,7 @@ pub fn ui(
 
             // Right-clicking a clip selects it like a regular click, so the
             // context-menu actions apply to the clip under the pointer.
-            if response.secondary_clicked() {
+            if !drag_popup_consumed_pointer && response.secondary_clicked() {
                 document_graphics.bring_to_top(clip_id);
                 if !document_graphics.selected.contains(&clip_id) {
                     document_graphics.selected.clear();
@@ -641,88 +945,131 @@ pub fn ui(
                 }
             });
 
-            // Refresh for the borrow checker
-            let clip = document_graphics.clips.get(&clip_id).unwrap();
+            let (start_index, end_index) = {
+                let clip = document_graphics.clips.get(&clip_id).unwrap();
+                (clip.start_index, clip.end_index)
+            };
 
-            // Handle starting drag (disabled during playback)
-            if !playback_enabled
-                && head_bar_response
-                    .as_ref()
-                    .is_some_and(|response| response.drag_started())
-            {
-                clip_drag_state = Some(ClipDragState {
-                    clip_id,
-                    proposed_reference_time: clip.descriptor.reference_time,
-                    document_epoch,
-                });
-                // Stop stale processing for this edit immediately rather than
-                // waiting for the next core tick to forward the new document.
-                analysis.invalidate("clip drag started");
+            // Start a drag only when the clip's own body or head bar owns the
+            // primary press. Processor overlays are registered later, so a
+            // press on one leaves these responses un-dragged. A drag is also
+            // blocked for active clips and while playback/recording runs, and
+            // while another drag popup is open.
+            let body_drag_started = response.drag_started();
+            let head_bar_drag_started = head_bar_response
+                .as_ref()
+                .is_some_and(|response| response.drag_started());
+            if can_start_clip_drag(
+                clip_drag_state.is_some(),
+                playback_enabled,
+                document.active_clips.contains(&clip_id),
+                body_drag_started || head_bar_drag_started,
+            ) {
+                if let Some(press_pos) = ui.input(|i| i.pointer.press_origin()) {
+                    let original = document_graphics
+                        .clips
+                        .get(&clip_id)
+                        .expect("clip was drawn")
+                        .descriptor
+                        .clone();
 
-                // Store drag state back to egui memory
-                ui.ctx().memory_mut(|m| {
-                    m.data
-                        .insert_temp(clip_drag_state_id, clip_drag_state.clone());
-                });
+                    // A drag selects its clip and brings it to the front,
+                    // matching a click.
+                    document_graphics.bring_to_top(clip_id);
+                    if !document_graphics.selected.contains(&clip_id) {
+                        document_graphics.selected.clear();
+                        document_graphics.selected.insert(clip_id);
+                    }
+
+                    clip_drag_state = Some(ClipDragState {
+                        clip_id,
+                        document_epoch,
+                        original,
+                        press_pos,
+                        axis: None,
+                        delta: 0.0,
+                        phase: DragPhase::Dragging,
+                        text: String::new(),
+                        invalid: false,
+                        anchor: press_pos,
+                        focus_requested: false,
+                    });
+                }
             }
 
-            // Handle active drag
-            if let Some(ref mut state) = clip_drag_state
+            // Move the preview while the button is down, then hand control to
+            // the popup's numeric field after release. The document is not
+            // touched here: analysis only restarts once, on commit.
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if let Some(state) = clip_drag_state.as_mut()
                 && state.clip_id == clip_id
             {
-                if let Some(head_bar_response) = &head_bar_response
-                    && head_bar_response.dragged()
-                {
-                    let drag = head_bar_response.drag_delta();
-                    let time_delta = drag.x as f64 / viewport.scale_x;
-                    state.proposed_reference_time = state.proposed_reference_time + time_delta;
-                }
-
-                // Draw ghost outline if this clip is being dragged
-                let time_offset = state.proposed_reference_time - clip.descriptor.reference_time;
-                let y_top = viewport.screen_space_y(clip.descriptor.freq_max());
-                let y_bottom = viewport.screen_space_y(clip.descriptor.freq_min());
-                let x_left = viewport.screen_space_x(clip.descriptor.time(clip.start_index as f64))
-                    + time_offset as f32 * viewport.scale_x as f32;
-                let x_right = viewport.screen_space_x(clip.descriptor.time(clip.end_index as f64))
-                    + time_offset as f32 * viewport.scale_x as f32;
-
-                let ghost_clip_rect = egui::Rect::from_min_max(
-                    figure_rect.min + egui::vec2(x_left, y_top),
-                    figure_rect.min + egui::vec2(x_right, y_bottom),
-                );
-
-                figure_painter.rect_stroke(
-                    ghost_clip_rect,
-                    0.0,
-                    egui::Stroke::new(1.5, egui::Color32::WHITE),
-                    egui::StrokeKind::Outside,
-                );
-
-                if head_bar_response
-                    .as_ref()
-                    .is_some_and(|response| response.drag_stopped())
-                {
-                    // Apply the time change
-                    if let Some(doc_clip) = document.document.clips.get_mut(&clip_id) {
-                        Arc::make_mut(doc_clip).descriptor.reference_time =
-                            state.proposed_reference_time;
+                if state.phase == DragPhase::Dragging {
+                    if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
+                        let total = pointer - state.press_pos;
+                        if state.axis.is_none() {
+                            state.axis = axis_for_drag(total);
+                        }
+                        if let Some(axis) = state.axis {
+                            state.delta = drag_delta_for_axis(
+                                axis,
+                                total,
+                                viewport.scale_x,
+                                viewport.scale_y,
+                            );
+                            state.anchor = pointer;
+                            state.text = format_drag_delta(state.delta);
+                        }
                     }
-                    // Invalidate now so the worker stops old work before the
-                    // next core tick forwards the changed document.
-                    analysis.invalidate("clip drag committed");
-                    clip_drag_state = None;
-                    document_changed = true;
+                    if !primary_down {
+                        state.phase = DragPhase::Editing;
+                        state.text = format_drag_delta(state.delta);
+                        state.invalid = false;
+                    }
                 }
 
-                // Store drag state back to egui memory
-                ui.ctx().memory_mut(|m| {
-                    m.data
-                        .insert_temp(clip_drag_state_id, clip_drag_state.clone());
-                });
+                // Draw the original clip plus a ghost at the proposed position
+                // once an axis is locked.
+                if let Some(axis) = state.axis {
+                    let preview = preview_descriptor(&state.original, axis, state.delta);
+                    let y_top = viewport.screen_space_y(preview.freq_max());
+                    let y_bottom = viewport.screen_space_y(preview.freq_min());
+                    let x_left = viewport.screen_space_x(preview.time(start_index as f64));
+                    let x_right = viewport.screen_space_x(preview.time(end_index as f64));
+
+                    let ghost_clip_rect = egui::Rect::from_min_max(
+                        figure_rect.min + egui::vec2(x_left, y_top),
+                        figure_rect.min + egui::vec2(x_right, y_bottom),
+                    );
+
+                    figure_painter.rect_stroke(
+                        ghost_clip_rect,
+                        0.0,
+                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        egui::StrokeKind::Outside,
+                    );
+                    if state.phase == DragPhase::Dragging {
+                        ui.ctx().set_cursor_icon(axis.cursor());
+                    }
+                }
+            }
+
+            // A press that never left the dead zone is just a click.
+            if clip_drag_state
+                .as_ref()
+                .is_some_and(|state| state.axis.is_none() && !primary_down)
+            {
+                clip_drag_state = None;
             }
         });
     }
+
+    // Persist the drag state once per frame, after the loop may have started
+    // or advanced it.
+    ui.ctx().memory_mut(|m| {
+        m.data
+            .insert_temp(clip_drag_state_id, clip_drag_state.clone());
+    });
 
     // Draw hover line in X-axis label region (when not playing/recording)
     if !playback_enabled && timeline_response.hovered() {
@@ -750,7 +1097,10 @@ pub fn ui(
     }
 
     // Handle primary button click in X-axis label region to set playhead and deselect clips (only when not playing/recording)
-    if !playback_enabled && timeline_response.clicked_by(egui::PointerButton::Primary) {
+    if !drag_popup_consumed_pointer
+        && !playback_enabled
+        && timeline_response.clicked_by(egui::PointerButton::Primary)
+    {
         if let Some(pointer_pos) = timeline_response.interact_pointer_pos() {
             let canvas_x = pointer_pos.x - figure_rect.left();
             let time = viewport.canvas_x(canvas_x);
@@ -760,20 +1110,28 @@ pub fn ui(
     }
 
     // Clear selection if background is clicked
-    if figure_response.clicked_by(egui::PointerButton::Primary) {
+    if !drag_popup_consumed_pointer && figure_response.clicked_by(egui::PointerButton::Primary) {
         let modifiers = ui.input(|i| i.modifiers);
         if !modifiers.shift && !modifiers.ctrl && !modifiers.command {
             document_graphics.selected.clear();
         }
     }
 
-    // Clicking on background should focus the canvas
-    if ui_response.clicked() || figure_response.clicked() {
+    // Clicking on background should focus the canvas. Suppress while the
+    // drag popup is open so its field keeps keyboard focus.
+    if !drag_popup_consumed_pointer
+        && clip_drag_state.is_none()
+        && (ui_response.clicked() || figure_response.clicked())
+    {
         ui_response.request_focus();
     }
 
-    // Handle Delete/Backspace to delete selected clips (only when canvas has focus)
-    if ui_response.has_focus() && !document_graphics.selected.is_empty() {
+    // Handle Delete/Backspace to delete selected clips (only when canvas has
+    // focus and no drag popup is open, so typing a delta cannot delete clips).
+    if clip_drag_state.is_none()
+        && ui_response.has_focus()
+        && !document_graphics.selected.is_empty()
+    {
         let delete_consumed = ui.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
                 || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
@@ -795,6 +1153,138 @@ pub fn ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drag_original() -> ClipDescriptor {
+        ClipDescriptor {
+            name: "Clip".to_string(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 3.0,
+            chunk_size: 128,
+            fft_size: 8192,
+            averaging_count: 8,
+        }
+    }
+
+    fn drag_state(axis: Option<DragAxis>, delta: f64, invalid: bool) -> ClipDragState {
+        ClipDragState {
+            clip_id: 1,
+            document_epoch: 0,
+            original: drag_original(),
+            press_pos: egui::pos2(10.0, 10.0),
+            axis,
+            delta,
+            phase: DragPhase::Editing,
+            text: format_drag_delta(delta),
+            invalid,
+            anchor: egui::pos2(10.0, 10.0),
+            focus_requested: true,
+        }
+    }
+
+    #[test]
+    fn axis_lock_uses_screen_dominance_after_a_dead_zone() {
+        // Inside the dead zone no axis is chosen, even for diagonal movement.
+        assert_eq!(axis_for_drag(egui::vec2(2.0, 2.0)), None);
+        assert_eq!(axis_for_drag(egui::vec2(0.0, 0.0)), None);
+
+        assert_eq!(axis_for_drag(egui::vec2(10.0, 3.0)), Some(DragAxis::Time));
+        assert_eq!(
+            axis_for_drag(egui::vec2(3.0, -10.0)),
+            Some(DragAxis::Frequency)
+        );
+
+        // A perfect diagonal is ambiguous; horizontal is the stable tie-break.
+        assert_eq!(axis_for_drag(egui::vec2(6.0, -6.0)), Some(DragAxis::Time));
+    }
+
+    #[test]
+    fn drag_delta_conversion_uses_the_current_scale_and_inverts_frequency() {
+        assert_eq!(
+            drag_delta_for_axis(DragAxis::Time, egui::vec2(20.0, 5.0), 10.0, 2.0),
+            2.0
+        );
+        // The frequency axis is drawn bottom-up: an upward drag is positive.
+        assert_eq!(
+            drag_delta_for_axis(DragAxis::Frequency, egui::vec2(5.0, -20.0), 10.0, 2.0),
+            10.0
+        );
+        // The same pointer distance maps to a smaller delta when zoomed in.
+        assert_eq!(
+            drag_delta_for_axis(DragAxis::Time, egui::vec2(20.0, 0.0), 40.0, 2.0),
+            0.5
+        );
+    }
+
+    #[test]
+    fn preview_moves_only_the_locked_field() {
+        let original = drag_original();
+
+        let time_preview = preview_descriptor(&original, DragAxis::Time, 1.5);
+        assert_eq!(time_preview.reference_time, original.reference_time + 1.5);
+        assert_eq!(time_preview.frequency, original.frequency);
+
+        let frequency_preview = preview_descriptor(&original, DragAxis::Frequency, -250e3);
+        assert_eq!(frequency_preview.frequency, original.frequency - 250e3);
+        assert_eq!(frequency_preview.reference_time, original.reference_time);
+    }
+
+    #[test]
+    fn zero_delta_and_invalid_input_are_commit_no_ops() {
+        assert_eq!(
+            drag_commit_decision(&drag_state(Some(DragAxis::Time), 1.0, false)),
+            DragCommitDecision::Apply
+        );
+        assert_eq!(
+            drag_commit_decision(&drag_state(Some(DragAxis::Time), 0.0, false)),
+            DragCommitDecision::NoOp
+        );
+        assert_eq!(
+            drag_commit_decision(&drag_state(Some(DragAxis::Time), -0.0, false)),
+            DragCommitDecision::NoOp
+        );
+        assert_eq!(
+            drag_commit_decision(&drag_state(Some(DragAxis::Frequency), f64::NAN, false)),
+            DragCommitDecision::NoOp
+        );
+        assert_eq!(
+            drag_commit_decision(&drag_state(Some(DragAxis::Time), 1.0, true)),
+            DragCommitDecision::NoOp
+        );
+        assert_eq!(
+            drag_commit_decision(&drag_state(None, 1.0, false)),
+            DragCommitDecision::NoOp
+        );
+
+        // A zero delta produces no value at all, so the document is untouched.
+        assert!(drag_commit_value(&drag_state(Some(DragAxis::Time), 0.0, false)).is_none());
+        let value = drag_commit_value(&drag_state(Some(DragAxis::Time), 1.0, false))
+            .expect("nonzero delta commits");
+        assert_eq!(value.reference_time, drag_original().reference_time + 1.0);
+        assert_eq!(value.frequency, drag_original().frequency);
+    }
+
+    #[test]
+    fn drag_start_is_modal_and_blocked_during_playback_and_for_active_clips() {
+        assert!(can_start_clip_drag(false, false, false, true));
+        assert!(!can_start_clip_drag(true, false, false, true));
+        assert!(!can_start_clip_drag(false, true, false, true));
+        assert!(!can_start_clip_drag(false, false, true, true));
+        assert!(!can_start_clip_drag(false, false, false, false));
+    }
+
+    #[test]
+    fn numeric_delta_parsing_rejects_non_finite_input() {
+        assert_eq!(parse_drag_delta(" 1.5 "), Some(1.5));
+        assert_eq!(parse_drag_delta("-250000"), Some(-250000.0));
+        assert_eq!(parse_drag_delta("nan"), None);
+        assert_eq!(parse_drag_delta("inf"), None);
+        assert_eq!(parse_drag_delta(""), None);
+        assert_eq!(parse_drag_delta("abc"), None);
+
+        assert_eq!(format_drag_delta(1.5), "1.5");
+        assert_eq!(format_drag_delta(-0.0), "0");
+    }
 
     #[test]
     fn drag_zoom_inverts_only_the_vertical_direction() {

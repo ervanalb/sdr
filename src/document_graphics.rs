@@ -804,7 +804,16 @@ impl ClipGraphics {
         let clip_interact_rect = clip_rect_with_bar.intersect(figure_rect);
 
         let clip_interact_id = ui.scope_id().with("clip_interact");
-        let response = ui.interact(clip_interact_rect, clip_interact_id, egui::Sense::click());
+        // The body senses drags so a clip can be moved in time or frequency.
+        // Processor overlays are registered after this widget and keep pointer
+        // priority, so a drag starts only when the body itself owns the press.
+        let response = ui
+            .interact(
+                clip_interact_rect,
+                clip_interact_id,
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::Grab);
 
         // Create separate interaction area for the head bar to enable dragging.
         // Only register it when the bar is visible or a drag is in progress so
