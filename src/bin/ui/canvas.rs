@@ -124,6 +124,14 @@ fn rx_stream_bar_rect(
     )
 }
 
+/// The part of the bar inside the canvas. The full bar keeps the sample-rate
+/// frequency mapping; the visible intersection is what the label, response,
+/// and edge handles anchor to, so a bar taller than the figure does not push
+/// them off-screen.
+fn rx_stream_visible_bar_rect(bar: egui::Rect, ui_rect: egui::Rect) -> egui::Rect {
+    bar.intersect(ui_rect)
+}
+
 /// The label line at the top of the bar. The filter response is drawn below
 /// it so the two never overlap.
 fn rx_stream_label_rect(bar: egui::Rect) -> egui::Rect {
@@ -1020,10 +1028,16 @@ pub fn ui(
                 rect_left,
                 RX_STREAM_BAR_WIDTH,
             );
-            let response_rect = rx_stream_response_rect(rect);
+            let visible_rect = rx_stream_visible_bar_rect(rect, ui_rect);
+            if !visible_rect.is_positive() {
+                // No part of the sample-rate span is on-screen: nothing to
+                // draw or interact with.
+                continue;
+            }
+            let response_rect = rx_stream_response_rect(visible_rect);
             let passband = bandwidth.and_then(|bw| rx_stream_passband_x(rect, sample_rate, bw));
 
-            let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let response = ui.allocate_rect(visible_rect, egui::Sense::click_and_drag());
             let visuals = ui.visuals().widgets.style(&response);
 
             // Draw the bar frame and the horizontal label line at its top.
@@ -1035,9 +1049,10 @@ pub fn ui(
                 egui::StrokeKind::Outside,
             );
 
-            let label_rect = rx_stream_label_rect(rect)
-                .intersect(ui_rect)
-                .shrink2(egui::vec2(2.0, 0.0));
+            // The label and response anchor to the visible part of the bar, so
+            // they stay on-screen when the sample-rate span overflows the
+            // figure. The bar's own frequency mapping is unchanged.
+            let label_rect = rx_stream_label_rect(visible_rect).shrink2(egui::vec2(2.0, 0.0));
             paint_elided_text(
                 &painter,
                 label_rect,
@@ -1065,7 +1080,7 @@ pub fn ui(
             // Filter response: horizontal line-art below the label, sized like
             // a line of text. This is a visualization of the configured
             // bandwidth, not the DSP response.
-            let bar_painter = painter.with_clip_rect(rect.intersect(ui_rect));
+            let bar_painter = painter.with_clip_rect(visible_rect);
 
             // Get RX stream drag state from egui memory
             let drag_state_id = ui.scope_id().with("rx_stream_drag_state");
@@ -1079,7 +1094,7 @@ pub fn ui(
             let hover_hit = response.hover_pos().map(|pos| {
                 rx_stream_hit(
                     pos,
-                    rect,
+                    visible_rect,
                     response_rect,
                     passband,
                     RX_STREAM_HANDLE_TOLERANCE,
@@ -1149,7 +1164,7 @@ pub fn ui(
                 let hit = rx_stream_drag_hit(
                     ui.input(|i| i.pointer.press_origin()),
                     response.interact_pointer_pos(),
-                    rect,
+                    visible_rect,
                     response_rect,
                     passband,
                     RX_STREAM_HANDLE_TOLERANCE,
@@ -1232,7 +1247,10 @@ pub fn ui(
                     egui::StrokeKind::Outside,
                 );
                 if let Some(proposed_bandwidth) = state.proposed_bandwidth {
-                    let ghost_response = rx_stream_response_rect(ghost_rect);
+                    // Anchor the ghost response to the visible part of the
+                    // proposed bar, matching the live bar.
+                    let ghost_visible = rx_stream_visible_bar_rect(ghost_rect, ui_rect);
+                    let ghost_response = rx_stream_response_rect(ghost_visible);
                     let ghost_passband = rx_stream_passband_x(
                         ghost_rect,
                         state.proposed_sample_rate,
@@ -2187,6 +2205,95 @@ mod tests {
         // Invalid or unset bandwidths produce no response edges.
         assert_eq!(rx_stream_passband_x(bar, 2e6, 0.0), None);
         assert_eq!(rx_stream_passband_x(bar, 0.0, 1e6), None);
+    }
+
+    #[test]
+    fn rx_stream_content_stays_onscreen_when_the_bar_overflows_the_figure() {
+        // The default 1e-3 scale makes a 2.4 MSPS bar 2400 px tall, centered
+        // at y = 100 in the figure.
+        let viewport = Viewport {
+            translation_x: 0.0,
+            translation_y: 100_100.0,
+            scale_x: 1.0,
+            scale_y: 1e-3,
+        };
+        let bar = rx_stream_bar_rect(100., &viewport, 100e6, 2.4e6, 500., RX_STREAM_BAR_WIDTH);
+        assert!((bar.height() - 2400.).abs() < 1e-3);
+        assert!(bar.top() < 0.);
+        assert!(bar.bottom() > 400.);
+
+        let ui_rect = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(800., 400.));
+        let visible = rx_stream_visible_bar_rect(bar, ui_rect);
+        // The visible intersection keeps the x span and the figure's y span.
+        assert!((visible.left() - bar.left()).abs() < 1e-3);
+        assert!((visible.width() - bar.width()).abs() < 1e-3);
+        assert!((visible.top() - ui_rect.top()).abs() < 1e-3);
+        assert!((visible.bottom() - ui_rect.bottom()).abs() < 1e-3);
+
+        // The label and response anchor to the visible top and stay inside it.
+        let label = rx_stream_label_rect(visible);
+        let response = rx_stream_response_rect(visible);
+        assert!(ui_rect.contains_rect(label));
+        assert!(ui_rect.contains_rect(response));
+        assert!(label.bottom() <= response.top());
+        assert!((label.height() - RX_STREAM_LABEL_HEIGHT).abs() < 1e-3);
+        assert!((response.height() - RX_STREAM_RESPONSE_HEIGHT).abs() < 1e-3);
+
+        // The sample-rate edges are reachable at the visible top and bottom,
+        // and the response's bandwidth handles are reachable in the strip.
+        let passband = Some((visible.left() + 14., visible.left() + 42.));
+        let handle_y = response.center().y;
+        assert_eq!(
+            rx_stream_hit(
+                egui::pos2(30., visible.top()),
+                visible,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::SampleRateTop
+        );
+        assert_eq!(
+            rx_stream_hit(
+                egui::pos2(30., visible.bottom()),
+                visible,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::SampleRateBottom
+        );
+        assert_eq!(
+            rx_stream_hit(
+                egui::pos2(visible.left() + 14., handle_y),
+                visible,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::BandwidthLeading
+        );
+        assert_eq!(
+            rx_stream_hit(
+                egui::pos2(visible.left() + 42., handle_y),
+                visible,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::BandwidthTrailing
+        );
+        // A press in the middle of the visible bar is still an interior retune.
+        assert_eq!(
+            rx_stream_hit(
+                egui::pos2(visible.left() + 30., visible.center().y),
+                visible,
+                response,
+                passband,
+                RX_STREAM_HANDLE_TOLERANCE
+            ),
+            RxStreamHit::Interior
+        );
     }
 
     #[test]
