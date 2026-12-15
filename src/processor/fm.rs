@@ -235,6 +235,11 @@ impl Processor for FmProcessor {
                 fm_perf::add(Field::ProcessorNew, created);
                 if let Some(processor) = processor {
                     e.insert(processor);
+                } else {
+                    log::warn!(
+                        "FM processor for clip {clip_id} does not fit the clip band; \
+                         it will produce no output"
+                    );
                 }
             }
             Entry::Occupied(_) => {
@@ -811,7 +816,11 @@ impl ClipChain {
             // for the channels that were already following it.
             self.replaying.insert(id);
             self.replay_target = Some(self.chunks_processed);
-            self.replay_pending_reset = true;
+            // Only the first channel of a replay session resets the shared
+            // front end; a channel joining the same session shares its reset.
+            if self.replaying.len() == 1 {
+                self.replay_pending_reset = true;
+            }
         }
         self.channels.insert(id, channel);
         id
