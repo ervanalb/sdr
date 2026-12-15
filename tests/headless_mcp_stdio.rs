@@ -29,6 +29,8 @@ const TOOLS: &[&str] = &[
     "hardware_get_state",
     "hardware_configure",
     "hardware_set_active",
+    "viewport_get",
+    "viewport_set",
     "record_for",
     "play_for",
     "processor_wait_until_idle",

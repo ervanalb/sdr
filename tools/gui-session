@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+"""Launch and capture the SDR GUI on the host's Wayland session.
+
+The GUI is an eframe/wgpu application. Claude Code's Linux sandbox blocks
+AF_UNIX sockets (so the Wayland socket and sway IPC are unreachable) and hides
+/dev/dri and USB devices, so this helper is meant to run outside the sandbox.
+
+Screenshots use `grim -T <foreign_toplevel_identifier>`: the compositor
+captures that toplevel's own surface, so another window covering it does not
+matter. The identifier is read from `swaymsg -t get_tree`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Iterable, NoReturn
+
+ROOT = Path(__file__).resolve().parent.parent
+OUTDIR = ROOT / "testing" / "scratch"
+DEFAULT_APP_ID = "sdr-gui"
+DEFAULT_BIN = ROOT / "target" / "debug" / "sdr-gui"
+MCP_IN = OUTDIR / "sdr-gui-mcp.in"
+MCP_OUT = OUTDIR / "sdr-gui-mcp.out"
+MCP_PID = OUTDIR / "sdr-gui-mcp.pid"
+HEARTBEAT = OUTDIR / "sdr-gui-heartbeat"
+DEFAULT_WORKSPACE = "claude-gui"
+# Close an idle session so a forgotten window cannot hold the GPU or radio.
+DEFAULT_AUTO_STOP = 120.0
+
+
+def die(message: str, code: int = 1) -> NoReturn:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def sway_tree() -> dict:
+    try:
+        result = subprocess.run(
+            ["swaymsg", "-t", "get_tree", "-r"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except FileNotFoundError:
+        die("swaymsg is not installed")
+    if result.returncode != 0:
+        die(
+            "could not talk to sway: "
+            + (result.stderr.strip() or f"exit {result.returncode}")
+            + "\n"
+            "If this ran inside the Claude Code sandbox, run it outside instead:\n"
+            '  add "tools/gui-session *" to sandbox.excludedCommands in ~/.claude/settings.json\n'
+            "  (or run: /sandbox exclude 'tools/gui-session *')\n"
+            "Note: Claude Code applies excludedCommands per command part. Every part\n"
+            "of a compound call must match, so run this command by itself: no pipes,\n"
+            "'&&', ';', or a leading cd."
+        )
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        die(f"could not parse the sway tree: {exc}")
+
+
+def walk(node: dict) -> Iterable[dict]:
+    yield node
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        yield from walk(child)
+
+
+def toplevels(tree: dict) -> list[dict]:
+    return [node for node in walk(tree) if node.get("foreign_toplevel_identifier")]
+
+
+def describe(node: dict) -> str:
+    return (
+        f'app_id={node.get("app_id")!r} title={node.get("name")!r} '
+        f'pid={node.get("pid")} id={node.get("foreign_toplevel_identifier")} '
+        f'visible={node.get("visible")} focused={node.get("focused")}'
+    )
+
+
+def add_selector(parser: argparse.ArgumentParser, *, default_app_id: bool) -> None:
+    parser.add_argument(
+        "--app-id",
+        default=DEFAULT_APP_ID if default_app_id else None,
+        help=f"Wayland app_id to match (default: {DEFAULT_APP_ID!r})",
+    )
+    parser.add_argument("--title", help="exact window title to match")
+    parser.add_argument("--pid", type=int, help="client PID to match")
+    parser.add_argument(
+        "--identifier",
+        help="exact foreign_toplevel_identifier (see `list`)",
+    )
+
+
+def selector_text(args: argparse.Namespace) -> str:
+    parts = []
+    for name in ("app_id", "title", "pid", "identifier"):
+        value = getattr(args, name)
+        if value is not None:
+            parts.append(f"{name}={value!r}")
+    return ", ".join(parts) or "any window"
+
+
+def matches(nodes: list[dict], args: argparse.Namespace) -> list[dict]:
+    selected = []
+    for node in nodes:
+        if (
+            args.identifier is not None
+            and node.get("foreign_toplevel_identifier") != args.identifier
+        ):
+            continue
+        if args.app_id is not None and node.get("app_id") != args.app_id:
+            continue
+        if args.title is not None and node.get("name") != args.title:
+            continue
+        if args.pid is not None and node.get("pid") != args.pid:
+            continue
+        selected.append(node)
+    return selected
+
+
+def select_one(args: argparse.Namespace) -> dict:
+    found = matches(toplevels(sway_tree()), args)
+    if not found:
+        die(
+            f"no window matched {selector_text(args)}; "
+            "run `tools/gui-session list` to see the open windows"
+        )
+    if len(found) > 1:
+        details = "\n".join("  " + describe(node) for node in found)
+        die(
+            f"{len(found)} windows matched {selector_text(args)}; "
+            "narrow it with --pid, --title or --identifier:\n" + details
+        )
+    return found[0]
+
+
+def cmd_list(_args: argparse.Namespace) -> None:
+    nodes = toplevels(sway_tree())
+    if not nodes:
+        print("no toplevel windows")
+        return
+    for node in nodes:
+        print(describe(node))
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    found = matches(toplevels(sway_tree()), args)
+    if not found:
+        print(f"not running ({selector_text(args)})")
+        return
+    for node in found:
+        print(describe(node))
+
+
+def touch_heartbeat() -> None:
+    """Mark the session as active so the idle watchdog leaves it alone."""
+    try:
+        HEARTBEAT.touch()
+    except OSError:
+        pass
+
+
+def spawn_gui(binary: Path, mcp: bool, log_path: Path) -> subprocess.Popen:
+    """Launch the GUI detached and return its process."""
+    OUTDIR.mkdir(parents=True, exist_ok=True)
+    log = open(log_path, "wb", buffering=0)
+    mcp_in = None
+    mcp_out = None
+    command = [str(binary)]
+    if mcp:
+        try:
+            existing = int(MCP_PID.read_text().strip())
+        except (FileNotFoundError, ValueError):
+            existing = None
+        if existing is not None and Path(f"/proc/{existing}").exists():
+            log.close()
+            die(
+                f"an MCP session is already running (pid {existing}); "
+                "run `tools/gui-session stop` first"
+            )
+        # MCP reads stdin and writes one JSON line per response to stdout. Use
+        # a FIFO for stdin and a regular file for stdout so later `call`
+        # invocations can attach without holding the process's pipes.
+        for stale in (MCP_IN, MCP_PID):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
+        os.mkfifo(MCP_IN)
+        # O_RDWR keeps a reader attached whether or not a writer has opened
+        # the FIFO yet, so neither open blocks.
+        mcp_in = os.open(MCP_IN, os.O_RDWR)
+        mcp_out = open(MCP_OUT, "wb", buffering=0)
+        command += ["--mcp", "stdio"]
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=mcp_in if mcp_in is not None else subprocess.DEVNULL,
+            stdout=mcp_out if mcp_out is not None else log,
+            stderr=log,
+            cwd=str(ROOT),
+            start_new_session=True,
+        )
+    finally:
+        if mcp_in is not None:
+            os.close(mcp_in)
+        if mcp_out is not None:
+            mcp_out.close()
+        log.close()
+    if mcp:
+        MCP_PID.write_text(str(process.pid))
+    touch_heartbeat()
+    return process
+
+
+def wait_for_window(
+    process: subprocess.Popen,
+    wait: float,
+    binary: Path,
+    log_path: Path,
+) -> dict | None:
+    """Wait for the process's toplevel to appear; None on timeout."""
+    deadline = time.monotonic() + wait
+    while True:
+        if process.poll() is not None:
+            die(f"{binary.name} exited with status {process.returncode}; see {log_path}")
+        windows = [
+            node
+            for node in toplevels(sway_tree())
+            if process.pid == node.get("pid")
+        ]
+        if windows:
+            return windows[0]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.2)
+
+
+def start_watchdog(process: subprocess.Popen, timeout: float) -> None:
+    """Spawn a detached process that closes the GUI after `timeout` idle s."""
+    if timeout <= 0.0:
+        return
+    touch_heartbeat()
+    subprocess.Popen(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "_watchdog",
+            "--pid",
+            str(process.pid),
+            "--heartbeat",
+            str(HEARTBEAT),
+            "--timeout",
+            str(timeout),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def signal_process(pid: int, sig: int) -> None:
+    """Signal the process group, falling back to the process itself."""
+    try:
+        os.killpg(pid, sig)
+        return
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        pass
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def stop_pids(pids: set[int], force: bool) -> tuple[set[int], set[int]]:
+    """SIGTERM the processes, then SIGKILL the survivors when forced.
+
+    Returns `(stopped, alive)`.
+    """
+    for pid in sorted(pids):
+        signal_process(pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + 5.0
+    alive = {pid for pid in pids if Path(f"/proc/{pid}").exists()}
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.1)
+        alive = {pid for pid in alive if Path(f"/proc/{pid}").exists()}
+
+    if alive and force:
+        for pid in alive:
+            signal_process(pid, signal.SIGKILL)
+        time.sleep(0.2)
+        alive = {pid for pid in alive if Path(f"/proc/{pid}").exists()}
+
+    return pids - alive, alive
+
+
+def cleanup_owned_files(pid: int | None = None) -> None:
+    """Remove the heartbeat and, when `pid` owns it, the MCP session."""
+    try:
+        HEARTBEAT.unlink()
+    except FileNotFoundError:
+        pass
+    if pid is None:
+        return
+    try:
+        owner = int(MCP_PID.read_text().strip())
+    except (FileNotFoundError, ValueError):
+        return
+    if owner != pid:
+        return
+    for path in (MCP_PID, MCP_IN):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def move_to_workspace(node: dict, workspace: str) -> None:
+    """Move the window without changing the user's focused workspace."""
+    if not workspace or any(
+        not (char.isalnum() or char in "-_") for char in workspace
+    ):
+        die("workspace names may contain only letters, digits, '-' and '_'")
+    pid = node.get("pid")
+    if pid is None:
+        die(f"cannot move a window without a pid: {describe(node)}")
+    result = subprocess.run(
+        ["swaymsg", f"[pid={pid}] move container to workspace {workspace}"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        die(
+            "sway move to workspace failed: "
+            + (result.stderr.strip() or f"exit {result.returncode}")
+        )
+
+
+def capture(node: dict, name: str | None) -> Path:
+    """Screenshot one toplevel to testing/scratch/ and return the path."""
+    name = name or "sdr-window.png"
+    if "/" in name or "\\" in name or name in (".", ".."):
+        die("NAME must be a plain file name, not a path")
+    if not name.lower().endswith(".png"):
+        name += ".png"
+
+    OUTDIR.mkdir(parents=True, exist_ok=True)
+    output = OUTDIR / name
+    result = subprocess.run(
+        ["grim", "-T", node["foreign_toplevel_identifier"], str(output)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        die(
+            "grim -T failed: "
+            + (result.stderr.strip() or f"exit {result.returncode}")
+            + f"\nwindow: {describe(node)}\n"
+            "This needs grim >= 1.5 and compositor support for "
+            "ext-foreign-toplevel image capture."
+        )
+    touch_heartbeat()
+    return output
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    binary = Path(args.bin).resolve() if args.bin else DEFAULT_BIN
+    if not binary.exists():
+        die(f"{binary} does not exist; run `cargo build --bin sdr-gui` first")
+
+    log_path = OUTDIR / "sdr-gui.log"
+    process = spawn_gui(binary, args.mcp, log_path)
+    start_watchdog(process, args.auto_stop)
+
+    window = wait_for_window(process, args.wait, binary, log_path)
+    if window is None:
+        # No window means the session is unusable; do not leave it running.
+        stop_pids({process.pid}, force=True)
+        cleanup_owned_files(process.pid)
+        print(
+            f"stopped pid {process.pid}: no window appeared within "
+            f"{args.wait:g}s; see {log_path} (try a larger --wait)"
+        )
+        return
+    print(f"started pid {process.pid}: {describe(window)}")
+    if args.workspace:
+        move_to_workspace(window, args.workspace)
+    if args.mcp:
+        print(f"mcp stdin={MCP_IN} stdout={MCP_OUT}")
+    if args.auto_stop > 0:
+        print(f"auto-stop after {args.auto_stop:g}s idle")
+
+
+def clear_mcp_session() -> None:
+    try:
+        pid = int(MCP_PID.read_text().strip())
+    except (FileNotFoundError, ValueError):
+        pid = None
+    if pid is not None and Path(f"/proc/{pid}").exists():
+        return
+    for path in (MCP_PID, MCP_IN):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def cmd_call(args: argparse.Namespace) -> None:
+    if args.tool is not None:
+        try:
+            arguments = json.loads(args.arguments)
+        except json.JSONDecodeError as exc:
+            die(f"--arguments is not valid JSON: {exc}")
+        request = {
+            "method": "tools/call",
+            "params": {"name": args.tool, "arguments": arguments},
+        }
+    elif args.request is not None:
+        try:
+            request = json.loads(args.request)
+        except json.JSONDecodeError as exc:
+            die(f"request is not valid JSON: {exc}")
+    else:
+        die("provide a JSON-RPC request or --tool NAME [--arguments JSON]")
+    if not isinstance(request, dict):
+        die("the request must be a JSON object")
+
+    try:
+        pid = int(MCP_PID.read_text().strip())
+    except (FileNotFoundError, ValueError):
+        die("no MCP session; run `tools/gui-session start --mcp` first")
+    if not Path(f"/proc/{pid}").exists() or not MCP_IN.exists():
+        die(f"MCP session {pid} is not running; start it with `tools/gui-session start --mcp`")
+
+    request.setdefault("jsonrpc", "2.0")
+    request_id = request.get("id", f"gui-{os.getpid()}-{time.time_ns()}")
+    request["id"] = request_id
+    line = json.dumps(request, separators=(",", ":"))
+
+    try:
+        fd = os.open(MCP_IN, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        die(f"cannot write to the MCP session: {exc}")
+    try:
+        os.write(fd, (line + "\n").encode())
+    finally:
+        os.close(fd)
+    touch_heartbeat()
+
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        if MCP_OUT.exists():
+            for candidate in MCP_OUT.read_text().splitlines():
+                try:
+                    response = json.loads(candidate)
+                except json.JSONDecodeError:
+                    continue
+                if response.get("id") == request_id:
+                    print(json.dumps(response, indent=2))
+                    return
+        if not Path(f"/proc/{pid}").exists():
+            die(f"MCP session {pid} exited before responding; see {MCP_OUT}")
+        time.sleep(0.05)
+    die(f"no response within {args.timeout:g}s; see {MCP_OUT}")
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    found = matches(toplevels(sway_tree()), args)
+    pids = {node["pid"] for node in found if node.get("pid") is not None}
+
+    if not pids:
+        binary_name = Path(args.bin).name if args.bin else DEFAULT_BIN.name
+        try:
+            result = subprocess.run(
+                ["pgrep", "-x", binary_name],
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            result = None
+        if result is not None and result.returncode == 0:
+            pids = {int(value) for value in result.stdout.split()}
+
+    if not pids:
+        print("sdr-gui is not running")
+        clear_mcp_session()
+        cleanup_owned_files()
+        return
+
+    stopped, alive = stop_pids(pids, args.force)
+    if alive:
+        die("still running after SIGTERM (use --force): " + ", ".join(map(str, sorted(alive))))
+    print("stopped: " + ", ".join(map(str, sorted(stopped))))
+    clear_mcp_session()
+    cleanup_owned_files()
+
+
+def cmd_focus(args: argparse.Namespace) -> None:
+    node = select_one(args)
+    identifier = node["foreign_toplevel_identifier"]
+    criteria = (
+        f'[pid={node["pid"]}]'
+        if node.get("pid") is not None
+        else f'[app_id="{node.get("app_id", "")}"]'
+    )
+    result = subprocess.run(
+        ["swaymsg", f"{criteria} focus"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        die("sway focus failed: " + (result.stderr.strip() or f"exit {result.returncode}"))
+    touch_heartbeat()
+    refreshed = [
+        window
+        for window in toplevels(sway_tree())
+        if window.get("foreign_toplevel_identifier") == identifier
+    ]
+    print("focused: " + describe(refreshed[0] if refreshed else node))
+
+
+def cmd_shot(args: argparse.Namespace) -> None:
+    node = select_one(args)
+    output = capture(node, args.name)
+    print(output)
+    if not args.stop:
+        return
+
+    pid = node.get("pid")
+    if pid is None:
+        die(f"captured, but cannot stop a window without a pid: {describe(node)}")
+    stopped, alive = stop_pids({pid}, force=True)
+    if alive:
+        die("captured, but the GUI is still running: " + ", ".join(map(str, sorted(alive))))
+    print("stopped: " + ", ".join(map(str, sorted(stopped))))
+    cleanup_owned_files(pid)
+
+
+def cmd_view(args: argparse.Namespace) -> None:
+    """Start, wait, screenshot, and stop in one call."""
+    binary = Path(args.bin).resolve() if args.bin else DEFAULT_BIN
+    if not binary.exists():
+        die(f"{binary} does not exist; run `cargo build --bin sdr-gui` first")
+
+    log_path = OUTDIR / "sdr-gui.log"
+    process = spawn_gui(binary, args.mcp, log_path)
+    start_watchdog(process, 0.0 if args.keep else args.auto_stop)
+    try:
+        node = wait_for_window(process, args.wait, binary, log_path)
+        if node is None:
+            die(f"no window appeared within {args.wait:g}s; see {log_path}")
+
+        # Let the first frame (and, for the SDR app, the initial hardware
+        # scan) settle before moving the window away or capturing it.
+        if args.settle > 0.0:
+            time.sleep(args.settle)
+        if args.workspace:
+            move_to_workspace(node, args.workspace)
+            time.sleep(0.2)
+
+        output = capture(node, args.name)
+        print(output)
+        if args.keep:
+            print(f"kept pid {process.pid}")
+    finally:
+        if not args.keep:
+            stopped, alive = stop_pids({process.pid}, force=True)
+            # Reap our own child so `view` does not report the zombie it just
+            # killed as "still running".
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                alive.discard(process.pid)
+                stopped.add(process.pid)
+            cleanup_owned_files(process.pid)
+            if alive:
+                print(
+                    "warning: the GUI is still running: "
+                    + ", ".join(map(str, sorted(alive))),
+                    file=sys.stderr,
+                )
+            elif stopped:
+                print("stopped: " + ", ".join(map(str, sorted(stopped))))
+
+
+def cmd_watchdog(args: argparse.Namespace) -> None:
+    """Close a GUI whose heartbeat has been idle for `timeout` seconds."""
+    pid = args.pid
+    heartbeat = Path(args.heartbeat)
+    while Path(f"/proc/{pid}").exists():
+        try:
+            idle = time.time() - heartbeat.stat().st_mtime
+        except FileNotFoundError:
+            idle = 0.0
+        if idle >= args.timeout:
+            signal_process(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if Path(f"/proc/{pid}").exists():
+                signal_process(pid, signal.SIGKILL)
+            cleanup_owned_files(pid)
+            return
+        time.sleep(1.0)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Launch, inspect and screenshot the SDR GUI on sway.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    start = subparsers.add_parser("start", help="launch the GUI detached")
+    start.add_argument("--bin", help=f"binary to run (default: {DEFAULT_BIN})")
+    start.add_argument(
+        "--mcp",
+        action="store_true",
+        help="serve MCP on stdio through a FIFO (use `call` to send requests)",
+    )
+    start.add_argument(
+        "--wait",
+        type=float,
+        default=15.0,
+        help="seconds to wait for the window to appear (default: 15)",
+    )
+    start.add_argument(
+        "--auto-stop",
+        type=float,
+        default=DEFAULT_AUTO_STOP,
+        help=(
+            "close the GUI after this many idle seconds; 0 disables "
+            f"(default: {DEFAULT_AUTO_STOP:g})"
+        ),
+    )
+    start.add_argument(
+        "--workspace",
+        help=(
+            "move the window to this workspace without changing focus "
+            f"(for example {DEFAULT_WORKSPACE!r})"
+        ),
+    )
+    add_selector(start, default_app_id=True)
+    start.set_defaults(func=cmd_start)
+
+    view = subparsers.add_parser(
+        "view",
+        help="start, screenshot, and stop the GUI in one command",
+    )
+    view.add_argument("name", nargs="?", help="output file name (default: sdr-window.png)")
+    view.add_argument("--bin", help=f"binary to run (default: {DEFAULT_BIN})")
+    view.add_argument(
+        "--mcp",
+        action="store_true",
+        help="serve MCP on stdio (rarely needed for a one-shot view)",
+    )
+    view.add_argument(
+        "--wait",
+        type=float,
+        default=15.0,
+        help="seconds to wait for the window to appear (default: 15)",
+    )
+    view.add_argument(
+        "--settle",
+        type=float,
+        default=1.0,
+        help="seconds to let the first frames render before capture (default: 1)",
+    )
+    view.add_argument(
+        "--workspace",
+        help=(
+            "move the window to this workspace for the capture "
+            f"(for example {DEFAULT_WORKSPACE!r})"
+        ),
+    )
+    view.add_argument(
+        "--auto-stop",
+        type=float,
+        default=DEFAULT_AUTO_STOP,
+        help=(
+            "safety close after this many idle seconds; 0 disables "
+            f"(default: {DEFAULT_AUTO_STOP:g})"
+        ),
+    )
+    view.add_argument(
+        "--keep",
+        action="store_true",
+        help="leave the GUI running after the capture (debugging only)",
+    )
+    view.set_defaults(func=cmd_view)
+
+    call = subparsers.add_parser(
+        "call",
+        help="send one JSON-RPC request to a `start --mcp` session",
+    )
+    call.add_argument("request", nargs="?", help="JSON-RPC request object")
+    call.add_argument("--tool", help="call this MCP tool (builds the request)")
+    call.add_argument(
+        "--arguments",
+        default="{}",
+        help="JSON object of tool arguments with --tool (default: {})",
+    )
+    call.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="seconds to wait for the response (default: 30)",
+    )
+    call.set_defaults(func=cmd_call)
+
+    stop = subparsers.add_parser("stop", help="stop the GUI")
+    stop.add_argument("--bin", help=f"binary to match by name (default: {DEFAULT_BIN})")
+    stop.add_argument("--force", action="store_true", help="SIGKILL if SIGTERM is ignored")
+    add_selector(stop, default_app_id=True)
+    stop.set_defaults(func=cmd_stop)
+
+    status = subparsers.add_parser("status", help="show the matching window")
+    add_selector(status, default_app_id=True)
+    status.set_defaults(func=cmd_status)
+
+    listing = subparsers.add_parser("list", help="list every toplevel window")
+    listing.set_defaults(func=cmd_list)
+
+    focus = subparsers.add_parser("focus", help="focus the matching window")
+    add_selector(focus, default_app_id=True)
+    focus.set_defaults(func=cmd_focus)
+
+    shot = subparsers.add_parser(
+        "shot",
+        help="capture the matching window to testing/scratch/",
+    )
+    shot.add_argument("name", nargs="?", help="output file name (default: sdr-window.png)")
+    shot.add_argument(
+        "--stop",
+        action="store_true",
+        help="stop the captured window as soon as the screenshot is written",
+    )
+    add_selector(shot, default_app_id=True)
+    shot.set_defaults(func=cmd_shot)
+
+    # Internal: spawned detached by `start`/`view --auto-stop`.
+    watchdog = subparsers.add_parser("_watchdog", help="internal: close an idle GUI")
+    watchdog.add_argument("--pid", type=int, required=True)
+    watchdog.add_argument("--heartbeat", required=True)
+    watchdog.add_argument("--timeout", type=float, required=True)
+    watchdog.set_defaults(func=cmd_watchdog)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
