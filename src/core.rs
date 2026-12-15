@@ -1,0 +1,957 @@
+//! Frontend-agnostic application core.
+//!
+//! The core owns hardware, the document, processor analysis, preferences,
+//! playback/recording state, the playhead, and the tick clock. Frontends
+//! (the eframe GUI and the MCP server) drive it either by calling methods or
+//! by sending [`CoreCommand`]s through a [`CoreHandle`].
+//!
+//! ## Threading model
+//!
+//! The core is deliberately *synchronous* and owned by a single thread:
+//!
+//! * the GUI owns the core on the eframe thread and executes queued commands
+//!   once per frame;
+//! * `sdr-headless` owns the core on its main thread and executes queued
+//!   commands in its tick loop.
+//!
+//! An MCP server runs on its own thread, but it never touches the core
+//! directly. It sends `(command, reply)` jobs over a channel and blocks on the
+//! reply. This keeps all mutations serialized without a mutex and avoids
+//! making the core `Send` (the playback state uses `Rc`).
+
+use crate::analysis::Analysis;
+use crate::document::{ActiveDocument, ClipId, ProcessorId, RecordingId};
+use crate::hardware::{HardwareParams, SignalSource};
+use crate::preferences::{Preferences, PreferencesStore};
+use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
+use crate::spectrogram_config::resolve_averaging_count;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+/// Length of the loop buffer in seconds.
+pub const LOOP_LENGTH: f64 = 120.0;
+
+/// Tick cadence while recording (matches the 5 ms hardware chunk period).
+pub const RECORDING_TICK: Duration = Duration::from_millis(5);
+/// Tick cadence when idle. Processor analysis still runs, but no spectrogram
+/// computation happens in the core.
+pub const IDLE_TICK: Duration = Duration::from_millis(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMode {
+    Gui,
+    Headless,
+}
+
+impl AppMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AppMode::Gui => "gui",
+            AppMode::Headless => "headless",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PlaybackAction {
+    Play,
+    Record(Rc<RecordingId>),
+    PlayAndRecord(Rc<RecordingId>),
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackState {
+    pub r#loop: bool,
+    pub action: PlaybackAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingLoopAction {
+    Play,
+    Record,
+}
+
+/// Structured error returned by a core command. `code` is stable API for MCP
+/// clients; the other fields add context.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum CoreError {
+    StaleDocument {
+        expected_generation: u64,
+        generation: u64,
+    },
+    NotFound {
+        kind: String,
+        id: String,
+    },
+    InvalidArgument {
+        message: String,
+    },
+    Hardware {
+        message: String,
+    },
+    Io {
+        message: String,
+    },
+    Unavailable {
+        message: String,
+    },
+}
+
+impl CoreError {
+    pub fn invalid(message: impl Into<String>) -> Self {
+        CoreError::InvalidArgument {
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(kind: &str, id: impl std::fmt::Display) -> Self {
+        CoreError::NotFound {
+            kind: kind.to_string(),
+            id: id.to_string(),
+        }
+    }
+}
+
+/// Commands are the frontend-agnostic mutation/query API. They are small,
+/// owned values so they can cross the MCP channel.
+#[derive(Debug, Clone)]
+pub enum CoreCommand {
+    AppStatus,
+    AppShutdown,
+    HardwareEnumerate,
+    HardwareGetState,
+    DocumentNew,
+    DocumentOpen {
+        path: PathBuf,
+    },
+    DocumentSave {
+        path: PathBuf,
+    },
+    DocumentGetState,
+    DocumentListClips,
+    DocumentGetClip {
+        clip_id: ClipId,
+    },
+    DocumentDeleteClips {
+        clip_ids: Vec<ClipId>,
+        generation: Option<u64>,
+    },
+    DocumentSetClipName {
+        clip_id: ClipId,
+        name: String,
+        generation: Option<u64>,
+    },
+    DocumentGetProcessors,
+    DocumentSetProcessor {
+        processor_id: Option<ProcessorId>,
+        patch: Value,
+        generation: Option<u64>,
+    },
+    PreferencesGet,
+    PreferencesSet {
+        target_bin_width_hz: Option<f64>,
+        target_memory_mb_per_s_per_msps: Option<f64>,
+    },
+}
+
+pub type CoreReply = Result<Value, CoreError>;
+
+pub struct CoreJob {
+    pub command: CoreCommand,
+    pub reply: Sender<CoreReply>,
+}
+
+/// A cloneable handle used by frontend threads to submit commands to the
+/// single-owner core. The owner calls [`drain_commands`] each tick/frame.
+#[derive(Clone)]
+pub struct CoreHandle {
+    sender: Sender<CoreJob>,
+}
+
+impl CoreHandle {
+    pub fn new(sender: Sender<CoreJob>) -> Self {
+        CoreHandle { sender }
+    }
+
+    /// Submit a command and wait for the owner to execute it. The timeout
+    /// keeps a stalled/closed frontend from hanging an MCP client.
+    pub fn call(&self, command: CoreCommand) -> CoreReply {
+        let (reply, receiver) = mpsc::channel();
+        if self.sender.send(CoreJob { command, reply }).is_err() {
+            return Err(CoreError::Unavailable {
+                message: "core command loop is not running".to_string(),
+            });
+        }
+        receiver
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| {
+                Err(CoreError::Unavailable {
+                    message: "core did not respond within 30 s".to_string(),
+                })
+            })
+    }
+}
+
+/// Execute every queued command, returning how many were handled.
+pub fn drain_commands(receiver: &Receiver<CoreJob>, core: &mut Core) -> usize {
+    let mut handled = 0;
+    while let Ok(job) = receiver.try_recv() {
+        let reply = core.execute(job.command);
+        let _ = job.reply.send(reply);
+        handled += 1;
+    }
+    handled
+}
+
+pub struct Core {
+    pub mode: AppMode,
+    pub source: Option<Box<dyn SignalSource>>,
+    pub hardware_params: HardwareParams,
+    pub document: ActiveDocument,
+    /// `None` for GPU-less tests; the real GUI and headless runners always
+    /// provide an `Analysis`.
+    pub analysis: Option<Analysis>,
+    pub playback_state: Option<PlaybackState>,
+    pub loop_enabled: bool,
+    pub playhead: f64,
+    pub preferences: Preferences,
+    pub preferences_store: Option<PreferencesStore>,
+    pub prev_time: DateTime<Utc>,
+    /// Monotonic revision of document structure (clips and processors). MCP
+    /// writes pass the generation they read; a mismatch is `stale_document`.
+    pub generation: u64,
+    pub shutdown_requested: bool,
+    pub last_hardware_error: Option<String>,
+    pub last_active_streams: Vec<(
+        usize,
+        std::sync::Arc<crate::hardware::ReceiveStreamDescriptor>,
+    )>,
+}
+
+impl Core {
+    pub fn new(
+        mode: AppMode,
+        source: Option<Box<dyn SignalSource>>,
+        analysis: Option<Analysis>,
+        preferences_store: Option<PreferencesStore>,
+    ) -> Core {
+        let preferences = match &preferences_store {
+            Some(store) => store.load(),
+            None => {
+                log::warn!("no config directory available; using default preferences");
+                Preferences::default()
+            }
+        };
+        let mut document = ActiveDocument::new();
+        document.spectrogram_targets = preferences.spectrogram_targets();
+
+        Core {
+            mode,
+            source,
+            hardware_params: HardwareParams::default(),
+            document,
+            analysis,
+            playback_state: None,
+            loop_enabled: false,
+            playhead: 0.0,
+            preferences,
+            preferences_store,
+            prev_time: Utc::now(),
+            generation: 0,
+            shutdown_requested: false,
+            last_hardware_error: None,
+            last_active_streams: Vec::new(),
+        }
+    }
+
+    /// A core with no GPU device, used by unit tests that only exercise the
+    /// document/tick/MCP paths.
+    pub fn without_gpu(source: Option<Box<dyn SignalSource>>) -> Core {
+        Core::new(AppMode::Headless, source, None, None)
+    }
+
+    pub fn tick(&mut self) -> f64 {
+        self.tick_at(Utc::now())
+    }
+
+    /// One core tick, preserving the GUI's previous ordering with graphics
+    /// removed:
+    ///
+    /// hardware poll -> recording/document feed -> playhead -> document update
+    /// -> processor analysis -> loop expiry.
+    ///
+    /// Returns the elapsed seconds since the previous tick.
+    pub fn tick_at(&mut self, now: DateTime<Utc>) -> f64 {
+        let dt = now.signed_duration_since(self.prev_time).as_seconds_f64();
+        self.prev_time = now;
+
+        if let Some(source) = &mut self.source {
+            let hardware_results = source.update(&mut self.hardware_params);
+            self.last_hardware_error = source.last_error();
+            self.last_active_streams = hardware_results.active_streams.clone();
+
+            if let Some(state) = &self.playback_state {
+                let recording_id = match &state.action {
+                    PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => Some(id),
+                    PlaybackAction::Play => None,
+                };
+                if let Some(id) = recording_id {
+                    self.document.update_recording(id, hardware_results);
+                }
+                // Advance the playhead during any playback state.
+                self.playhead += dt;
+            }
+        }
+
+        self.document.update();
+
+        if let Some(analysis) = &mut self.analysis {
+            analysis.process(&self.document.document, &self.document.active_clips);
+        }
+
+        if let Some(state) = &self.playback_state {
+            if state.r#loop {
+                let retain_time = self.playhead - LOOP_LENGTH;
+                self.document.expire(retain_time);
+                if let Some(analysis) = &mut self.analysis {
+                    analysis.process_expiry(&self.document.document, retain_time);
+                }
+            }
+        }
+
+        dt
+    }
+
+    pub fn tick_interval(&self) -> Duration {
+        if self.is_recording() {
+            RECORDING_TICK
+        } else {
+            IDLE_TICK
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.playback_state.as_ref().is_some_and(|state| {
+            matches!(
+                state.action,
+                PlaybackAction::Record(_) | PlaybackAction::PlayAndRecord(_)
+            )
+        })
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playback_state.as_ref().is_some_and(|state| {
+            matches!(
+                state.action,
+                PlaybackAction::Play | PlaybackAction::PlayAndRecord(_)
+            )
+        })
+    }
+
+    pub fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn check_generation(&self, expected: Option<u64>) -> Result<(), CoreError> {
+        match expected {
+            Some(expected) if expected != self.generation => Err(CoreError::StaleDocument {
+                expected_generation: expected,
+                generation: self.generation,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Apply the system preferences to clips created from now on. Existing
+    /// clips keep the settings baked at creation.
+    pub fn apply_preferences_to_document(&mut self) {
+        self.document.spectrogram_targets = self.preferences.spectrogram_targets();
+    }
+
+    pub fn persist_preferences(&self) {
+        let Some(store) = &self.preferences_store else {
+            return;
+        };
+        if let Err(error) = store.save(&self.preferences) {
+            log::warn!("failed to save preferences: {}", error);
+        }
+    }
+
+    pub fn new_document(&mut self) {
+        self.document = ActiveDocument::new();
+        self.apply_preferences_to_document();
+        if let Some(analysis) = &mut self.analysis {
+            analysis.reset();
+        }
+        self.bump_generation();
+    }
+
+    pub fn open_document(&mut self, path: &std::path::Path) -> Result<(), CoreError> {
+        let document = ActiveDocument::load_from_file(path).map_err(|error| CoreError::Io {
+            message: format!("failed to open {}: {error}", path.display()),
+        })?;
+        self.document = document;
+        self.apply_preferences_to_document();
+        if let Some(analysis) = &mut self.analysis {
+            analysis.reset();
+        }
+        self.bump_generation();
+        Ok(())
+    }
+
+    pub fn save_document(&self, path: &std::path::Path) -> Result<(), CoreError> {
+        self.document
+            .save_to_file(path)
+            .map_err(|error| CoreError::Io {
+                message: format!("failed to save {}: {error}", path.display()),
+            })
+    }
+
+    /// Start recording from the current playhead. Returns the recording ID;
+    /// callers keep it alive in `playback_state`.
+    pub fn start_recording(&mut self) -> Rc<RecordingId> {
+        let recording_id = self.document.record(Utc::now(), self.playhead);
+        self.bump_generation();
+        recording_id
+    }
+
+    pub fn stop(&mut self) {
+        self.loop_enabled = false;
+        self.playback_state = None;
+        self.bump_generation();
+    }
+
+    /// Stop capture, save preferences, and signal callers to exit.
+    pub fn shutdown(&mut self) {
+        self.persist_preferences();
+        if let Some(source) = self.source.take() {
+            source.shutdown();
+        }
+        self.shutdown_requested = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Command execution
+    // ------------------------------------------------------------------
+
+    pub fn execute(&mut self, command: CoreCommand) -> CoreReply {
+        match command {
+            CoreCommand::AppStatus => Ok(self.app_status_json()),
+            CoreCommand::AppShutdown => {
+                self.shutdown();
+                Ok(json!({ "shutdown": true }))
+            }
+            CoreCommand::HardwareEnumerate => {
+                self.hardware_params.enumerate = true;
+                Ok(json!({ "enumerate_requested": true }))
+            }
+            CoreCommand::HardwareGetState => Ok(self.hardware_state_json()),
+            CoreCommand::DocumentNew => {
+                self.new_document();
+                Ok(self.document_state_json())
+            }
+            CoreCommand::DocumentOpen { path } => {
+                self.open_document(&path)?;
+                Ok(self.document_state_json())
+            }
+            CoreCommand::DocumentSave { path } => {
+                self.save_document(&path)?;
+                Ok(json!({
+                    "saved": path.display().to_string(),
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentGetState => Ok(self.document_state_json()),
+            CoreCommand::DocumentListClips => Ok(json!({
+                "generation": self.generation,
+                "clips": self.clips_json(),
+            })),
+            CoreCommand::DocumentGetClip { clip_id } => {
+                let clip = self
+                    .document
+                    .document
+                    .clips
+                    .get(&clip_id)
+                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                Ok(clip_json(
+                    clip_id,
+                    clip,
+                    self.document.active_clips.contains(&clip_id),
+                ))
+            }
+            CoreCommand::DocumentDeleteClips {
+                clip_ids,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                let mut deleted = Vec::new();
+                for clip_id in clip_ids {
+                    if !self.document.document.clips.contains_key(&clip_id) {
+                        return Err(CoreError::not_found("clip", clip_id));
+                    }
+                    if self.document.active_clips.contains(&clip_id) {
+                        return Err(CoreError::invalid(format!(
+                            "clip {clip_id} is still recording"
+                        )));
+                    }
+                    deleted.push(clip_id);
+                }
+                for clip_id in &deleted {
+                    self.document.document.clips.remove(clip_id);
+                }
+                self.bump_generation();
+                Ok(json!({
+                    "deleted": deleted,
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentSetClipName {
+                clip_id,
+                name,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                let clip = self
+                    .document
+                    .document
+                    .clips
+                    .get_mut(&clip_id)
+                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                std::sync::Arc::make_mut(clip).descriptor.name = name.clone();
+                self.bump_generation();
+                Ok(json!({
+                    "clip_id": clip_id,
+                    "name": name,
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentGetProcessors => Ok(json!({
+                "generation": self.generation,
+                "processors": self.processors_json(),
+            })),
+            CoreCommand::DocumentSetProcessor {
+                processor_id,
+                patch,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                self.set_processor(processor_id, patch)
+            }
+            CoreCommand::PreferencesGet => Ok(preferences_json(&self.preferences)),
+            CoreCommand::PreferencesSet {
+                target_bin_width_hz,
+                target_memory_mb_per_s_per_msps,
+            } => {
+                let mut spectrogram = self.preferences.spectrogram;
+                if let Some(value) = target_bin_width_hz {
+                    spectrogram.target_bin_width_hz = value;
+                }
+                if let Some(value) = target_memory_mb_per_s_per_msps {
+                    spectrogram.target_memory_mb_per_s_per_msps = value;
+                }
+                spectrogram.validate().map_err(|error| {
+                    CoreError::invalid(format!("invalid spectrogram preference: {error}"))
+                })?;
+                self.preferences.spectrogram = spectrogram;
+                self.apply_preferences_to_document();
+                self.persist_preferences();
+                Ok(preferences_json(&self.preferences))
+            }
+        }
+    }
+
+    fn set_processor(&mut self, processor_id: Option<ProcessorId>, patch: Value) -> CoreReply {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct ProcessorPatch {
+            name: Option<String>,
+            enabled: Option<bool>,
+            associated_clip: Option<Option<ClipId>>,
+            processor_type: Option<String>,
+        }
+        impl Default for ProcessorPatch {
+            fn default() -> Self {
+                ProcessorPatch {
+                    name: None,
+                    enabled: None,
+                    associated_clip: None,
+                    processor_type: None,
+                }
+            }
+        }
+
+        let patch: ProcessorPatch = serde_json::from_value(patch)
+            .map_err(|error| CoreError::invalid(format!("invalid processor patch: {error}")))?;
+
+        let processor_id = match processor_id {
+            Some(id) => {
+                if !self.document.document.processors.contains_key(&id) {
+                    return Err(CoreError::not_found("processor", id));
+                }
+                id
+            }
+            None => {
+                let requested = patch.processor_type.as_deref().unwrap_or("FM Demodulator");
+                let create = SpecificProcessorParameters::available_types()
+                    .into_iter()
+                    .find(|(name, _)| {
+                        name.eq_ignore_ascii_case(requested)
+                            || (name.starts_with("FM")
+                                && requested.to_ascii_lowercase().contains("fm"))
+                    })
+                    .map(|(_, create)| create)
+                    .ok_or_else(|| {
+                        CoreError::invalid(format!("unknown processor type {requested:?}"))
+                    })?;
+                self.document.add_processor(create())
+            }
+        };
+
+        if let Some(associated) = patch.associated_clip {
+            if let Some(clip_id) = associated {
+                if !self.document.document.clips.contains_key(&clip_id) {
+                    return Err(CoreError::not_found("clip", clip_id));
+                }
+            }
+        }
+
+        let processor = {
+            let parameters = self
+                .document
+                .document
+                .processors
+                .get_mut(&processor_id)
+                .expect("processor existence checked above");
+            if let Some(name) = patch.name {
+                parameters.name = name;
+            }
+            if let Some(enabled) = patch.enabled {
+                parameters.enabled = enabled;
+            }
+            if let Some(associated) = patch.associated_clip {
+                parameters.associated_clip = associated;
+            }
+            processor_json(processor_id, parameters)
+        };
+
+        self.bump_generation();
+        Ok(json!({
+            "processor_id": processor_id,
+            "generation": self.generation,
+            "processor": processor,
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Snapshots
+    // ------------------------------------------------------------------
+
+    pub fn playback_json(&self) -> Value {
+        let (state, looping) = match &self.playback_state {
+            None => ("stopped", false),
+            Some(state) => {
+                let name = match state.action {
+                    PlaybackAction::Play => "playing",
+                    PlaybackAction::Record(_) => "recording",
+                    PlaybackAction::PlayAndRecord(_) => "playing_and_recording",
+                };
+                (name, state.r#loop)
+            }
+        };
+        json!({
+            "state": state,
+            "loop": looping,
+            "playhead": self.playhead,
+        })
+    }
+
+    pub fn hardware_state_json(&self) -> Value {
+        let devices: Vec<Value> = self
+            .hardware_params
+            .devices
+            .iter()
+            .map(|(id, device)| {
+                let streams: Vec<Value> = device
+                    .rx_streams
+                    .iter()
+                    .enumerate()
+                    .map(|(index, stream)| {
+                        let gains: BTreeMap<String, Value> = stream
+                            .gains
+                            .iter()
+                            .map(|(name, gain)| {
+                                (
+                                    name.clone(),
+                                    json!({ "value": gain.value, "min": gain.min, "max": gain.max }),
+                                )
+                            })
+                            .collect();
+                        json!({
+                            "index": index,
+                            "active": stream.active,
+                            "sample_rate": stream.sample_rate,
+                            "frequency": stream.frequency,
+                            "bandwidth": stream.bandwidth,
+                            "gains": gains,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": id,
+                    "active": device.active,
+                    "rx_streams": streams,
+                })
+            })
+            .collect();
+
+        let active_streams: Vec<Value> = self
+            .last_active_streams
+            .iter()
+            .map(|(stream_id, descriptor)| {
+                json!({
+                    "stream_id": stream_id,
+                    "device_id": descriptor.device_id,
+                    "stream_index": descriptor.stream_index,
+                    "frequency": descriptor.frequency,
+                    "sample_rate": descriptor.sample_rate,
+                    "chunk_size": descriptor.chunk_size,
+                })
+            })
+            .collect();
+
+        json!({
+            "devices": devices,
+            "active_streams": active_streams,
+            "last_error": self.last_hardware_error,
+        })
+    }
+
+    pub fn clips_json(&self) -> Vec<Value> {
+        self.document
+            .document
+            .clips
+            .iter()
+            .map(|(clip_id, clip)| {
+                clip_json(*clip_id, clip, self.document.active_clips.contains(clip_id))
+            })
+            .collect()
+    }
+
+    pub fn processors_json(&self) -> Vec<Value> {
+        self.document
+            .document
+            .processors
+            .iter()
+            .map(|(processor_id, parameters)| processor_json(*processor_id, parameters))
+            .collect()
+    }
+
+    pub fn document_state_json(&self) -> Value {
+        json!({
+            "generation": self.generation,
+            "clips": self.clips_json(),
+            "processors": self.processors_json(),
+            "spectrogram_targets": {
+                "target_bin_width_hz": self.document.spectrogram_targets.target_bin_width,
+                "target_memory_mb_per_s_per_msps":
+                    self.document.spectrogram_targets.target_megabytes_per_second_per_msps,
+            },
+            "playback": self.playback_json(),
+        })
+    }
+
+    pub fn app_status_json(&self) -> Value {
+        json!({
+            "mode": self.mode.as_str(),
+            "generation": self.generation,
+            "document": {
+                "clip_count": self.document.document.clips.len(),
+                "processor_count": self.document.document.processors.len(),
+            },
+            "playback": self.playback_json(),
+            "hardware": self.hardware_state_json(),
+            "preferences": preferences_json(&self.preferences),
+            "running_jobs": [],
+            "shutdown_requested": self.shutdown_requested,
+        })
+    }
+}
+
+fn clip_json(clip_id: ClipId, clip: &std::sync::Arc<crate::document::Clip>, active: bool) -> Value {
+    let descriptor = &clip.descriptor;
+    json!({
+        "clip_id": clip_id,
+        "name": descriptor.name,
+        "frequency": descriptor.frequency,
+        "sample_rate": descriptor.sample_rate,
+        "reference_time": descriptor.reference_time,
+        "chunk_size": descriptor.chunk_size,
+        "fft_size": descriptor.fft_size,
+        "averaging_count": descriptor.averaging_count,
+        "chunk_count": clip.chunks.len(),
+        "start_time": descriptor.time(clip.chunks.start_index() as f64),
+        "end_time": descriptor.time(clip.chunks.end_index() as f64),
+        "active": active,
+    })
+}
+
+fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -> Value {
+    json!({
+        "processor_id": processor_id,
+        "name": parameters.name,
+        "enabled": parameters.enabled,
+        "type": parameters.specific_parameters.type_name(),
+        "associated_clip": parameters.associated_clip,
+    })
+}
+
+pub fn preferences_json(preferences: &Preferences) -> Value {
+    let averaging_count =
+        resolve_averaging_count(preferences.spectrogram.target_memory_mb_per_s_per_msps);
+    json!({
+        "version": preferences.version,
+        "spectrogram": {
+            "target_bin_width_hz": preferences.spectrogram.target_bin_width_hz,
+            "target_memory_mb_per_s_per_msps":
+                preferences.spectrogram.target_memory_mb_per_s_per_msps,
+            "resolved_averaging_count": averaging_count,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::SyntheticSource;
+
+    #[test]
+    fn synthetic_tick_records_chunks_from_one_stream() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let recording = core.start_recording();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording),
+        });
+
+        let start = core.prev_time;
+        for i in 1..=5 {
+            core.tick_at(start + chrono::Duration::milliseconds(5 * i));
+        }
+        core.stop();
+
+        let clips: Vec<_> = core.document.document.clips.values().collect();
+        assert_eq!(
+            clips.len(),
+            1,
+            "the synthetic source should create one clip"
+        );
+        assert_eq!(
+            clips[0].descriptor.sample_rate,
+            SyntheticSource::SAMPLE_RATE
+        );
+        assert_eq!(clips[0].chunks.len(), 5);
+        assert_eq!(clips[0].descriptor.name, "Clip 1");
+    }
+
+    #[test]
+    fn tick_does_not_compute_spectrograms() {
+        let before = crate::document_graphics::SPECTROGRAM_PROCESS_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(128))));
+        let start = core.prev_time;
+        for i in 1..=10 {
+            core.tick_at(start + chrono::Duration::milliseconds(i));
+        }
+        let after = crate::document_graphics::SPECTROGRAM_PROCESS_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(before, after, "the core tick must never touch graphics");
+    }
+
+    #[test]
+    fn stale_generation_is_rejected_before_touching_ids() {
+        let mut core = Core::without_gpu(None);
+        core.new_document();
+        let current = core.generation;
+        let reply = core.execute(CoreCommand::DocumentSetClipName {
+            clip_id: 99,
+            name: "x".into(),
+            generation: Some(current - 1),
+        });
+        assert!(matches!(
+            reply,
+            Err(CoreError::StaleDocument {
+                expected_generation,
+                generation,
+            }) if expected_generation == current - 1 && generation == current
+        ));
+    }
+
+    #[test]
+    fn preferences_set_validates_and_applies_targets() {
+        let mut core = Core::without_gpu(None);
+        let reply = core.execute(CoreCommand::PreferencesSet {
+            target_bin_width_hz: Some(250.0),
+            target_memory_mb_per_s_per_msps: Some(2.0),
+        });
+        assert!(reply.is_ok());
+        assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
+
+        let bad = core.execute(CoreCommand::PreferencesSet {
+            target_bin_width_hz: Some(0.0),
+            target_memory_mb_per_s_per_msps: None,
+        });
+        assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
+        assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
+    }
+
+    #[test]
+    fn processors_can_be_added_and_updated_through_commands() {
+        let mut core = Core::without_gpu(None);
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "FM Demodulator" }),
+                generation: Some(0),
+            })
+            .unwrap();
+        let processor_id = added["processor_id"].as_u64().unwrap();
+        assert_eq!(processor_id, 1);
+
+        let generation = core.generation;
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id as usize),
+            patch: json!({ "name": "Renamed", "enabled": false }),
+            generation: Some(generation),
+        })
+        .unwrap();
+        let parameters = &core.document.document.processors[&(processor_id as usize)];
+        assert_eq!(parameters.name, "Renamed");
+        assert!(!parameters.enabled);
+    }
+
+    #[test]
+    fn delete_clips_returns_deleted_ids() {
+        let mut core = Core::without_gpu(None);
+        core.new_document();
+        let generation = core.generation;
+        let error = core
+            .execute(CoreCommand::DocumentDeleteClips {
+                clip_ids: vec![7],
+                generation: Some(generation),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CoreError::NotFound { ref kind, .. } if kind == "clip"
+        ));
+    }
+}

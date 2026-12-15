@@ -11,6 +11,7 @@ use crate::{
 use egui::Rect;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::{Buffer, BufferUsages, Device, Queue};
 use wgpu_sdr::{RowQuantiles, Spectrogram, SpectrumAverager, TypedBufferSlice};
 
@@ -21,6 +22,11 @@ const DB_FLOOR: f32 = -140.0;
 const DB_CEILING: f32 = 0.0;
 /// Maximum number of GPU batches processed for one clip in one UI frame.
 const MAX_BATCHES_PER_FRAME: usize = 64;
+
+/// Number of times spectrogram work has been requested. The GUI increments
+/// this every frame; the core tick must never do so. Tests use it to prove
+/// headless idling performs no spectrogram computation.
+pub static SPECTROGRAM_PROCESS_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a clip's descriptor change invalidates its rendered tiles. A
 /// spectrogram setting change must rebuild from the retained chunks so no tile
@@ -73,6 +79,8 @@ impl DocumentGraphics {
         document: &Document,
         _active_clips: &BTreeSet<ClipId>,
     ) {
+        SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
+
         // Remove clip graphics for deleted clips
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
             self.clips.remove(&clip_id);

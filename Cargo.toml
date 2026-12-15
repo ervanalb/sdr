@@ -15,6 +15,10 @@ doctest = false
 name = "sdr-gui"
 path = "src/bin/main.rs"
 
+[[bin]]
+name = "sdr-headless"
+path = "src/bin/headless.rs"
+
 [dependencies]
 soapysdr = "0.4.5"
 num-complex = { version = "0.4", features = ["serde", "bytemuck"] }
@@ -43,6 +47,9 @@ egui_plot = "0.39.0"
 hound = "3.5"
 cpal = "0.17"
 dirs = "5.0"
+# Headless wgpu initialization uses a synchronous block_on; moving pollster
+# here lets the headless binary use it at runtime, not just tests.
+pollster = "1.0"
 
 [dev-dependencies]
 pollster = "1.0"

@@ -203,12 +203,32 @@ pub struct HardwareDeviceTxStreamParams {
 
 // HARDWARE //
 
+/// A source of IQ chunks that the core can poll every tick.
+///
+/// `Hardware` is the SoapySDR-backed implementation. `SyntheticSource` is a
+/// deterministic replacement for headless tests; both feed the same document
+/// recording path, so the core does not depend on a radio being present.
+pub trait SignalSource {
+    fn update(&mut self, params: &mut HardwareParams) -> HardwareResult;
+
+    /// Stop capture and release resources. Consumes the source so a failed
+    /// or missing device cannot be polled again.
+    fn shutdown(self: Box<Self>);
+
+    /// The last error reported by the source, if any. Hardware failures are
+    /// reported through this instead of panicking.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
+}
+
 pub struct Hardware {
     devices: HashMap<HardwareDeviceId, HardwareDevice>,
     receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     receive_stream_receiver: Receiver<ReceiveStreamOutputMessage>,
     receive_stream_id_factory: Arc<Mutex<IdFactory>>,
     active_receive_streams: BTreeMap<StreamId, (Arc<ReceiveStreamDescriptor>, WeakCanary)>,
+    last_error: Option<String>,
 }
 
 impl Hardware {
@@ -221,6 +241,7 @@ impl Hardware {
             receive_stream_receiver,
             receive_stream_id_factory: Arc::new(Mutex::new(IdFactory::default())),
             active_receive_streams: BTreeMap::new(),
+            last_error: None,
         }
     }
 
@@ -229,21 +250,31 @@ impl Hardware {
             self.devices
                 .retain(|_, d| matches!(d.active, HardwareState::Active(_)));
 
-            let enumerated_devices = soapysdr::enumerate("").unwrap();
-            for enumerated_args in enumerated_devices {
-                let enumerated_id = format!("{}", enumerated_args);
-                if self.devices.iter().any(|(id, _)| id == &enumerated_id) {
-                    continue;
+            match soapysdr::enumerate("") {
+                Ok(enumerated_devices) => {
+                    self.last_error = None;
+                    for enumerated_args in enumerated_devices {
+                        let enumerated_id = format!("{}", enumerated_args);
+                        if self.devices.iter().any(|(id, _)| id == &enumerated_id) {
+                            continue;
+                        }
+                        self.devices.insert(
+                            enumerated_id.clone(),
+                            HardwareDevice::new(
+                                enumerated_id,
+                                enumerated_args,
+                                self.receive_stream_sender.clone(),
+                                self.receive_stream_id_factory.clone(),
+                            ),
+                        );
+                    }
                 }
-                self.devices.insert(
-                    enumerated_id.clone(),
-                    HardwareDevice::new(
-                        enumerated_id,
-                        enumerated_args,
-                        self.receive_stream_sender.clone(),
-                        self.receive_stream_id_factory.clone(),
-                    ),
-                );
+                Err(error) => {
+                    // Headless hosts commonly have no SoapySDR installation;
+                    // report it and carry on rather than taking down the app.
+                    warn!("Could not enumerate SoapySDR devices: {error}");
+                    self.last_error = Some(format!("hardware enumerate failed: {error}"));
+                }
             }
             params.enumerate = false;
         }
@@ -320,6 +351,128 @@ impl Hardware {
             self.update(&mut params);
         }
     }
+}
+
+impl SignalSource for Hardware {
+    fn update(&mut self, params: &mut HardwareParams) -> HardwareResult {
+        Hardware::update(self, params)
+    }
+
+    fn shutdown(self: Box<Self>) {
+        (*self).shutdown();
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.clone()
+    }
+}
+
+/// A deterministic, file-free IQ source for headless tests and for running the
+/// core without a radio. It presents one 2.4 MSPS receive stream centered at
+/// 100 MHz and emits exactly one chunk per `update` call while active.
+pub struct SyntheticSource {
+    stream_id: StreamId,
+    descriptor: Arc<ReceiveStreamDescriptor>,
+    started_at: DateTime<Utc>,
+    sample_index: usize,
+    chunk_size: usize,
+    active: bool,
+}
+
+impl SyntheticSource {
+    pub const DEVICE_ID: &'static str = "synthetic-0";
+    pub const SAMPLE_RATE: f64 = 2_400_000.0;
+    pub const FREQUENCY: f64 = 100_000_000.0;
+
+    pub fn new(chunk_size: usize) -> Self {
+        let chunk_size = chunk_size.max(1);
+        let started_at = Utc::now();
+        let descriptor = Arc::new(ReceiveStreamDescriptor {
+            device_id: Self::DEVICE_ID.to_string(),
+            stream_index: 0,
+            frequency: Self::FREQUENCY,
+            sample_rate: Self::SAMPLE_RATE,
+            start_time: started_at,
+            chunk_size,
+        });
+        SyntheticSource {
+            stream_id: 1,
+            descriptor,
+            started_at,
+            sample_index: 0,
+            chunk_size,
+            active: true,
+        }
+    }
+
+    fn ensure_params(&self, params: &mut HardwareParams) {
+        params.enumerate = false;
+        let device = params
+            .devices
+            .entry(Self::DEVICE_ID.to_string())
+            .or_default();
+        if device.rx_streams.is_empty() {
+            let mut stream = HardwareDeviceRxStreamParams {
+                sample_rate: Some(Self::SAMPLE_RATE),
+                frequency: Some(Self::FREQUENCY),
+                bandwidth: Some(Self::SAMPLE_RATE),
+                ..Default::default()
+            };
+            stream.sample_rate_min = Self::SAMPLE_RATE;
+            stream.sample_rate_max = Self::SAMPLE_RATE;
+            stream.frequency_min = Self::FREQUENCY;
+            stream.frequency_max = Self::FREQUENCY;
+            stream.bandwidth_min = Self::SAMPLE_RATE;
+            stream.bandwidth_max = Self::SAMPLE_RATE;
+            device.rx_streams.push(stream);
+        }
+    }
+
+    fn chunk(&mut self) -> ReceiveStreamChunk {
+        // Deterministic unit-amplitude complex tone plus a slow ramp, so tests
+        // can reproduce the same samples on every run.
+        let data: Box<[Complex<f32>]> = (0..self.chunk_size)
+            .map(|i| {
+                let phase = (self.sample_index + i) as f32 * 0.01;
+                Complex::new(0.5 * phase.sin(), 0.5 * phase.cos())
+            })
+            .collect();
+        let elapsed_ns = (self.sample_index as f64 * 1e9 / Self::SAMPLE_RATE).round() as i64;
+        let time = self.started_at + chrono::Duration::nanoseconds(elapsed_ns);
+        self.sample_index += self.chunk_size;
+        ReceiveStreamChunk {
+            stream_id: self.stream_id,
+            time,
+            chunk: RawIqSamples::CF32(data),
+        }
+    }
+}
+
+impl SignalSource for SyntheticSource {
+    fn update(&mut self, params: &mut HardwareParams) -> HardwareResult {
+        self.ensure_params(params);
+        self.active = params.devices.get(Self::DEVICE_ID).map_or(false, |device| {
+            device.active
+                && device
+                    .rx_streams
+                    .first()
+                    .is_some_and(|stream| stream.active)
+        });
+
+        if self.active {
+            HardwareResult {
+                active_streams: vec![(self.stream_id, self.descriptor.clone())],
+                chunks: vec![self.chunk()],
+            }
+        } else {
+            HardwareResult {
+                active_streams: vec![],
+                chunks: vec![],
+            }
+        }
+    }
+
+    fn shutdown(self: Box<Self>) {}
 }
 
 struct HardwareDevice {
