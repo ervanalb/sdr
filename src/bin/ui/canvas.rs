@@ -2,7 +2,7 @@ use egui::epaint::MarginF32;
 use egui::vec2;
 use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
-use sdr::channel_plan::ChannelPlanCatalog;
+use sdr::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
 use sdr::document::{ActiveDocument, ClipDescriptor};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::format::{format_freq, format_freq_fixed, format_time};
@@ -502,6 +502,63 @@ fn drag_commit_value(state: &ClipDragState) -> Option<ClipDescriptor> {
         return None;
     }
     Some(preview)
+}
+
+/// The channel presets a context menu can offer at a pointer frequency.
+#[derive(Debug, PartialEq)]
+enum ChannelPresetMenu {
+    /// No usable pointer frequency was captured.
+    NoFrequency,
+    /// Matching candidates, possibly empty when out of range.
+    Candidates(Vec<ChannelCandidate>),
+}
+
+fn channel_preset_menu_state(
+    channels: &ChannelPlanCatalog,
+    frequency: Option<f64>,
+) -> ChannelPresetMenu {
+    match frequency.filter(|frequency| frequency.is_finite()) {
+        Some(frequency) => ChannelPresetMenu::Candidates(channels.candidates(frequency)),
+        None => ChannelPresetMenu::NoFrequency,
+    }
+}
+
+/// Render the channel-preset entries and create the chosen processor.
+///
+/// Shared by the canvas-background and clip context menus so both offer the
+/// same candidates, create the same processor defaults, and focus it the same
+/// way. Returns whether the document gained a processor.
+fn channel_preset_menu(
+    ui: &mut egui::Ui,
+    channels: &ChannelPlanCatalog,
+    frequency: Option<f64>,
+    document: &mut ActiveDocument,
+    processor_graphics: &mut ProcessorGraphics,
+) -> bool {
+    match channel_preset_menu_state(channels, frequency) {
+        ChannelPresetMenu::NoFrequency => {
+            ui.label("No channel presets available.");
+            false
+        }
+        ChannelPresetMenu::Candidates(candidates) if candidates.is_empty() => {
+            ui.label("No channel presets at this frequency.");
+            false
+        }
+        ChannelPresetMenu::Candidates(candidates) => {
+            let mut changed = false;
+            for candidate in candidates {
+                if ui.button(candidate.menu_label()).clicked() {
+                    if let Some(parameters) = candidate.specific_parameters() {
+                        let processor_id = document.add_processor(parameters);
+                        processor_graphics.request_focus(processor_id);
+                        changed = true;
+                    }
+                    ui.close();
+                }
+            }
+            changed
+        }
+    }
 }
 
 /// Delete the selected clips that are not actively recording and report
@@ -1212,6 +1269,11 @@ pub fn ui(
         }
     }
 
+    // Frequency under the last right-click, shared by the clip and canvas
+    // context menus. Both capture it with the same canvas-to-frequency
+    // conversion before their menu opens.
+    let channel_menu_frequency_id = ui.scope_id().with("channel_menu_frequency");
+
     // Get clip drag state from egui memory. A drag that started before the
     // document was replaced is discarded: clip ids restart per document, so it
     // would otherwise act on an unrelated new clip.
@@ -1370,18 +1432,42 @@ pub fn ui(
             }
 
             // Right-clicking a clip selects it like a regular click, so the
-            // context-menu actions apply to the clip under the pointer.
+            // context-menu actions apply to the clip under the pointer. The
+            // pointer frequency is captured for the channel-preset entries
+            // with the same conversion the canvas background uses.
             if !drag_popup_consumed_pointer && response.secondary_clicked() {
                 document_graphics.bring_to_top(clip_id);
                 if !document_graphics.selected.contains(&clip_id) {
                     document_graphics.selected.clear();
                     document_graphics.selected.insert(clip_id);
                 }
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let frequency = viewport.canvas_y(pos.y - figure_rect.top());
+                    if frequency.is_finite() {
+                        ui.ctx().memory_mut(|m| {
+                            m.data
+                                .insert_temp(channel_menu_frequency_id, frequency)
+                        });
+                    }
+                }
             }
             response.context_menu(|ui| {
                 if ui.button("Spectrogram settings...").clicked() {
                     open_clip_settings = true;
                     ui.close();
+                }
+                ui.separator();
+                let frequency = ui
+                    .ctx()
+                    .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+                if channel_preset_menu(
+                    ui,
+                    channels,
+                    frequency,
+                    document,
+                    processor_graphics,
+                ) {
+                    document_changed = true;
                 }
             });
 
@@ -1508,9 +1594,9 @@ pub fn ui(
     });
 
     // Right-click on the canvas (without a right-drag zoom) offers channel
-    // presets. Clip, transmission, and processor-band widgets are registered
-    // later than the figure and keep their own context menus.
-    let channel_menu_frequency_id = ui.scope_id().with("channel_menu_frequency");
+    // presets through the same shared menu as the clip context menu. Clip,
+    // transmission, and processor-band widgets are registered later than the
+    // figure and keep their own context menus.
     if !drag_popup_consumed_pointer
         && figure_response.clicked_by(egui::PointerButton::Secondary)
         && let Some(pos) = figure_response.interact_pointer_pos()
@@ -1522,27 +1608,11 @@ pub fn ui(
         }
     }
     figure_response.context_menu(|ui| {
-        let Some(frequency) = ui
+        let frequency = ui
             .ctx()
-            .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id))
-        else {
-            ui.label("No channel presets available.");
-            return;
-        };
-        let candidates = channels.candidates(frequency);
-        if candidates.is_empty() {
-            ui.label("No channel presets at this frequency.");
-            return;
-        }
-        for candidate in candidates {
-            if ui.button(candidate.menu_label()).clicked() {
-                if let Some(parameters) = candidate.specific_parameters() {
-                    let processor_id = document.add_processor(parameters);
-                    processor_graphics.request_focus(processor_id);
-                    document_changed = true;
-                }
-                ui.close();
-            }
+            .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+        if channel_preset_menu(ui, channels, frequency, document, processor_graphics) {
+            document_changed = true;
         }
     });
 
@@ -1833,6 +1903,63 @@ mod tests {
         assert!(!can_start_clip_drag(false, true, false, true));
         assert!(!can_start_clip_drag(false, false, true, true));
         assert!(!can_start_clip_drag(false, false, false, false));
+    }
+
+    fn channel_catalog() -> ChannelPlanCatalog {
+        ChannelPlanCatalog::from_json_str(
+            r#"
+            {
+              "version": 1,
+              "channels": [
+                {
+                  "processor": "fm",
+                  "name": "Broadcast FM",
+                  "frequency_min": 88.1e6,
+                  "frequency_max": 107.9e6,
+                  "spacing": 100e3,
+                  "bandwidth": 200e3
+                }
+              ]
+            }
+            "#,
+            "canvas test",
+        )
+    }
+
+    #[test]
+    fn channel_preset_menu_state_handles_missing_in_range_and_out_of_range() {
+        let channels = channel_catalog();
+
+        assert_eq!(
+            channel_preset_menu_state(&channels, None),
+            ChannelPresetMenu::NoFrequency
+        );
+        assert_eq!(
+            channel_preset_menu_state(&channels, Some(f64::NAN)),
+            ChannelPresetMenu::NoFrequency
+        );
+        assert_eq!(
+            channel_preset_menu_state(&channels, Some(f64::INFINITY)),
+            ChannelPresetMenu::NoFrequency
+        );
+
+        // Out of range keeps the menu usable but reports no candidates.
+        assert_eq!(
+            channel_preset_menu_state(&channels, Some(50e6)),
+            ChannelPresetMenu::Candidates(Vec::new())
+        );
+
+        // In range offers the same snapped candidate as the background menu.
+        let ChannelPresetMenu::Candidates(candidates) =
+            channel_preset_menu_state(&channels, Some(102.89e6))
+        else {
+            panic!("expected candidates");
+        };
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].menu_label(),
+            "Add FM Demodulator — Broadcast FM at 102.9 MHz"
+        );
     }
 
     #[test]
