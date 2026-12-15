@@ -66,8 +66,11 @@ const MAX_REBUILD_STARTS_PER_FRAME: usize = 4;
 /// Rounds of 15 ms-of-audio units repeat until this budget is spent, the
 /// per-frame unit cap is reached, or the device has not caught up. The first
 /// unit always runs, so an in-flight rebuild makes progress every frame even
-/// on a device slower than the target. The device wait is bounded by the
-/// remaining budget, so `process` never blocks past the frame budget.
+/// on a device slower than the target. Pending rebuilds are visited
+/// round-robin, so a device that only fits one unit per frame still advances
+/// every in-flight rebuild within a bounded number of frames. The device wait
+/// is bounded by the remaining budget, so `process` never blocks past the
+/// frame budget.
 pub const REBUILD_FRAME_BUDGET: Duration = Duration::from_millis(15);
 
 /// Fraction of the frame budget the rebuild phase may use while live clips
@@ -282,6 +285,10 @@ pub struct DocumentGraphics {
     /// Round-robin position for live-growth clips, so one long clip cannot
     /// consume every unit when the growth phase is capped (ticket 0120).
     growth_cursor: usize,
+    /// Round-robin position for in-flight rebuilds, so a device that times
+    /// out after one unit advances every pending clip in turn instead of only
+    /// the lowest id (ticket 0126).
+    pending_cursor: usize,
     pub prev_document: Document,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
@@ -301,6 +308,7 @@ impl DocumentGraphics {
             pending: BTreeSet::new(),
             deferred_starts: BTreeMap::new(),
             growth_cursor: 0,
+            pending_cursor: 0,
             prev_document: Document::new(),
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
@@ -497,15 +505,19 @@ impl DocumentGraphics {
         self.pending.insert(clip_id);
     }
 
-    /// Advance every in-flight rebuild by 15 ms-of-audio units until the frame
+    /// Advance in-flight rebuilds by 15 ms-of-audio units until the frame
     /// budget is spent.
     ///
     /// The first unit always runs so every frame makes progress even on a
-    /// device slower than the target. After that, a unit is submitted only
-    /// while the deadline has not passed, the per-frame unit cap has not been
-    /// reached, and the device has caught up with the previously submitted
-    /// work. Waiting for the device between units is what bounds the frame's
-    /// GPU work (ticket 0118); the wait itself is bounded by the deadline.
+    /// device slower than the target. Before that unit, pending clips are
+    /// rotated by [`Self::pending_cursor`] (ticket 0126): a device that times
+    /// out after one unit gives each pending rebuild its turn across frames
+    /// instead of advancing only the lowest id. After the first unit, a unit
+    /// is submitted only while the deadline has not passed, the per-frame
+    /// unit cap has not been reached, and the device has caught up with the
+    /// previously submitted work. Waiting for the device between units is what
+    /// bounds the frame's GPU work (ticket 0118); the wait itself is bounded
+    /// by the deadline.
     fn encode_rebuilds(
         &mut self,
         device: &Device,
@@ -520,12 +532,18 @@ impl DocumentGraphics {
             if pending_ids.is_empty() {
                 break;
             }
+            let pending_count = pending_ids.len();
+            // Start each round after the clip that advanced last, so a device
+            // that only fits one unit per frame still visits every pending
+            // rebuild (ticket 0126).
+            let first = self.pending_cursor % pending_count;
 
             let mut worked = false;
             let mut completed = Vec::new();
             let mut abandoned = Vec::new();
-            for clip_id in pending_ids {
-                // The first unit always runs so an in-flight rebuild advances
+            for offset in 0..pending_count {
+                let clip_id = pending_ids[(first + offset) % pending_count];
+                // The first unit always runs so the round-robin clip advances
                 // at least once per frame. Later units respect the deadline
                 // and the GPU-observable cap (tickets 0118, 0119).
                 if units_submitted > 0
@@ -607,6 +625,8 @@ impl DocumentGraphics {
                 if processed_any {
                     worked = true;
                     units_submitted += 1;
+                    // The next frame starts with the next pending clip.
+                    self.pending_cursor = (first + offset + 1) % pending_count;
                     // Do not queue another unit until this one has executed.
                     if !gpu_caught_up(device, deadline, submission) {
                         stop = true;
@@ -2243,8 +2263,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             std::sync::Arc::make_mut(clip).descriptor.fft_size = 256;
         }
 
-        for frame in 0..6 {
-            let pending_before = graphics.pending.clone();
+        // Every clip must get a turn. The old lowest-id-first order let clip 0
+        // consume the single unit each frame while clips 1-5 stayed blank.
+        let mut advanced_ids = BTreeSet::new();
+        for frame in 0..7 {
             let ends_before: BTreeMap<ClipId, isize> = graphics
                 .clips
                 .iter()
@@ -2262,37 +2284,40 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             // Setup is budgeted to one start per frame, not all six.
             assert_eq!(
                 graphics.rebuilds,
-                frame as u64 + 1,
+                (frame as u64 + 1).min(6),
                 "frame {frame} must start exactly one deferred rebuild"
             );
 
-            // Round 0 stops after one unit even though several rebuilds are
-            // pending, so no clip advances by more than a unit in a frame.
-            let mut advanced = 0;
-            for clip_id in &pending_before {
+            // A zero budget stops after one unit, so no clip advances by more
+            // than a unit and only one pending clip advances per frame.
+            let mut advanced = Vec::new();
+            for (clip_id, clip) in &graphics.clips {
                 let before = ends_before.get(clip_id).copied().unwrap_or(0);
-                let after = graphics
-                    .clips
-                    .get(clip_id)
-                    .map_or(before, |clip| clip.end_index);
-                let delta = after.saturating_sub(before);
+                let delta = clip.end_index.saturating_sub(before);
                 assert!(
                     delta <= unit as isize,
                     "clip {clip_id} advanced {delta} chunks in one frame, more than one unit"
                 );
                 if delta > 0 {
-                    advanced += 1;
+                    advanced.push(*clip_id);
                 }
             }
             assert!(
-                advanced <= 1,
-                "frame {frame} encoded units for {advanced} pending rebuilds"
+                advanced.len() <= 1,
+                "frame {frame} encoded units for {} pending rebuilds: {advanced:?}",
+                advanced.len()
             );
+            advanced_ids.extend(advanced);
         }
 
         assert!(
             graphics.deferred_starts.is_empty(),
             "all six setups start across six frames"
+        );
+        assert_eq!(
+            advanced_ids,
+            (0..6).collect(),
+            "every pending rebuild advances within one pass of the cursor"
         );
         process_until_idle(&mut graphics, &device, &queue, &document);
         assert!(graphics.pending.is_empty());
