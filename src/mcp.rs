@@ -79,15 +79,11 @@ enum BoundedLine {
 /// Read one newline-delimited request, capped at `max` bytes (excluding the
 /// newline). An over-limit line is drained to the next newline so the following
 /// request still parses; the caller gets `TooLong` and can answer with an error.
-fn read_bounded_line(
-    input: &mut impl BufRead,
-    max: usize,
-) -> io::Result<Option<BoundedLine>> {
+fn read_bounded_line(input: &mut impl BufRead, max: usize) -> io::Result<Option<BoundedLine>> {
     let mut line = Vec::new();
     // Read one byte past the cap so a line of exactly `max` bytes plus a
     // newline is accepted while a longer line is detected.
-    let read = std::io::Read::take(&mut *input, max as u64 + 1)
-        .read_until(b'\n', &mut line)?;
+    let read = std::io::Read::take(&mut *input, max as u64 + 1).read_until(b'\n', &mut line)?;
     if read == 0 {
         return Ok(None);
     }
@@ -101,8 +97,7 @@ fn read_bounded_line(
         let mut drain = Vec::new();
         loop {
             drain.clear();
-            let read = std::io::Read::take(&mut *input, 64 * 1024)
-                .read_until(b'\n', &mut drain)?;
+            let read = std::io::Read::take(&mut *input, 64 * 1024).read_until(b'\n', &mut drain)?;
             if read == 0 || drain.last() == Some(&b'\n') {
                 break;
             }
@@ -891,8 +886,8 @@ mod tests {
             &closed,
         );
 
-        let response: Value = serde_json::from_str(std::str::from_utf8(&output).unwrap().trim())
-            .unwrap();
+        let response: Value =
+            serde_json::from_str(std::str::from_utf8(&output).unwrap().trim()).unwrap();
         assert_eq!(response["id"], Value::Null);
         assert_eq!(response["error"]["code"], -32700);
     }
