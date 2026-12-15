@@ -165,6 +165,23 @@ impl SdrApp {
         );
     }
 
+    /// Reset the per-document GUI state when the core replaced its document.
+    /// Returns whether a reset happened. The epoch comparison lives here so the
+    /// decision can be tested without constructing the full app.
+    fn sync_document_epoch(&mut self) -> bool {
+        sync_document_epoch(
+            self.core.document_epoch,
+            &mut self.seen_document_epoch,
+            &mut self.document_graphics,
+            &mut self.processor_graphics,
+            &mut self.delete_confirmation_processor,
+            &mut self.loop_confirmation_pending,
+            &mut self.clip_settings_error,
+            &mut self.document_switch_error,
+            &mut self.last_memory_delta,
+        )
+    }
+
     fn open_preferences_window(&mut self) {
         self.preferences_window_open = true;
         self.preferences_bin_width_text =
@@ -424,69 +441,95 @@ impl SdrApp {
             }
         });
 
-        if ui
+        let reset_to_default = ui
             .button("Reset to default")
             .on_hover_text(
                 "Re-resolve both values from the current default targets at each \
                  clip's sample rate.",
             )
-            .clicked()
-        {
-            match self
-                .core
-                .document
-                .reset_selected_spectrogram_settings(&selection, max_storage_buffer_binding_size)
-            {
-                Ok(()) => self.clip_settings_error = None,
-                Err(error) => self.clip_settings_error = Some(error.to_string()),
-            }
-        }
+            .clicked();
 
         // Compute the delta before applying so the label describes the
         // candidate allocation even though edits take effect immediately.
         let pending_delta =
             self.selection_memory_delta(&selection, requested_fft, requested_averaging);
-        let mut applied_any = false;
 
-        if let Some(fft_size) = requested_fft {
-            match self.core.document.set_selected_fft_size(
+        if reset_to_default || requested_fft.is_some() || requested_averaging.is_some() {
+            let (applied_any, error) = apply_clip_settings_edits(
+                &mut self.core,
                 &selection,
-                fft_size,
+                reset_to_default,
+                requested_fft,
+                requested_averaging,
                 max_storage_buffer_binding_size,
-            ) {
-                Ok(()) => {
-                    self.clip_settings_error = None;
-                    applied_any = true;
-                }
-                Err(error) => self.clip_settings_error = Some(error.to_string()),
+            );
+            self.clip_settings_error = error;
+            if applied_any && !pending_delta.is_zero() {
+                self.last_memory_delta = Some(pending_delta);
             }
-        }
-
-        if let Some(averaging_count) = requested_averaging {
-            match self.core.document.set_selected_averaging_count(
-                &selection,
-                averaging_count,
-                max_storage_buffer_binding_size,
-            ) {
-                Ok(()) => {
-                    self.clip_settings_error = None;
-                    applied_any = true;
-                }
-                Err(error) => self.clip_settings_error = Some(error.to_string()),
-            }
-        }
-
-        if applied_any && !pending_delta.is_zero() {
-            self.last_memory_delta = Some(pending_delta);
-        }
-        if applied_any {
-            self.core.bump_generation();
         }
 
         if let Some(error) = &self.clip_settings_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
+}
+
+/// Apply the clip-settings editor's requested mutations and bump the document
+/// generation exactly once when at least one clip actually changed.
+///
+/// All three actions (Reset to default and the two explicit edits) share this
+/// path so none can change the document without invalidating an MCP client's
+/// earlier generation. Returns whether anything changed and the last error to
+/// display.
+fn apply_clip_settings_edits(
+    core: &mut Core,
+    selection: &BTreeSet<ClipId>,
+    reset_to_default: bool,
+    requested_fft: Option<usize>,
+    requested_averaging: Option<usize>,
+    max_storage_buffer_binding_size: u64,
+) -> (bool, Option<String>) {
+    let mut changed_any = false;
+    let mut error = None;
+
+    if reset_to_default {
+        match core
+            .document
+            .reset_selected_spectrogram_settings(selection, max_storage_buffer_binding_size)
+        {
+            Ok(changed) => changed_any |= changed,
+            Err(action_error) => error = Some(action_error.to_string()),
+        }
+    }
+
+    if let Some(fft_size) = requested_fft {
+        match core.document.set_selected_fft_size(
+            selection,
+            fft_size,
+            max_storage_buffer_binding_size,
+        ) {
+            Ok(changed) => changed_any |= changed,
+            Err(action_error) => error = Some(action_error.to_string()),
+        }
+    }
+
+    if let Some(averaging_count) = requested_averaging {
+        match core.document.set_selected_averaging_count(
+            selection,
+            averaging_count,
+            max_storage_buffer_binding_size,
+        ) {
+            Ok(changed) => changed_any |= changed,
+            Err(action_error) => error = Some(action_error.to_string()),
+        }
+    }
+
+    if changed_any {
+        core.bump_generation();
+    }
+
+    (changed_any, error)
 }
 
 fn preferences_text(value: f64) -> String {
@@ -563,9 +606,7 @@ impl eframe::App for SdrApp {
         }
         // An MCP document_new/document_open replaced the document; reset GUI
         // state before drawing this frame's new document.
-        if self.seen_document_epoch != self.core.document_epoch {
-            self.reset_document_ui();
-        }
+        self.sync_document_epoch();
         let dt = self.core.tick();
 
         if self.core.shutdown_requested {
@@ -1188,10 +1229,43 @@ fn reset_gui_document_state(
     *last_memory_delta = None;
 }
 
+/// If the core advanced its document epoch since the GUI last reset, clear all
+/// per-document GUI state. Returns whether a reset happened.
+///
+/// This is the real decision point used by `SdrApp::ui`; tests call it with a
+/// core whose document was replaced through the command drain.
+#[allow(clippy::too_many_arguments)]
+fn sync_document_epoch(
+    document_epoch: u64,
+    seen_document_epoch: &mut u64,
+    document_graphics: &mut DocumentGraphics,
+    processor_graphics: &mut ProcessorGraphics,
+    delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
+    loop_confirmation_pending: &mut Option<PendingLoopAction>,
+    clip_settings_error: &mut Option<String>,
+    document_switch_error: &mut Option<String>,
+    last_memory_delta: &mut Option<SpectrogramMemoryDelta>,
+) -> bool {
+    if *seen_document_epoch == document_epoch {
+        return false;
+    }
+    *seen_document_epoch = document_epoch;
+    reset_gui_document_state(
+        document_graphics,
+        processor_graphics,
+        delete_confirmation_processor,
+        loop_confirmation_pending,
+        clip_settings_error,
+        document_switch_error,
+        last_memory_delta,
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdr::core::{Core, CoreCommand, CoreHandle, drain_commands};
+    use sdr::core::{Core, CoreCommand, CoreError, CoreHandle, drain_commands};
 
     #[test]
     fn mcp_document_open_resets_gui_document_state() {
@@ -1226,6 +1300,8 @@ mod tests {
         assert_ne!(core.document_epoch, seen_epoch);
         let mut document_graphics = DocumentGraphics::new();
         document_graphics.selected.insert(7);
+        document_graphics.hovered.insert(9);
+        document_graphics.draw_order.push(7);
         let mut processor_graphics = ProcessorGraphics::new();
         let mut delete_confirmation = Some((3, "Old".to_string()));
         let mut loop_confirmation = Some(PendingLoopAction::Play);
@@ -1233,7 +1309,10 @@ mod tests {
         let mut document_switch_error = Some("old switch error".to_string());
         let mut last_memory_delta = Some(SpectrogramMemoryDelta::default());
 
-        reset_gui_document_state(
+        let mut seen_document_epoch = seen_epoch;
+        assert!(sync_document_epoch(
+            core.document_epoch,
+            &mut seen_document_epoch,
             &mut document_graphics,
             &mut processor_graphics,
             &mut delete_confirmation,
@@ -1241,15 +1320,117 @@ mod tests {
             &mut clip_settings_error,
             &mut document_switch_error,
             &mut last_memory_delta,
-        );
+        ));
+        assert_eq!(seen_document_epoch, core.document_epoch);
 
         assert!(document_graphics.selected.is_empty());
+        assert!(document_graphics.hovered.is_empty());
+        assert!(document_graphics.draw_order.is_empty());
         assert!(delete_confirmation.is_none());
         assert!(loop_confirmation.is_none());
         assert!(clip_settings_error.is_none());
         assert!(document_switch_error.is_none());
         assert!(last_memory_delta.is_none());
 
+        // The same epoch must not reset again.
+        assert!(!sync_document_epoch(
+            core.document_epoch,
+            &mut seen_document_epoch,
+            &mut document_graphics,
+            &mut processor_graphics,
+            &mut delete_confirmation,
+            &mut loop_confirmation,
+            &mut clip_settings_error,
+            &mut document_switch_error,
+            &mut last_memory_delta,
+        ));
+
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn clip_descriptor(fft_size: usize, averaging_count: usize) -> sdr::document::ClipDescriptor {
+        sdr::document::ClipDescriptor {
+            name: "Clip 0".into(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 0.0,
+            chunk_size: 128,
+            fft_size,
+            averaging_count,
+        }
+    }
+
+    fn insert_clip(core: &mut Core, clip_id: usize, descriptor: sdr::document::ClipDescriptor) {
+        core.document.document.clips.insert(
+            clip_id,
+            Arc::new(sdr::document::Clip {
+                descriptor,
+                chunks: sdr::chunked_deque::ChunkedDeque::new(),
+            }),
+        );
+    }
+
+    #[test]
+    fn gui_reset_to_default_bumps_generation_before_mcp_writes() {
+        let mut core = Core::without_gpu(None);
+        insert_clip(&mut core, 0, clip_descriptor(4, 1));
+        let selection = BTreeSet::from([0]);
+        let generation = core.generation;
+
+        // The GUI-facing helper performs the reset and the bump.
+        let (changed, error) =
+            apply_clip_settings_edits(&mut core, &selection, true, None, None, u64::MAX);
+        assert!(changed);
+        assert!(error.is_none());
+        assert_eq!(core.generation, generation + 1);
+        let clip = core.document.document.clips.get(&0).unwrap();
+        assert_eq!(
+            (clip.descriptor.fft_size, clip.descriptor.averaging_count),
+            (8192, 8)
+        );
+
+        // A write carrying the pre-reset generation is now rejected.
+        let stale = core.execute(CoreCommand::DocumentSetClipName {
+            clip_id: 0,
+            name: "Renamed".into(),
+            generation: Some(generation),
+        });
+        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
+
+        // Resetting again resolves the same values, so nothing changes and the
+        // generation must not advance.
+        let generation = core.generation;
+        let (changed, error) =
+            apply_clip_settings_edits(&mut core, &selection, true, None, None, u64::MAX);
+        assert!(!changed);
+        assert!(error.is_none());
+        assert_eq!(core.generation, generation);
+    }
+
+    #[test]
+    fn gui_explicit_clip_settings_bump_generation_before_mcp_writes() {
+        let mut core = Core::without_gpu(None);
+        insert_clip(&mut core, 0, clip_descriptor(8192, 8));
+        let selection = BTreeSet::from([0]);
+        let generation = core.generation;
+
+        let (changed, error) =
+            apply_clip_settings_edits(&mut core, &selection, false, Some(1024), None, u64::MAX);
+        assert!(changed);
+        assert!(error.is_none());
+        assert_eq!(core.generation, generation + 1);
+
+        let stale = core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![0],
+            generation: Some(generation),
+        });
+        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
+
+        // Re-applying the same value is a no-op and must not bump.
+        let generation = core.generation;
+        let (changed, _) =
+            apply_clip_settings_edits(&mut core, &selection, false, Some(1024), None, u64::MAX);
+        assert!(!changed);
+        assert_eq!(core.generation, generation);
     }
 }

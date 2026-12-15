@@ -1071,13 +1071,14 @@ impl ActiveDocument {
 
     /// Validate and apply explicit settings to every selected clip that still
     /// exists. All clips are validated before any is mutated, so a
-    /// device-limit violation leaves the whole selection unchanged.
+    /// device-limit violation leaves the whole selection unchanged. Returns
+    /// whether at least one clip actually changed.
     fn apply_selected_spectrogram_settings(
         &mut self,
         selection: &BTreeSet<ClipId>,
         max_storage_buffer_binding_size: u64,
         mut settings_for: impl FnMut(&ClipDescriptor) -> (usize, usize),
-    ) -> Result<(), SpectrogramSettingError> {
+    ) -> Result<bool, SpectrogramSettingError> {
         let mut updates = Vec::with_capacity(selection.len());
         for clip_id in selection {
             let Some(clip) = self.document.clips.get(clip_id) else {
@@ -1092,23 +1093,27 @@ impl ActiveDocument {
             updates.push((*clip_id, fft_size, averaging_count));
         }
 
+        let mut changed = false;
         for (clip_id, fft_size, averaging_count) in updates {
             let clip = self.document.clips.get_mut(&clip_id).unwrap();
             let descriptor = &mut Arc::make_mut(clip).descriptor;
-            descriptor.fft_size = fft_size;
-            descriptor.averaging_count = averaging_count;
+            if descriptor.fft_size != fft_size || descriptor.averaging_count != averaging_count {
+                descriptor.fft_size = fft_size;
+                descriptor.averaging_count = averaging_count;
+                changed = true;
+            }
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Set the FFT size for every selected clip, keeping each clip's
-    /// averaging count.
+    /// averaging count. Returns whether any clip changed.
     pub fn set_selected_fft_size(
         &mut self,
         selection: &BTreeSet<ClipId>,
         fft_size: usize,
         max_storage_buffer_binding_size: u64,
-    ) -> Result<(), SpectrogramSettingError> {
+    ) -> Result<bool, SpectrogramSettingError> {
         self.apply_selected_spectrogram_settings(
             selection,
             max_storage_buffer_binding_size,
@@ -1117,13 +1122,13 @@ impl ActiveDocument {
     }
 
     /// Set the averaging count for every selected clip, keeping each clip's
-    /// FFT size.
+    /// FFT size. Returns whether any clip changed.
     pub fn set_selected_averaging_count(
         &mut self,
         selection: &BTreeSet<ClipId>,
         averaging_count: usize,
         max_storage_buffer_binding_size: u64,
-    ) -> Result<(), SpectrogramSettingError> {
+    ) -> Result<bool, SpectrogramSettingError> {
         self.apply_selected_spectrogram_settings(
             selection,
             max_storage_buffer_binding_size,
@@ -1133,12 +1138,13 @@ impl ActiveDocument {
 
     /// Re-resolve both settings from `spectrogram_targets` at each selected
     /// clip's sample rate and apply them. This is the editor's
-    /// reset-to-default action.
+    /// reset-to-default action. Returns whether any clip changed, so the
+    /// caller can bump the generation exactly once.
     pub fn reset_selected_spectrogram_settings(
         &mut self,
         selection: &BTreeSet<ClipId>,
         max_storage_buffer_binding_size: u64,
-    ) -> Result<(), SpectrogramSettingError> {
+    ) -> Result<bool, SpectrogramSettingError> {
         let targets = self.spectrogram_targets;
         self.apply_selected_spectrogram_settings(
             selection,
@@ -1538,13 +1544,76 @@ mod tests {
             target_megabytes_per_second_per_msps: 2.0,
         };
 
-        document
-            .reset_selected_spectrogram_settings(&BTreeSet::from([0, 1, 2]), u64::MAX)
-            .unwrap();
+        assert!(
+            document
+                .reset_selected_spectrogram_settings(&BTreeSet::from([0, 1, 2]), u64::MAX)
+                .unwrap()
+        );
 
         assert_eq!(settings(&document, 0), (8192, 4));
         assert_eq!(settings(&document, 1), (128, 4));
         assert_eq!(settings(&document, 2), (65536, 4));
+
+        // Re-resolving the same targets changes nothing.
+        assert!(
+            !document
+                .reset_selected_spectrogram_settings(&BTreeSet::from([0, 1, 2]), u64::MAX)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn settings_actions_report_whether_a_clip_changed() {
+        let mut document = document_with_clips(&[descriptor(2.4e6, 8192, 8)]);
+        let selection = BTreeSet::from([0]);
+
+        // Current values report no change.
+        assert!(
+            !document
+                .set_selected_fft_size(&selection, 8192, u64::MAX)
+                .unwrap()
+        );
+        assert!(
+            !document
+                .set_selected_averaging_count(&selection, 8, u64::MAX)
+                .unwrap()
+        );
+
+        assert!(
+            document
+                .set_selected_fft_size(&selection, 4096, u64::MAX)
+                .unwrap()
+        );
+        assert!(
+            !document
+                .set_selected_fft_size(&selection, 4096, u64::MAX)
+                .unwrap()
+        );
+        assert!(
+            document
+                .set_selected_averaging_count(&selection, 4, u64::MAX)
+                .unwrap()
+        );
+
+        // The default targets for 2.4 MSPS are 8192 bins and 8 spectra.
+        assert!(
+            document
+                .reset_selected_spectrogram_settings(&selection, u64::MAX)
+                .unwrap()
+        );
+        assert_eq!(settings(&document, 0), (8192, 8));
+        assert!(
+            !document
+                .reset_selected_spectrogram_settings(&selection, u64::MAX)
+                .unwrap()
+        );
+
+        // An empty selection never changes anything.
+        assert!(
+            !document
+                .reset_selected_spectrogram_settings(&BTreeSet::new(), u64::MAX)
+                .unwrap()
+        );
     }
 
     #[test]
