@@ -1643,7 +1643,7 @@ impl ProcessorUi for FmUi {
                         // the initial default bounds.
                         plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
                             [0.0, -1.0],
-                            [audio_points.len() as f64, 1.0],
+                            [audio_plot_x_max(num_audio_samples), 1.0],
                         ));
                         plot_ui.line(Line::new("audio", audio_points));
                     });
@@ -1939,6 +1939,14 @@ fn iq_plot_half_extent(iq_data: &[Complex<f32>]) -> f32 {
     }
 }
 
+/// Maximum x for the audio waveform plot. Plotted x values are original sample
+/// indices even when the display stride skips points, so the bound comes from
+/// the sample count rather than the decimated point count. Empty input still
+/// yields a positive, non-degenerate range.
+fn audio_plot_x_max(num_audio_samples: usize) -> f64 {
+    (num_audio_samples as f64).max(1.0)
+}
+
 struct Player {
     audio_output: AudioOutput,
     next_seq_num: isize,
@@ -1983,6 +1991,32 @@ mod tests {
         let all_non_finite = iq_plot_half_extent(&[Complex::new(f32::NEG_INFINITY, f32::NAN)]);
         assert!(all_non_finite.is_finite());
         assert!(all_non_finite > 0.0);
+    }
+
+    #[test]
+    fn audio_plot_x_bound_covers_decimated_sample_indices() {
+        // A chunk longer than the plot width decimates the drawn points but
+        // keeps their original sample indices.
+        let num_audio_samples = 960;
+        let plot_width = 300.0;
+        let audio_stride = (num_audio_samples as f32 / plot_width).ceil().max(1.0) as usize;
+        assert!(audio_stride > 1);
+
+        let audio_points: Vec<[f64; 2]> = (0..num_audio_samples)
+            .step_by(audio_stride)
+            .map(|i| [i as f64, 0.0])
+            .collect();
+
+        let x_max = audio_plot_x_max(num_audio_samples);
+        assert!(
+            audio_points.iter().all(|point| point[0] < x_max),
+            "every plotted sample index must be inside the x range"
+        );
+        // The decimated point count would clip the tail of the waveform.
+        assert!((audio_points.len() as f64) < audio_points.last().unwrap()[0]);
+
+        // Empty audio still yields a non-degenerate range.
+        assert_eq!(audio_plot_x_max(0), 1.0);
     }
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
