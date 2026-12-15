@@ -383,6 +383,19 @@ struct DeferredReplay {
     missing_from: isize,
 }
 
+/// One replay chunk below the frontier that the active session's retained
+/// span did not yet contain when a deferred channel offered it.
+///
+/// Normally `session_raw` covers the whole replay span. If the active owner is
+/// unregistered before it replays that far, these copies keep the deferred
+/// channel's span complete. An index is stored in at most one of
+/// `session_raw` and `deferred_span`: when the owner later retains it, the
+/// deferred copy is dropped.
+struct DeferredSpanChunk {
+    bytes: Vec<u8>,
+    participants: Vec<ChannelId>,
+}
+
 /// One live chunk past the replay frontier offered by a deferred channel.
 /// Shared by every deferred channel that offered the same index.
 struct DeferredLiveChunk {
@@ -1166,6 +1179,11 @@ struct ClipChain {
     /// frames; deferred joiners never copy it again. It is cleared as soon as
     /// the session (including any serialized deferred replay) completes.
     session_raw: BTreeMap<isize, Vec<u8>>,
+    /// Replay chunks below the frontier that a deferred channel offered before
+    /// the active owner had retained them. They guard against the owner being
+    /// removed mid-replay, which would otherwise truncate the shared span.
+    /// Each index lives here or in `session_raw`, never both.
+    deferred_span: BTreeMap<isize, DeferredSpanChunk>,
     /// Live chunks past the active session's replay frontier offered by a
     /// deferred channel. The retained span above does not cover them, so they
     /// keep one shared copy per index until the deferred session replays them.
@@ -1189,11 +1207,16 @@ struct ClipChain {
     /// already passed them. A replay joins the frontier, so a coherent replay
     /// session never increments this.
     chunks_received_after_flush: u64,
-    /// Diagnostics: peak bytes retained for replay input (`session_raw` plus
-    /// `deferred_live`) together with queued but unsubmitted input in `raw`.
-    /// A late join must stay within one retained span plus one batch of queued
-    /// input; it must not reach a whole extra span.
+    /// Diagnostics: peak bytes retained for replay input (`session_raw`,
+    /// `deferred_span`, and `deferred_live`) together with queued but
+    /// unsubmitted input in `raw`. A late join must stay within one retained
+    /// span plus one batch of queued input; it must not reach a whole extra
+    /// span.
     session_retained_peak: usize,
+    /// Test-only: retained-span misses encountered while rebuilding a deferred
+    /// session. A correct session never skips an index.
+    #[cfg(test)]
+    missing_retained_chunks: u64,
 }
 
 impl ClipChain {
@@ -1245,6 +1268,7 @@ impl ClipChain {
             replay_pending_reset: false,
             replay_processed: None,
             session_raw: BTreeMap::new(),
+            deferred_span: BTreeMap::new(),
             deferred_live: BTreeMap::new(),
             deferred_replays: BTreeMap::new(),
             replay_prewarmed_until: BTreeMap::new(),
@@ -1253,6 +1277,8 @@ impl ClipChain {
             stft_passes: 0,
             chunks_received_after_flush: 0,
             session_retained_peak: 0,
+            #[cfg(test)]
+            missing_retained_chunks: 0,
         }
     }
 
@@ -1286,6 +1312,11 @@ impl ClipChain {
         self.replaying.remove(&id);
         self.deferred_replays.remove(&id);
         self.replay_prewarmed_until.remove(&id);
+        for chunk in self.deferred_span.values_mut() {
+            chunk.participants.retain(|participant| *participant != id);
+        }
+        self.deferred_span
+            .retain(|_, chunk| !chunk.participants.is_empty());
         for chunk in self.deferred_live.values_mut() {
             chunk.participants.retain(|participant| *participant != id);
         }
@@ -1294,11 +1325,10 @@ impl ClipChain {
         // Removing the active replayer may leave only deferred joiners. Their
         // serialized session starts at the next flush, which is a safe point:
         // every processor has already queued the chunk the worker delivered.
+        // If the owner had not retained the whole span, `deferred_span` holds
+        // the rest for the deferred channels (ticket 0130).
         if self.replaying.is_empty() && self.deferred_replays.is_empty() {
-            self.replay_target = None;
-            self.replay_processed = None;
-            self.session_raw.clear();
-            self.deferred_live.clear();
+            self.release_replay_session();
         }
     }
 
@@ -1343,6 +1373,7 @@ impl ClipChain {
         self.replay_target = None;
         self.replay_processed = None;
         self.session_raw.clear();
+        self.deferred_span.clear();
         self.deferred_live.clear();
     }
 
@@ -1350,6 +1381,11 @@ impl ClipChain {
     /// submitted. Used by the memory regression test to bound a late join.
     fn retained_replay_bytes(&self) -> usize {
         self.session_raw.values().map(Vec::len).sum::<usize>()
+            + self
+                .deferred_span
+                .values()
+                .map(|chunk| chunk.bytes.len())
+                .sum::<usize>()
             + self
                 .deferred_live
                 .values()
@@ -1451,11 +1487,29 @@ impl ClipChain {
                 let past_frontier = self
                     .replay_frontier()
                     .is_none_or(|frontier| index >= frontier);
+                let missing_from = self
+                    .deferred_replays
+                    .get(&channel_id)
+                    .map_or(index, |replay| replay.missing_from);
                 if past_frontier {
                     let chunk =
                         self.deferred_live
                             .entry(index)
                             .or_insert_with(|| DeferredLiveChunk {
+                                bytes: bytes.to_vec(),
+                                participants: Vec::new(),
+                            });
+                    if !chunk.participants.contains(&channel_id) {
+                        chunk.participants.push(channel_id);
+                    }
+                } else if index >= missing_from && !self.session_raw.contains_key(&index) {
+                    // The active owner has not retained this chunk yet. Keep a
+                    // copy so removing the owner mid-span cannot leave the
+                    // deferred session with a hole.
+                    let chunk =
+                        self.deferred_span
+                            .entry(index)
+                            .or_insert_with(|| DeferredSpanChunk {
                                 bytes: bytes.to_vec(),
                                 participants: Vec::new(),
                             });
@@ -1610,9 +1664,13 @@ impl ClipChain {
         if retain {
             // Retain one shared copy of the session's replay span. Every late
             // joiner, deferred or not, rebuilds the front end from this copy.
+            // A deferred channel may already have kept a copy because the
+            // owner had not reached this index; drop it now so an index is
+            // retained at most once.
             self.session_raw
                 .entry(index)
                 .or_insert_with(|| bytes.to_vec());
+            self.deferred_span.remove(&index);
         }
         let write = fm_perf::span();
         self.raw.extend_from_slice(bytes);
@@ -1630,6 +1688,21 @@ impl ClipChain {
         self.note_retained_peak();
     }
 
+    /// Whether every chunk a deferred channel still needs is retained.
+    ///
+    /// The active owner's span (`session_raw`) can be truncated if the owner
+    /// is unregistered mid-replay; `deferred_span` then holds the chunks the
+    /// deferred channel offered before the owner reached them.
+    fn deferred_span_ready(&self, frontier: isize) -> bool {
+        self.deferred_replays.values().all(|replay| {
+            (replay.missing_from..frontier).all(|index| {
+                self.session_raw.contains_key(&index)
+                    || self.deferred_span.contains_key(&index)
+                    || self.deferred_live.contains_key(&index)
+            })
+        })
+    }
+
     /// Replay the buffered spans of late joiners in one serialized session.
     ///
     /// Only called from `flush` once the active replay has reached the
@@ -1639,6 +1712,23 @@ impl ClipChain {
     /// the first chunk it still needs. Frames already delivered to a channel
     /// are not delivered again.
     fn start_deferred_replay(&mut self) {
+        let Some(format) = self.format else {
+            self.deferred_replays.clear();
+            self.deferred_span.clear();
+            self.deferred_live.clear();
+            return;
+        };
+        let first = self.first_chunk_index.unwrap_or(0);
+        let frontier = first + self.chunks_processed as isize;
+        // Never begin a rebuild from a span with holes: skipping input would
+        // advance the shared STFT with a discontiguous stream and corrupt the
+        // state for every channel. A needed index may be absent only because
+        // its deferred channel has not offered it yet; a later flush retries.
+        if !self.deferred_span_ready(frontier) {
+            log::debug!("FM deferred replay waits for its remaining span");
+            return;
+        }
+
         self.pending.clear();
         self.raw.clear();
         self.raw_consumed = 0;
@@ -1647,14 +1737,6 @@ impl ClipChain {
         self.replay_pending_reset = false;
         self.replay_processed = None;
         self.replay_target = None;
-
-        let Some(format) = self.format else {
-            self.deferred_replays.clear();
-            self.deferred_live.clear();
-            return;
-        };
-        let first = self.first_chunk_index.unwrap_or(0);
-        let frontier = first + self.chunks_processed as isize;
 
         let deferred = std::mem::take(&mut self.deferred_replays);
         let mut participants_at: BTreeMap<isize, Vec<ChannelId>> = BTreeMap::new();
@@ -1677,12 +1759,28 @@ impl ClipChain {
         for index in first..frontier {
             // Take the retained bytes instead of cloning them; a deferred
             // replay is the last consumer of the session's span.
-            let retained = self.session_raw.remove(&index).or_else(|| {
-                // A fresh session may have started after this index was
-                // buffered as live work; it now falls inside the rebuilt span.
-                self.deferred_live.remove(&index).map(|chunk| chunk.bytes)
-            });
+            let retained = self
+                .session_raw
+                .remove(&index)
+                .or_else(|| {
+                    // The owner was removed before it retained this chunk, so
+                    // the deferred channel's copy keeps the span complete.
+                    self.deferred_span.remove(&index).map(|chunk| chunk.bytes)
+                })
+                .or_else(|| {
+                    // A fresh session may have started after this index was
+                    // buffered as live work; it now falls inside the rebuilt
+                    // span.
+                    self.deferred_live.remove(&index).map(|chunk| chunk.bytes)
+                });
             let Some(bytes) = retained else {
+                // `deferred_span_ready` guarantees coverage; keep this as a
+                // defensive diagnostic rather than silently shortening the
+                // shared stream.
+                #[cfg(test)]
+                {
+                    self.missing_retained_chunks += 1;
+                }
                 log::error!("FM chain lost the retained replay span at chunk {index}");
                 continue;
             };
@@ -1697,6 +1795,7 @@ impl ClipChain {
             }
         }
         self.session_raw.clear();
+        self.deferred_span.clear();
 
         // A chunk buffered past the live frontier is live work, not replay.
         let live: Vec<isize> = self.deferred_live.keys().copied().collect();
@@ -5013,7 +5112,7 @@ mod tests {
             "the deferred session was never serialized"
         );
         assert!(
-            chain.session_raw.is_empty(),
+            chain.session_raw.is_empty() && chain.deferred_span.is_empty(),
             "retained span was not released"
         );
         assert!(chain.deferred_live.is_empty(), "buffered live work leaked");
@@ -5025,6 +5124,140 @@ mod tests {
             chain.next_chunk_index,
             Some(CHUNKS as isize),
             "no chunk past the frontier should have been consumed"
+        );
+    }
+
+    /// Ticket 0130: the active owner of a replay may be removed before it has
+    /// replayed the whole span. A deferred channel that already offered the
+    /// tag missing chunks must still get them; otherwise the serialized rebuild
+    /// skips input and corrupts the shared front end for every channel.
+    #[test]
+    fn fm_owner_removal_mid_replay_keeps_deferred_output() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM owner-removal replay test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        // The replay span is `0..CLIP`; the final chunk is fed live after the
+        // deferred rebuild so A's post-replay output is checked too.
+        const CLIP: usize = 8;
+        const MID: usize = 3;
+        let chunks: Vec<_> = (0..=CLIP)
+            .map(|index| test_chunk(12_000, index as u32 * 43 + 11))
+            .collect();
+        let parameters_a = fm_parameters(99.4e6);
+        let parameters_b = fm_parameters(100.0e6);
+        let parameters_c = fm_parameters(100.6e6);
+
+        // A processes and flushes the whole clip, then goes idle.
+        let group = crate::processor::new_processor_group();
+        let (a_sender, a_receiver) = channel();
+        let mut a = FmProcessor::new(&parameters_a, a_sender, &device, &queue, group);
+        a.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate().take(CLIP) {
+            a.process_chunk(1, index as isize, chunk);
+        }
+        a.flush();
+
+        // B replays only the first `MID` chunks and flushes.
+        let (b_sender, b_receiver) = channel();
+        let mut b = FmProcessor::new(&parameters_b, b_sender, &device, &queue, group);
+        b.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate().take(MID) {
+            b.process_chunk(1, index as isize, chunk);
+        }
+        b.flush();
+
+        // C joins behind B's flushed span and re-feeds the whole clip. The
+        // chunks B has not retained yet are kept for C.
+        let (c_sender, c_receiver) = channel();
+        let mut c = FmProcessor::new(&parameters_c, c_sender, &device, &queue, group);
+        c.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate().take(CLIP) {
+            c.process_chunk(1, index as isize, chunk);
+        }
+
+        // Remove the owner mid-replay. Nothing else will retain the gap.
+        drop(b);
+        drop(b_receiver);
+
+        // The next flush serializes C's deferred replay and rebuilds the
+        // shared front end through the end of the span. The live chunk past
+        // the span then follows for A and the (now caught-up) C.
+        a.flush();
+        a.process_chunk(1, CLIP as isize, &chunks[CLIP]);
+        c.process_chunk(1, CLIP as isize, &chunks[CLIP]);
+        a.flush();
+        c.flush();
+
+        let a_output = collect_output(&a_receiver);
+        let c_output = collect_output(&c_receiver);
+        assert!(
+            !a_output.0.is_empty(),
+            "the surviving early processor produced no IQ"
+        );
+        assert!(
+            !c_output.0.is_empty(),
+            "the deferred processor produced no IQ after the owner was removed"
+        );
+
+        let solo = |parameters: &FmProcessorParameters| {
+            let group = crate::processor::new_processor_group();
+            let (_, output) = run_composite(
+                &device,
+                &queue,
+                group,
+                &descriptor,
+                std::slice::from_ref(parameters),
+                &chunks,
+            );
+            output.into_iter().next().unwrap()
+        };
+        let solo_a = solo(&parameters_a);
+        let solo_c = solo(&parameters_c);
+        assert_eq!(
+            a_output.0, solo_a.0,
+            "owner removal changed the surviving channel's IQ"
+        );
+        assert_eq!(
+            a_output.1, solo_a.1,
+            "owner removal changed the surviving channel's audio"
+        );
+        assert_eq!(
+            c_output.0, solo_c.0,
+            "owner removal dropped chunks from the deferred channel's IQ"
+        );
+        assert_eq!(
+            c_output.1, solo_c.1,
+            "owner removal dropped chunks from the deferred channel's audio"
+        );
+
+        let chain = a.clips[&1].chain.lock().unwrap();
+        assert_eq!(
+            chain.missing_retained_chunks, 0,
+            "the deferred rebuild skipped a chunk the owner never retained"
+        );
+        assert_eq!(
+            chain.chunks_received_after_flush, 0,
+            "a channel offered a chunk after the live frontier passed it"
+        );
+        assert!(
+            chain.session_raw.is_empty()
+                && chain.deferred_span.is_empty()
+                && chain.deferred_live.is_empty(),
+            "the replay span was not released after the deferred replay"
+        );
+        assert!(
+            chain.replaying.is_empty()
+                && chain.deferred_replays.is_empty()
+                && chain.replay_target.is_none()
+                && chain.replay_processed.is_none(),
+            "replay session state leaked after the owner was removed"
+        );
+        assert_eq!(
+            chain.next_chunk_index,
+            Some((CLIP + 1) as isize),
+            "the live chunk past the replay span was not consumed"
         );
     }
 
@@ -5082,10 +5315,15 @@ mod tests {
         }
         {
             let chain = a.clips[&1].chain.lock().unwrap();
+            // At most one copy of each span index: `session_raw` holds the
+            // chunks the owner replayed, `deferred_span` the ones it has not
+            // reached yet, and the two sets are disjoint. The remainder is
+            // input queued but not yet submitted (less than one chunk).
+            let bound = span_bytes + CHUNK_BYTES;
             assert!(
-                chain.retained_replay_bytes() <= span_bytes,
+                chain.retained_replay_bytes() <= bound,
                 "deferred joiner retained a second copy of the span: {} bytes \
-                 for a {span_bytes}-byte clip",
+                 for a {span_bytes}-byte clip (bound {bound})",
                 chain.retained_replay_bytes()
             );
             assert_eq!(
@@ -5147,7 +5385,7 @@ mod tests {
             chain.session_retained_peak
         );
         assert!(
-            chain.session_raw.is_empty(),
+            chain.session_raw.is_empty() && chain.deferred_span.is_empty(),
             "retained span was not released"
         );
         assert!(chain.deferred_live.is_empty(), "buffered live work leaked");
