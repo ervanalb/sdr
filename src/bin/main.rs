@@ -4,13 +4,15 @@ use chrono::{DateTime, Utc};
 use eframe::egui;
 use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
-use sdr::document::{ActiveDocument, ProcessorId, RecordingId};
+use sdr::document::{ActiveDocument, ClipId, ProcessorId, RecordingId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{Hardware, HardwareParams};
 use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
 use sdr::processor_graphics::ProcessorGraphics;
+use sdr::spectrogram_config::SpectrogramMemoryDelta;
 use sdr::ui::Viewport;
 use sdr::ui_glyphs;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod ui;
@@ -95,6 +97,7 @@ struct SdrApp {
     preferences_memory_text: String,
     preferences_error: Option<String>,
     clip_settings_error: Option<String>,
+    last_memory_delta: Option<SpectrogramMemoryDelta>,
 }
 
 impl SdrApp {
@@ -150,6 +153,7 @@ impl SdrApp {
             preferences_window_open: false,
             preferences_error: None,
             clip_settings_error: None,
+            last_memory_delta: None,
         }
     }
 
@@ -209,6 +213,14 @@ impl SdrApp {
                 match parsed {
                     Ok(spectrogram) => {
                         self.preferences_error = None;
+                        let averaging_count = sdr::spectrogram_config::resolve_averaging_count(
+                            spectrogram.target_memory_mb_per_s_per_msps,
+                        );
+                        let resolved_rate = 8.0 / averaging_count as f64;
+                        ui.small(format!(
+                            "Resolved averaging count {averaging_count}: \
+                             {resolved_rate:.2} MB/s per MSPS of retained rows."
+                        ));
                         let updated = Preferences {
                             spectrogram,
                             ..Preferences::default()
@@ -229,12 +241,109 @@ impl SdrApp {
         self.preferences_window_open = open;
     }
 
+    /// Sum the working-set and retained-row deltas of a candidate settings
+    /// change over every selected clip. Each clip keeps its own sample rate.
+    fn selection_memory_delta(
+        &self,
+        selection: &BTreeSet<ClipId>,
+        candidate_fft_size: Option<usize>,
+        candidate_averaging_count: Option<usize>,
+    ) -> SpectrogramMemoryDelta {
+        let mut total = SpectrogramMemoryDelta::default();
+        for clip_id in selection {
+            let Some(clip) = self.document.document.clips.get(clip_id) else {
+                continue;
+            };
+            let current_fft = clip.descriptor.fft_size;
+            let current_averaging = clip.descriptor.averaging_count;
+            let allocated_segments = self
+                .document_graphics
+                .clips
+                .get(clip_id)
+                .map_or(0, |graphics| graphics.allocated_segments());
+            let delta = sdr::spectrogram_config::memory_delta(
+                current_fft,
+                current_averaging,
+                candidate_fft_size.unwrap_or(current_fft),
+                candidate_averaging_count.unwrap_or(current_averaging),
+                clip.descriptor.sample_rate,
+                allocated_segments,
+            );
+            total.tile_bytes = total.tile_bytes.saturating_add(delta.tile_bytes);
+            total.working_bytes = total.working_bytes.saturating_add(delta.working_bytes);
+            total.steady_bytes_per_second = total
+                .steady_bytes_per_second
+                .saturating_add(delta.steady_bytes_per_second);
+        }
+        total
+    }
+
+    /// Sample rate of the only selected clip, when exactly one is selected.
+    fn single_selected_sample_rate(&self) -> Option<f64> {
+        if self.document_graphics.selected.len() != 1 {
+            return None;
+        }
+        let clip_id = self.document_graphics.selected.iter().next()?;
+        self.document
+            .document
+            .clips
+            .get(clip_id)
+            .map(|clip| clip.descriptor.sample_rate)
+    }
+
+    /// Current spectrogram GPU usage and the documented accounting basis.
+    ///
+    /// The numbers are a lower bound: they count the allocated waterfall
+    /// tiles, the per-clip working buffers, and the wgpu-sdr processor's
+    /// window/twiddle/state buffers. Pipelines, bind groups, shaders,
+    /// textures, the waterfall renderer, and every other application GPU
+    /// resource are excluded.
+    fn spectrogram_memory_ui(&self, ui: &mut egui::Ui) {
+        let (document_memory, document_rate) = self.document_graphics.document_memory_usage();
+        ui.label(egui::RichText::new("Spectrogram GPU memory").strong());
+        ui.label(format!(
+            "Document: {} allocated, {}/s retained rows",
+            format_megabytes(document_memory.total_bytes()),
+            format_megabytes_per_second(document_rate),
+        ));
+
+        if !self.document_graphics.selected.is_empty() {
+            let (selection_memory, selection_rate) =
+                self.document_graphics.selection_memory_usage();
+            ui.label(format!(
+                "Selected: {} allocated, {}/s retained rows",
+                format_megabytes(selection_memory.total_bytes()),
+                format_megabytes_per_second(selection_rate),
+            ));
+            if let Some(sample_rate) = self.single_selected_sample_rate() {
+                if sample_rate > 0.0 {
+                    let per_msps = selection_rate as f64 / 1e6 / (sample_rate / 1e6);
+                    ui.label(format!("  {per_msps:.2} MB/s per MSPS"));
+                }
+            }
+        }
+
+        if let Some(delta) = self.last_memory_delta {
+            if !delta.is_zero() {
+                ui.label(format!("Last change: {}", format_memory_delta(delta)));
+            }
+        }
+
+        ui.small(
+            "Lower bound: counts allocated waterfall tiles, per-clip working buffers, \
+             and wgpu-sdr window/twiddle/state. Excludes pipelines, bind groups, \
+             shaders, textures, the waterfall renderer, and other app GPU resources.",
+        );
+    }
+
     /// Per-clip spectrogram override editor for the current selection.
     /// Changes apply immediately to every selected clip; a device-limit
     /// violation leaves all selected clips at their previous settings.
     fn clip_settings_ui(&mut self, ui: &mut egui::Ui, max_storage_buffer_binding_size: u64) {
         ui.add_space(8.0);
         ui.heading("Clip settings");
+        self.spectrogram_memory_ui(ui);
+        ui.separator();
 
         let selection = self.document_graphics.selected.clone();
         let clips: Vec<(usize, usize, usize)> = selection
@@ -284,7 +393,12 @@ impl SdrApp {
                     for size in
                         sdr::spectrogram_config::fft_size_options(max_storage_buffer_binding_size)
                     {
-                        ui.selectable_value(&mut chosen, size, size.to_string());
+                        let delta = self.selection_memory_delta(&selection, Some(size), None);
+                        let response = ui.selectable_value(&mut chosen, size, size.to_string());
+                        if !delta.is_zero() {
+                            response
+                                .on_hover_text(format!("Change: {}", format_memory_delta(delta)));
+                        }
                     }
                 });
             if chosen != 0 && (fft_mixed || chosen != common_fft) {
@@ -302,6 +416,10 @@ impl SdrApp {
             );
             if averaging_mixed {
                 ui.label("Mixed");
+            }
+            let preview_delta = self.selection_memory_delta(&selection, None, Some(chosen));
+            if !preview_delta.is_zero() {
+                ui.small(format!("Change: {}", format_memory_delta(preview_delta)));
             }
             if response.changed() && (averaging_mixed || chosen != common_averaging) {
                 requested_averaging = Some(chosen);
@@ -325,13 +443,22 @@ impl SdrApp {
             }
         }
 
+        // Compute the delta before applying so the label describes the
+        // candidate allocation even though edits take effect immediately.
+        let pending_delta =
+            self.selection_memory_delta(&selection, requested_fft, requested_averaging);
+        let mut applied_any = false;
+
         if let Some(fft_size) = requested_fft {
             match self.document.set_selected_fft_size(
                 &selection,
                 fft_size,
                 max_storage_buffer_binding_size,
             ) {
-                Ok(()) => self.clip_settings_error = None,
+                Ok(()) => {
+                    self.clip_settings_error = None;
+                    applied_any = true;
+                }
                 Err(error) => self.clip_settings_error = Some(error.to_string()),
             }
         }
@@ -342,9 +469,16 @@ impl SdrApp {
                 averaging_count,
                 max_storage_buffer_binding_size,
             ) {
-                Ok(()) => self.clip_settings_error = None,
+                Ok(()) => {
+                    self.clip_settings_error = None;
+                    applied_any = true;
+                }
                 Err(error) => self.clip_settings_error = Some(error.to_string()),
             }
+        }
+
+        if applied_any && !pending_delta.is_zero() {
+            self.last_memory_delta = Some(pending_delta);
         }
 
         if let Some(error) = &self.clip_settings_error {
@@ -355,6 +489,36 @@ impl SdrApp {
 
 fn preferences_text(value: f64) -> String {
     format!("{}", value)
+}
+
+/// Decimal megabytes (1 MB = 1,000,000 bytes), matching the units used by the
+/// spectrogram memory targets.
+fn format_megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1e6)
+}
+
+fn format_megabytes_per_second(bytes_per_second: u64) -> String {
+    format!("{:.2} MB/s", bytes_per_second as f64 / 1e6)
+}
+
+fn format_signed_megabytes(delta: i64) -> String {
+    format!("{:+.1} MB", delta as f64 / 1e6)
+}
+
+fn format_signed_megabytes_per_second(delta: i64) -> String {
+    format!("{:+.2} MB/s", delta as f64 / 1e6)
+}
+
+/// One-line pre-apply estimate: allocated tiles, working set, and retained
+/// rows per second. Tile bytes assume the retained segment count survives the
+/// rebuild, scaled by the averaging change.
+fn format_memory_delta(delta: SpectrogramMemoryDelta) -> String {
+    format!(
+        "tiles {}, working set {}, retained rows {}/s",
+        format_signed_megabytes(delta.tile_bytes),
+        format_signed_megabytes(delta.working_bytes),
+        format_signed_megabytes_per_second(delta.steady_bytes_per_second),
+    )
 }
 
 /// Parse the two text fields and validate them. Invalid input is rejected

@@ -247,6 +247,18 @@ impl<T> Spectrogram<T> {
         spectrum_bytes(input_chunks, u64::from(self.chunk_size))
     }
 
+    /// Bytes held in processor-owned buffers.
+    ///
+    /// This covers the Hann window, the FFT twiddle table, and the streaming
+    /// overlap state. The count is fixed by the chunk size and does not grow
+    /// with the number of encoded slices.
+    pub fn internal_buffer_bytes(&self) -> u64 {
+        self.window
+            .size()
+            .saturating_add(self.twiddles.size())
+            .saturating_add(self.state.size())
+    }
+
     /// Zero the overlap state so that the next call starts a new stream.
     ///
     /// Records a clear into `encoder`; nothing is submitted. Encode it after

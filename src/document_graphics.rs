@@ -1,7 +1,10 @@
 use crate::{
     document::{ClipDescriptor, ClipId, Document},
     hardware::RawIqSamples,
-    spectrogram_config::{SEGMENT_HEIGHT, batch_grouping},
+    spectrogram_config::{
+        COMPLEX_F32_BYTES, ClipMemory, F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT,
+        TILE_POWER_BYTES, batch_grouping, clip_memory, steady_bytes_per_second, tile_bytes,
+    },
     ui::Viewport,
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
@@ -179,6 +182,33 @@ impl DocumentGraphics {
 
         self.prev_document = document.clone();
     }
+
+    /// Memory counted for every clip's spectrogram, plus the current
+    /// steady-state retained-row rate.
+    ///
+    /// Iterating the clip map and summing precomputed sizes is allocation-free.
+    pub fn document_memory_usage(&self) -> (ClipMemory, u64) {
+        let mut memory = ClipMemory::default();
+        let mut bytes_per_second = 0u64;
+        for clip in self.clips.values() {
+            memory = memory.saturating_add(clip.memory_usage());
+            bytes_per_second = bytes_per_second.saturating_add(clip.steady_bytes_per_second());
+        }
+        (memory, bytes_per_second)
+    }
+
+    /// Memory counted for the current selection, plus its steady-state rate.
+    pub fn selection_memory_usage(&self) -> (ClipMemory, u64) {
+        let mut memory = ClipMemory::default();
+        let mut bytes_per_second = 0u64;
+        for clip_id in &self.selected {
+            if let Some(clip) = self.clips.get(clip_id) {
+                memory = memory.saturating_add(clip.memory_usage());
+                bytes_per_second = bytes_per_second.saturating_add(clip.steady_bytes_per_second());
+            }
+        }
+        (memory, bytes_per_second)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +250,14 @@ impl SpectrogramKind {
         }
     }
 
+    /// Bytes owned by the processor's window, twiddle, and overlap buffers.
+    fn internal_buffer_bytes(&self) -> u64 {
+        match self {
+            SpectrogramKind::I8(processor) => processor.internal_buffer_bytes(),
+            SpectrogramKind::F32(processor) => processor.internal_buffer_bytes(),
+        }
+    }
+
     fn encode(
         &mut self,
         device: &Device,
@@ -231,7 +269,7 @@ impl SpectrogramKind {
         encoder: &mut wgpu::CommandEncoder,
     ) -> wgpu_sdr::Result<()> {
         let frames = 2 * chunks;
-        let output_bytes = frames * chunk_size * 4;
+        let output_bytes = frames * chunk_size * F32_BYTES;
         match self {
             SpectrogramKind::I8(processor) => processor.encode(
                 device,
@@ -296,7 +334,7 @@ impl Segment {
         Segment {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Waterfall Segment Buffer"),
-                size: SEGMENT_HEIGHT as u64 * fft_size as u64 * 4,
+                size: tile_bytes(fft_size),
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
@@ -319,11 +357,10 @@ impl ClipGraphics {
     fn new(device: &Device, descriptor: ClipDescriptor, start_index: isize) -> ClipGraphics {
         let fft_size = descriptor.fft_size;
         assert!(
-            SEGMENT_HEIGHT as u64 * fft_size as u64 * 4
-                <= device.limits().max_storage_buffer_binding_size,
+            tile_bytes(fft_size) <= device.limits().max_storage_buffer_binding_size,
             "waterfall tile ({} bytes for FFT size {}) exceeds the device's \
              max storage buffer binding size ({} bytes)",
-            SEGMENT_HEIGHT as u64 * fft_size as u64 * 4,
+            tile_bytes(fft_size),
             fft_size,
             device.limits().max_storage_buffer_binding_size,
         );
@@ -340,11 +377,11 @@ impl ClipGraphics {
         let next_row = initial_row(&descriptor, start_index);
         let min_max_alpha = (row_period / (MIN_MAX_TIME_CONSTANT + row_period)) as f32;
 
-        let input_size = batch_fft_chunks as u64 * fft_size as u64 * 8;
-        let spectrum_size = spectra_per_batch as u64 * fft_size as u64 * 4;
-        let scratch_size = spectra_per_batch as u64 * fft_size as u64 * 8;
-        let averaged_size = groups_per_batch as u64 * fft_size as u64 * 4;
-        let quantiles_size = groups_per_batch as u64 * 2 * 4;
+        let input_size = batch_fft_chunks as u64 * fft_size as u64 * COMPLEX_F32_BYTES;
+        let spectrum_size = spectra_per_batch as u64 * fft_size as u64 * F32_BYTES;
+        let scratch_size = spectra_per_batch as u64 * fft_size as u64 * COMPLEX_F32_BYTES;
+        let averaged_size = groups_per_batch as u64 * fft_size as u64 * F32_BYTES;
+        let quantiles_size = groups_per_batch as u64 * QUANTILE_VALUES_PER_GROUP * F32_BYTES;
 
         let input_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Waterfall Input Buffer"),
@@ -407,6 +444,31 @@ impl ClipGraphics {
         self.descriptor.reference_time + row as f64 * self.row_period
     }
 
+    /// Number of waterfall tile buffers currently allocated. Dropped tiles
+    /// are removed during expiry, so this follows retained data.
+    pub fn allocated_segments(&self) -> u64 {
+        self.segments.len() as u64
+    }
+
+    /// Counted GPU memory for this clip. See [`ClipMemory`] for the basis and
+    /// exclusions.
+    fn memory_usage(&self) -> ClipMemory {
+        clip_memory(
+            self.fft_size,
+            self.descriptor.averaging_count,
+            self.segments.len() as u64,
+            self.spectrogram
+                .as_ref()
+                .map_or(0, SpectrogramKind::internal_buffer_bytes),
+        )
+    }
+
+    /// Steady-state retained-row bytes added per second at the clip's sample
+    /// rate.
+    fn steady_bytes_per_second(&self) -> u64 {
+        steady_bytes_per_second(self.descriptor.sample_rate, self.descriptor.averaging_count)
+    }
+
     fn process(&mut self, device: &Device, queue: &Queue, data: &RawIqSamples) {
         self.end_index += 1;
         let (bytes, format) = match data {
@@ -462,7 +524,7 @@ impl ClipGraphics {
         let frames = self.spectra_per_batch as u64;
         let groups = self.groups_per_batch as u64;
         let width = self.fft_size as u64;
-        let row_bytes = width * 4;
+        let row_bytes = width * TILE_POWER_BYTES;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Waterfall GPU chain"),
@@ -488,12 +550,12 @@ impl ClipGraphics {
         if let Err(error) = self.averager.encode(
             device,
             TypedBufferSlice::new(
-                self.spectrum_output.slice(0..frames * width * 4),
+                self.spectrum_output.slice(0..frames * width * F32_BYTES),
                 [frames, width, 1],
             )
             .unwrap(),
             TypedBufferSlice::new(
-                self.averaged.slice(0..groups * width * 4),
+                self.averaged.slice(0..groups * width * F32_BYTES),
                 [groups, width, 1],
             )
             .unwrap(),
@@ -506,12 +568,13 @@ impl ClipGraphics {
         if let Err(error) = self.quantiles.encode(
             device,
             TypedBufferSlice::new(
-                self.averaged.slice(0..groups * width * 4),
+                self.averaged.slice(0..groups * width * F32_BYTES),
                 [groups, width, 1],
             )
             .unwrap(),
             TypedBufferSlice::new(
-                self.quantiles_output.slice(0..groups * 2 * 4),
+                self.quantiles_output
+                    .slice(0..groups * QUANTILE_VALUES_PER_GROUP * F32_BYTES),
                 [groups, 2, 1],
             )
             .unwrap(),
@@ -541,7 +604,7 @@ impl ClipGraphics {
             self.next_row = first_row + local_row as u64 + 1;
         }
 
-        let quantiles_bytes = groups * 2 * 4;
+        let quantiles_bytes = groups * QUANTILE_VALUES_PER_GROUP * F32_BYTES;
         encoder.copy_buffer_to_buffer(
             &self.quantiles_output,
             0,
@@ -555,7 +618,7 @@ impl ClipGraphics {
             return;
         };
         for group in 0..self.groups_per_batch {
-            let offset = group * 8;
+            let offset = group * (QUANTILE_VALUES_PER_GROUP * F32_BYTES) as usize;
             let new_min = f32::from_le_bytes([
                 data[offset],
                 data[offset + 1],
@@ -594,10 +657,10 @@ impl ClipGraphics {
         segment.valid_rows = 1;
         encoder.copy_buffer_to_buffer(
             &prev_buffer,
-            (prev_valid - 1) * self.fft_size as u64 * 4,
+            (prev_valid - 1) * self.fft_size as u64 * TILE_POWER_BYTES,
             &segment.buffer,
             0,
-            self.fft_size as u64 * 4,
+            self.fft_size as u64 * TILE_POWER_BYTES,
         );
         self.segments.push_back(segment);
     }
