@@ -538,6 +538,17 @@ fn validate_clip_descriptor(clip_id: ClipId, descriptor: &ClipDescriptor) -> Res
     if descriptor.chunk_size == 0 {
         return Err(invalid("chunk_size", "must be greater than zero"));
     }
+    // `ClipDescriptor::time`/`index` multiply by the chunk period
+    // `chunk_size / sample_rate`. A finite, positive rate can still make that
+    // ratio infinite (for example `sample_rate = 1e-308`), which turns the
+    // clip start time into `0.0 * inf = NaN` and panics the analysis sort.
+    let chunk_period = descriptor.chunk_size as f64 / descriptor.sample_rate;
+    if !chunk_period.is_finite() {
+        return Err(invalid(
+            "sample_rate",
+            "must produce a finite chunk period (chunk_size / sample_rate)",
+        ));
+    }
     if descriptor.fft_size < MIN_FFT_SIZE || !descriptor.fft_size.is_power_of_two() {
         return Err(invalid(
             "fft_size",
@@ -1233,6 +1244,84 @@ mod tests {
             );
         }
         document
+    }
+
+    fn document_from_descriptors(descriptors: &[ClipDescriptor]) -> Document {
+        let mut document = Document::new();
+        for (clip_id, descriptor) in descriptors.iter().enumerate() {
+            document.clips.insert(
+                clip_id,
+                Arc::new(Clip {
+                    descriptor: descriptor.clone(),
+                    chunks: ChunkedDeque::new(),
+                }),
+            );
+        }
+        document
+    }
+
+    #[test]
+    fn loader_rejects_a_tiny_sample_rate_with_an_infinite_chunk_period() {
+        let mut tiny_rate = descriptor(1e-308, 4, 1);
+        tiny_rate.chunk_size = 128;
+        let error = ActiveDocument::from_document(document_from_descriptors(&[tiny_rate, {
+            descriptor(2.4e6, 8192, 8)
+        }]))
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LoadError::InvalidClipDescriptor {
+                clip_id: 0,
+                field: "sample_rate",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn loader_rejects_a_large_chunk_size_over_a_tiny_sample_rate() {
+        let mut huge_chunk = descriptor(1e-308, 4, 1);
+        huge_chunk.chunk_size = usize::MAX;
+        let error = ActiveDocument::from_document(document_from_descriptors(&[huge_chunk])).unwrap_err();
+        assert!(matches!(
+            error,
+            LoadError::InvalidClipDescriptor {
+                field: "sample_rate",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn legacy_v1_conversion_rejects_a_tiny_sample_rate() {
+        // The v1 conversion shares `from_document` validation, so a converted
+        // descriptor with the same degenerate rate must fail the same way.
+        let legacy = legacy_v1::SavedDocument {
+            magic: V1_MAGIC,
+            document: legacy_v1::Document {
+                clips: BTreeMap::from([(
+                    0,
+                    legacy_v1::Clip {
+                        descriptor: legacy_v1::ClipDescriptor {
+                            name: "Clip 0".into(),
+                            frequency: 100e6,
+                            sample_rate: 1e-308,
+                            reference_time: 0.0,
+                            chunk_size: 128,
+                        },
+                        chunks: ChunkedDeque::new(),
+                    },
+                )]),
+            },
+        };
+        let error = ActiveDocument::from_document(legacy.into_document()).unwrap_err();
+        assert!(matches!(
+            error,
+            LoadError::InvalidClipDescriptor {
+                field: "sample_rate",
+                ..
+            }
+        ));
     }
 
     fn settings(document: &ActiveDocument, clip_id: ClipId) -> (usize, usize) {
