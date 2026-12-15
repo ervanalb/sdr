@@ -348,7 +348,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "app_status",
-            "description": "Report mode, document generation, playback, hardware, preferences, and running jobs.",
+            "description": "Report mode, document generation, playback, hardware, analysis status, preferences, and running jobs.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {

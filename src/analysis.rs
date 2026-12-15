@@ -5,8 +5,13 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet},
-    sync::mpsc::{Receiver, Sender, channel},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
     thread::{JoinHandle, spawn},
 };
 
@@ -160,11 +165,133 @@ impl Cursor {
     }
 }
 
+/// Why the analysis worker is no longer accepting work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalysisError {
+    /// The worker panicked. `message` is the panic payload, so the original
+    /// fault is reported instead of a later `SendError`.
+    WorkerPanicked { message: String },
+    /// The worker stopped without reporting a panic.
+    WorkerDisconnected,
+}
+
+impl std::fmt::Display for AnalysisError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnalysisError::WorkerPanicked { message } => {
+                write!(f, "analysis worker panicked: {message}")
+            }
+            AnalysisError::WorkerDisconnected => {
+                write!(f, "analysis worker stopped unexpectedly")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnalysisError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnalysisStatus {
+    Running,
+    Failed(AnalysisError),
+}
+
+/// Owns the worker thread and its input channel.
+///
+/// The sender is never used with `unwrap`: a dropped receiver means the worker
+/// died, which is recorded as an [`AnalysisError`] so the owner keeps running
+/// and can report the original panic.
+struct WorkerConnection {
+    sender: Sender<ProcessingInputMessage>,
+    handle: Option<JoinHandle<()>>,
+    panic_message: Arc<Mutex<Option<String>>>,
+    error: Option<AnalysisError>,
+}
+
+impl WorkerConnection {
+    fn spawn(worker: impl FnOnce(Receiver<ProcessingInputMessage>) + Send + 'static) -> Self {
+        let (sender, receiver) = channel::<ProcessingInputMessage>();
+        let panic_message = Arc::new(Mutex::new(None));
+        let panic_slot = Arc::clone(&panic_message);
+
+        let handle = spawn(move || {
+            // Catch the panic so it can be reported through `AnalysisError`
+            // rather than only disappearing with the thread.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| worker(receiver))) {
+                if let Ok(mut slot) = panic_slot.lock() {
+                    *slot = Some(panic_payload_message(payload));
+                }
+            }
+        });
+
+        WorkerConnection {
+            sender,
+            handle: Some(handle),
+            panic_message,
+            error: None,
+        }
+    }
+
+    /// Check the worker's health without sending anything. A finished thread
+    /// means it will never accept another message.
+    fn status(&mut self) -> AnalysisStatus {
+        if let Some(error) = &self.error {
+            return AnalysisStatus::Failed(error.clone());
+        }
+        let finished = self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished());
+        if finished {
+            return AnalysisStatus::Failed(self.record_failure());
+        }
+        AnalysisStatus::Running
+    }
+
+    fn send(&mut self, message: ProcessingInputMessage) -> Result<(), AnalysisError> {
+        if let AnalysisStatus::Failed(error) = self.status() {
+            return Err(error);
+        }
+        match self.sender.send(message) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self.record_failure()),
+        }
+    }
+
+    /// Record the failure and return it. Joining a finished worker guarantees
+    /// a panic payload written just before it exited is visible here.
+    fn record_failure(&mut self) -> AnalysisError {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let error = match self.panic_message.lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(message) => AnalysisError::WorkerPanicked {
+                    message: message.clone(),
+                },
+                None => AnalysisError::WorkerDisconnected,
+            },
+            Err(_) => AnalysisError::WorkerDisconnected,
+        };
+        self.error = Some(error.clone());
+        error
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
 pub struct Analysis {
     instance_id_factory: IdFactory,
     processors: BTreeMap<ProcessorId, MainThreadProcessorState>,
-    processing_thread_sender: Sender<ProcessingInputMessage>,
-    _processing_thread_handle: JoinHandle<()>,
+    worker: WorkerConnection,
     device: wgpu::Device,
     queue: wgpu::Queue,
     prev_document: Document,
@@ -172,17 +299,10 @@ pub struct Analysis {
 
 impl Analysis {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Analysis {
-        let (main_thread_sender, child_thread_receiver) = channel::<ProcessingInputMessage>();
-
-        let _processing_thread_handle = spawn(move || {
-            processing_thread_loop(child_thread_receiver);
-        });
-
         Analysis {
             instance_id_factory: IdFactory::default(),
             processors: BTreeMap::new(),
-            processing_thread_sender: main_thread_sender,
-            _processing_thread_handle,
+            worker: WorkerConnection::spawn(processing_thread_loop),
             device,
             queue,
             prev_document: Document::new(),
@@ -194,7 +314,22 @@ impl Analysis {
         *self = Analysis::new(self.device.clone(), self.queue.clone());
     }
 
-    pub fn process(&mut self, document: &Document, active_clips: &BTreeSet<ClipId>) {
+    /// Forward the current document to the analysis worker.
+    ///
+    /// Returns an error if the worker has died. Once failed, processing is
+    /// disabled for this `Analysis`; recreating it (for example through
+    /// [`Analysis::reset`]) starts a fresh worker.
+    pub fn process(
+        &mut self,
+        document: &Document,
+        active_clips: &BTreeSet<ClipId>,
+    ) -> Result<(), AnalysisError> {
+        // Stop forwarding as soon as the worker is known to be dead. Checking
+        // the join handle here also detects a death before the next send.
+        if let AnalysisStatus::Failed(error) = self.worker.status() {
+            return Err(error);
+        }
+
         let processor_parameters = &document.processors;
 
         // 1. Add & remove processor states
@@ -268,15 +403,24 @@ impl Analysis {
             document: document.clone(),
             active_clips: active_clips.clone(),
         };
-        self.processing_thread_sender.send(msg).unwrap();
+        self.worker.send(msg)?;
         self.prev_document = document.clone();
+        Ok(())
     }
 
     // Call this after calling .expire() on the document.
     // It is invalid to call this if the document has been modified
     // in a way that is not consistent with .expire()
     // since the last call to .process().
-    pub fn process_expiry(&mut self, document: &Document, retain_time: f64) {
+    pub fn process_expiry(
+        &mut self,
+        document: &Document,
+        retain_time: f64,
+    ) -> Result<(), AnalysisError> {
+        if let AnalysisStatus::Failed(error) = self.worker.status() {
+            return Err(error);
+        }
+
         // 1. Call expire on all processor histories
         for processor_state in self.processors.values_mut() {
             processor_state.history.expire(retain_time);
@@ -286,8 +430,9 @@ impl Analysis {
         let msg = ProcessingInputMessage::ProcessExpiry {
             document: document.clone(),
         };
-        self.processing_thread_sender.send(msg).unwrap();
+        self.worker.send(msg)?;
         self.prev_document = document.clone();
+        Ok(())
     }
 
     pub fn get_processor_history_mut(
@@ -855,5 +1000,127 @@ mod tests {
         let mut disabled = original.clone();
         disabled.enabled = false;
         assert!(!parameters_require_recreation(&original, &disabled));
+    }
+
+    /// Poll a worker connection until it reports a failure.
+    fn wait_for_failure(worker: &mut WorkerConnection) -> AnalysisError {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let AnalysisStatus::Failed(error) = worker.status() {
+                return error;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not report a failure"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn live_worker_accepts_messages() {
+        let mut worker = WorkerConnection::spawn(processing_thread_loop);
+        worker
+            .send(process_message(vec![], vec![], Document::new()))
+            .expect("a live worker must accept messages");
+        assert_eq!(worker.status(), AnalysisStatus::Running);
+    }
+
+    #[test]
+    fn send_after_worker_panic_returns_an_error_instead_of_panicking() {
+        let mut worker = WorkerConnection::spawn(|_receiver| panic!("processor exploded"));
+        let error = wait_for_failure(&mut worker);
+        assert_eq!(
+            error,
+            AnalysisError::WorkerPanicked {
+                message: "processor exploded".to_string()
+            }
+        );
+
+        // The owner's next send must not panic and must surface the original
+        // panic rather than a SendError.
+        let result = worker.send(process_message(vec![], vec![], Document::new()));
+        assert_eq!(result, Err(error));
+        assert!(matches!(worker.status(), AnalysisStatus::Failed(_)));
+    }
+
+    #[test]
+    fn processing_thread_assertion_is_surfaced_without_panicking_the_owner() {
+        let mut worker = WorkerConnection::spawn(processing_thread_loop);
+
+        // Seed the worker with an empty document, then send an expiry that
+        // adds clips. That trips the worker's internal assertion.
+        worker
+            .send(process_message(vec![], vec![], Document::new()))
+            .unwrap();
+        worker
+            .send(ProcessingInputMessage::ProcessExpiry {
+                document: test_document(),
+            })
+            .unwrap();
+
+        let error = wait_for_failure(&mut worker);
+        match error {
+            AnalysisError::WorkerPanicked { ref message } => assert!(
+                message.contains("added clips"),
+                "expected the worker assertion message, got {message:?}"
+            ),
+            other => panic!("expected WorkerPanicked, got {other:?}"),
+        }
+
+        // A later owner send is an ordinary error, not a panic.
+        let result = worker.send(ProcessingInputMessage::ProcessExpiry {
+            document: Document::new(),
+        });
+        assert!(result.is_err());
+    }
+
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr analysis worker test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
+    }
+
+    #[test]
+    fn core_tick_survives_a_dead_worker_and_reports_it() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping analysis worker death test");
+            return;
+        };
+
+        let mut analysis = Analysis::new(device, queue);
+        // Panic the worker by sending an expiry that adds clips. The send may
+        // race with the panic, so keep going until the failure is observed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let error = loop {
+            match analysis.process_expiry(&test_document(), 0.0) {
+                Ok(()) => {
+                    assert!(std::time::Instant::now() < deadline, "worker did not die");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error, AnalysisError::WorkerPanicked { .. }));
+
+        // The core tick must stay alive and surface the failure.
+        let mut core =
+            crate::core::Core::new(crate::core::AppMode::Headless, None, Some(analysis), None);
+        core.tick();
+
+        let reported = core
+            .last_analysis_error
+            .as_ref()
+            .expect("the core must record the dead worker");
+        assert!(matches!(reported, AnalysisError::WorkerPanicked { .. }));
+        assert_eq!(core.app_status_json()["analysis"]["status"], "failed");
     }
 }

@@ -19,7 +19,7 @@
 //! reply. This keeps all mutations serialized without a mutex and avoids
 //! making the core `Send` (the playback state uses `Rc`).
 
-use crate::analysis::Analysis;
+use crate::analysis::{Analysis, AnalysisError};
 use crate::document::{ActiveDocument, ClipId, ProcessorId, RecordingId};
 use crate::hardware::{HardwareParams, SignalSource};
 use crate::preferences::{Preferences, PreferencesStore};
@@ -236,6 +236,9 @@ pub struct Core {
     pub generation: u64,
     pub shutdown_requested: bool,
     pub last_hardware_error: Option<String>,
+    /// Set when the analysis worker dies. Processing is disabled until a new
+    /// document resets the analysis pipeline; the core itself keeps running.
+    pub last_analysis_error: Option<AnalysisError>,
     pub last_active_streams: Vec<(
         usize,
         std::sync::Arc<crate::hardware::ReceiveStreamDescriptor>,
@@ -277,6 +280,7 @@ impl Core {
             generation: 0,
             shutdown_requested: false,
             last_hardware_error: None,
+            last_analysis_error: None,
             last_active_streams: Vec::new(),
             last_clip_count: 0,
         }
@@ -347,7 +351,12 @@ impl Core {
         }
 
         if let Some(analysis) = &mut self.analysis {
-            analysis.process(&self.document.document, &self.document.active_clips);
+            let document = &self.document.document;
+            let active_clips = &self.document.active_clips;
+            let result = analysis.process(document, active_clips);
+            if let Err(error) = result {
+                self.report_analysis_error(error);
+            }
         }
 
         if let Some(state) = &self.playback_state {
@@ -355,7 +364,10 @@ impl Core {
                 let retain_time = self.playhead - LOOP_LENGTH;
                 self.document.expire(retain_time);
                 if let Some(analysis) = &mut self.analysis {
-                    analysis.process_expiry(&self.document.document, retain_time);
+                    let result = analysis.process_expiry(&self.document.document, retain_time);
+                    if let Err(error) = result {
+                        self.report_analysis_error(error);
+                    }
                 }
             }
         }
@@ -392,6 +404,16 @@ impl Core {
     pub fn bump_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.generation
+    }
+
+    /// Record an analysis worker failure once, logging the original cause.
+    /// The core intentionally keeps running with processing disabled.
+    fn report_analysis_error(&mut self, error: AnalysisError) {
+        if self.last_analysis_error.as_ref() == Some(&error) {
+            return;
+        }
+        log::error!("processor analysis unavailable: {error}");
+        self.last_analysis_error = Some(error);
     }
 
     fn check_generation(&self, expected: Option<u64>) -> Result<(), CoreError> {
@@ -461,6 +483,8 @@ impl Core {
         self.playhead = 0.0;
         self.last_clip_count = 0;
         self.last_active_streams.clear();
+        // A replaced document also gets a fresh analysis worker.
+        self.last_analysis_error = None;
         self.bump_generation();
     }
 
@@ -727,6 +751,18 @@ impl Core {
     // Snapshots
     // ------------------------------------------------------------------
 
+    /// Whether processor analysis is running. A worker failure disables
+    /// processing until the document (and therefore `Analysis`) is reset.
+    pub fn analysis_status_json(&self) -> Value {
+        match &self.last_analysis_error {
+            None => json!({ "status": "running" }),
+            Some(error) => json!({
+                "status": "failed",
+                "error": error.to_string(),
+            }),
+        }
+    }
+
     pub fn playback_json(&self) -> Value {
         let (state, looping) = match &self.playback_state {
             None => ("stopped", false),
@@ -851,6 +887,7 @@ impl Core {
             },
             "playback": self.playback_json(),
             "hardware": self.hardware_state_json(),
+            "analysis": self.analysis_status_json(),
             "preferences": preferences_json(&self.preferences),
             "running_jobs": [],
             "shutdown_requested": self.shutdown_requested,
@@ -903,7 +940,26 @@ pub fn preferences_json(preferences: &Preferences) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::AnalysisError;
     use crate::hardware::SyntheticSource;
+
+    #[test]
+    fn analysis_failure_is_reported_in_app_status() {
+        let mut core = Core::without_gpu(None);
+        assert_eq!(core.app_status_json()["analysis"]["status"], "running");
+
+        core.last_analysis_error = Some(AnalysisError::WorkerPanicked {
+            message: "wgpu validation failed".to_string(),
+        });
+        let status = core.app_status_json();
+        assert_eq!(status["analysis"]["status"], "failed");
+        assert!(
+            status["analysis"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("wgpu validation failed")
+        );
+    }
 
     #[test]
     fn synthetic_tick_records_chunks_from_one_stream() {

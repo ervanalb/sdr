@@ -617,6 +617,15 @@ impl eframe::App for SdrApp {
                     ui.label("Placeholder menu");
                 });
             });
+            if let Some(error) = &self.core.last_analysis_error {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!(
+                        "Processor analysis stopped: {error}. \
+                         Create or open a document to restart it."
+                    ),
+                );
+            }
         });
 
         self.preferences_window(&ctx);
