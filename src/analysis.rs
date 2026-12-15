@@ -18,6 +18,10 @@ use std::{
 
 pub type ProcessorInstanceId = usize;
 
+/// Number of chunk events processed before the worker flushes queued GPU work
+/// during a long pass. It bounds each clip chain's CPU-side input buffering.
+const FLUSH_EVERY_CHUNKS: usize = 64;
+
 /// Shared processing epoch used to stop stale work as soon as the document
 /// changes in a way that invalidates processed history.
 ///
@@ -351,6 +355,9 @@ pub struct Analysis {
     /// Bumped whenever a document change invalidates processed history, so the
     /// worker stops stale work immediately instead of at the next chunk event.
     epoch: ProcessingEpoch,
+    /// Processor instances created for this analysis share clip-level GPU
+    /// state; a new device or document gets a new group.
+    processor_group: crate::processor::ProcessorGroup,
 }
 
 impl Analysis {
@@ -367,6 +374,7 @@ impl Analysis {
             queue,
             prev_document: Document::new(),
             epoch,
+            processor_group: crate::processor::new_processor_group(),
         }
     }
 
@@ -451,7 +459,7 @@ impl Analysis {
             if !self.processors.contains_key(processor_id) {
                 let (processor, history) = processor_parameters
                     .specific_parameters
-                    .create_instance(&self.device, &self.queue);
+                    .create_instance(&self.device, &self.queue, self.processor_group);
                 let instance_id = self.instance_id_factory.create();
                 self.processors.insert(
                     *processor_id,
@@ -472,9 +480,11 @@ impl Analysis {
             if parameters_require_recreation(&processor_state.last_parameters, parameters) {
                 removed_processors.push(processor_state.instance_id);
                 let instance_id = self.instance_id_factory.create();
-                let (processor, history) = parameters
-                    .specific_parameters
-                    .create_instance(&self.device, &self.queue);
+                let (processor, history) = parameters.specific_parameters.create_instance(
+                    &self.device,
+                    &self.queue,
+                    self.processor_group,
+                );
                 *processor_state = MainThreadProcessorState {
                     instance_id,
                     last_parameters: parameters.clone(),
@@ -951,6 +961,10 @@ fn processing_thread_loop(
             // Process from the preprocessor cursor (which will be the earliest)
             let new_document = &prev_document;
             let active_clips = &prev_active_clips;
+            // A catch-up pass can be long. Flush queued GPU work periodically
+            // so the clip chains' CPU-side input buffering stays bounded even
+            // though processors no longer flush themselves at a fixed depth.
+            let mut chunks_since_flush = 0usize;
             loop {
                 // Check the epoch before consuming an event so an abandoned
                 // pass never skips a chunk: if newer work has been signalled,
@@ -1019,6 +1033,16 @@ fn processing_thread_loop(
                         work.into_par_iter().for_each(|processor| {
                             processor.process_chunk(clip_id, chunk_index, chunk.as_ref());
                         });
+                        chunks_since_flush += 1;
+                    }
+                }
+
+                if chunks_since_flush >= FLUSH_EVERY_CHUNKS {
+                    chunks_since_flush = 0;
+                    if epoch.current() == msg_epoch {
+                        for processor_state in processors.values_mut() {
+                            processor_state.processor.flush();
+                        }
                     }
                 }
 

@@ -7,7 +7,25 @@ use crate::{
     ui::Viewport,
 };
 use serde::{Deserialize, Serialize};
-use std::any::Any;
+use std::{
+    any::Any,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Identifies one analysis-owned group of processor instances.
+///
+/// Instances created for the same group share clip-level GPU state (the
+/// front-end STFT and the composite submission). The analysis worker assigns
+/// one group per processing device; separate devices and documents get
+/// distinct groups.
+pub type ProcessorGroup = u64;
+
+static NEXT_PROCESSOR_GROUP: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a fresh processor group.
+pub fn new_processor_group() -> ProcessorGroup {
+    NEXT_PROCESSOR_GROUP.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SpecificProcessorParameters {
@@ -19,9 +37,10 @@ impl SpecificProcessorParameters {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        group: ProcessorGroup,
     ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
         match self {
-            SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue),
+            SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue, group),
         }
     }
 

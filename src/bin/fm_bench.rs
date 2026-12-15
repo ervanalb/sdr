@@ -2,7 +2,9 @@
 //!
 //! Drives the production `FmProcessor` / `ClipProcessor` path exactly as the
 //! analysis thread does: raw IQ chunks are queued by `process_chunk` in
-//! parallel and flushed serially, one submission per queued hardware chunk.
+//! parallel and flushed serially. All processors share one clip chain, so the
+//! shared STFT runs once per chunk and the chunk costs one submission
+//! regardless of the processor count.
 //! Optional `SDR_FM_PERF` instrumentation splits the time into stages.
 //!
 //! Examples:
@@ -41,7 +43,9 @@ use sdr::{
     document::{ActiveDocument, Clip, ClipDescriptor},
     fm_perf::{self, Counter},
     hardware::RawIqSamples,
-    processor::{Processor, ProcessorHistory, fm::FmProcessorParameters},
+    processor::{
+        Processor, ProcessorGroup, ProcessorHistory, fm::FmProcessorParameters, new_processor_group,
+    },
 };
 use wgpu_sdr::{Stft, TypedBufferSlice};
 
@@ -280,6 +284,9 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter: String,
+    /// All processor instances for this bench share one clip chain, matching
+    /// the analysis worker.
+    group: ProcessorGroup,
 }
 
 fn gpu() -> Result<Gpu, String> {
@@ -301,6 +308,7 @@ fn gpu() -> Result<Gpu, String> {
         device,
         queue,
         adapter: adapter_name,
+        group: new_processor_group(),
     })
 }
 
@@ -379,7 +387,7 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
             squelch_db: config.squelch_db,
             squelch_hysteresis_db: 0.0,
         };
-        let (processor, history) = parameters.create_processor(&gpu.device, &gpu.queue);
+        let (processor, history) = parameters.create_processor(&gpu.device, &gpu.queue, gpu.group);
         processors.push(processor);
         histories.push(history);
     }
@@ -485,15 +493,21 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     ));
     out.push_str(&format!("total including startup: RTF={:.3}\n", total_rtf));
     out.push_str(&format!(
-        "submissions={} ({:.1}/s) frames_per_submission={:.1} max_span={:.2}ms\n",
+        "submissions={} ({:.1}/s, {:.2}/chunk) frames_per_submission={:.1} max_span={:.2}ms\n",
         submissions,
         submissions as f64 / steady_seconds,
+        submissions as f64 / steady_chunks as f64,
         if submissions > 0 {
             fft_chunks as f64 / submissions as f64
         } else {
             0.0
         },
         max_span_ms
+    ));
+    out.push_str(&format!(
+        "shared STFT passes={} ({:.2}/chunk)\n",
+        fft_chunks,
+        fft_chunks as f64 / steady_chunks as f64
     ));
     out.push_str(&format!(
         "readbacks={} ({:.1}/s) readback={:.1}MB ({:.1}MB/s) input={:.1}MB\n",
