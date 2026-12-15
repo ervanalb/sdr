@@ -138,6 +138,24 @@ impl Cursor {
         })
     }
 
+    /// Per-clip index this cursor has processed through (exclusive). A cursor
+    /// at `Before` has processed nothing, so it reports the clip start.
+    fn processed_ends(&self, document: &Document) -> BTreeMap<ClipId, isize> {
+        self.cursors
+            .iter()
+            .filter_map(|(clip_id, cursor)| {
+                document.clips.get(clip_id).map(|clip| {
+                    let index = match cursor {
+                        ClipCursor::Before => clip.chunks.start_index(),
+                        ClipCursor::Index(index) => *index,
+                        ClipCursor::After => clip.chunks.end_index(),
+                    };
+                    (*clip_id, index)
+                })
+            })
+            .collect()
+    }
+
     fn advance(&mut self, document: &Document, active_clips: &BTreeSet<ClipId>) -> Option<Event> {
         // Collect all clips with their times and sort by time
         let mut clips_by_time: Vec<_> = self
@@ -345,6 +363,17 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
+/// Progress reported by the processing worker after it has caught up with a
+/// document snapshot and flushed queued GPU work.
+#[derive(Clone, Debug, Default)]
+struct WorkerProgress {
+    /// Document generation carried by the last snapshot the worker caught up
+    /// with.
+    generation: u64,
+    /// Per processor instance, the per-clip index processed through.
+    positions: BTreeMap<ProcessorInstanceId, BTreeMap<ClipId, isize>>,
+}
+
 pub struct Analysis {
     instance_id_factory: IdFactory,
     processors: BTreeMap<ProcessorId, MainThreadProcessorState>,
@@ -358,24 +387,70 @@ pub struct Analysis {
     /// Processor instances created for this analysis share clip-level GPU
     /// state; a new device or document gets a new group.
     processor_group: crate::processor::ProcessorGroup,
+    /// Latest caught-up worker progress, shared with [`Analysis::process`]
+    /// callers through [`Analysis::processed_through`].
+    progress: Arc<Mutex<WorkerProgress>>,
 }
 
 impl Analysis {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Analysis {
         let epoch = ProcessingEpoch::default();
         let worker_epoch = epoch.clone();
+        let progress = Arc::new(Mutex::new(WorkerProgress::default()));
+        let worker_progress = Arc::clone(&progress);
         Analysis {
             instance_id_factory: IdFactory::default(),
             processors: BTreeMap::new(),
             worker: WorkerConnection::spawn(move |receiver| {
-                processing_thread_loop(receiver, worker_epoch)
+                processing_thread_loop(receiver, worker_epoch, worker_progress)
             }),
             device,
             queue,
             prev_document: Document::new(),
             epoch,
             processor_group: crate::processor::new_processor_group(),
+            progress,
         }
+    }
+
+    /// Whether the worker has caught up with `target_generation` and every
+    /// relevant processor cursor has processed through `ends` (exclusive).
+    ///
+    /// `processor_id` selects one processor; `None` requires every processor
+    /// instance. A processor with no instance (disabled or not yet created)
+    /// never reports idle. Progress is only published after the worker flushed
+    /// queued GPU work, so this is the "processor finished" condition for a
+    /// document snapshot.
+    pub fn processed_through(
+        &self,
+        processor_id: Option<ProcessorId>,
+        ends: &BTreeMap<ClipId, isize>,
+        target_generation: u64,
+    ) -> bool {
+        let Ok(progress) = self.progress.lock() else {
+            return false;
+        };
+        if progress.generation < target_generation {
+            return false;
+        }
+        let instance_ids: Vec<ProcessorInstanceId> = match processor_id {
+            Some(processor_id) => match self.processors.get(&processor_id) {
+                Some(state) => vec![state.instance_id],
+                // The requested processor has no worker instance yet.
+                None => return false,
+            },
+            None => self
+                .processors
+                .values()
+                .map(|state| state.instance_id)
+                .collect(),
+        };
+        instance_ids.iter().all(|instance_id| {
+            let Some(positions) = progress.positions.get(instance_id) else {
+                return false;
+            };
+            positions_cover(positions, ends)
+        })
     }
 
     /// Drop all processor instances and histories, for a document switch.
@@ -420,6 +495,7 @@ impl Analysis {
         &mut self,
         document: &Document,
         active_clips: &BTreeSet<ClipId>,
+        generation: u64,
     ) -> Result<(), AnalysisError> {
         // Stop forwarding as soon as the worker is known to be dead. Checking
         // the join handle here also detects a death before the next send.
@@ -509,6 +585,7 @@ impl Analysis {
             document: document.clone(),
             active_clips: active_clips.clone(),
             epoch: self.epoch.current(),
+            generation,
         };
         self.worker.send(msg)?;
         self.prev_document = document.clone();
@@ -523,6 +600,7 @@ impl Analysis {
         &mut self,
         document: &Document,
         retain_time: f64,
+        generation: u64,
     ) -> Result<(), AnalysisError> {
         if let AnalysisStatus::Failed(error) = self.worker.status() {
             return Err(error);
@@ -544,6 +622,7 @@ impl Analysis {
         let msg = ProcessingInputMessage::ProcessExpiry {
             document: document.clone(),
             epoch: self.epoch.current(),
+            generation,
         };
         self.worker.send(msg)?;
         self.prev_document = document.clone();
@@ -690,11 +769,15 @@ enum ProcessingInputMessage {
         active_clips: BTreeSet<ClipId>,
         /// Epoch at which this snapshot was produced.
         epoch: u64,
+        /// Document generation at which this snapshot was produced.
+        generation: u64,
     },
     ProcessExpiry {
         document: Document,
         /// Epoch at which this snapshot was produced.
         epoch: u64,
+        /// Document generation at which this snapshot was produced.
+        generation: u64,
     },
 }
 
@@ -705,6 +788,22 @@ impl ProcessingInputMessage {
             | ProcessingInputMessage::ProcessExpiry { epoch, .. } => *epoch,
         }
     }
+
+    fn generation(&self) -> u64 {
+        match self {
+            ProcessingInputMessage::Process { generation, .. }
+            | ProcessingInputMessage::ProcessExpiry { generation, .. } => *generation,
+        }
+    }
+}
+
+/// Whether `positions` has processed through every `(clip, end)` in `ends`.
+fn positions_cover(positions: &BTreeMap<ClipId, isize>, ends: &BTreeMap<ClipId, isize>) -> bool {
+    ends.iter().all(|(clip_id, end)| {
+        positions
+            .get(clip_id)
+            .is_some_and(|position| position >= end)
+    })
 }
 
 #[derive(Debug)]
@@ -717,6 +816,7 @@ enum Event {
 fn processing_thread_loop(
     child_thread_receiver: Receiver<ProcessingInputMessage>,
     epoch: ProcessingEpoch,
+    progress: Arc<Mutex<WorkerProgress>>,
 ) {
     let mut prev_document = Document::new();
     let mut prev_active_clips = BTreeSet::new();
@@ -731,6 +831,7 @@ fn processing_thread_loop(
     'messages: while let Ok(mut msg) = child_thread_receiver.recv() {
         'interrupted: loop {
             let msg_epoch = msg.epoch();
+            let msg_generation = msg.generation();
             // A message from an older epoch still carries processor lifecycle
             // changes (add/remove) that the worker must apply, but its
             // remaining chunks are stale: process the bookkeeping, skip the
@@ -1075,6 +1176,20 @@ fn processing_thread_loop(
                 for processor_state in processors.values_mut() {
                     processor_state.processor.flush();
                 }
+                // Publish caught-up positions only after the flush, so a waiter
+                // observing idle also observes that queued GPU work is done.
+                let positions = processors
+                    .iter()
+                    .map(|(instance_id, state)| {
+                        (*instance_id, state.cursor.processed_ends(&prev_document))
+                    })
+                    .collect();
+                if let Ok(mut progress) = progress.lock()
+                    && msg_generation >= progress.generation
+                {
+                    progress.generation = msg_generation;
+                    progress.positions = positions;
+                }
             }
             break;
         }
@@ -1164,6 +1279,36 @@ mod tests {
         document
     }
 
+    #[test]
+    fn cursor_reports_processed_ends_and_positions_cover_targets() {
+        let mut document = test_document();
+        let mut cursor = Cursor::start_of_document(&document);
+        assert_eq!(cursor.processed_ends(&document)[&1], 0);
+        assert_eq!(cursor.processed_ends(&document)[&2], 0);
+
+        // Process every available chunk of both clips.
+        while cursor.advance(&document, &BTreeSet::new()).is_some() {}
+        let ends = cursor.processed_ends(&document);
+        assert_eq!(ends[&1], 2);
+        assert_eq!(ends[&2], 2);
+
+        // A target captured at the current end indices is covered, while a
+        // later (growing, live) clip end is not.
+        let mut target = BTreeMap::new();
+        target.insert(1, 2);
+        target.insert(2, 2);
+        assert!(positions_cover(&ends, &target));
+        target.insert(2, 3);
+        assert!(!positions_cover(&ends, &target));
+
+        // Expiry moves the start index forward; a `Before` cursor reports the
+        // new start rather than a stale index.
+        let clip = Arc::make_mut(document.clips.get_mut(&1).unwrap());
+        clip.chunks.pop_front();
+        cursor = Cursor::start_of_document(&document);
+        assert_eq!(cursor.processed_ends(&document)[&1], 1);
+    }
+
     fn process_message(
         removed_processors: Vec<ProcessorInstanceId>,
         new_processors: Vec<(ProcessorInstanceId, Option<ClipId>, Box<dyn Processor>)>,
@@ -1184,6 +1329,7 @@ mod tests {
             document,
             active_clips: BTreeSet::new(),
             epoch,
+            generation: 0,
         }
     }
 
@@ -1191,7 +1337,8 @@ mod tests {
     fn run_messages(messages: Vec<ProcessingInputMessage>) {
         let (sender, receiver) = channel::<ProcessingInputMessage>();
         let epoch = ProcessingEpoch::default();
-        let handle = spawn(move || processing_thread_loop(receiver, epoch));
+        let progress = Arc::new(Mutex::new(WorkerProgress::default()));
+        let handle = spawn(move || processing_thread_loop(receiver, epoch, progress));
         for message in messages {
             sender.send(message).unwrap();
         }
@@ -1299,7 +1446,13 @@ mod tests {
         let epoch = ProcessingEpoch::default();
         let (sender, receiver) = channel::<ProcessingInputMessage>();
         let worker_epoch = epoch.clone();
-        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+        let handle = spawn(move || {
+            processing_thread_loop(
+                receiver,
+                worker_epoch,
+                Arc::new(Mutex::new(WorkerProgress::default())),
+            )
+        });
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (bumped_tx, bumped_rx) = channel::<()>();
@@ -1393,7 +1546,13 @@ mod tests {
         ];
         let (sender, receiver) = channel::<ProcessingInputMessage>();
         let worker_epoch = epoch.clone();
-        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+        let handle = spawn(move || {
+            processing_thread_loop(
+                receiver,
+                worker_epoch,
+                Arc::new(Mutex::new(WorkerProgress::default())),
+            )
+        });
         for message in messages {
             sender.send(message).unwrap();
         }
@@ -1419,7 +1578,13 @@ mod tests {
         let epoch = ProcessingEpoch::default();
         let (sender, receiver) = channel::<ProcessingInputMessage>();
         let worker_epoch = epoch.clone();
-        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+        let handle = spawn(move || {
+            processing_thread_loop(
+                receiver,
+                worker_epoch,
+                Arc::new(Mutex::new(WorkerProgress::default())),
+            )
+        });
 
         // Let an existing processor finish the original document first.
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1499,7 +1664,13 @@ mod tests {
         let epoch = ProcessingEpoch::default();
         let (sender, receiver) = channel::<ProcessingInputMessage>();
         let worker_epoch = epoch.clone();
-        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+        let handle = spawn(move || {
+            processing_thread_loop(
+                receiver,
+                worker_epoch,
+                Arc::new(Mutex::new(WorkerProgress::default())),
+            )
+        });
 
         // Let an existing processor finish the original document first.
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1604,7 +1775,13 @@ mod tests {
             .unwrap();
 
         let worker_epoch = epoch.clone();
-        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+        let handle = spawn(move || {
+            processing_thread_loop(
+                receiver,
+                worker_epoch,
+                Arc::new(Mutex::new(WorkerProgress::default())),
+            )
+        });
         bumped_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the first pass should invalidate mid-chunk");
@@ -1836,8 +2013,13 @@ mod tests {
     #[test]
     fn live_worker_accepts_messages() {
         let epoch = ProcessingEpoch::default();
-        let mut worker =
-            WorkerConnection::spawn(move |receiver| processing_thread_loop(receiver, epoch));
+        let mut worker = WorkerConnection::spawn(move |receiver| {
+            processing_thread_loop(
+                receiver,
+                epoch,
+                Arc::new(Mutex::new(WorkerProgress::default())),
+            )
+        });
         worker
             .send(process_message(vec![], vec![], Document::new()))
             .expect("a live worker must accept messages");
@@ -1865,8 +2047,13 @@ mod tests {
     #[test]
     fn processing_thread_assertion_is_surfaced_without_panicking_the_owner() {
         let epoch = ProcessingEpoch::default();
-        let mut worker =
-            WorkerConnection::spawn(move |receiver| processing_thread_loop(receiver, epoch));
+        let mut worker = WorkerConnection::spawn(move |receiver| {
+            processing_thread_loop(
+                receiver,
+                epoch,
+                Arc::new(Mutex::new(WorkerProgress::default())),
+            )
+        });
 
         // Seed the worker with an empty document, then send an expiry that
         // adds clips. That trips the worker's internal assertion.
@@ -1877,6 +2064,7 @@ mod tests {
             .send(ProcessingInputMessage::ProcessExpiry {
                 document: test_document(),
                 epoch: 0,
+                generation: 0,
             })
             .unwrap();
 
@@ -1893,6 +2081,7 @@ mod tests {
         let result = worker.send(ProcessingInputMessage::ProcessExpiry {
             document: Document::new(),
             epoch: 0,
+            generation: 0,
         });
         assert!(result.is_err());
     }
@@ -1923,7 +2112,7 @@ mod tests {
         // race with the panic, so keep going until the failure is observed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let error = loop {
-            match analysis.process_expiry(&test_document(), 0.0) {
+            match analysis.process_expiry(&test_document(), 0.0, 0) {
                 Ok(()) => {
                     assert!(std::time::Instant::now() < deadline, "worker did not die");
                     std::thread::sleep(std::time::Duration::from_millis(5));

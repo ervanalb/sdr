@@ -105,6 +105,11 @@ pub enum CoreError {
     Unavailable {
         message: String,
     },
+    /// A mutating action was refused because a playback/recording action is
+    /// active in the GUI. Reads are always allowed.
+    Busy {
+        message: String,
+    },
     /// A document replacement was refused because the active recording could
     /// not be finalized first. The current document and playback state are
     /// left untouched.
@@ -153,6 +158,27 @@ pub enum CoreCommand {
         stream_index: Option<usize>,
         active: bool,
     },
+    /// Start playback from the playhead (or `start_time`). Refused while a
+    /// transport action is already active.
+    PlaybackStart {
+        start_time: Option<f64>,
+    },
+    /// Stop playback/recording with the GUI's stop cleanup.
+    PlaybackStop,
+    /// Move the playhead while stopped.
+    PlaybackSeek {
+        playhead: f64,
+    },
+    /// Capture the target chunk positions for a later
+    /// [`CoreCommand::AnalysisWaitCheck`] poll. `target_revision` defaults to
+    /// the current generation and may not be newer than it.
+    AnalysisWaitBegin {
+        processor_id: Option<ProcessorId>,
+        target_revision: Option<u64>,
+    },
+    /// Poll whether the worker has processed the captured target and flushed
+    /// queued GPU work.
+    AnalysisWaitCheck,
     /// Start a recording on the active streams.
     RecordingStart,
     /// Stop the active recording, optionally name the resulting clips, and
@@ -206,6 +232,18 @@ pub enum CoreCommand {
 }
 
 pub type CoreReply = Result<Value, CoreError>;
+
+/// A captured `processor_wait_until_idle` target. The per-clip end indices are
+/// fixed when the wait begins, so continuous live capture adding chunks to an
+/// active clip cannot extend the wait forever.
+#[derive(Debug, Clone)]
+struct AnalysisWait {
+    processor_id: Option<ProcessorId>,
+    target_revision: u64,
+    generation_at_start: u64,
+    document_epoch: u64,
+    ends: BTreeMap<ClipId, isize>,
+}
 
 /// How long a frontend thread waits for the owner to execute a command.
 const CORE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -357,6 +395,8 @@ pub struct Core {
     /// Device storage-buffer binding limit applied when a recording creates a
     /// clip. GPU-less cores use wgpu's conservative default.
     pub max_storage_buffer_binding_size: u64,
+    /// Target captured by `AnalysisWaitBegin`, consumed by `AnalysisWaitCheck`.
+    analysis_wait: Option<AnalysisWait>,
 }
 
 impl Core {
@@ -401,6 +441,7 @@ impl Core {
             last_clip_count: 0,
             pending_expiry: None,
             max_storage_buffer_binding_size,
+            analysis_wait: None,
         }
     }
 
@@ -475,7 +516,7 @@ impl Core {
         if let Some(analysis) = &mut self.analysis {
             let document = &self.document.document;
             let active_clips = &self.document.active_clips;
-            let result = analysis.process(document, active_clips);
+            let result = analysis.process(document, active_clips, self.generation);
             if let Err(error) = result {
                 self.report_analysis_error(error);
             }
@@ -489,7 +530,11 @@ impl Core {
                 // update its clip tracking before seeing the new start index.
                 self.pending_expiry = Some(retain_time);
                 if let Some(analysis) = &mut self.analysis {
-                    let result = analysis.process_expiry(&self.document.document, retain_time);
+                    let result = analysis.process_expiry(
+                        &self.document.document,
+                        retain_time,
+                        self.generation,
+                    );
                     if let Err(error) = result {
                         self.report_analysis_error(error);
                     }
@@ -639,6 +684,7 @@ impl Core {
         self.playhead = 0.0;
         self.last_clip_count = 0;
         self.pending_expiry = None;
+        self.analysis_wait = None;
         self.last_active_streams.clear();
         // A replaced document also gets a fresh analysis worker.
         self.last_analysis_error = None;
@@ -707,12 +753,24 @@ impl Core {
     // ------------------------------------------------------------------
 
     pub fn execute(&mut self, command: CoreCommand) -> CoreReply {
+        self.check_gui_concurrency(&command)?;
         match command {
             CoreCommand::AppStatus => Ok(self.app_status_json()),
             CoreCommand::AppShutdown => {
                 self.shutdown();
                 Ok(json!({ "shutdown": true }))
             }
+            CoreCommand::PlaybackStart { start_time } => self.playback_start(start_time),
+            CoreCommand::PlaybackStop => {
+                self.stop();
+                Ok(self.playback_json())
+            }
+            CoreCommand::PlaybackSeek { playhead } => self.playback_seek(playhead),
+            CoreCommand::AnalysisWaitBegin {
+                processor_id,
+                target_revision,
+            } => self.analysis_wait_begin(processor_id, target_revision),
+            CoreCommand::AnalysisWaitCheck => self.analysis_wait_check(),
             CoreCommand::HardwareEnumerate => {
                 self.hardware_params.enumerate = true;
                 Ok(json!({ "enumerate_requested": true }))
@@ -871,6 +929,170 @@ impl Core {
                 db_range,
             ),
         }
+    }
+
+    /// Conservative GUI/MCP concurrency policy (decision D8).
+    ///
+    /// When the core runs inside the GUI (`AppMode::Gui`) and a transport
+    /// action (playback or recording) is active, an MCP command that would
+    /// change state is refused with [`CoreError::Busy`]. Reads, transport
+    /// stop, document save, and shutdown stay allowed so a client can observe
+    /// and end the session. This avoids interleaving agent edits with a human
+    /// capture/playback session; the headless mode keeps the previous
+    /// non-interactive behavior because no human shares that session.
+    fn check_gui_concurrency(&self, command: &CoreCommand) -> Result<(), CoreError> {
+        if self.mode != AppMode::Gui || self.playback_state.is_none() {
+            return Ok(());
+        }
+        let conflicting = matches!(
+            command,
+            CoreCommand::HardwareConfigure { .. }
+                | CoreCommand::HardwareSetActive { .. }
+                | CoreCommand::PlaybackStart { .. }
+                | CoreCommand::PlaybackSeek { .. }
+                | CoreCommand::RecordingStart
+                | CoreCommand::DocumentNew
+                | CoreCommand::DocumentOpen { .. }
+                | CoreCommand::DocumentDeleteClips { .. }
+                | CoreCommand::DocumentSetClipName { .. }
+                | CoreCommand::DocumentSetProcessor { .. }
+                | CoreCommand::PreferencesSet { .. }
+                | CoreCommand::SpectrogramRenderPng { .. }
+        );
+        if conflicting {
+            return Err(CoreError::Busy {
+                message: "the GUI has an active playback/recording action; \
+                          mutating MCP commands are refused while it runs"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn playback_start(&mut self, start_time: Option<f64>) -> CoreReply {
+        if self.playback_state.is_some() {
+            return Err(CoreError::Busy {
+                message: "a playback or recording action is already active".to_string(),
+            });
+        }
+        if let Some(start_time) = start_time {
+            if !start_time.is_finite() || start_time < 0.0 {
+                return Err(CoreError::invalid(
+                    "start_time must be a non-negative number of seconds",
+                ));
+            }
+            self.playhead = start_time;
+        }
+        self.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Play,
+        });
+        Ok(self.playback_json())
+    }
+
+    fn playback_seek(&mut self, playhead: f64) -> CoreReply {
+        if !playhead.is_finite() || playhead < 0.0 {
+            return Err(CoreError::invalid(
+                "playhead must be a non-negative number of seconds",
+            ));
+        }
+        if self.playback_state.is_some() {
+            return Err(CoreError::Busy {
+                message: "cannot move the playhead during playback or recording".to_string(),
+            });
+        }
+        self.playhead = playhead;
+        Ok(self.playback_json())
+    }
+
+    fn analysis_wait_begin(
+        &mut self,
+        processor_id: Option<ProcessorId>,
+        target_revision: Option<u64>,
+    ) -> CoreReply {
+        if self.analysis.is_none() {
+            return Err(CoreError::Unavailable {
+                message: "processor analysis requires a GPU device".to_string(),
+            });
+        }
+        let target_revision = target_revision.unwrap_or(self.generation);
+        if target_revision > self.generation {
+            return Err(CoreError::invalid(format!(
+                "target_revision {target_revision} is newer than the current \
+                 document generation {}",
+                self.generation
+            )));
+        }
+        if let Some(processor_id) = processor_id {
+            let parameters = self
+                .document
+                .document
+                .processors
+                .get(&processor_id)
+                .ok_or_else(|| CoreError::not_found("processor", processor_id))?;
+            if !parameters.enabled {
+                return Err(CoreError::invalid(format!(
+                    "processor {processor_id} is disabled and has no analysis cursors"
+                )));
+            }
+        }
+        let ends = self
+            .document
+            .document
+            .clips
+            .iter()
+            .map(|(clip_id, clip)| (*clip_id, clip.chunks.end_index()))
+            .collect();
+        self.analysis_wait = Some(AnalysisWait {
+            processor_id,
+            target_revision,
+            generation_at_start: self.generation,
+            document_epoch: self.document_epoch,
+            ends,
+        });
+        Ok(json!({
+            "target_revision": target_revision,
+            "generation": self.generation,
+            "processor_id": processor_id,
+        }))
+    }
+
+    fn analysis_wait_check(&mut self) -> CoreReply {
+        let Some(target) = self.analysis_wait.clone() else {
+            return Err(CoreError::invalid(
+                "no processor wait is in progress; call begin first",
+            ));
+        };
+        if target.document_epoch != self.document_epoch {
+            self.analysis_wait = None;
+            return Err(CoreError::StaleDocument {
+                expected_generation: target.target_revision,
+                generation: self.generation,
+            });
+        }
+        if let Some(error) = &self.last_analysis_error {
+            return Err(CoreError::Unavailable {
+                message: error.to_string(),
+            });
+        }
+        let Some(analysis) = &self.analysis else {
+            return Err(CoreError::Unavailable {
+                message: "processor analysis requires a GPU device".to_string(),
+            });
+        };
+        let idle = analysis.processed_through(
+            target.processor_id,
+            &target.ends,
+            target.generation_at_start,
+        );
+        Ok(json!({
+            "idle": idle,
+            "state": if idle { "idle" } else { "processing" },
+            "target_revision": target.target_revision,
+            "generation": self.generation,
+            "processor_id": target.processor_id,
+            "target_clips": target.ends.len(),
+        }))
     }
 
     /// Render a clip's classic spectrogram to a PNG through the headless GPU.
@@ -2330,5 +2552,76 @@ mod tests {
         let start = core.prev_time;
         core.tick_at(start + chrono::Duration::milliseconds(5));
         assert!(core.playback_state.is_none());
+    }
+
+    #[test]
+    fn playback_start_stop_and_seek_use_the_gui_state() {
+        let mut core = Core::without_gpu(None);
+        let started = core
+            .execute(CoreCommand::PlaybackStart {
+                start_time: Some(2.5),
+            })
+            .unwrap();
+        assert_eq!(started["state"], "playing");
+        assert_eq!(started["playhead"], 2.5);
+
+        // A second transport start is refused until the first stops.
+        let busy = core.execute(CoreCommand::PlaybackStart { start_time: None });
+        assert!(matches!(busy, Err(CoreError::Busy { .. })));
+
+        let stopped = core.execute(CoreCommand::PlaybackStop).unwrap();
+        assert_eq!(stopped["state"], "stopped");
+        assert!(core.playback_state.is_none());
+
+        let bad = core.execute(CoreCommand::PlaybackSeek { playhead: -1.0 });
+        assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
+        core.execute(CoreCommand::PlaybackSeek { playhead: 4.0 })
+            .unwrap();
+        assert_eq!(core.playhead, 4.0);
+    }
+
+    #[test]
+    fn gui_mode_refuses_mutations_during_a_transport_action() {
+        let mut core = Core::new(AppMode::Gui, None, None, None);
+        core.execute(CoreCommand::PlaybackStart { start_time: None })
+            .unwrap();
+
+        let busy = core.execute(CoreCommand::DocumentNew);
+        assert!(matches!(busy, Err(CoreError::Busy { .. })));
+        let busy = core.execute(CoreCommand::HardwareSetActive {
+            device_id: None,
+            stream_index: None,
+            active: false,
+        });
+        assert!(matches!(busy, Err(CoreError::Busy { .. })));
+
+        // Reads and the transport stop stay available.
+        assert!(core.execute(CoreCommand::AppStatus).is_ok());
+        assert!(core.execute(CoreCommand::DocumentGetState).is_ok());
+        core.execute(CoreCommand::PlaybackStop).unwrap();
+        assert!(core.execute(CoreCommand::DocumentNew).is_ok());
+
+        // Headless sessions are not restricted (no human shares them).
+        let mut headless = Core::without_gpu(None);
+        headless
+            .execute(CoreCommand::PlaybackStart { start_time: None })
+            .unwrap();
+        assert!(headless.execute(CoreCommand::DocumentNew).is_ok());
+    }
+
+    #[test]
+    fn analysis_wait_requires_a_gpu_and_reports_structured_unavailable() {
+        let mut core = Core::without_gpu(None);
+        let error = core
+            .execute(CoreCommand::AnalysisWaitBegin {
+                processor_id: None,
+                target_revision: None,
+            })
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Unavailable { .. }));
+
+        // Checking without a begin is an invalid argument, not a panic.
+        let error = core.execute(CoreCommand::AnalysisWaitCheck).unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument { .. }));
     }
 }
