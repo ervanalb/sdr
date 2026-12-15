@@ -2906,7 +2906,7 @@ mod tests {
             98.9e6, 99.3e6, 99.7e6, 100.1e6, 100.5e6, 100.9e6, 101.1e6, 98.85e6,
         ];
 
-        for count in [1usize, 3, 5, 8] {
+        for count in 1..=8 {
             let parameters: Vec<_> = frequencies[..count]
                 .iter()
                 .map(|frequency| fm_parameters(*frequency))
