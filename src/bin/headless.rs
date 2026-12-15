@@ -8,10 +8,13 @@
 use sdr::core::{AppMode, Core, CoreCommand, CoreHandle, drain_commands};
 use sdr::hardware::{Hardware, SignalSource, SyntheticSource};
 use sdr::preferences::PreferencesStore;
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn main() {
     env_logger::init();
@@ -25,23 +28,69 @@ struct Options {
     mcp_stdio: bool,
     synthetic: bool,
     synthetic_chunk_size: usize,
-    open: Option<std::path::PathBuf>,
+    open: Option<PathBuf>,
+    frequency: Option<f64>,
+    sample_rate: Option<f64>,
+    bandwidth: Option<f64>,
+    gains: Vec<(String, f64)>,
+    device_id: Option<String>,
+    stream_index: Option<usize>,
+    activate: bool,
+    deactivate: bool,
+    list_hardware: bool,
+    record_seconds: Option<f64>,
+    save: Option<PathBuf>,
+    name: Option<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            mcp_stdio: false,
+            synthetic: false,
+            synthetic_chunk_size: 256,
+            open: None,
+            frequency: None,
+            sample_rate: None,
+            bandwidth: None,
+            gains: Vec::new(),
+            device_id: None,
+            stream_index: None,
+            activate: false,
+            deactivate: false,
+            list_hardware: false,
+            record_seconds: None,
+            save: None,
+            name: None,
+        }
+    }
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut options = Options {
-        mcp_stdio: false,
-        synthetic: false,
-        synthetic_chunk_size: 256,
-        open: None,
-    };
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_f64(value: &str, flag: &str) -> Result<f64, String> {
+    let value: f64 = value
+        .parse()
+        .map_err(|_| format!("{flag} must be a number"))?;
+    if !value.is_finite() {
+        return Err(format!("{flag} must be a finite number"));
+    }
+    Ok(value)
+}
+
+fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut options = Options::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mcp" => {
-                let transport = args
-                    .next()
-                    .ok_or_else(|| "--mcp requires a transport (stdio)".to_string())?;
+                let transport = next_value(&mut args, "--mcp")?;
                 if transport != "stdio" {
                     return Err(format!(
                         "unsupported MCP transport {transport:?}; only stdio is implemented"
@@ -50,9 +99,7 @@ fn parse_args() -> Result<Options, String> {
                 options.mcp_stdio = true;
             }
             "--source" => {
-                let source = args
-                    .next()
-                    .ok_or_else(|| "--source requires 'hardware' or 'synthetic'".to_string())?;
+                let source = next_value(&mut args, "--source")?;
                 match source.as_str() {
                     "hardware" => options.synthetic = false,
                     "synthetic" => options.synthetic = true,
@@ -60,9 +107,7 @@ fn parse_args() -> Result<Options, String> {
                 }
             }
             "--synthetic-chunk-size" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--synthetic-chunk-size requires a number".to_string())?;
+                let value = next_value(&mut args, "--synthetic-chunk-size")?;
                 options.synthetic_chunk_size = value
                     .parse()
                     .map_err(|_| "--synthetic-chunk-size must be a positive integer".to_string())?;
@@ -71,22 +116,179 @@ fn parse_args() -> Result<Options, String> {
                 }
             }
             "--open" => {
-                let path = args
-                    .next()
-                    .ok_or_else(|| "--open requires a path".to_string())?;
-                options.open = Some(path.into());
+                options.open = Some(PathBuf::from(next_value(&mut args, "--open")?));
+            }
+            "--frequency" => {
+                let value = next_value(&mut args, "--frequency")?;
+                options.frequency = Some(parse_f64(&value, "--frequency")?);
+            }
+            "--sample-rate" => {
+                let value = next_value(&mut args, "--sample-rate")?;
+                options.sample_rate = Some(parse_f64(&value, "--sample-rate")?);
+            }
+            "--bandwidth" => {
+                let value = next_value(&mut args, "--bandwidth")?;
+                options.bandwidth = Some(parse_f64(&value, "--bandwidth")?);
+            }
+            "--gain" => {
+                let spec = next_value(&mut args, "--gain")?;
+                let (name, value) = spec.split_once('=').ok_or_else(|| {
+                    "--gain must be NAME=DB (for example --gain LNA=24)".to_string()
+                })?;
+                if name.is_empty() {
+                    return Err("--gain requires a non-empty gain name".to_string());
+                }
+                options
+                    .gains
+                    .push((name.to_string(), parse_f64(value, "--gain")?));
+            }
+            "--device-id" => {
+                options.device_id = Some(next_value(&mut args, "--device-id")?);
+            }
+            "--stream-index" => {
+                let value = next_value(&mut args, "--stream-index")?;
+                options.stream_index =
+                    Some(value.parse().map_err(|_| {
+                        "--stream-index must be a non-negative integer".to_string()
+                    })?);
+            }
+            "--activate" => options.activate = true,
+            "--deactivate" => options.deactivate = true,
+            "--list-hardware" => options.list_hardware = true,
+            "--record-seconds" => {
+                let value = next_value(&mut args, "--record-seconds")?;
+                let seconds = parse_f64(&value, "--record-seconds")?;
+                if seconds <= 0.0 {
+                    return Err("--record-seconds must be positive".to_string());
+                }
+                options.record_seconds = Some(seconds);
+            }
+            "--save" => {
+                options.save = Some(PathBuf::from(next_value(&mut args, "--save")?));
+            }
+            "--name" => {
+                options.name = Some(next_value(&mut args, "--name")?);
             }
             "--help" | "-h" => {
                 eprintln!(
                     "usage: sdr-headless [--mcp stdio] [--source hardware|synthetic] \
-                     [--synthetic-chunk-size N] [--open FILE.sdr]"
+                     [--synthetic-chunk-size N] [--open FILE.sdr] \
+                     [--frequency HZ] [--sample-rate HZ] [--bandwidth HZ] \
+                     [--gain NAME=DB ...] [--device-id ID] [--stream-index N] \
+                     [--activate|--deactivate] [--list-hardware] \
+                     [--record-seconds S] [--save PATH] [--name NAME]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
+    if options.activate && options.deactivate {
+        return Err("--activate and --deactivate are mutually exclusive".to_string());
+    }
+    if options.save.is_some() && options.record_seconds.is_none() {
+        return Err("--save requires --record-seconds".to_string());
+    }
+    if options.name.is_some() && options.record_seconds.is_none() {
+        return Err("--name requires --record-seconds".to_string());
+    }
     Ok(options)
+}
+
+/// Tick the core until the requested device/stream appears, or the timeout
+/// expires. Callers then get a structured error from the hardware command if
+/// enumeration genuinely found nothing.
+fn wait_for_hardware(
+    core: &mut Core,
+    device_id: Option<&str>,
+    stream_index: Option<usize>,
+    timeout: Duration,
+) {
+    core.hardware_params.enumerate = true;
+    let deadline = Instant::now() + timeout;
+    loop {
+        core.tick();
+        let ready = core.hardware_params.devices.iter().any(|(id, device)| {
+            device_id.map_or(true, |target| target == id)
+                && !device.rx_streams.is_empty()
+                && stream_index.map_or(true, |index| index < device.rx_streams.len())
+        });
+        if ready || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Apply CLI hardware overrides through the same core commands MCP uses.
+fn apply_hardware_options(core: &mut Core, options: &Options) -> Result<(), String> {
+    let configures = options.frequency.is_some()
+        || options.sample_rate.is_some()
+        || options.bandwidth.is_some()
+        || !options.gains.is_empty();
+    let changes_active = options.activate || options.deactivate;
+    if !configures && !changes_active {
+        return Ok(());
+    }
+
+    wait_for_hardware(
+        core,
+        options.device_id.as_deref(),
+        options.stream_index,
+        Duration::from_secs(2),
+    );
+
+    if configures {
+        let gains = if options.gains.is_empty() {
+            None
+        } else {
+            Some(options.gains.iter().cloned().collect::<BTreeMap<_, _>>())
+        };
+        core.execute(CoreCommand::HardwareConfigure {
+            device_id: options.device_id.clone(),
+            stream_index: options.stream_index,
+            frequency: options.frequency,
+            sample_rate: options.sample_rate,
+            bandwidth: options.bandwidth,
+            gains,
+            active: None,
+        })
+        .map_err(|error| format!("hardware configuration failed: {error:?}"))?;
+    }
+
+    if changes_active {
+        core.execute(CoreCommand::HardwareSetActive {
+            device_id: options.device_id.clone(),
+            stream_index: options.stream_index,
+            active: options.activate,
+        })
+        .map_err(|error| format!("hardware activation failed: {error:?}"))?;
+    }
+    Ok(())
+}
+
+/// Record for a wall-clock duration while the caller's tick closure keeps
+/// draining commands and ticking the core, then stop and optionally save.
+fn record_for_duration(
+    core: &mut Core,
+    mut tick: impl FnMut(&mut Core),
+    seconds: f64,
+    name: Option<String>,
+    save: Option<PathBuf>,
+) -> Result<serde_json::Value, String> {
+    core.execute(CoreCommand::RecordingStart)
+        .map_err(|error| format!("could not start recording: {error:?}"))?;
+    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    loop {
+        tick(core);
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(core.tick_interval().min(deadline - now));
+    }
+    core.execute(CoreCommand::RecordingStop { name, path: save })
+        .map_err(|error| format!("could not stop recording: {error:?}"))
 }
 
 /// Run GPU initialization, treating a panic (for example from a broken EGL
@@ -137,6 +339,19 @@ fn install_signal_handler() -> Result<Arc<AtomicBool>, String> {
     Ok(requested)
 }
 
+/// Print a result value. Under `--mcp stdio`, stdout carries JSON-RPC
+/// responses, so CLI reports go to stderr instead.
+fn print_json(value: &serde_json::Value, mcp_stdio: bool) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| format!("could not serialize result: {error}"))?;
+    if mcp_stdio {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let options = parse_args()?;
 
@@ -151,7 +366,13 @@ fn run() -> Result<(), String> {
     }
 
     let source: Box<dyn SignalSource> = if options.synthetic {
-        Box::new(SyntheticSource::new(options.synthetic_chunk_size))
+        if options.record_seconds.is_some() {
+            // Real-time chunks make the recorded clip duration match the
+            // requested wall-clock duration without a radio.
+            Box::new(SyntheticSource::realtime())
+        } else {
+            Box::new(SyntheticSource::new(options.synthetic_chunk_size))
+        }
     } else {
         Box::new(Hardware::new())
     };
@@ -173,6 +394,18 @@ fn run() -> Result<(), String> {
             .map_err(|error| format!("could not open {}: {error:?}", path.display()))?;
     }
 
+    // Hardware overrides are applied before recording or streaming starts.
+    apply_hardware_options(&mut core, &options)?;
+
+    if options.list_hardware {
+        // Reflect the overrides in the emitted stream descriptors too.
+        core.tick();
+        let state = core.hardware_state_json();
+        print_json(&state, options.mcp_stdio)?;
+        core.shutdown();
+        return Ok(());
+    }
+
     let (job_sender, job_receiver) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
     if options.mcp_stdio {
@@ -182,6 +415,24 @@ fn run() -> Result<(), String> {
             .name("sdr-mcp-stdio".to_string())
             .spawn(move || sdr::mcp::serve_stdio(handle, closed))
             .map_err(|error| format!("could not start MCP server: {error}"))?;
+    }
+
+    if let Some(seconds) = options.record_seconds {
+        let result = record_for_duration(
+            &mut core,
+            |core| {
+                drain_commands(&job_receiver, core);
+                core.tick();
+            },
+            seconds,
+            options.name.clone(),
+            options.save.clone(),
+        )?;
+        print_json(&result, options.mcp_stdio)?;
+        if !options.mcp_stdio {
+            core.shutdown();
+            return Ok(());
+        }
     }
 
     while !core.shutdown_requested
@@ -222,5 +473,138 @@ mod tests {
             error.contains("GPU initialization panicked") && error.contains("eglMakeCurrent"),
             "unexpected error: {error}"
         );
+    }
+
+    fn parse(values: &[&str]) -> Result<Options, String> {
+        parse_args_from(values.iter().map(|value| value.to_string()))
+    }
+
+    #[test]
+    fn parses_hardware_and_recording_flags() {
+        let options = parse(&[
+            "--frequency",
+            "110000000",
+            "--sample-rate",
+            "20000000",
+            "--bandwidth",
+            "20000000",
+            "--gain",
+            "LNA=24",
+            "--gain",
+            "VGA=30",
+            "--device-id",
+            "synthetic-0",
+            "--stream-index",
+            "0",
+            "--activate",
+            "--record-seconds",
+            "2.5",
+            "--save",
+            "out.sdr",
+            "--name",
+            "Capture",
+        ])
+        .unwrap();
+
+        assert_eq!(options.frequency, Some(110_000_000.0));
+        assert_eq!(options.sample_rate, Some(20_000_000.0));
+        assert_eq!(options.bandwidth, Some(20_000_000.0));
+        assert_eq!(
+            options.gains,
+            vec![("LNA".to_string(), 24.0), ("VGA".to_string(), 30.0)]
+        );
+        assert_eq!(options.device_id.as_deref(), Some("synthetic-0"));
+        assert_eq!(options.stream_index, Some(0));
+        assert!(options.activate);
+        assert_eq!(options.record_seconds, Some(2.5));
+        assert_eq!(options.save, Some(PathBuf::from("out.sdr")));
+        assert_eq!(options.name.as_deref(), Some("Capture"));
+    }
+
+    #[test]
+    fn rejects_conflicting_or_incomplete_recording_flags() {
+        assert!(parse(&["--activate", "--deactivate"]).is_err());
+        assert!(parse(&["--save", "out.sdr"]).is_err());
+        assert!(parse(&["--name", "Capture"]).is_err());
+        assert!(parse(&["--record-seconds", "0"]).is_err());
+        assert!(parse(&["--gain", "LNA"]).is_err());
+    }
+
+    #[test]
+    fn hardware_overrides_reach_the_synthetic_source() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let options = parse(&[
+            "--frequency",
+            "110000000",
+            "--sample-rate",
+            "20000000",
+            "--bandwidth",
+            "20000000",
+            "--gain",
+            "LNA=24",
+            "--stream-index",
+            "0",
+            "--activate",
+        ])
+        .unwrap();
+
+        apply_hardware_options(&mut core, &options).unwrap();
+
+        let stream = &core.hardware_params.devices[SyntheticSource::DEVICE_ID].rx_streams[0];
+        assert_eq!(stream.frequency, Some(110_000_000.0));
+        assert_eq!(stream.sample_rate, Some(20_000_000.0));
+        assert_eq!(stream.bandwidth, Some(20_000_000.0));
+        assert_eq!(stream.gains["LNA"].value, 24.0);
+        assert!(stream.active);
+
+        // The next tick applies the configuration to the emitted stream.
+        core.tick();
+        assert_eq!(core.last_active_streams.len(), 1);
+        assert_eq!(core.last_active_streams[0].1.frequency, 110_000_000.0);
+        assert_eq!(core.last_active_streams[0].1.sample_rate, 20_000_000.0);
+    }
+
+    #[test]
+    fn cli_record_path_records_saves_and_loads() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdr-headless-record-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.sdr");
+
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+        let result = record_for_duration(
+            &mut core,
+            |core| {
+                core.tick();
+            },
+            0.4,
+            Some("Capture".to_string()),
+            Some(path.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(result["clips"].as_array().unwrap().len(), 1);
+        assert_eq!(result["clips"][0]["name"], "Capture");
+        let duration = result["duration_seconds"].as_f64().unwrap();
+        assert!(
+            (duration - 0.4).abs() < 0.1,
+            "recorded {duration} s for a 0.4 s request"
+        );
+        assert_eq!(result["saved"], path.display().to_string());
+
+        let loaded = sdr::document::ActiveDocument::load_from_file(&path).unwrap();
+        assert_eq!(loaded.document.clips.len(), 1);
+        let clip = loaded.document.clips.values().next().unwrap();
+        let loaded_duration = clip.descriptor.time(clip.chunks.end_index() as f64)
+            - clip.descriptor.time(clip.chunks.start_index() as f64);
+        assert!((loaded_duration - 0.4).abs() < 0.1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

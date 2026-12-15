@@ -730,6 +730,15 @@ impl ActiveDocument {
         self.recordings.contains_key(&recording_id)
     }
 
+    /// Clip IDs created by one recording. Call this before dropping the
+    /// recording's playstate reference; stopping removes the bookkeeping.
+    pub fn recording_clip_ids(&self, recording_id: RecordingId) -> Vec<ClipId> {
+        self.recordings
+            .get(&recording_id)
+            .map(|info| info.stream_to_clip.values().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Feed hardware results to an active recording. Unknown recording ids are
     /// a non-fatal error: the caller may be holding playback state that no
     /// longer matches this document.

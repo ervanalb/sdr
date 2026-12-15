@@ -134,6 +134,31 @@ pub enum CoreCommand {
     AppShutdown,
     HardwareEnumerate,
     HardwareGetState,
+    /// Update a device/stream's configurable fields. All values are validated
+    /// before any field is changed, so errors leave the previous state intact.
+    HardwareConfigure {
+        device_id: Option<String>,
+        stream_index: Option<usize>,
+        frequency: Option<f64>,
+        sample_rate: Option<f64>,
+        bandwidth: Option<f64>,
+        gains: Option<BTreeMap<String, f64>>,
+        active: Option<bool>,
+    },
+    /// Activate or deactivate a device, or one of its receive streams.
+    HardwareSetActive {
+        device_id: Option<String>,
+        stream_index: Option<usize>,
+        active: bool,
+    },
+    /// Start a recording on the active streams.
+    RecordingStart,
+    /// Stop the active recording, optionally name the resulting clips, and
+    /// optionally save the document.
+    RecordingStop {
+        name: Option<String>,
+        path: Option<PathBuf>,
+    },
     DocumentNew,
     DocumentOpen {
         path: PathBuf,
@@ -592,6 +617,30 @@ impl Core {
                 Ok(json!({ "enumerate_requested": true }))
             }
             CoreCommand::HardwareGetState => Ok(self.hardware_state_json()),
+            CoreCommand::HardwareConfigure {
+                device_id,
+                stream_index,
+                frequency,
+                sample_rate,
+                bandwidth,
+                gains,
+                active,
+            } => self.configure_hardware(
+                device_id,
+                stream_index,
+                frequency,
+                sample_rate,
+                bandwidth,
+                gains,
+                active,
+            ),
+            CoreCommand::HardwareSetActive {
+                device_id,
+                stream_index,
+                active,
+            } => self.set_hardware_active(device_id, stream_index, active),
+            CoreCommand::RecordingStart => self.start_recording_command(),
+            CoreCommand::RecordingStop { name, path } => self.stop_recording_command(name, path),
             CoreCommand::DocumentNew => {
                 self.new_document()?;
                 Ok(self.document_state_json())
@@ -704,6 +753,320 @@ impl Core {
                 Ok(preferences_json(&self.preferences))
             }
         }
+    }
+
+    /// Resolve a device id, defaulting to the only device when one is present.
+    fn resolve_hardware_device(&self, device_id: Option<&str>) -> Result<String, CoreError> {
+        match device_id {
+            Some(id) => {
+                if self.hardware_params.devices.contains_key(id) {
+                    Ok(id.to_string())
+                } else {
+                    Err(CoreError::not_found("hardware_device", id))
+                }
+            }
+            None => {
+                let mut ids = self.hardware_params.devices.keys();
+                match (ids.next().cloned(), ids.next()) {
+                    (Some(id), None) => Ok(id),
+                    (None, _) => Err(CoreError::Unavailable {
+                        message: "no hardware devices are available; enumerate hardware first"
+                            .to_string(),
+                    }),
+                    (Some(_), Some(_)) => Err(CoreError::invalid(
+                        "multiple hardware devices are available; specify device_id",
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Resolve a receive stream index, defaulting to the only stream.
+    fn resolve_hardware_stream(
+        &self,
+        device_id: &str,
+        stream_index: Option<usize>,
+    ) -> Result<usize, CoreError> {
+        let device = self
+            .hardware_params
+            .devices
+            .get(device_id)
+            .ok_or_else(|| CoreError::not_found("hardware_device", device_id))?;
+        match stream_index {
+            Some(index) => {
+                if index < device.rx_streams.len() {
+                    Ok(index)
+                } else {
+                    Err(CoreError::not_found("hardware_stream", index))
+                }
+            }
+            None => match device.rx_streams.len() {
+                0 => Err(CoreError::Unavailable {
+                    message: format!(
+                        "device {device_id:?} has no receive streams; activate the device first"
+                    ),
+                }),
+                1 => Ok(0),
+                _ => Err(CoreError::invalid(format!(
+                    "device {device_id:?} has multiple receive streams; specify stream_index"
+                ))),
+            },
+        }
+    }
+
+    fn validate_hardware_value(
+        field: &str,
+        value: f64,
+        min: f64,
+        max: f64,
+    ) -> Result<(), CoreError> {
+        if !value.is_finite() {
+            return Err(CoreError::invalid(format!(
+                "{field} must be a finite number"
+            )));
+        }
+        if value < min || value > max {
+            return Err(CoreError::invalid(format!(
+                "{field} {value} is outside the supported range [{min}, {max}]"
+            )));
+        }
+        Ok(())
+    }
+
+    fn configure_hardware(
+        &mut self,
+        device_id: Option<String>,
+        stream_index: Option<usize>,
+        frequency: Option<f64>,
+        sample_rate: Option<f64>,
+        bandwidth: Option<f64>,
+        gains: Option<BTreeMap<String, f64>>,
+        active: Option<bool>,
+    ) -> CoreReply {
+        let device_id = self.resolve_hardware_device(device_id.as_deref())?;
+        let has_stream_fields =
+            frequency.is_some() || sample_rate.is_some() || bandwidth.is_some() || gains.is_some();
+        if !has_stream_fields && active.is_none() {
+            return Err(CoreError::invalid(
+                "no hardware fields were provided to configure",
+            ));
+        }
+        let stream_index = if stream_index.is_some() || has_stream_fields {
+            Some(self.resolve_hardware_stream(&device_id, stream_index)?)
+        } else {
+            None
+        };
+
+        // Validate every field before mutating anything.
+        let mut validated_gains = Vec::new();
+        {
+            let stream = stream_index.and_then(|index| {
+                self.hardware_params
+                    .devices
+                    .get(&device_id)
+                    .and_then(|device| device.rx_streams.get(index))
+            });
+            if let Some(stream) = stream {
+                let index = stream_index.expect("stream resolved above");
+                if let Some(value) = frequency {
+                    Self::validate_hardware_value(
+                        "frequency",
+                        value,
+                        stream.frequency_min,
+                        stream.frequency_max,
+                    )?;
+                }
+                if let Some(value) = sample_rate {
+                    Self::validate_hardware_value(
+                        "sample_rate",
+                        value,
+                        stream.sample_rate_min,
+                        stream.sample_rate_max,
+                    )?;
+                }
+                if let Some(value) = bandwidth {
+                    Self::validate_hardware_value(
+                        "bandwidth",
+                        value,
+                        stream.bandwidth_min,
+                        stream.bandwidth_max,
+                    )?;
+                }
+                if let Some(gains) = &gains {
+                    for (name, value) in gains {
+                        let gain = stream.gains.get(name).ok_or_else(|| {
+                            CoreError::invalid(format!(
+                                "unsupported gain {name:?} for device {device_id:?} \
+                                 stream {index}"
+                            ))
+                        })?;
+                        Self::validate_hardware_value(
+                            &format!("gain {name:?}"),
+                            *value,
+                            gain.min,
+                            gain.max,
+                        )?;
+                        validated_gains.push((name.clone(), *value));
+                    }
+                }
+            }
+        }
+
+        let device = self
+            .hardware_params
+            .devices
+            .get_mut(&device_id)
+            .expect("device resolved above");
+        if let Some(index) = stream_index {
+            if active == Some(true) {
+                device.active = true;
+            }
+            let stream = &mut device.rx_streams[index];
+            if let Some(value) = frequency {
+                stream.frequency = Some(value);
+            }
+            if let Some(value) = sample_rate {
+                stream.sample_rate = Some(value);
+            }
+            if let Some(value) = bandwidth {
+                stream.bandwidth = Some(value);
+            }
+            for (name, value) in validated_gains {
+                if let Some(gain) = stream.gains.get_mut(&name) {
+                    gain.value = value;
+                }
+            }
+            if let Some(active) = active {
+                stream.active = active;
+            }
+        } else if let Some(active) = active {
+            // No stream fields or index: the flag targets the device.
+            device.active = active;
+            if !active {
+                for stream in &mut device.rx_streams {
+                    stream.active = false;
+                }
+            }
+        }
+
+        Ok(self.hardware_state_json())
+    }
+
+    fn set_hardware_active(
+        &mut self,
+        device_id: Option<String>,
+        stream_index: Option<usize>,
+        active: bool,
+    ) -> CoreReply {
+        let device_id = self.resolve_hardware_device(device_id.as_deref())?;
+        if let Some(stream_index) = stream_index {
+            let index = self.resolve_hardware_stream(&device_id, Some(stream_index))?;
+            let device = self
+                .hardware_params
+                .devices
+                .get_mut(&device_id)
+                .expect("device resolved above");
+            if active {
+                device.active = true;
+            }
+            device.rx_streams[index].active = active;
+        } else {
+            let device = self
+                .hardware_params
+                .devices
+                .get_mut(&device_id)
+                .expect("device resolved above");
+            device.active = active;
+            if !active {
+                for stream in &mut device.rx_streams {
+                    stream.active = false;
+                }
+            }
+        }
+        Ok(self.hardware_state_json())
+    }
+
+    fn start_recording_command(&mut self) -> CoreReply {
+        if self.is_recording() {
+            return Err(CoreError::invalid("a recording is already in progress"));
+        }
+        let recording_id = self.start_recording();
+        let recording_id_value = *recording_id;
+        self.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording_id),
+        });
+        Ok(json!({
+            "recording_id": recording_id_value,
+            "generation": self.generation,
+            "playhead": self.playhead,
+        }))
+    }
+
+    fn stop_recording_command(&mut self, name: Option<String>, path: Option<PathBuf>) -> CoreReply {
+        let recording_id = match self.playback_state.as_ref().map(|state| &state.action) {
+            Some(PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id)) => **id,
+            Some(PlaybackAction::Play) | None => {
+                return Err(CoreError::invalid("no recording is in progress"));
+            }
+        };
+
+        // Collect the recording's clips while the recording canary is alive;
+        // stopping drops it and the recording bookkeeping.
+        let mut clip_ids = self.document.recording_clip_ids(recording_id);
+        clip_ids.sort_unstable();
+        self.stop();
+        self.document.update();
+
+        if let Some(name) = &name {
+            for (index, clip_id) in clip_ids.iter().enumerate() {
+                let Some(clip) = self.document.document.clips.get_mut(clip_id) else {
+                    continue;
+                };
+                let value = if clip_ids.len() == 1 {
+                    name.clone()
+                } else {
+                    format!("{name} {}", index + 1)
+                };
+                std::sync::Arc::make_mut(clip).descriptor.name = value;
+            }
+            self.bump_generation();
+        }
+
+        let mut clips = Vec::new();
+        let mut start_time: Option<f64> = None;
+        let mut end_time: Option<f64> = None;
+        for clip_id in &clip_ids {
+            let Some(clip) = self.document.document.clips.get(clip_id) else {
+                continue;
+            };
+            let start = clip.descriptor.time(clip.chunks.start_index() as f64);
+            let end = clip.descriptor.time(clip.chunks.end_index() as f64);
+            start_time = Some(start_time.map_or(start, |value| value.min(start)));
+            end_time = Some(end_time.map_or(end, |value| value.max(end)));
+            clips.push(clip_json(*clip_id, clip, false));
+        }
+
+        let saved = path
+            .as_ref()
+            .map(|path| {
+                self.save_document(path)
+                    .map(|()| path.display().to_string())
+            })
+            .transpose()?;
+
+        Ok(json!({
+            "recording_id": recording_id,
+            "clips": clips,
+            "start_time": start_time,
+            "end_time": end_time,
+            "duration_seconds": match (start_time, end_time) {
+                (Some(start), Some(end)) => Some(end - start),
+                _ => None,
+            },
+            "generation": self.generation,
+            "saved": saved,
+        }))
     }
 
     fn set_processor(&mut self, processor_id: Option<ProcessorId>, patch: Value) -> CoreReply {
@@ -1073,6 +1436,222 @@ mod tests {
         );
         assert_eq!(clips[0].chunks.len(), 5);
         assert_eq!(clips[0].descriptor.name, "Clip 1");
+    }
+
+    fn gain_map(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), *value))
+            .collect()
+    }
+
+    #[test]
+    fn hardware_configure_updates_the_synthetic_stream() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        core.tick();
+
+        let state = core
+            .execute(CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: Some(0),
+                frequency: Some(110_000_000.0),
+                sample_rate: Some(20_000_000.0),
+                bandwidth: Some(20_000_000.0),
+                gains: Some(gain_map(&[("LNA", 24.0), ("VGA", 30.0), ("AMP", 10.0)])),
+                active: Some(true),
+            })
+            .unwrap();
+
+        let stream = &state["devices"][0]["rx_streams"][0];
+        assert_eq!(stream["frequency"], 110_000_000.0);
+        assert_eq!(stream["sample_rate"], 20_000_000.0);
+        assert_eq!(stream["bandwidth"], 20_000_000.0);
+        assert_eq!(stream["gains"]["LNA"]["value"], 24.0);
+        assert_eq!(stream["gains"]["VGA"]["value"], 30.0);
+        assert_eq!(stream["gains"]["AMP"]["value"], 10.0);
+        assert_eq!(stream["active"], true);
+
+        // The next tick applies the configuration to the emitted descriptor.
+        core.tick();
+        assert_eq!(core.last_active_streams[0].1.frequency, 110_000_000.0);
+        assert_eq!(core.last_active_streams[0].1.sample_rate, 20_000_000.0);
+    }
+
+    #[test]
+    fn hardware_configure_validation_leaves_state_unchanged() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        core.tick();
+        core.execute(CoreCommand::HardwareConfigure {
+            device_id: None,
+            stream_index: Some(0),
+            frequency: Some(110_000_000.0),
+            sample_rate: Some(20_000_000.0),
+            bandwidth: Some(20_000_000.0),
+            gains: Some(gain_map(&[("LNA", 24.0)])),
+            active: Some(true),
+        })
+        .unwrap();
+        let before = core.hardware_state_json();
+
+        let attempts = [
+            CoreCommand::HardwareConfigure {
+                device_id: Some("missing-device".to_string()),
+                stream_index: None,
+                frequency: Some(110_000_000.0),
+                sample_rate: None,
+                bandwidth: None,
+                gains: None,
+                active: None,
+            },
+            CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: Some(9),
+                frequency: Some(110_000_000.0),
+                sample_rate: None,
+                bandwidth: None,
+                gains: None,
+                active: None,
+            },
+            CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: Some(0),
+                frequency: None,
+                sample_rate: None,
+                bandwidth: None,
+                gains: Some(gain_map(&[("NOT_A_GAIN", 1.0)])),
+                active: None,
+            },
+            CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: Some(0),
+                frequency: Some(1.0e12),
+                sample_rate: None,
+                bandwidth: None,
+                gains: None,
+                active: None,
+            },
+            CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: Some(0),
+                frequency: None,
+                sample_rate: Some(0.0),
+                bandwidth: None,
+                gains: None,
+                active: None,
+            },
+            CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: Some(0),
+                frequency: None,
+                sample_rate: None,
+                bandwidth: None,
+                gains: Some(gain_map(&[("LNA", 100.0)])),
+                active: None,
+            },
+            CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: None,
+                frequency: None,
+                sample_rate: None,
+                bandwidth: None,
+                gains: None,
+                active: None,
+            },
+        ];
+
+        for (index, command) in attempts.into_iter().enumerate() {
+            let result = core.execute(command);
+            assert!(
+                matches!(
+                    result,
+                    Err(CoreError::InvalidArgument { .. })
+                        | Err(CoreError::NotFound { .. })
+                        | Err(CoreError::Unavailable { .. })
+                ),
+                "attempt {index} did not return a structured error: {result:?}"
+            );
+            assert_eq!(
+                core.hardware_state_json(),
+                before,
+                "attempt {index} mutated hardware state"
+            );
+        }
+    }
+
+    #[test]
+    fn hardware_set_active_toggles_a_stream() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        core.tick();
+        assert_eq!(core.last_active_streams.len(), 1);
+
+        let state = core
+            .execute(CoreCommand::HardwareSetActive {
+                device_id: None,
+                stream_index: Some(0),
+                active: false,
+            })
+            .unwrap();
+        assert_eq!(state["devices"][0]["rx_streams"][0]["active"], false);
+        core.tick();
+        assert!(core.last_active_streams.is_empty());
+
+        let state = core
+            .execute(CoreCommand::HardwareSetActive {
+                device_id: None,
+                stream_index: Some(0),
+                active: true,
+            })
+            .unwrap();
+        assert_eq!(state["devices"][0]["rx_streams"][0]["active"], true);
+        core.tick();
+        assert_eq!(core.last_active_streams.len(), 1);
+    }
+
+    #[test]
+    fn record_start_and_stop_return_clips_and_duration() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+        core.execute(CoreCommand::RecordingStart).unwrap();
+        assert!(core.is_recording());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs_f64(2.0);
+        while std::time::Instant::now() < deadline {
+            core.tick();
+            std::thread::sleep(core.tick_interval());
+        }
+
+        let result = core
+            .execute(CoreCommand::RecordingStop {
+                name: Some("Capture".to_string()),
+                path: None,
+            })
+            .unwrap();
+        assert!(!core.is_recording());
+
+        let clips = result["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["name"], "Capture");
+        let duration = result["duration_seconds"].as_f64().unwrap();
+        assert!(
+            (duration - 2.0).abs() < 0.15,
+            "recorded {duration} s for a 2.0 s request"
+        );
+        assert!(result["start_time"].is_number());
+        assert!(result["end_time"].is_number());
+        assert!(result["generation"].is_number());
+
+        let second = core.execute(CoreCommand::RecordingStop {
+            name: None,
+            path: None,
+        });
+        assert!(matches!(second, Err(CoreError::InvalidArgument { .. })));
+    }
+
+    #[test]
+    fn record_start_is_rejected_while_recording() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        core.execute(CoreCommand::RecordingStart).unwrap();
+        let second = core.execute(CoreCommand::RecordingStart);
+        assert!(matches!(second, Err(CoreError::InvalidArgument { .. })));
     }
 
     #[test]

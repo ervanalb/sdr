@@ -6,10 +6,12 @@
 
 use crate::core::{CoreCommand, CoreError, CoreHandle};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -159,6 +161,16 @@ pub fn handle_request(
             if name == "ping" {
                 return Ok(tool_result(json!({ "pong": true })));
             }
+            if name == "record_for" {
+                let (seconds, clip_name, output) =
+                    parse_record_for(&arguments).map_err(|error| {
+                        RpcError::invalid_params(format!("invalid arguments for {name}: {error:?}"))
+                    })?;
+                // Blocks this MCP thread, not the core: the runner keeps
+                // draining commands and ticking while we sleep.
+                let reply = record_for_blocking(handle, seconds, clip_name, output);
+                return Ok(tool_reply(name, reply));
+            }
             let command = command_for_tool(name, &arguments).map_err(|error| {
                 RpcError::invalid_params(format!("invalid arguments for {name}: {error:?}"))
             })?;
@@ -209,12 +221,69 @@ pub fn execute_tool(
     core.execute(command)
 }
 
+/// Start recording, sleep for the requested wall-clock duration, then stop
+/// and (optionally) save. The core continues ticking on its owner thread.
+fn record_for_blocking(
+    handle: &CoreHandle,
+    seconds: f64,
+    name: Option<String>,
+    output: Option<PathBuf>,
+) -> Result<Value, CoreError> {
+    handle.call(CoreCommand::RecordingStart)?;
+    std::thread::sleep(Duration::from_secs_f64(seconds));
+    handle.call(CoreCommand::RecordingStop { name, path: output })
+}
+
+fn parse_record_for(
+    arguments: &Value,
+) -> Result<(f64, Option<String>, Option<PathBuf>), CoreError> {
+    let seconds = arguments
+        .get("seconds")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| CoreError::invalid("missing number argument \"seconds\""))?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(CoreError::invalid("seconds must be a positive number"));
+    }
+    let name = match arguments.get("name") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| CoreError::invalid("\"name\" must be a string"))?
+                .to_string(),
+        ),
+    };
+    let output = match arguments.get("output") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            Some(PathBuf::from(value.as_str().ok_or_else(|| {
+                CoreError::invalid("\"output\" must be a string")
+            })?))
+        }
+    };
+    Ok((seconds, name, output))
+}
+
 fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreError> {
     let command = match name {
         "app_status" => CoreCommand::AppStatus,
         "app_shutdown" => CoreCommand::AppShutdown,
         "hardware_enumerate" => CoreCommand::HardwareEnumerate,
         "hardware_list" | "hardware_get_state" => CoreCommand::HardwareGetState,
+        "hardware_configure" => CoreCommand::HardwareConfigure {
+            device_id: optional_string(arguments, "device_id")?,
+            stream_index: optional_usize(arguments, "stream_index")?,
+            frequency: optional_f64(arguments, "frequency")?,
+            sample_rate: optional_f64(arguments, "sample_rate")?,
+            bandwidth: optional_f64(arguments, "bandwidth")?,
+            gains: optional_gain_map(arguments, "gains")?,
+            active: optional_bool(arguments, "active")?,
+        },
+        "hardware_set_active" => CoreCommand::HardwareSetActive {
+            device_id: optional_string(arguments, "device_id")?,
+            stream_index: optional_usize(arguments, "stream_index")?,
+            active: required_bool(arguments, "active")?,
+        },
         "document_new" => CoreCommand::DocumentNew,
         "document_open" => CoreCommand::DocumentOpen {
             path: PathBuf::from(required_str(arguments, "path")?),
@@ -267,6 +336,53 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         }
     };
     Ok(command)
+}
+
+fn optional_string(arguments: &Value, key: &str) -> Result<Option<String>, CoreError> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|value| Some(value.to_string()))
+            .ok_or_else(|| CoreError::invalid(format!("{key:?} must be a string"))),
+    }
+}
+
+fn optional_bool(arguments: &Value, key: &str) -> Result<Option<bool>, CoreError> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| CoreError::invalid(format!("{key:?} must be a boolean"))),
+    }
+}
+
+fn required_bool(arguments: &Value, key: &str) -> Result<bool, CoreError> {
+    optional_bool(arguments, key)?
+        .ok_or_else(|| CoreError::invalid(format!("missing boolean argument {key:?}")))
+}
+
+fn optional_gain_map(
+    arguments: &Value,
+    key: &str,
+) -> Result<Option<BTreeMap<String, f64>>, CoreError> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            let mut gains = BTreeMap::new();
+            for (name, value) in map {
+                let value = value
+                    .as_f64()
+                    .ok_or_else(|| CoreError::invalid(format!("gain {name:?} must be a number")))?;
+                gains.insert(name.clone(), value);
+            }
+            Ok(Some(gains))
+        }
+        Some(_) => Err(CoreError::invalid(format!(
+            "{key:?} must be an object mapping gain names to dB values"
+        ))),
+    }
 }
 
 fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, CoreError> {
@@ -375,6 +491,63 @@ pub fn tools() -> Value {
             "name": "hardware_get_state",
             "description": "Return hardware devices, streams, active streams, and the last hardware error.",
             "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "hardware_configure",
+            "description": "Tune a receive stream (frequency, sample rate, bandwidth, gains) and optionally activate it. Returns the updated hardware state; invalid or out-of-range values leave it unchanged.",
+            "inputSchema": schema_object(
+                json!({
+                    "device_id": {
+                        "type": "string",
+                        "description": "Device ID; omit when exactly one device is present.",
+                    },
+                    "stream_index": u64_property("RX stream index; omit when the device has one stream."),
+                    "frequency": { "type": "number", "description": "Center frequency in Hz." },
+                    "sample_rate": { "type": "number", "description": "Sample rate in samples per second." },
+                    "bandwidth": { "type": "number", "description": "Filter bandwidth in Hz." },
+                    "gains": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Map of gain element name to dB value.",
+                    },
+                    "active": {
+                        "type": "boolean",
+                        "description": "Activate/deactivate the selected stream, or the device when no stream fields are given.",
+                    },
+                }),
+                json!([]),
+            ),
+        },
+        {
+            "name": "hardware_set_active",
+            "description": "Activate or deactivate a hardware device, or one receive stream when stream_index is given.",
+            "inputSchema": schema_object(
+                json!({
+                    "device_id": {
+                        "type": "string",
+                        "description": "Device ID; omit when exactly one device is present.",
+                    },
+                    "stream_index": u64_property("RX stream index; omit to target the device."),
+                    "active": { "type": "boolean", "description": "Desired active state." },
+                }),
+                json!(["active"]),
+            ),
+        },
+        {
+            "name": "record_for",
+            "description": "Record from the active hardware for a wall-clock duration, then stop. Returns the resulting clips, time range, and document generation; optionally saves the document.",
+            "inputSchema": schema_object(
+                json!({
+                    "seconds": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Recording duration in seconds.",
+                    },
+                    "name": { "type": "string", "description": "Optional clip name." },
+                    "output": path_property("Optional .sdr path to save after recording."),
+                }),
+                json!(["seconds"]),
+            ),
         },
         {
             "name": "document_new",
@@ -503,6 +676,9 @@ mod tests {
             "ping",
             "hardware_enumerate",
             "hardware_get_state",
+            "hardware_configure",
+            "hardware_set_active",
+            "record_for",
             "document_new",
             "document_open",
             "document_save",
@@ -610,6 +786,129 @@ mod tests {
                 .associated_clip
                 .is_none()
         );
+    }
+
+    #[test]
+    fn hardware_tools_configure_and_validate_a_synthetic_stream() {
+        use crate::hardware::SyntheticSource;
+
+        let mut core = crate::core::Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        core.tick();
+
+        let state = execute_tool(
+            &mut core,
+            "hardware_configure",
+            &json!({
+                "stream_index": 0,
+                "frequency": 110_000_000.0,
+                "sample_rate": 20_000_000.0,
+                "bandwidth": 20_000_000.0,
+                "gains": { "LNA": 24.0, "VGA": 30.0, "AMP": 10.0 },
+                "active": true,
+            }),
+        )
+        .unwrap();
+        let stream = &state["devices"][0]["rx_streams"][0];
+        assert_eq!(stream["frequency"], 110_000_000.0);
+        assert_eq!(stream["sample_rate"], 20_000_000.0);
+        assert_eq!(stream["gains"]["LNA"]["value"], 24.0);
+
+        let error = execute_tool(
+            &mut core,
+            "hardware_configure",
+            &json!({ "stream_index": 0, "gains": { "NOT_A_GAIN": 1.0 } }),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument { .. }));
+
+        let state = execute_tool(
+            &mut core,
+            "hardware_set_active",
+            &json!({ "stream_index": 0, "active": false }),
+        )
+        .unwrap();
+        assert_eq!(state["devices"][0]["rx_streams"][0]["active"], false);
+    }
+
+    #[test]
+    fn record_for_tool_records_saves_and_returns_clips() {
+        use crate::hardware::SyntheticSource;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sdr-mcp-record-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp-record.sdr");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let (handle_sender, handle_receiver) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let mut core =
+                crate::core::Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+            let (job_sender, job_receiver) = std::sync::mpsc::channel();
+            handle_sender
+                .send(CoreHandle::new(job_sender))
+                .expect("test holds the receiver");
+            while !stop_thread.load(Ordering::SeqCst) {
+                crate::core::drain_commands(&job_receiver, &mut core);
+                core.tick();
+                std::thread::sleep(core.tick_interval());
+            }
+            core.shutdown();
+        });
+
+        let handle = handle_receiver.recv().unwrap();
+        let response = handle_request(
+            &handle,
+            "tools/call",
+            &json!({
+                "name": "record_for",
+                "arguments": {
+                    "seconds": 0.5,
+                    "name": "Mcp Capture",
+                    "output": path.to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+
+        stop.store(true, Ordering::SeqCst);
+        join.join().unwrap();
+
+        assert_eq!(response["isError"], false);
+        let content = &response["structuredContent"];
+        let clips = content["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["name"], "Mcp Capture");
+        let duration = content["duration_seconds"].as_f64().unwrap();
+        assert!(
+            (duration - 0.5).abs() < 0.1,
+            "recorded {duration} s for a 0.5 s request"
+        );
+        assert_eq!(content["saved"], path.display().to_string());
+
+        let loaded = crate::document::ActiveDocument::load_from_file(&path).unwrap();
+        assert_eq!(loaded.document.clips.len(), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_for_requires_a_positive_seconds_argument() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let handle = CoreHandle::new(sender);
+        let result = handle_request(
+            &handle,
+            "tools/call",
+            &json!({ "name": "record_for", "arguments": {} }),
+        );
+        assert!(matches!(result, Err(RpcError { code: -32602, .. })));
     }
 
     #[test]

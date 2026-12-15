@@ -401,7 +401,12 @@ impl SignalSource for Hardware {
 
 /// A deterministic, file-free IQ source for headless tests and for running the
 /// core without a radio. It presents one 2.4 MSPS receive stream centered at
-/// 100 MHz and emits exactly one chunk per `update` call while active.
+/// 100 MHz.
+///
+/// `new` emits exactly one chunk per `update` call, which keeps unit tests
+/// fast and deterministic. `realtime` instead emits chunks in proportion to
+/// elapsed wall-clock time, so a recording's clip duration matches the
+/// requested duration even though no radio is present.
 pub struct SyntheticSource {
     stream_id: StreamId,
     descriptor: Arc<ReceiveStreamDescriptor>,
@@ -409,14 +414,34 @@ pub struct SyntheticSource {
     sample_index: usize,
     chunk_size: usize,
     active: bool,
+    realtime: bool,
+    last_update: DateTime<Utc>,
+    pending_seconds: f64,
+    frequency: f64,
+    sample_rate: f64,
 }
 
 impl SyntheticSource {
     pub const DEVICE_ID: &'static str = "synthetic-0";
     pub const SAMPLE_RATE: f64 = 2_400_000.0;
     pub const FREQUENCY: f64 = 100_000_000.0;
+    /// Chunk period used by `realtime`, matching the hardware chunk period.
+    const REALTIME_CHUNK_PERIOD: f64 = 0.005;
+    /// Cap catch-up bursts after a long pause.
+    const MAX_REALTIME_BURST: usize = 200;
 
     pub fn new(chunk_size: usize) -> Self {
+        Self::with_chunk_size(chunk_size, false)
+    }
+
+    /// A source whose chunks track wall-clock time. Used by the recording
+    /// duration tests and by `sdr-headless --source synthetic --record-seconds`.
+    pub fn realtime() -> Self {
+        let chunk_size = (Self::SAMPLE_RATE * Self::REALTIME_CHUNK_PERIOD).round() as usize;
+        Self::with_chunk_size(chunk_size, true)
+    }
+
+    fn with_chunk_size(chunk_size: usize, realtime: bool) -> Self {
         let chunk_size = chunk_size.max(1);
         let started_at = Utc::now();
         let descriptor = Arc::new(ReceiveStreamDescriptor {
@@ -434,6 +459,11 @@ impl SyntheticSource {
             sample_index: 0,
             chunk_size,
             active: true,
+            realtime,
+            last_update: started_at,
+            pending_seconds: 0.0,
+            frequency: Self::FREQUENCY,
+            sample_rate: Self::SAMPLE_RATE,
         }
     }
 
@@ -445,22 +475,66 @@ impl SyntheticSource {
             .or_default();
         if device.rx_streams.is_empty() {
             let mut stream = HardwareDeviceRxStreamParams {
-                sample_rate: Some(Self::SAMPLE_RATE),
-                frequency: Some(Self::FREQUENCY),
-                bandwidth: Some(Self::SAMPLE_RATE),
+                sample_rate: Some(self.sample_rate),
+                frequency: Some(self.frequency),
+                bandwidth: Some(self.sample_rate),
                 ..Default::default()
             };
-            stream.sample_rate_min = Self::SAMPLE_RATE;
-            stream.sample_rate_max = Self::SAMPLE_RATE;
-            stream.frequency_min = Self::FREQUENCY;
-            stream.frequency_max = Self::FREQUENCY;
-            stream.bandwidth_min = Self::SAMPLE_RATE;
-            stream.bandwidth_max = Self::SAMPLE_RATE;
+            // Wide ranges so agents and tests can retune without a radio.
+            stream.sample_rate_min = 1.0;
+            stream.sample_rate_max = 100_000_000.0;
+            stream.frequency_min = 0.0;
+            stream.frequency_max = 6_000_000_000.0;
+            stream.bandwidth_min = 1.0;
+            stream.bandwidth_max = 100_000_000.0;
+            for (name, value) in [("AMP", 0.0), ("LNA", 16.0), ("VGA", 20.0)] {
+                stream.gains.insert(
+                    name.to_string(),
+                    GainParams {
+                        value,
+                        min: 0.0,
+                        max: 40.0,
+                    },
+                );
+            }
             device.rx_streams.push(stream);
         }
     }
 
-    fn chunk(&mut self) -> ReceiveStreamChunk {
+    /// Reflect configuration changes made through `HardwareParams` back into
+    /// the emitted stream, as the SoapySDR source does for real hardware.
+    fn sync_from_params(&mut self, params: &HardwareParams) {
+        let Some(device) = params.devices.get(Self::DEVICE_ID) else {
+            self.active = false;
+            return;
+        };
+        let Some(stream) = device.rx_streams.first() else {
+            self.active = false;
+            return;
+        };
+        if let Some(frequency) = stream.frequency {
+            self.frequency = frequency;
+        }
+        if let Some(sample_rate) = stream.sample_rate {
+            self.sample_rate = sample_rate.max(1.0);
+        }
+        self.active = device.active && stream.active;
+        if self.realtime {
+            self.chunk_size = (self.sample_rate * Self::REALTIME_CHUNK_PERIOD)
+                .round()
+                .max(1.0) as usize;
+        }
+        self.descriptor = Arc::new(ReceiveStreamDescriptor {
+            device_id: Self::DEVICE_ID.to_string(),
+            stream_index: 0,
+            frequency: self.frequency,
+            sample_rate: self.sample_rate,
+            start_time: self.started_at,
+            chunk_size: self.chunk_size,
+        });
+    }
+
+    fn make_chunk(&mut self, time: DateTime<Utc>) -> ReceiveStreamChunk {
         // Deterministic unit-amplitude complex tone plus a slow ramp, so tests
         // can reproduce the same samples on every run.
         let data: Box<[Complex<f32>]> = (0..self.chunk_size)
@@ -469,8 +543,6 @@ impl SyntheticSource {
                 Complex::new(0.5 * phase.sin(), 0.5 * phase.cos())
             })
             .collect();
-        let elapsed_ns = (self.sample_index as f64 * 1e9 / Self::SAMPLE_RATE).round() as i64;
-        let time = self.started_at + chrono::Duration::nanoseconds(elapsed_ns);
         self.sample_index += self.chunk_size;
         ReceiveStreamChunk {
             stream_id: self.stream_id,
@@ -478,25 +550,55 @@ impl SyntheticSource {
             chunk: RawIqSamples::CF32(data),
         }
     }
+
+    fn chunk(&mut self) -> ReceiveStreamChunk {
+        let elapsed_ns = (self.sample_index as f64 * 1e9 / self.sample_rate).round() as i64;
+        let time = self.started_at + chrono::Duration::nanoseconds(elapsed_ns);
+        self.make_chunk(time)
+    }
+
+    /// Emit enough chunks to cover the wall-clock time since the last update.
+    fn realtime_chunks(&mut self) -> Vec<ReceiveStreamChunk> {
+        let now = Utc::now();
+        let elapsed = now
+            .signed_duration_since(self.last_update)
+            .as_seconds_f64()
+            .max(0.0);
+        self.last_update = now;
+
+        self.pending_seconds += elapsed;
+        let period = self.chunk_size as f64 / self.sample_rate;
+        let mut count = (self.pending_seconds / period).floor() as usize;
+        if self.sample_index == 0 && count == 0 {
+            // Deliver the first chunk promptly so a short capture is not empty.
+            count = 1;
+        }
+        count = count.min(Self::MAX_REALTIME_BURST);
+        self.pending_seconds = (self.pending_seconds - count as f64 * period).max(0.0);
+        (0..count).map(|_| self.make_chunk(now)).collect()
+    }
 }
 
 impl SignalSource for SyntheticSource {
     fn update(&mut self, params: &mut HardwareParams) -> HardwareResult {
         self.ensure_params(params);
-        self.active = params.devices.get(Self::DEVICE_ID).map_or(false, |device| {
-            device.active
-                && device
-                    .rx_streams
-                    .first()
-                    .is_some_and(|stream| stream.active)
-        });
+        self.sync_from_params(params);
 
         if self.active {
+            let chunks = if self.realtime {
+                self.realtime_chunks()
+            } else {
+                vec![self.chunk()]
+            };
             HardwareResult {
                 active_streams: vec![(self.stream_id, self.descriptor.clone())],
-                chunks: vec![self.chunk()],
+                chunks,
             }
         } else {
+            // Reset the realtime clock so reactivation does not replay the
+            // time spent inactive as a burst.
+            self.last_update = Utc::now();
+            self.pending_seconds = 0.0;
             HardwareResult {
                 active_streams: vec![],
                 chunks: vec![],
