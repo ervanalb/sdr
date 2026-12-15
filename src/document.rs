@@ -1025,8 +1025,21 @@ impl ActiveDocument {
                     let clip_start_time = recording.document_start_time + elapsed_seconds;
 
                     let clip_id = self.clip_id_factory.create();
+                    // A loaded document can name a clip `usize::MAX - 1`, which
+                    // leaves the counter at `usize::MAX`. Refuse to create a
+                    // clip when the counter cannot advance instead of
+                    // panicking in debug or wrapping to duplicate names in
+                    // release.
+                    let Some(next_clip_name_counter) = self.clip_name_counter.checked_add(1)
+                    else {
+                        log::error!(
+                            "clip name counter is {}; cannot allocate another clip name",
+                            self.clip_name_counter
+                        );
+                        return Err(**recording_id);
+                    };
                     let clip_name = format!("Clip {}", self.clip_name_counter);
-                    self.clip_name_counter += 1;
+                    self.clip_name_counter = next_clip_name_counter;
                     self.document.clips.insert(
                         clip_id,
                         Arc::new(Clip {
@@ -1447,6 +1460,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn recording_refuses_to_overflow_the_clip_name_counter() {
+        let mut loaded_descriptor = descriptor(2.4e6, 8192, 8);
+        loaded_descriptor.name = format!("Clip {}", usize::MAX - 1);
+        let mut loaded = Document::new();
+        loaded.clips.insert(
+            0,
+            Arc::new(Clip {
+                descriptor: loaded_descriptor,
+                chunks: ChunkedDeque::new(),
+            }),
+        );
+
+        // Loading `Clip usize::MAX - 1` advances the counter to `usize::MAX`,
+        // so the next name cannot be allocated.
+        let mut document = ActiveDocument::from_document(loaded).unwrap();
+        assert_eq!(document.clip_name_counter, usize::MAX);
+
+        let now = Utc::now();
+        let recording = document.record(now, 0.0);
+        let result = document.update_recording(
+            &recording,
+            hardware_result(1, 2.4e6, now),
+            128 * 1024 * 1024,
+        );
+        assert_eq!(result, Err(*recording));
+        // No clip was created and the existing name is untouched, so no
+        // duplicate can appear.
+        assert_eq!(document.document.clips.len(), 1);
+        assert_eq!(
+            document.document.clips.get(&0).unwrap().descriptor.name,
+            format!("Clip {}", usize::MAX - 1)
+        );
     }
 
     fn settings(document: &ActiveDocument, clip_id: ClipId) -> (usize, usize) {
