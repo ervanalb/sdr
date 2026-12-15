@@ -350,7 +350,8 @@ impl WorkerConnection {
     fn record_failure(&mut self) -> AnalysisError {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
-        }        let error = match self.panic_message.lock() {
+        }
+        let error = match self.panic_message.lock() {
             Ok(slot) => match slot.as_ref() {
                 Some(message) => AnalysisError::WorkerPanicked {
                     message: message.clone(),

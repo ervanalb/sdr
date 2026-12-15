@@ -650,8 +650,9 @@ fn dispatch_tool_call(
                 last: Instant::now() - Duration::from_secs(1),
                 job_id,
             };
-            let (state, result, error) =
-                run_job_guarded(|| run_job(&handle, &worker_registry, &cancel, &mut reporter, long_job));
+            let (state, result, error) = run_job_guarded(|| {
+                run_job(&handle, &worker_registry, &cancel, &mut reporter, long_job)
+            });
             let job = worker_registry.finish(job_id, state, result, error);
             let _ = events.send(ServeEvent::JobDone(json!({
                 "jsonrpc": "2.0",
@@ -793,6 +794,13 @@ pub fn execute_tool(
     core.execute(command)
 }
 
+fn recording_id_from(value: &Value) -> Option<usize> {
+    value
+        .get("recording_id")
+        .and_then(Value::as_u64)
+        .and_then(|id| usize::try_from(id).ok())
+}
+
 /// Start recording, sleep for the requested wall-clock duration, then stop
 /// and (optionally) save. The core continues ticking on its owner thread.
 fn record_for_blocking(
@@ -802,9 +810,13 @@ fn record_for_blocking(
     output: Option<PathBuf>,
 ) -> Result<Value, CoreError> {
     let duration = job_duration("seconds", seconds)?;
-    handle.call(CoreCommand::RecordingStart)?;
+    let start = handle.call(CoreCommand::RecordingStart)?;
     std::thread::sleep(duration);
-    handle.call(CoreCommand::RecordingStop { name, path: output })
+    handle.call(CoreCommand::RecordingStop {
+        name,
+        path: output,
+        recording_id: recording_id_from(&start),
+    })
 }
 
 fn parse_record_for(
@@ -860,9 +872,8 @@ fn job_duration(field: &str, value: f64) -> Result<Duration, CoreError> {
             "{field} must be at most {MAX_JOB_SECONDS} seconds"
         )));
     }
-    Duration::try_from_secs_f64(value).map_err(|_| {
-        CoreError::invalid(format!("{field} is outside the supported duration range"))
-    })
+    Duration::try_from_secs_f64(value)
+        .map_err(|_| CoreError::invalid(format!("{field} is outside the supported duration range")))
 }
 
 /// Default overall timeout for a job bounded by `seconds`.
@@ -1101,9 +1112,11 @@ fn run_record(
     {
         return failed(error);
     }
-    if let Err(error) = handle.call(CoreCommand::RecordingStart) {
-        return failed(error);
-    }
+    let start = match handle.call(CoreCommand::RecordingStart) {
+        Ok(value) => value,
+        Err(error) => return failed(error),
+    };
+    let recording_id = recording_id_from(&start);
 
     let record_duration = match job_duration("seconds", seconds) {
         Ok(duration) => duration,
@@ -1139,8 +1152,14 @@ fn run_record(
     }
 
     // Always stop and finalize: matching the GUI's stop behavior keeps a
-    // partial capture on cancellation.
-    let stop = handle.call(CoreCommand::RecordingStop { name, path: output });
+    // partial capture on cancellation. The recording id proves this job still
+    // owns the recording; if the GUI stopped it first, the core returns the
+    // finalized clips instead of failing.
+    let stop = handle.call(CoreCommand::RecordingStop {
+        name,
+        path: output,
+        recording_id,
+    });
     let value = match stop {
         Ok(value) => value,
         Err(error) => return (JobState::Failed, None, Some(error_value(error))),
@@ -1189,9 +1208,11 @@ fn run_play(
             "timeout_s is outside the supported duration range",
         ));
     };
-    if let Err(error) = handle.call(CoreCommand::PlaybackStart { start_time }) {
-        return failed(error);
-    }
+    let play_start = match handle.call(CoreCommand::PlaybackStart { start_time }) {
+        Ok(value) => value,
+        Err(error) => return failed(error),
+    };
+    let transport_token = play_start.get("transport_token").and_then(Value::as_u64);
 
     let play_duration = match job_duration("seconds", seconds) {
         Ok(duration) => duration,
@@ -1227,8 +1248,11 @@ fn run_play(
         std::thread::sleep(sleep);
     }
 
-    // The GUI's stop cleanup (stop(), not just dropping playback state).
-    let mut value = match handle.call(CoreCommand::PlaybackStop) {
+    // The GUI's stop cleanup (stop(), not just dropping playback state). The
+    // token makes this a no-op if a newer action has since taken the transport.
+    let mut value = match handle.call(CoreCommand::PlaybackStop {
+        token: transport_token,
+    }) {
         Ok(value) => value,
         Err(error) => return (JobState::Failed, None, Some(error_value(error))),
     };
@@ -2484,23 +2508,14 @@ mod tests {
 
         for (id, name, arguments) in [
             (1, "record_for", json!({ "seconds": 1e20 })),
-            (
-                2,
-                "play_for",
-                json!({ "seconds": 1.0, "timeout_s": 1e19 }),
-            ),
-            (
-                3,
-                "processor_wait_until_idle",
-                json!({ "timeout_s": 1e20 }),
-            ),
+            (2, "play_for", json!({ "seconds": 1.0, "timeout_s": 1e19 })),
+            (3, "processor_wait_until_idle", json!({ "timeout_s": 1e20 })),
         ] {
             harness.send(tool_call(id, name, arguments));
             let response = harness.wait_for_id(id, Duration::from_secs(5));
             assert_eq!(response["result"]["isError"], true, "{name} must fail");
             assert_eq!(
-                response["result"]["structuredContent"]["error"]["code"],
-                "invalid_argument",
+                response["result"]["structuredContent"]["error"]["code"], "invalid_argument",
                 "{name} must reject the out-of-range duration"
             );
         }
@@ -2547,6 +2562,73 @@ mod tests {
         assert!(job_duration("timeout_s", f64::INFINITY).is_err());
         assert!(job_duration("timeout_s", f64::NAN).is_err());
         assert!(job_duration("seconds", 0.0).is_err());
+    }
+
+    #[test]
+    fn serve_record_for_returns_clips_after_an_external_stop() {
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let external = handle.clone();
+        let mut harness = ServeHarness::start(handle);
+
+        harness.send(tool_call(1, "record_for", json!({ "seconds": 0.5 })));
+        // Let the job start and create at least one clip, then stop the
+        // recording the way the GUI Stop button does; the job's own deadline
+        // and stop come later.
+        std::thread::sleep(Duration::from_millis(200));
+        external
+            .call(CoreCommand::PlaybackStop { token: None })
+            .unwrap();
+
+        let response = harness.wait_for_id(1, Duration::from_secs(5));
+        let job = &response["result"]["structuredContent"]["job"];
+        assert_eq!(job["state"], "completed");
+        assert_eq!(job["result"]["stopped"], true);
+        let clips = job["result"]["clips"].as_array().unwrap();
+        assert!(
+            !clips.is_empty(),
+            "an externally stopped recording must still return its clips"
+        );
+
+        harness.finish();
+        stop_core(stop, core_join);
+    }
+
+    #[test]
+    fn serve_play_for_does_not_stop_a_newer_transport_action() {
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let external = handle.clone();
+        let mut harness = ServeHarness::start(handle);
+
+        harness.send(tool_call(
+            1,
+            "play_for",
+            json!({ "seconds": 0.5, "start_time": 0.0 }),
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+        // Human Stop, then a new human Play; the job's late stop must not tear
+        // down the newer action.
+        external
+            .call(CoreCommand::PlaybackStop { token: None })
+            .unwrap();
+        let restarted = external
+            .call(CoreCommand::PlaybackStart { start_time: None })
+            .unwrap();
+        assert_eq!(restarted["state"], "playing");
+
+        let response = harness.wait_for_id(1, Duration::from_secs(5));
+        let job = &response["result"]["structuredContent"]["job"];
+        assert_eq!(job["state"], "completed");
+        assert_eq!(job["result"]["stopped"], false);
+        assert_eq!(job["result"]["state"], "playing");
+
+        let current = external.call(CoreCommand::AppStatus).unwrap();
+        assert_eq!(current["playback"]["state"], "playing");
+        external
+            .call(CoreCommand::PlaybackStop { token: None })
+            .unwrap();
+
+        harness.finish();
+        stop_core(stop, core_join);
     }
 
     #[test]

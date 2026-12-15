@@ -163,8 +163,12 @@ pub enum CoreCommand {
     PlaybackStart {
         start_time: Option<f64>,
     },
-    /// Stop playback/recording with the GUI's stop cleanup.
-    PlaybackStop,
+    /// Stop playback/recording with the GUI's stop cleanup. When `token` is
+    /// present, the stop only applies if that transport start still owns the
+    /// action; otherwise the observed state is returned unchanged.
+    PlaybackStop {
+        token: Option<u64>,
+    },
     /// Move the playhead while stopped.
     PlaybackSeek {
         playhead: f64,
@@ -182,10 +186,13 @@ pub enum CoreCommand {
     /// Start a recording on the active streams.
     RecordingStart,
     /// Stop the active recording, optionally name the resulting clips, and
-    /// optionally save the document.
+    /// optionally save the document. When `recording_id` is present, the stop
+    /// only applies to that recording: a different active recording is left
+    /// alone, and a recording stopped externally yields its finalized clips.
     RecordingStop {
         name: Option<String>,
         path: Option<PathBuf>,
+        recording_id: Option<RecordingId>,
     },
     DocumentNew,
     DocumentOpen {
@@ -398,6 +405,16 @@ pub struct Core {
     pub max_storage_buffer_binding_size: u64,
     /// Target captured by `AnalysisWaitBegin`, consumed by `AnalysisWaitCheck`.
     analysis_wait: Option<AnalysisWait>,
+    /// Token of the current transport start. Every start and every stop
+    /// advances it, so a late job stop can prove it still owns the action.
+    transport_token: u64,
+    /// True while a long-running MCP transport job owns playback/recording.
+    /// The GUI transport controls refuse to join or replace it (D8, both
+    /// directions); the GUI Stop button takes ownership by stopping.
+    agent_transport: bool,
+    /// Clips from a recording that was stopped outside its owning job, so the
+    /// job's late `RecordingStop` can still return the finalized clips.
+    last_stopped_recording: Option<(RecordingId, Vec<ClipId>)>,
 }
 
 impl Core {
@@ -446,6 +463,9 @@ impl Core {
             pending_expiry: None,
             max_storage_buffer_binding_size,
             analysis_wait: None,
+            transport_token: 0,
+            agent_transport: false,
+            last_stopped_recording: None,
         }
     }
 
@@ -696,6 +716,11 @@ impl Core {
         self.pending_expiry = None;
         self.analysis_wait = None;
         self.last_active_streams.clear();
+        // Transport ownership and any externally finalized recording belong to
+        // the replaced document.
+        self.agent_transport = false;
+        self.transport_token = self.transport_token.wrapping_add(1);
+        self.last_stopped_recording = None;
         // A replaced document also gets a fresh analysis worker.
         self.last_analysis_error = None;
         self.document_epoch = self.document_epoch.wrapping_add(1);
@@ -743,10 +768,35 @@ impl Core {
     }
 
     pub fn stop(&mut self) {
+        // Preserve a recording's clip ids before dropping its last strong
+        // reference, so a job whose recording was stopped externally can still
+        // return the finalized clips.
+        if let Some(PlaybackState {
+            action: PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id),
+            ..
+        }) = &self.playback_state
+        {
+            let clip_ids = self.document.recording_clip_ids(**id);
+            self.last_stopped_recording = Some((**id, clip_ids));
+        }
         self.loop_enabled = false;
         self.playback_state = None;
         self.pending_expiry = None;
+        self.agent_transport = false;
+        self.transport_token = self.transport_token.wrapping_add(1);
         self.bump_generation();
+    }
+
+    /// Whether a long-running MCP transport job currently owns the transport.
+    pub fn agent_transport_active(&self) -> bool {
+        self.agent_transport
+    }
+
+    /// Whether the GUI may start, join, or toggle a transport action. False
+    /// while an MCP job owns it; the GUI Stop button is still allowed and takes
+    /// ownership.
+    pub fn gui_can_start_transport(&self) -> bool {
+        !self.agent_transport
     }
 
     /// Stop capture, save preferences, and signal callers to exit.
@@ -771,10 +821,7 @@ impl Core {
                 Ok(json!({ "shutdown": true }))
             }
             CoreCommand::PlaybackStart { start_time } => self.playback_start(start_time),
-            CoreCommand::PlaybackStop => {
-                self.stop();
-                Ok(self.playback_json())
-            }
+            CoreCommand::PlaybackStop { token } => self.playback_stop(token),
             CoreCommand::PlaybackSeek { playhead } => self.playback_seek(playhead),
             CoreCommand::AnalysisWaitBegin {
                 processor_id,
@@ -809,7 +856,11 @@ impl Core {
                 active,
             } => self.set_hardware_active(device_id, stream_index, active),
             CoreCommand::RecordingStart => self.start_recording_command(),
-            CoreCommand::RecordingStop { name, path } => self.stop_recording_command(name, path),
+            CoreCommand::RecordingStop {
+                name,
+                path,
+                recording_id,
+            } => self.stop_recording_command(name, path, recording_id),
             CoreCommand::DocumentNew => {
                 self.new_document()?;
                 Ok(self.document_state_json())
@@ -1010,7 +1061,28 @@ impl Core {
             r#loop: false,
             action: PlaybackAction::Play,
         });
-        Ok(self.playback_json())
+        self.agent_transport = true;
+        self.transport_token = self.transport_token.wrapping_add(1);
+        let mut value = self.playback_json();
+        value["transport_token"] = json!(self.transport_token);
+        Ok(value)
+    }
+
+    /// Stop only if `token` still names the current transport start. A late
+    /// job stop leaves a newer action (for example one the human started after
+    /// pressing Stop) untouched and reports the observed state.
+    fn playback_stop(&mut self, token: Option<u64>) -> CoreReply {
+        if let Some(token) = token
+            && token != self.transport_token
+        {
+            let mut value = self.playback_json();
+            value["stopped"] = json!(false);
+            return Ok(value);
+        }
+        self.stop();
+        let mut value = self.playback_json();
+        value["stopped"] = json!(true);
+        Ok(value)
     }
 
     fn playback_seek(&mut self, playhead: f64) -> CoreReply {
@@ -1420,28 +1492,78 @@ impl Core {
             r#loop: false,
             action: PlaybackAction::Record(recording_id),
         });
+        self.agent_transport = true;
+        self.transport_token = self.transport_token.wrapping_add(1);
         Ok(json!({
             "recording_id": recording_id_value,
             "generation": self.generation,
             "playhead": self.playhead,
+            "transport_token": self.transport_token,
         }))
     }
 
-    fn stop_recording_command(&mut self, name: Option<String>, path: Option<PathBuf>) -> CoreReply {
-        let recording_id = match self.playback_state.as_ref().map(|state| &state.action) {
-            Some(PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id)) => **id,
-            Some(PlaybackAction::Play) | None => {
-                return Err(CoreError::invalid("no recording is in progress"));
-            }
+    fn stop_recording_command(
+        &mut self,
+        name: Option<String>,
+        path: Option<PathBuf>,
+        requested_recording: Option<RecordingId>,
+    ) -> CoreReply {
+        let active_recording = match self.playback_state.as_ref().map(|state| &state.action) {
+            Some(PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id)) => Some(**id),
+            Some(PlaybackAction::Play) | None => None,
         };
 
+        match (active_recording, requested_recording) {
+            (Some(active), Some(requested)) if active != requested => {
+                // A newer transport action owns the core; do not tear it down.
+                let mut value = self.playback_json();
+                value["stopped"] = json!(false);
+                value["recording_id"] = json!(requested);
+                value["active_recording_id"] = json!(active);
+                return Ok(value);
+            }
+            (None, Some(requested)) => {
+                // The job's recording was stopped externally (for example by
+                // the GUI Stop button). Return the clips it finalized so the
+                // caller still learns their ids.
+                if let Some((stopped_id, clip_ids)) = self.last_stopped_recording.take()
+                    && stopped_id == requested
+                {
+                    return self.recording_result(requested, &clip_ids, name, path);
+                }
+                return Err(CoreError::invalid(format!(
+                    "recording {requested} is not in progress"
+                )));
+            }
+            (None, None) => {
+                return Err(CoreError::invalid("no recording is in progress"));
+            }
+            _ => {}
+        }
+
+        let recording_id = active_recording.expect("matched an active recording above");
         // Collect the recording's clips while the recording canary is alive;
         // stopping drops it and the recording bookkeeping.
         let mut clip_ids = self.document.recording_clip_ids(recording_id);
         clip_ids.sort_unstable();
         self.stop();
+        // The normal path finalizes here; do not leave an external-stop
+        // salvage entry for the same recording.
+        self.last_stopped_recording = None;
         self.document.update();
+        self.recording_result(recording_id, &clip_ids, name, path)
+    }
 
+    /// Apply an optional name, optionally save, and describe one finalized
+    /// recording's clips. Shared by the normal stop and the external-stop
+    /// salvage path.
+    fn recording_result(
+        &mut self,
+        recording_id: RecordingId,
+        clip_ids: &[ClipId],
+        name: Option<String>,
+        path: Option<PathBuf>,
+    ) -> CoreReply {
         if let Some(name) = &name {
             for (index, clip_id) in clip_ids.iter().enumerate() {
                 let Some(clip) = self.document.document.clips.get_mut(clip_id) else {
@@ -1460,7 +1582,7 @@ impl Core {
         let mut clips = Vec::new();
         let mut start_time: Option<f64> = None;
         let mut end_time: Option<f64> = None;
-        for clip_id in &clip_ids {
+        for clip_id in clip_ids {
             let Some(clip) = self.document.document.clips.get(clip_id) else {
                 continue;
             };
@@ -1490,6 +1612,7 @@ impl Core {
             },
             "generation": self.generation,
             "saved": saved,
+            "stopped": true,
         }))
     }
 
@@ -2103,6 +2226,7 @@ mod tests {
             .execute(CoreCommand::RecordingStop {
                 name: Some("Capture".to_string()),
                 path: None,
+                recording_id: None,
             })
             .unwrap();
         assert!(!core.is_recording());
@@ -2122,6 +2246,7 @@ mod tests {
         let second = core.execute(CoreCommand::RecordingStop {
             name: None,
             path: None,
+            recording_id: None,
         });
         assert!(matches!(second, Err(CoreError::InvalidArgument { .. })));
     }
@@ -2629,7 +2754,9 @@ mod tests {
         let busy = core.execute(CoreCommand::PlaybackStart { start_time: None });
         assert!(matches!(busy, Err(CoreError::Busy { .. })));
 
-        let stopped = core.execute(CoreCommand::PlaybackStop).unwrap();
+        let stopped = core
+            .execute(CoreCommand::PlaybackStop { token: None })
+            .unwrap();
         assert_eq!(stopped["state"], "stopped");
         assert!(core.playback_state.is_none());
 
@@ -2658,7 +2785,8 @@ mod tests {
         // Reads and the transport stop stay available.
         assert!(core.execute(CoreCommand::AppStatus).is_ok());
         assert!(core.execute(CoreCommand::DocumentGetState).is_ok());
-        core.execute(CoreCommand::PlaybackStop).unwrap();
+        core.execute(CoreCommand::PlaybackStop { token: None })
+            .unwrap();
         assert!(core.execute(CoreCommand::DocumentNew).is_ok());
 
         // Headless sessions are not restricted (no human shares them).
@@ -2671,10 +2799,9 @@ mod tests {
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        )
-        .ok()?;
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sdr core analysis wait test"),
             required_limits: adapter.limits(),
@@ -2696,7 +2823,12 @@ mod tests {
             return;
         };
 
-        let mut core = Core::new(AppMode::Headless, None, Some(Analysis::new(device, queue)), None);
+        let mut core = Core::new(
+            AppMode::Headless,
+            None,
+            Some(Analysis::new(device, queue)),
+            None,
+        );
         for (clip_id, reference_time) in [(1usize, 0.0), (2usize, 10.0)] {
             let descriptor = ClipDescriptor {
                 name: format!("Clip {clip_id}"),
@@ -2720,9 +2852,8 @@ mod tests {
                 .clips
                 .insert(clip_id, Arc::new(Clip { descriptor, chunks }));
         }
-        core.document.add_processor(SpecificProcessorParameters::Fm(
-            Default::default(),
-        ));
+        core.document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
         core.bump_generation();
 
         // Capture the target before the worker has seen the document, then
@@ -2762,6 +2893,96 @@ mod tests {
         // The worker keeps GPU resources; join it before the test drops the
         // device so teardown cannot race it.
         core.analysis.as_mut().unwrap().shutdown_worker();
+    }
+
+    #[test]
+    fn a_late_transport_stop_does_not_stop_a_newer_action() {
+        let mut core = Core::without_gpu(None);
+        let started = core
+            .execute(CoreCommand::PlaybackStart { start_time: None })
+            .unwrap();
+        let token = started["transport_token"].as_u64().unwrap();
+
+        // The human presses Stop, then starts a new Play.
+        core.execute(CoreCommand::PlaybackStop { token: None })
+            .unwrap();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Play,
+        });
+
+        // The job's late stop must leave the new action alone.
+        let observed = core
+            .execute(CoreCommand::PlaybackStop { token: Some(token) })
+            .unwrap();
+        assert_eq!(observed["stopped"], false);
+        assert_eq!(observed["state"], "playing");
+        assert!(core.playback_state.is_some());
+
+        // The token from the current action still stops it.
+        let current = core.transport_token;
+        let stopped = core
+            .execute(CoreCommand::PlaybackStop {
+                token: Some(current),
+            })
+            .unwrap();
+        assert_eq!(stopped["stopped"], true);
+        assert!(core.playback_state.is_none());
+    }
+
+    #[test]
+    fn recording_stop_returns_clips_after_an_external_stop() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+        let started = core.execute(CoreCommand::RecordingStart).unwrap();
+        let recording_id = started["recording_id"].as_u64().unwrap() as usize;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while core.document.document.clips.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the synthetic recording did not create a clip"
+            );
+            core.tick();
+            std::thread::sleep(core.tick_interval());
+        }
+
+        // Simulate the GUI Stop button: it stops without the MCP job's stop.
+        core.stop();
+        // A later tick drops the recording bookkeeping; the stashed clip ids
+        // must still let the job report them.
+        core.tick();
+
+        let result = core
+            .execute(CoreCommand::RecordingStop {
+                name: Some("External".to_string()),
+                path: None,
+                recording_id: Some(recording_id),
+            })
+            .unwrap();
+        assert_eq!(result["stopped"], true);
+        assert_eq!(result["recording_id"], recording_id);
+        let clips = result["clips"].as_array().unwrap();
+        assert!(!clips.is_empty());
+        assert_eq!(clips[0]["name"], "External");
+    }
+
+    #[test]
+    fn gui_transport_controls_refuse_to_join_an_agent_job() {
+        let mut core = Core::new(AppMode::Gui, None, None, None);
+        core.execute(CoreCommand::PlaybackStart { start_time: None })
+            .unwrap();
+        assert!(core.agent_transport_active());
+        // The GUI Record/Play handlers check this before starting or joining.
+        assert!(!core.gui_can_start_transport());
+        assert!(matches!(
+            core.execute(CoreCommand::PlaybackStart { start_time: None }),
+            Err(CoreError::Busy { .. })
+        ));
+
+        // The GUI Stop button takes ownership instead.
+        core.stop();
+        assert!(!core.agent_transport_active());
+        assert!(core.gui_can_start_transport());
     }
 
     #[test]

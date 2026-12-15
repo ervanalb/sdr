@@ -21,6 +21,12 @@ explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
 - While a job runs, mutating tools are refused with `busy`; read-only tools
   remain available. In GUI mode the same rule applies while a human
   playback/recording action is active.
+- A transport job stops only the action it started. While it owns the
+  transport, the GUI Record and Play controls are refused (they cannot join an
+  agent action). The GUI Stop button is allowed: it takes ownership and ends
+  the action, after which the job reports the observed state without stopping
+  anything newer. `record_for` still returns the clips finalized by that
+  external stop.
 - A failed tool call returns MCP `isError: true`, with the structured error in
   `structuredContent.error` and a JSON text block.
 
@@ -149,7 +155,7 @@ picker).
 | Previous (seek to earliest clip) | transport bar | none (use `play_for.start_time`) | Gap: no persistent seek tool; `play_for` starts at a time but does not move the GUI playhead. |
 | Next (seek to latest clip) | transport bar | none (use `play_for.start_time`) | Gap: same as Previous. |
 | Record toggle (start/stop) | transport bar | `record_for` | Covered as a bounded job. Toggle-off is implicit at the end of the duration. |
-| Stop | transport bar | `job_cancel` (for a running MCP job) | Partial: no tool stops a human GUI transport action; MCP jobs stop themselves. |
+| Stop | transport bar | `job_cancel` (for a running MCP job) | Partial: the GUI Stop button ends an MCP transport job (the job reports the observed state); no tool stops a human GUI transport action. |
 | Play toggle (start/stop) | transport bar | `play_for` | Covered as a bounded job. |
 | Loop toggle | transport bar | none | Gap: no `playback_set_loop`; bounded jobs do not loop. |
 | Spectrogram settings... button | transport bar | none | Gap: per-clip FFT/averaging overrides are not exposed. |
