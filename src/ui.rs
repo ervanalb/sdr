@@ -1,12 +1,13 @@
 use crate::format::{
-    duration_unit_scale, format_duration_compact, format_freq_compact, format_frequency_delta,
-    frequency_unit_scale, parse_duration, parse_frequency, parse_frequency_delta,
+    duration_unit_scale, format_duration_compact, format_duration_significant, format_freq_compact,
+    format_freq_significant, format_frequency_delta, frequency_unit_scale, parse_duration,
+    parse_frequency, parse_frequency_delta, round_to_significant_figures, significant_figure_step,
 };
 
 /// Fraction of the currently displayed frequency unit moved per logical pixel
-/// of drag. At 0.01, roughly 100 px moves one displayed unit, and the step
+/// of drag. At 0.1, roughly 10 px moves one displayed unit, and the step
 /// scales by 1000x as the displayed prefix changes.
-pub const FREQUENCY_DRAG_UNIT_FRACTION: f64 = 0.01;
+pub const FREQUENCY_DRAG_UNIT_FRACTION: f64 = 0.1;
 
 /// A unit-aware frequency entry widget for a value stored in Hz.
 ///
@@ -15,18 +16,33 @@ pub const FREQUENCY_DRAG_UNIT_FRACTION: f64 = 0.01;
 /// input accepts unit suffixes such as `1090M`, `1.09 GHz`, or `500k` and
 /// rejects negative, malformed, and non-finite values without changing the
 /// committed value. The drag step is derived from the displayed unit, so it
-/// changes by 1000x between Hz/kHz/MHz/GHz.
+/// changes by 1000x between Hz/kHz/MHz/GHz. When `sig_figs` is set, display,
+/// typed input, committed values, and drag steps are rounded to that many
+/// significant figures.
 pub fn frequency_drag_value<'a>(
     value: &'a mut f64,
     range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
 ) -> egui::DragValue<'a> {
-    let speed = frequency_drag_speed(*value);
-    egui::DragValue::new(value)
-        .range(range)
-        .speed(speed)
-        .max_decimals(3)
-        .custom_formatter(|value, _| format_freq_compact(value))
-        .custom_parser(parse_frequency)
+    let speed = match sig_figs {
+        Some(sig_figs) => significant_figure_step(*value, sig_figs) * FREQUENCY_DRAG_UNIT_FRACTION,
+        None => frequency_drag_speed(*value),
+    };
+    build_value_drag(
+        value,
+        range,
+        sig_figs,
+        speed,
+        format_frequency_drag_value,
+        parse_frequency,
+    )
+}
+
+fn format_frequency_drag_value(value: f64, sig_figs: Option<u8>) -> String {
+    match sig_figs {
+        Some(sig_figs) => format_freq_significant(value, sig_figs),
+        None => format_freq_compact(value),
+    }
 }
 
 /// Drag speed in Hz per logical pixel for a frequency stored in `freq` Hz.
@@ -57,7 +73,83 @@ pub fn frequency_delta_drag_speed(delta: f64) -> f64 {
 }
 
 /// Fraction of the displayed time unit moved per logical pixel of drag.
-pub const DURATION_DRAG_UNIT_FRACTION: f64 = 0.01;
+pub const DURATION_DRAG_UNIT_FRACTION: f64 = 0.1;
+
+/// A unit-aware duration entry widget for a value stored in seconds.
+///
+/// The committed value is shown through the shared compact formatter, which
+/// switches between milliseconds and seconds. Typed input accepts both with a
+/// `ms`/`msec`/`s`/`sec` suffix or a bare number in seconds and rejects
+/// negative, malformed, and non-finite values without changing the committed
+/// value. The drag step is derived from the displayed unit. When `sig_figs` is
+/// set, display, typed input, committed values, and drag steps are rounded to
+/// that many significant figures.
+pub fn duration_drag_value<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+) -> egui::DragValue<'a> {
+    let speed = match sig_figs {
+        Some(sig_figs) => significant_figure_step(*value, sig_figs) * DURATION_DRAG_UNIT_FRACTION,
+        None => duration_drag_speed(*value),
+    };
+    build_value_drag(
+        value,
+        range,
+        sig_figs,
+        speed,
+        format_duration_drag_value,
+        parse_positive_duration,
+    )
+}
+
+fn format_duration_drag_value(value: f64, sig_figs: Option<u8>) -> String {
+    match sig_figs {
+        Some(sig_figs) => format_duration_significant(value, sig_figs),
+        None => format_duration_compact(value),
+    }
+}
+
+fn build_value_drag<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    speed: f64,
+    format: fn(f64, Option<u8>) -> String,
+    parse: fn(&str) -> Option<f64>,
+) -> egui::DragValue<'a> {
+    let min = *range.start();
+    let max = *range.end();
+    egui::DragValue::from_get_set(move |new_value| {
+        if let Some(mut new_value) = new_value {
+            if let Some(sig_figs) = sig_figs {
+                new_value = round_to_significant_figures(new_value, sig_figs);
+            }
+            *value = new_value.clamp(min, max);
+        }
+        *value
+    })
+    .range(range)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| format(value, sig_figs))
+    .custom_parser(move |text| {
+        let parsed = parse(text)?;
+        Some(match sig_figs {
+            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
+            None => parsed,
+        })
+    })
+}
+
+fn parse_positive_duration(input: &str) -> Option<f64> {
+    parse_duration(input).filter(|value| *value >= 0.0)
+}
+
+/// Drag speed in seconds per logical pixel for a positive duration.
+pub fn duration_drag_speed(duration: f64) -> f64 {
+    duration_unit_scale(duration.abs()) * DURATION_DRAG_UNIT_FRACTION
+}
 
 /// A signed, unit-aware duration delta widget for a value stored in seconds.
 ///
@@ -287,7 +379,7 @@ mod tests {
         let mhz = frequency_drag_speed(20_000_000.0);
         let ghz = frequency_drag_speed(20_000_000_000.0);
 
-        assert_eq!(hz, 0.01);
+        assert_eq!(hz, FREQUENCY_DRAG_UNIT_FRACTION);
         assert!((khz / hz - 1e3).abs() < 1e-9);
         assert!((mhz / khz - 1e3).abs() < 1e-9);
         assert!((ghz / mhz - 1e3).abs() < 1e-9);

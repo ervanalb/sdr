@@ -184,6 +184,58 @@ fn split_sign(text: &str) -> (f64, &str) {
     }
 }
 
+/// Smallest increment represented by `sig_figs` significant figures at
+/// `value`'s magnitude (for example 10 Hz at 500 Hz with two significant
+/// figures, and 1 Hz at 99 Hz).
+pub fn significant_figure_step(value: f64, sig_figs: u8) -> f64 {
+    let sig_figs = sig_figs.clamp(1, 15) as i32;
+    let magnitude = value.abs();
+    if !magnitude.is_finite() || magnitude == 0.0 {
+        return 1.0;
+    }
+    let exponent = magnitude.log10().floor() as i32;
+    10f64.powi(exponent - (sig_figs - 1))
+}
+
+/// Round a value to `sig_figs` significant figures.
+pub fn round_to_significant_figures(value: f64, sig_figs: u8) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return value;
+    }
+    let step = significant_figure_step(value, sig_figs);
+    let step_exponent = step.log10().round() as i32;
+    let rounded = (value / step).round() * step;
+    let decimals = (-step_exponent).max(0);
+    let rounded = if decimals > 0 {
+        let scale = 10f64.powi(decimals);
+        (rounded * scale).round() / scale
+    } else {
+        rounded
+    };
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Compact frequency display rounded to `sig_figs` significant figures, using
+/// the shared unit thresholds.
+pub fn format_freq_significant(freq: f64, sig_figs: u8) -> String {
+    let rounded = round_to_significant_figures(freq, sig_figs);
+    let Some(unit) = FrequencyUnit::select(rounded) else {
+        return UNSUPPORTED_FREQUENCY.to_string();
+    };
+    let text = format_significant_scaled(rounded / unit.scale(), sig_figs);
+    format!("{text} {}", unit.suffix())
+}
+
+fn format_significant_scaled(scaled: f64, sig_figs: u8) -> String {
+    let decimals = if scaled == 0.0 || !scaled.is_finite() {
+        0
+    } else {
+        let exponent = scaled.abs().log10().floor() as i32;
+        (sig_figs.clamp(1, 15) as i32 - 1 - exponent).max(0) as usize
+    };
+    trim_trailing_zeros(&format!("{:.*}", decimals, scaled.abs()))
+}
+
 /// Parse a signed frequency delta, in Hz. Accepts the same unit suffixes as
 /// [`parse_frequency`] with an optional leading `+` or `-`, so `-250k` is
 /// -250 kHz while the unsigned frequency widget still rejects negatives.
@@ -260,6 +312,22 @@ pub fn format_duration_compact(delta: f64) -> String {
         ""
     };
     let text = trim_trailing_zeros(&format!("{:.3}", delta.abs() / unit.scale()));
+    format!("{sign}{text} {}", unit.suffix())
+}
+
+/// Compact duration display rounded to `sig_figs` significant figures, using
+/// milliseconds or seconds.
+pub fn format_duration_significant(seconds: f64, sig_figs: u8) -> String {
+    let rounded = round_to_significant_figures(seconds, sig_figs);
+    let Some(unit) = DurationUnit::select(rounded) else {
+        return UNSUPPORTED_DURATION.to_string();
+    };
+    let sign = if rounded.is_sign_negative() && rounded != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    let text = format_significant_scaled(rounded.abs() / unit.scale(), sig_figs);
     format!("{sign}{text} {}", unit.suffix())
 }
 
@@ -425,6 +493,22 @@ mod tests {
         // Negative zero must not print a sign.
         assert_eq!(format_frequency_delta(-0.0), "0 Hz");
         assert_eq!(format_frequency_delta(f64::NAN), "XXX Hz");
+    }
+
+    #[test]
+    fn significant_figure_formatting_tracks_magnitude() {
+        assert_eq!(format_freq_significant(500.0, 2), "500 Hz");
+        assert_eq!(format_freq_significant(490.0, 2), "490 Hz");
+        assert_eq!(format_freq_significant(100.0, 2), "100 Hz");
+        assert_eq!(format_freq_significant(99.0, 2), "99 Hz");
+        assert_eq!(format_freq_significant(98.0, 2), "98 Hz");
+        assert_eq!(format_freq_significant(12_345.0, 2), "12 kHz");
+        assert_eq!(format_duration_significant(0.015, 2), "15 ms");
+        assert_eq!(round_to_significant_figures(494.0, 2), 490.0);
+        assert_eq!(round_to_significant_figures(99.4, 2), 99.0);
+        assert_eq!(round_to_significant_figures(0.015, 2), 0.015);
+        assert_eq!(significant_figure_step(500.0, 2), 10.0);
+        assert_eq!(significant_figure_step(99.0, 2), 1.0);
     }
 
     #[test]

@@ -280,7 +280,6 @@ impl ProcessorGraphics {
         document: &mut ActiveDocument,
         analysis: &mut Analysis,
         dt: f64,
-        delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
         document_epoch: u64,
     ) -> bool {
         let mut document_changed = false;
@@ -353,6 +352,7 @@ impl ProcessorGraphics {
         let processors = &mut document_data.processors;
 
         let mut active_instance_ids = BTreeSet::new();
+        let mut remove_processor = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (processor_id, parameters) in processors.iter_mut() {
@@ -448,8 +448,7 @@ impl ProcessorGraphics {
                                                 .on_hover_text("Delete")
                                                 .clicked()
                                             {
-                                                *delete_confirmation_processor =
-                                                    Some((*processor_id, parameters.name.clone()));
+                                                remove_processor = Some(*processor_id);
                                             }
 
                                             ui.toggle_value(&mut show_setup, "Setup");
@@ -500,6 +499,12 @@ impl ProcessorGraphics {
                 });
             }
         });
+
+        if let Some(processor_id) = remove_processor {
+            if document.remove_processor(processor_id).is_some() {
+                document_changed = true;
+            }
+        }
 
         // Clean up UIs for processors that are no longer active
         self.uis
@@ -1049,7 +1054,6 @@ mod tests {
         document: &mut ActiveDocument,
         graphics: &mut ProcessorGraphics,
         analysis: &mut Analysis,
-        delete_confirmation: &mut Option<(ProcessorId, String)>,
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, bool) {
         let input = egui::RawInput {
@@ -1063,7 +1067,7 @@ mod tests {
         let mut changed = false;
         let mut output = ctx.run_ui(input, |root_ui| {
             egui::CentralPanel::default().show(root_ui, |ui| {
-                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, delete_confirmation, 0);
+                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, 0);
             });
         });
         // This harness never uploads textures; discard the deltas instead of
@@ -1081,7 +1085,6 @@ mod tests {
         let mut document = ActiveDocument::new();
         let mut graphics = ProcessorGraphics::new();
         let mut analysis = Analysis::new(device, queue);
-        let mut delete_confirmation = None;
         let ctx = egui::Context::default();
 
         let (output, changed) = run_frame(
@@ -1089,7 +1092,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             Vec::new(),
         );
         assert!(!changed);
@@ -1103,7 +1105,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             press(add_pos),
         );
         let _ = run_frame(
@@ -1111,7 +1112,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             release(add_pos),
         );
         let (output, _) = run_frame(
@@ -1119,7 +1119,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             Vec::new(),
         );
         let item_pos = text_center(&output, "FM Demodulator")
@@ -1129,7 +1128,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             press(item_pos),
         );
         let (_, changed) = run_frame(
@@ -1137,7 +1135,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             release(item_pos),
         );
 
@@ -1163,7 +1160,6 @@ mod tests {
             .clone();
         let mut graphics = ProcessorGraphics::new();
         let mut analysis = Analysis::new(device, queue);
-        let mut delete_confirmation = None;
         let ctx = egui::Context::default();
 
         let (output, changed) = run_frame(
@@ -1171,7 +1167,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             Vec::new(),
         );
         assert!(!changed);
@@ -1183,7 +1178,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             press(heading_pos),
         );
         let (_output, changed) = run_frame(
@@ -1191,7 +1185,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             release(heading_pos),
         );
         assert!(!changed, "starting an edit does not change the document");
@@ -1200,7 +1193,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             vec![egui::Event::Key {
                 key: egui::Key::Enter,
                 physical_key: None,

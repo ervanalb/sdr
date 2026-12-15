@@ -7,7 +7,7 @@ use sdr::core::{
     AppMode, Core, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction, PlaybackState,
     drain_commands,
 };
-use sdr::document::{ClipId, ProcessorId};
+use sdr::document::ClipId;
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::Hardware;
 use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
@@ -72,11 +72,9 @@ struct SdrApp {
     /// startup; it is never part of a document.
     channels: ChannelPlanCatalog,
     loop_confirmation_pending: Option<PendingLoopAction>,
-    delete_confirmation_processor: Option<(ProcessorId, String)>,
     preferences_window_open: bool,
-    preferences_bin_width_text: String,
-    preferences_memory_text: String,
-    preferences_error: Option<String>,
+    preferences_bin_width_hz: f64,
+    preferences_averaging_count: usize,
     clip_settings_error: Option<String>,
     /// Whether the canvas overlay for per-clip spectrogram settings is open.
     /// This is GUI-only state; it is never part of the document.
@@ -136,15 +134,9 @@ impl SdrApp {
             loop_confirmation_pending: None,
             bands_info,
             channels: ChannelPlanCatalog::system(),
-            delete_confirmation_processor: None,
-            preferences_bin_width_text: preferences_text(
-                preferences.spectrogram.target_bin_width_hz,
-            ),
-            preferences_memory_text: preferences_text(
-                preferences.spectrogram.target_memory_mb_per_s_per_msps,
-            ),
+            preferences_bin_width_hz: preferences.spectrogram.target_bin_width_hz,
+            preferences_averaging_count: preferences.spectrogram.averaging_count,
             preferences_window_open: false,
-            preferences_error: None,
             clip_settings_error: None,
             clip_settings_window_open: false,
             document_switch_error: None,
@@ -161,7 +153,6 @@ impl SdrApp {
         reset_gui_document_state(
             &mut self.document_graphics,
             &mut self.processor_graphics,
-            &mut self.delete_confirmation_processor,
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.clip_settings_window_open,
@@ -178,7 +169,6 @@ impl SdrApp {
             &mut self.seen_document_epoch,
             &mut self.document_graphics,
             &mut self.processor_graphics,
-            &mut self.delete_confirmation_processor,
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.clip_settings_window_open,
@@ -199,15 +189,8 @@ impl SdrApp {
 
     fn open_preferences_window(&mut self) {
         self.preferences_window_open = true;
-        self.preferences_bin_width_text =
-            preferences_text(self.core.preferences.spectrogram.target_bin_width_hz);
-        self.preferences_memory_text = preferences_text(
-            self.core
-                .preferences
-                .spectrogram
-                .target_memory_mb_per_s_per_msps,
-        );
-        self.preferences_error = None;
+        self.preferences_bin_width_hz = self.core.preferences.spectrogram.target_bin_width_hz;
+        self.preferences_averaging_count = self.core.preferences.spectrogram.averaging_count;
     }
 
     fn preferences_window(&mut self, ctx: &egui::Context) {
@@ -222,70 +205,65 @@ impl SdrApp {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.heading("Default spectrogram");
-                ui.label("These targets apply to newly created clips only.");
-                ui.label("Existing clips keep the settings baked when they were created.");
                 ui.separator();
 
                 ui.horizontal(|ui| {
-                    ui.label("Target bin width (Hz):");
-                    ui.text_edit_singleline(&mut self.preferences_bin_width_text);
+                    ui.label("Target bin width:");
+                    ui.add(sdr::ui::frequency_drag_value(
+                        &mut self.preferences_bin_width_hz,
+                        f64::MIN_POSITIVE..=f64::MAX,
+                        Some(2),
+                    ));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Target memory (MB/s per MSPS):");
-                    ui.text_edit_singleline(&mut self.preferences_memory_text);
+                    ui.label("Averaging window:");
+                    let mut chosen = self.preferences_averaging_count;
+                    egui::ComboBox::from_id_salt("preferences_averaging_count")
+                        .selected_text(format_averaging_option(chosen))
+                        .show_ui(ui, |ui| {
+                            for count in sdr::spectrogram_config::averaging_count_options([chosen])
+                            {
+                                ui.selectable_value(
+                                    &mut chosen,
+                                    count,
+                                    format_averaging_option(count),
+                                );
+                            }
+                        });
+                    self.preferences_averaging_count = chosen;
                 });
 
-                let parsed = parse_spectrogram_preferences(
-                    &self.preferences_bin_width_text,
-                    &self.preferences_memory_text,
-                );
-                match parsed {
-                    Ok(spectrogram) => {
-                        self.preferences_error = None;
-                        let averaging_count = sdr::spectrogram_config::resolve_averaging_count(
-                            spectrogram.target_memory_mb_per_s_per_msps,
-                        );
-                        let resolved_rate = 8.0 / averaging_count as f64;
-                        ui.small(format!(
-                            "Resolved averaging count {averaging_count}: \
-                             {resolved_rate:.2} MB/s per MSPS of retained rows."
-                        ));
-                        let updated = Preferences {
-                            spectrogram,
-                            ..self.core.preferences.clone()
-                        };
-                        if updated != self.core.preferences {
-                            self.core.preferences = updated;
-                            self.core.apply_preferences_to_document();
-                            self.core.persist_preferences();
-                        }
-                    }
-                    Err(message) => self.preferences_error = Some(message),
-                }
-
-                if let Some(message) = &self.preferences_error {
-                    ui.colored_label(ui.visuals().error_fg_color, message);
+                let updated = Preferences {
+                    spectrogram: SpectrogramPreferences {
+                        target_bin_width_hz: self.preferences_bin_width_hz,
+                        averaging_count: self.preferences_averaging_count,
+                    },
+                    ..self.core.preferences.clone()
+                };
+                if updated != self.core.preferences {
+                    self.core.preferences = updated;
+                    self.core.apply_preferences_to_document();
+                    self.core.persist_preferences();
                 }
 
                 ui.separator();
-                ui.heading("Processing batch");
+                ui.heading("Latency");
                 ui.label(
                     "Maximum IQ span grouped into one GPU submission. Larger batches \
                      reduce submission and readback overhead at the cost of latency and \
                      per-batch GPU memory; signal quality is unchanged.",
                 );
-                let mut batch_target = self.core.preferences.processing_batch_target_ms;
-                let response = ui.add(
-                    egui::Slider::new(
-                        &mut batch_target,
-                        sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS
-                            ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS,
-                    )
-                    .suffix(" ms")
-                    .step_by(1.0),
-                );
+                let mut latency_seconds = self.core.preferences.processing_batch_target_ms * 1e-3;
+                let response = ui.add(sdr::ui::duration_drag_value(
+                    &mut latency_seconds,
+                    sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS * 1e-3
+                        ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS * 1e-3,
+                    Some(2),
+                ));
                 if response.changed() {
-                    self.core.preferences.processing_batch_target_ms = batch_target;
+                    let latency_ms = (latency_seconds * 1e6).round() / 1e3;
+                    self.core.preferences.processing_batch_target_ms =
+                        sdr::preferences::normalize_processing_batch_target_ms(latency_ms);
                     self.core.apply_preferences_to_document();
                     self.core.persist_preferences();
                 }
@@ -403,17 +381,14 @@ impl SdrApp {
     }
 
     /// Compact overall document spectrogram memory for the persistent bottom
-    /// status bar. The accounting basis lives in the tooltip so the bar stays
-    /// legible at normal window sizes.
+    /// status bar.
     fn document_memory_status_ui(&self, ui: &mut egui::Ui) {
-        let (memory, rate) = self.document_graphics.document_memory_usage();
+        let memory = self.document_graphics.document_memory_usage().0;
         ui.horizontal(|ui| {
             ui.label(format!(
-                "Spectrogram GPU memory: {} allocated, {}/s retained rows",
+                "Spectrogram GPU memory: {}",
                 format_megabytes(memory.total_bytes()),
-                format_megabytes_per_second(rate),
-            ))
-            .on_hover_text(SPECTROGRAM_MEMORY_BASIS);
+            ));
 
             // A settings rebuild runs incrementally across frames; report the
             // aggregate so a multi-clip change shows one progress figure.
@@ -712,12 +687,16 @@ fn apply_gui_document_change(core: &mut Core, changed: bool) {
     }
 }
 
-fn preferences_text(value: f64) -> String {
-    format!("{}", value)
+/// Option text for the preferences averaging window: frame count and the
+/// resulting retained-row data rate.
+fn format_averaging_option(frames: usize) -> String {
+    format!(
+        "{frames} frames / {:.2} MB/s per MSPS",
+        sdr::spectrogram_config::retained_row_mb_per_s_per_msps(frames)
+    )
 }
 
-/// Accounting basis shared by every spectrogram-memory surface so the status
-/// bar and the clip editor cannot describe the numbers differently.
+/// Accounting basis shown in the clip editor's spectrogram-memory tooltip.
 ///
 /// The numbers are a lower bound: they count allocated waterfall tiles, the
 /// per-clip working buffers, and the wgpu-sdr processor's window/twiddle/state
@@ -838,29 +817,6 @@ fn format_option_label(lead: &str, middle: &str, delta: SpectrogramMemoryDelta) 
     format!("{lead} / {middle} / {}", format_compact_memory_delta(delta))
 }
 
-/// Parse the two text fields and validate them. Invalid input is rejected
-/// (the previous valid preferences stay in effect) with a user-visible message.
-fn parse_spectrogram_preferences(
-    bin_width: &str,
-    memory_per_msps: &str,
-) -> Result<SpectrogramPreferences, String> {
-    let target_bin_width_hz: f64 = bin_width
-        .trim()
-        .parse()
-        .map_err(|_| "Target bin width must be a number.".to_string())?;
-    let target_memory_mb_per_s_per_msps: f64 = memory_per_msps
-        .trim()
-        .parse()
-        .map_err(|_| "Target memory usage must be a number.".to_string())?;
-
-    let spectrogram = SpectrogramPreferences {
-        target_bin_width_hz,
-        target_memory_mb_per_s_per_msps,
-    };
-    spectrogram.validate().map_err(|error| error.to_string())?;
-    Ok(spectrogram)
-}
-
 impl eframe::App for SdrApp {
     fn on_exit(&mut self) {
         self.core.shutdown();
@@ -970,8 +926,8 @@ impl eframe::App for SdrApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-                ui.menu_button("Preferences", |ui| {
-                    if ui.button("Default spectrogram...").clicked() {
+                ui.menu_button("Edit", |ui| {
+                    if ui.button("Preferences...").clicked() {
                         self.open_preferences_window();
                         ui.close();
                     }
@@ -1057,6 +1013,7 @@ impl eframe::App for SdrApp {
                                                             ui.add(sdr::ui::frequency_drag_value(
                                                                 frequency,
                                                                 frequency_range,
+                                                                None,
                                                             ));
                                                         });
                                                         ui.label(sdr::format::format_freq_fixed(
@@ -1079,6 +1036,7 @@ impl eframe::App for SdrApp {
                                                             ui.add(sdr::ui::frequency_drag_value(
                                                                 sample_rate,
                                                                 sample_rate_range,
+                                                                None,
                                                             ));
                                                         });
                                                         ui.label(format!(
@@ -1100,6 +1058,7 @@ impl eframe::App for SdrApp {
                                                             ui.add(sdr::ui::frequency_drag_value(
                                                                 bandwidth,
                                                                 bandwidth_range,
+                                                                None,
                                                             ));
                                                         });
                                                         ui.label(sdr::format::format_freq_fixed(
@@ -1184,19 +1143,12 @@ impl eframe::App for SdrApp {
                 let Self {
                     core,
                     processor_graphics,
-                    delete_confirmation_processor,
                     ..
                 } = self;
                 let analysis = core.analysis.as_mut().expect("GUI core has analysis");
                 let document_epoch = core.document_epoch;
-                let changed = processor_graphics.ui(
-                    ui,
-                    &mut core.document,
-                    analysis,
-                    dt,
-                    delete_confirmation_processor,
-                    document_epoch,
-                );
+                let changed =
+                    processor_graphics.ui(ui, &mut core.document, analysis, dt, document_epoch);
                 apply_gui_document_change(core, changed);
             });
 
@@ -1381,21 +1333,6 @@ impl eframe::App for SdrApp {
                         self.core.loop_enabled = !self.core.loop_enabled;
                     }
                 });
-
-                ui.separator();
-                let clip_settings_enabled = !self.document_graphics.selected.is_empty();
-                if ui
-                    .add_enabled(
-                        clip_settings_enabled,
-                        egui::Button::new("Spectrogram settings..."),
-                    )
-                    .on_disabled_hover_text(
-                        "Select one or more clips to edit their spectrogram settings.",
-                    )
-                    .clicked()
-                {
-                    self.clip_settings_window_open = true;
-                }
             });
 
             let playback_enabled = self.core.playback_state.is_some();
@@ -1471,7 +1408,18 @@ impl eframe::App for SdrApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
-                    ui.label("Loop mode will clear all existing content.");
+                    match pending_action {
+                        PendingLoopAction::Record => {
+                            ui.label(
+                                "Loop recording will clear all clips and processors assigned \
+                                 to specific clips. Processors assigned to all matching clips \
+                                 are kept.",
+                            );
+                        }
+                        PendingLoopAction::Play => {
+                            ui.label("Loop mode will clear all existing content.");
+                        }
+                    }
                     ui.label("Do you want to proceed?");
                     ui.add_space(10.0);
 
@@ -1481,61 +1429,38 @@ impl eframe::App for SdrApp {
                         }
 
                         if ui.button("Yes").clicked() {
-                            // Clear document and reset playhead
-                            match self.core.new_document() {
-                                Ok(()) => {
+                            match pending_action {
+                                PendingLoopAction::Record => {
+                                    self.core.clear_clips_for_loop_recording();
                                     self.reset_document_ui();
-                                    self.core.playhead = 0.0;
-
-                                    // Start playback/recording with loop enabled
-                                    self.core.playback_state = match pending_action {
-                                        PendingLoopAction::Play => Some(PlaybackState {
-                                            r#loop: true,
-                                            action: PlaybackAction::Play,
-                                        }),
-                                        PendingLoopAction::Record => {
-                                            let recording_id = self.core.start_recording();
-                                            Some(PlaybackState {
-                                                r#loop: true,
-                                                action: PlaybackAction::Record(recording_id),
-                                            })
-                                        }
-                                    };
-
+                                    let recording_id = self.core.start_recording();
+                                    self.core.playback_state = Some(PlaybackState {
+                                        r#loop: true,
+                                        action: PlaybackAction::Record(recording_id),
+                                    });
                                     self.loop_confirmation_pending = None;
                                 }
-                                Err(error) => {
-                                    self.document_switch_error = Some(format!(
-                                        "Cannot clear the document while recording: {error:?}"
-                                    ));
+                                PendingLoopAction::Play => {
+                                    // Clear document and reset playhead
+                                    match self.core.new_document() {
+                                        Ok(()) => {
+                                            self.reset_document_ui();
+                                            self.core.playhead = 0.0;
+                                            self.core.playback_state = Some(PlaybackState {
+                                                r#loop: true,
+                                                action: PlaybackAction::Play,
+                                            });
+                                            self.loop_confirmation_pending = None;
+                                        }
+                                        Err(error) => {
+                                            self.document_switch_error = Some(format!(
+                                                "Cannot clear the document while recording: \
+                                                 {error:?}"
+                                            ));
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    });
-                });
-        }
-
-        // Delete confirmation modal
-        if let Some((processor_id, processor_name)) = self.delete_confirmation_processor.clone() {
-            egui::Window::new("Delete Processor")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(&ctx, |ui| {
-                    ui.label(format!(
-                        "Are you sure you want to delete '{}'?",
-                        processor_name
-                    ));
-                    ui.add_space(10.0);
-
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.delete_confirmation_processor = None;
-                        }
-
-                        if ui.button("Delete").clicked() {
-                            self.core.remove_processor(processor_id);
-                            self.delete_confirmation_processor = None;
                         }
                     });
                 });
@@ -1548,7 +1473,6 @@ impl eframe::App for SdrApp {
 fn reset_gui_document_state(
     document_graphics: &mut DocumentGraphics,
     processor_graphics: &mut ProcessorGraphics,
-    delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     clip_settings_window_open: &mut bool,
@@ -1556,7 +1480,6 @@ fn reset_gui_document_state(
 ) {
     *document_graphics = DocumentGraphics::new();
     *processor_graphics = ProcessorGraphics::new();
-    *delete_confirmation_processor = None;
     *loop_confirmation_pending = None;
     *clip_settings_error = None;
     *clip_settings_window_open = false;
@@ -1574,7 +1497,6 @@ fn sync_document_epoch(
     seen_document_epoch: &mut u64,
     document_graphics: &mut DocumentGraphics,
     processor_graphics: &mut ProcessorGraphics,
-    delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     clip_settings_window_open: &mut bool,
@@ -1587,7 +1509,6 @@ fn sync_document_epoch(
     reset_gui_document_state(
         document_graphics,
         processor_graphics,
-        delete_confirmation_processor,
         loop_confirmation_pending,
         clip_settings_error,
         clip_settings_window_open,
@@ -1637,7 +1558,6 @@ mod tests {
         document_graphics.hovered.insert(9);
         document_graphics.draw_order.push(7);
         let mut processor_graphics = ProcessorGraphics::new();
-        let mut delete_confirmation = Some((3, "Old".to_string()));
         let mut loop_confirmation = Some(PendingLoopAction::Play);
         let mut clip_settings_error = Some("old error".to_string());
         let mut clip_settings_window_open = true;
@@ -1649,7 +1569,6 @@ mod tests {
             &mut seen_document_epoch,
             &mut document_graphics,
             &mut processor_graphics,
-            &mut delete_confirmation,
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut clip_settings_window_open,
@@ -1660,7 +1579,6 @@ mod tests {
         assert!(document_graphics.selected.is_empty());
         assert!(document_graphics.hovered.is_empty());
         assert!(document_graphics.draw_order.is_empty());
-        assert!(delete_confirmation.is_none());
         assert!(loop_confirmation.is_none());
         assert!(clip_settings_error.is_none());
         assert!(!clip_settings_window_open);
@@ -1672,7 +1590,6 @@ mod tests {
             &mut seen_document_epoch,
             &mut document_graphics,
             &mut processor_graphics,
-            &mut delete_confirmation,
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut clip_settings_window_open,
@@ -1699,15 +1616,9 @@ mod tests {
             bands_info,
             channels: ChannelPlanCatalog::system(),
             loop_confirmation_pending: None,
-            delete_confirmation_processor: None,
             preferences_window_open: false,
-            preferences_bin_width_text: preferences_text(
-                preferences.spectrogram.target_bin_width_hz,
-            ),
-            preferences_memory_text: preferences_text(
-                preferences.spectrogram.target_memory_mb_per_s_per_msps,
-            ),
-            preferences_error: None,
+            preferences_bin_width_hz: preferences.spectrogram.target_bin_width_hz,
+            preferences_averaging_count: preferences.spectrogram.averaging_count,
             clip_settings_error: None,
             clip_settings_window_open: false,
             document_switch_error: None,
@@ -1741,12 +1652,11 @@ mod tests {
         let seen_epoch = app.seen_document_epoch;
 
         // Seed every stale per-document field the reset must clear: a canvas
-        // selection and draw order, a pending delete confirmation and loop
-        // action, and an open clip-settings overlay with its error.
+        // selection and draw order, a pending loop action, and an open
+        // clip-settings overlay with its error.
         app.document_graphics.selected.insert(7);
         app.document_graphics.hovered.insert(9);
         app.document_graphics.draw_order.push(7);
-        app.delete_confirmation_processor = Some((3, "Old".to_string()));
         app.loop_confirmation_pending = Some(PendingLoopAction::Play);
         app.clip_settings_error = Some("old error".to_string());
         app.clip_settings_window_open = true;
@@ -1768,7 +1678,6 @@ mod tests {
         assert!(app.document_graphics.selected.is_empty());
         assert!(app.document_graphics.hovered.is_empty());
         assert!(app.document_graphics.draw_order.is_empty());
-        assert!(app.delete_confirmation_processor.is_none());
         assert!(app.loop_confirmation_pending.is_none());
         assert!(app.clip_settings_error.is_none());
         assert!(!app.clip_settings_window_open);
@@ -1874,7 +1783,7 @@ mod tests {
         insert_clip(&mut core, 0, descriptor);
         core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let selection = BTreeSet::from([0]);
         let generation = core.generation;
@@ -1903,7 +1812,7 @@ mod tests {
         insert_clip(&mut core, 0, descriptor);
         core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let selection = BTreeSet::from([0]);
         let generation = core.generation;

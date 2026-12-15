@@ -174,6 +174,19 @@ impl Document {
             .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     }
 
+    /// Remove processors bound to clips that are no longer in the document.
+    /// Returns whether any processor was removed.
+    pub fn remove_processors_for_missing_clips(&mut self) -> bool {
+        let clips = &self.clips;
+        let before = self.processors.len();
+        self.processors.retain(|_, processor| {
+            processor
+                .associated_clip
+                .map_or(true, |clip_id| clips.contains_key(&clip_id))
+        });
+        self.processors.len() != before
+    }
+
     pub fn removed_clips<'a>(
         &'a self,
         new: &'a Document,
@@ -1351,6 +1364,18 @@ impl ActiveDocument {
                 true
             }
         });
+        self.document.remove_processors_for_missing_clips();
+    }
+
+    /// Remove every clip and every processor bound to a specific clip, keeping
+    /// processors that apply to all clips. Returns whether anything was
+    /// removed. The caller is responsible for bumping the document generation.
+    pub fn clear_clips_and_specific_processors(&mut self) -> bool {
+        let had_clips = !self.document.clips.is_empty();
+        self.document.clips.clear();
+        self.active_clips.clear();
+        let removed_processors = self.document.remove_processors_for_missing_clips();
+        had_clips || removed_processors
     }
 
     /// Remove clips that are not active, returning whether any were removed.
@@ -1369,7 +1394,9 @@ impl ActiveDocument {
                 false
             }
         });
-        self.document.clips.len() != before
+        let removed_clips = self.document.clips.len() != before;
+        self.document.remove_processors_for_missing_clips();
+        removed_clips
     }
 }
 
@@ -1426,7 +1453,7 @@ mod tests {
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let limit = 128 * 1024 * 1024;
         record_one_clip(&mut document, 20e6, limit).unwrap();
@@ -1441,11 +1468,11 @@ mod tests {
     }
 
     #[test]
-    fn clip_creation_clamps_a_tiny_memory_target() {
+    fn clip_creation_clamps_an_oversized_averaging_count() {
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 500.0,
-            target_megabytes_per_second_per_msps: 0.001,
+            averaging_count: 8000,
         };
         let limit = 128 * 1024 * 1024;
         record_one_clip(&mut document, 2.4e6, limit).unwrap();
@@ -1717,7 +1744,7 @@ mod tests {
         ]);
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 500.0,
-            target_megabytes_per_second_per_msps: 2.0,
+            averaging_count: 4,
         };
 
         assert!(
@@ -1743,7 +1770,7 @@ mod tests {
         let mut document = document_with_clips(&[descriptor(20e6, 4, 1)]);
         let targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         document.spectrogram_targets = targets;
         let limit = 128 * 1024 * 1024;
@@ -1769,7 +1796,7 @@ mod tests {
             document_with_clips(&[descriptor(20e6, 4, 1), descriptor(2.4e6, 8192, 8)]);
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let selection = BTreeSet::from([0, 1]);
 

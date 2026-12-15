@@ -1358,11 +1358,11 @@ pub fn ui(
                 egui::Stroke::new(filter_width, filter_color),
             );
 
-            // Recording and playback both disable stream edits; a drag in
-            // progress is discarded without committing.
-            if playback_enabled {
-                drag_state = None;
-            } else if response.drag_started_by(egui::PointerButton::Primary) {
+            // Stream edits stay available during recording and playback, like
+            // the hardware sidebar controls. A committed change is applied by
+            // the next core tick; during recording the restarted stream starts
+            // a new clip, so the existing capture is preserved.
+            if response.drag_started_by(egui::PointerButton::Primary) {
                 // Use the press origin: by the time egui reports the drag,
                 // the pointer may already have moved out of a narrow edge.
                 let hit = rx_stream_drag_hit(
@@ -2377,15 +2377,19 @@ mod tests {
             ChannelPresetMenu::Candidates(Vec::new())
         );
 
-        // In range offers the same snapped candidate as the background menu.
+        // Overlapping in-range channels are all offered to the menu.
         let ChannelPresetMenu::Candidates(candidates) =
             channel_preset_menu_state(&channels, Some(102.89e6))
         else {
             panic!("expected candidates");
         };
-        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates.len(), 2);
         assert_eq!(
             candidates[0].menu_label(),
+            "Add FM Demodulator — Broadcast FM at 102.8 MHz"
+        );
+        assert_eq!(
+            candidates[1].menu_label(),
             "Add FM Demodulator — Broadcast FM at 102.9 MHz"
         );
     }

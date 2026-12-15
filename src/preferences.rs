@@ -13,11 +13,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::spectrogram_config::{
-    DEFAULT_TARGET_BIN_WIDTH, DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS, SpectrogramTargets,
+    DEFAULT_AVERAGING_COUNT, DEFAULT_TARGET_BIN_WIDTH, SpectrogramTargets, resolve_averaging_count,
 };
 
 /// Version of the on-disk preferences schema written by this build.
-pub const CURRENT_VERSION: u32 = 1;
+pub const CURRENT_VERSION: u32 = 2;
 /// Directory under the user config directory.
 pub const CONFIG_DIR_NAME: &str = "sdr";
 /// Preferences file name, shared by all preference-owning tickets.
@@ -38,8 +38,8 @@ fn default_target_bin_width_hz() -> f64 {
     DEFAULT_TARGET_BIN_WIDTH
 }
 
-fn default_target_memory_mb_per_s_per_msps() -> f64 {
-    DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS
+fn default_averaging_count() -> usize {
+    DEFAULT_AVERAGING_COUNT
 }
 
 fn default_processing_batch_target_ms() -> f64 {
@@ -62,26 +62,63 @@ pub fn normalize_processing_batch_target_ms(value: f64) -> f64 {
 ///
 /// The JSON names are deliberately explicit about units so the values are
 /// unambiguous in the file.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct SpectrogramPreferences {
     /// Target frequency resolution in Hz.
     pub target_bin_width_hz: f64,
-    /// Target display-row storage in MB/s per MSPS.
-    pub target_memory_mb_per_s_per_msps: f64,
+    /// Number of STFT frames averaged into each display row.
+    pub averaging_count: usize,
 }
 
 impl Default for SpectrogramPreferences {
     fn default() -> Self {
         SpectrogramPreferences {
             target_bin_width_hz: default_target_bin_width_hz(),
-            target_memory_mb_per_s_per_msps: default_target_memory_mb_per_s_per_msps(),
+            averaging_count: default_averaging_count(),
         }
     }
 }
 
+impl<'de> Deserialize<'de> for SpectrogramPreferences {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct RawSpectrogramPreferences {
+            target_bin_width_hz: f64,
+            averaging_count: Option<usize>,
+            target_memory_mb_per_s_per_msps: Option<f64>,
+        }
+
+        impl Default for RawSpectrogramPreferences {
+            fn default() -> Self {
+                Self {
+                    target_bin_width_hz: default_target_bin_width_hz(),
+                    averaging_count: None,
+                    target_memory_mb_per_s_per_msps: None,
+                }
+            }
+        }
+
+        let raw = RawSpectrogramPreferences::deserialize(deserializer)?;
+        // Version 1 stored a retained-row memory target in MB/s per MSPS.
+        // Convert it when no explicit averaging count is present.
+        let averaging_count = match raw.averaging_count {
+            Some(count) => count,
+            None => raw
+                .target_memory_mb_per_s_per_msps
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .map_or_else(default_averaging_count, resolve_averaging_count),
+        };
+        Ok(SpectrogramPreferences {
+            target_bin_width_hz: raw.target_bin_width_hz,
+            averaging_count,
+        })
+    }
+}
+
 impl SpectrogramPreferences {
-    /// Both targets must be finite and strictly positive.
+    /// The target bin width must be finite and strictly positive, and the
+    /// averaging count must be at least one.
     pub fn validate(&self) -> Result<(), PreferenceValidationError> {
         if !self.target_bin_width_hz.is_finite() {
             return Err(PreferenceValidationError::TargetBinWidthNotFinite);
@@ -89,11 +126,8 @@ impl SpectrogramPreferences {
         if self.target_bin_width_hz <= 0.0 {
             return Err(PreferenceValidationError::TargetBinWidthNotPositive);
         }
-        if !self.target_memory_mb_per_s_per_msps.is_finite() {
-            return Err(PreferenceValidationError::TargetMemoryNotFinite);
-        }
-        if self.target_memory_mb_per_s_per_msps <= 0.0 {
-            return Err(PreferenceValidationError::TargetMemoryNotPositive);
+        if self.averaging_count == 0 {
+            return Err(PreferenceValidationError::AveragingCountTooSmall);
         }
         Ok(())
     }
@@ -110,15 +144,12 @@ impl SpectrogramPreferences {
             );
             self.target_bin_width_hz = defaults.target_bin_width_hz;
         }
-        if !self.target_memory_mb_per_s_per_msps.is_finite()
-            || self.target_memory_mb_per_s_per_msps <= 0.0
-        {
+        if self.averaging_count == 0 {
             log::warn!(
-                "invalid target_memory_mb_per_s_per_msps {} in preferences; using default {}",
-                self.target_memory_mb_per_s_per_msps,
-                defaults.target_memory_mb_per_s_per_msps
+                "invalid averaging_count 0 in preferences; using default {}",
+                defaults.averaging_count
             );
-            self.target_memory_mb_per_s_per_msps = defaults.target_memory_mb_per_s_per_msps;
+            self.averaging_count = defaults.averaging_count;
         }
     }
 }
@@ -127,7 +158,7 @@ impl From<SpectrogramPreferences> for SpectrogramTargets {
     fn from(preferences: SpectrogramPreferences) -> Self {
         SpectrogramTargets {
             target_bin_width: preferences.target_bin_width_hz,
-            target_megabytes_per_second_per_msps: preferences.target_memory_mb_per_s_per_msps,
+            averaging_count: preferences.averaging_count,
         }
     }
 }
@@ -136,7 +167,7 @@ impl From<SpectrogramTargets> for SpectrogramPreferences {
     fn from(targets: SpectrogramTargets) -> Self {
         SpectrogramPreferences {
             target_bin_width_hz: targets.target_bin_width,
-            target_memory_mb_per_s_per_msps: targets.target_megabytes_per_second_per_msps,
+            averaging_count: targets.averaging_count,
         }
     }
 }
@@ -146,8 +177,7 @@ impl From<SpectrogramTargets> for SpectrogramPreferences {
 pub enum PreferenceValidationError {
     TargetBinWidthNotFinite,
     TargetBinWidthNotPositive,
-    TargetMemoryNotFinite,
-    TargetMemoryNotPositive,
+    AveragingCountTooSmall,
     ProcessingBatchTargetNotFinite,
     ProcessingBatchTargetNotPositive,
 }
@@ -161,11 +191,8 @@ impl fmt::Display for PreferenceValidationError {
             PreferenceValidationError::TargetBinWidthNotPositive => {
                 write!(f, "target bin width must be greater than zero")
             }
-            PreferenceValidationError::TargetMemoryNotFinite => {
-                write!(f, "target memory usage must be a finite number")
-            }
-            PreferenceValidationError::TargetMemoryNotPositive => {
-                write!(f, "target memory usage must be greater than zero")
+            PreferenceValidationError::AveragingCountTooSmall => {
+                write!(f, "averaging count must be at least 1")
             }
             PreferenceValidationError::ProcessingBatchTargetNotFinite => {
                 write!(f, "processing batch target must be a finite number")
@@ -486,7 +513,7 @@ mod tests {
         let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences, Preferences::default());
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
-        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 1.0);
+        assert_eq!(preferences.spectrogram.averaging_count, 8);
         assert_eq!(preferences.processing_batch_target_ms, 15.0);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -566,7 +593,7 @@ mod tests {
         let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences.version, CURRENT_VERSION);
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 250.0);
-        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 1.0);
+        assert_eq!(preferences.spectrogram.averaging_count, 8);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -576,12 +603,12 @@ mod tests {
         let path = dir.join(PREFERENCES_FILE_NAME);
         fs::write(
             &path,
-            br#"{"version":1,"future_section":{"x":1},"spectrogram":{"target_bin_width_hz":250.0,"target_memory_mb_per_s_per_msps":2.0,"extra":true}}"#,
+            br#"{"version":1,"future_section":{"x":1},"spectrogram":{"target_bin_width_hz":250.0,"averaging_count":4,"extra":true}}"#,
         )
         .unwrap();
         let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 250.0);
-        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 2.0);
+        assert_eq!(preferences.spectrogram.averaging_count, 4);
 
         fs::write(
             &path,
@@ -598,12 +625,28 @@ mod tests {
         let path = dir.join(PREFERENCES_FILE_NAME);
         fs::write(
             &path,
-            br#"{"spectrogram":{"target_bin_width_hz":-5.0,"target_memory_mb_per_s_per_msps":2.0}}"#,
+            br#"{"spectrogram":{"target_bin_width_hz":-5.0,"averaging_count":0}}"#,
         )
         .unwrap();
         let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
-        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 2.0);
+        assert_eq!(preferences.spectrogram.averaging_count, 8);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_memory_target_migrates_to_an_averaging_count() {
+        let dir = temp_dir("legacy-memory");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        fs::write(
+            &path,
+            br#"{"version":1,"spectrogram":{"target_bin_width_hz":250.0,"target_memory_mb_per_s_per_msps":2.0}}"#,
+        )
+        .unwrap();
+        let preferences = store_in(&dir).load().preferences;
+        assert_eq!(preferences.version, CURRENT_VERSION);
+        assert_eq!(preferences.spectrogram.target_bin_width_hz, 250.0);
+        assert_eq!(preferences.spectrogram.averaging_count, 4);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -615,7 +658,7 @@ mod tests {
             version: CURRENT_VERSION,
             spectrogram: SpectrogramPreferences {
                 target_bin_width_hz: 125.0,
-                target_memory_mb_per_s_per_msps: 4.0,
+                averaging_count: 2,
             },
             ..Preferences::default()
         };
@@ -635,7 +678,7 @@ mod tests {
         let updated = Preferences {
             spectrogram: SpectrogramPreferences {
                 target_bin_width_hz: 250.0,
-                target_memory_mb_per_s_per_msps: 8.0,
+                averaging_count: 1,
             },
             ..Preferences::default()
         };
@@ -676,11 +719,7 @@ mod tests {
                 ..SpectrogramPreferences::default()
             },
             SpectrogramPreferences {
-                target_memory_mb_per_s_per_msps: 0.0,
-                ..SpectrogramPreferences::default()
-            },
-            SpectrogramPreferences {
-                target_memory_mb_per_s_per_msps: f64::NAN,
+                averaging_count: 0,
                 ..SpectrogramPreferences::default()
             },
         ] {
@@ -733,17 +772,10 @@ mod tests {
             ),
             (
                 SpectrogramPreferences {
-                    target_memory_mb_per_s_per_msps: f64::NAN,
+                    averaging_count: 0,
                     ..valid
                 },
-                PreferenceValidationError::TargetMemoryNotFinite,
-            ),
-            (
-                SpectrogramPreferences {
-                    target_memory_mb_per_s_per_msps: 0.0,
-                    ..valid
-                },
-                PreferenceValidationError::TargetMemoryNotPositive,
+                PreferenceValidationError::AveragingCountTooSmall,
             ),
         ];
 
@@ -757,20 +789,21 @@ mod tests {
         let preferences = Preferences {
             spectrogram: SpectrogramPreferences {
                 target_bin_width_hz: 125.0,
-                target_memory_mb_per_s_per_msps: 4.0,
+                averaging_count: 4,
             },
             ..Preferences::default()
         };
         let targets = preferences.spectrogram_targets();
         assert_eq!(targets.target_bin_width, 125.0);
-        assert_eq!(targets.target_megabytes_per_second_per_msps, 4.0);
+        assert_eq!(targets.averaging_count, 4);
     }
 
     #[test]
     fn newer_version_file_is_preserved_instead_of_overwritten() {
         let dir = temp_dir("newer-version");
         let path = dir.join(PREFERENCES_FILE_NAME);
-        let newer = br#"{"version":2,"spectrogram":{"target_bin_width_hz":250.0,"target_memory_mb_per_s_per_msps":4.0}}"#;
+        let newer =
+            br#"{"version":3,"spectrogram":{"target_bin_width_hz":250.0,"averaging_count":4}}"#;
         fs::write(&path, newer).unwrap();
 
         let store = store_in(&dir);
@@ -778,7 +811,7 @@ mod tests {
         assert_eq!(loaded.preferences, Preferences::default());
         assert_eq!(
             loaded.status,
-            PreferencesLoadStatus::UnsupportedVersion { found: 2 }
+            PreferencesLoadStatus::UnsupportedVersion { found: 3 }
         );
 
         // A save (for example the shutdown save) must leave the newer file

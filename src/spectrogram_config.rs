@@ -7,8 +7,8 @@ use std::fmt;
 
 /// Default target bin width in Hz.
 pub const DEFAULT_TARGET_BIN_WIDTH: f64 = 500.0;
-/// Default target memory use in MB/s per MSPS.
-pub const DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS: f64 = 1.0;
+/// Default averaging count (frames per display row).
+pub const DEFAULT_AVERAGING_COUNT: usize = 8;
 
 /// Rows per waterfall tile. The tile must fit in one storage buffer binding.
 pub const SEGMENT_HEIGHT: u32 = 256;
@@ -93,15 +93,15 @@ impl std::error::Error for SpectrogramSettingError {}
 pub struct SpectrogramTargets {
     /// Target frequency resolution: `sample_rate / fft_size <= target_bin_width`.
     pub target_bin_width: f64,
-    /// Target display-row storage: MB/s per MSPS.
-    pub target_megabytes_per_second_per_msps: f64,
+    /// Number of STFT frames averaged into each display row.
+    pub averaging_count: usize,
 }
 
 impl Default for SpectrogramTargets {
     fn default() -> Self {
         SpectrogramTargets {
             target_bin_width: DEFAULT_TARGET_BIN_WIDTH,
-            target_megabytes_per_second_per_msps: DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS,
+            averaging_count: DEFAULT_AVERAGING_COUNT,
         }
     }
 }
@@ -112,7 +112,7 @@ impl SpectrogramTargets {
     pub fn resolve(&self, sample_rate: f64) -> (usize, usize) {
         (
             resolve_fft_size(sample_rate, self.target_bin_width),
-            resolve_averaging_count(self.target_megabytes_per_second_per_msps),
+            self.averaging_count.max(1),
         )
     }
 }
@@ -141,14 +141,18 @@ pub fn resolve_fft_size(sample_rate: f64, target_bin_width: f64) -> usize {
         .max(MIN_FFT_SIZE)
 }
 
-/// Number of STFT spectra averaged into one display row.
+/// Retained-row data rate for an averaging count, in MB/s per MSPS.
 ///
 /// A clip emits `sample_rate / (fft_size / 2) / averaging_count` rows per
 /// second, each `fft_size * 4` bytes, so steady-state row storage is about
 /// `8 * sample_rate / averaging_count` bytes per second, independent of FFT
-/// size. Solving for the memory target gives
-/// `averaging_count ≈ 8 / target_MB_per_s_per_MSPS`, rounded to an integer at
-/// least 1.
+/// size.
+pub fn retained_row_mb_per_s_per_msps(averaging_count: usize) -> f64 {
+    8.0 / averaging_count.max(1) as f64
+}
+
+/// Number of STFT spectra averaged into one display row resolved from a
+/// retained-row target in MB/s per MSPS. Used to migrate legacy preferences.
 pub fn resolve_averaging_count(target_megabytes_per_second_per_msps: f64) -> usize {
     if !target_megabytes_per_second_per_msps.is_finite()
         || target_megabytes_per_second_per_msps <= 0.0
@@ -611,10 +615,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_targets_are_500_hz_and_1_mb_per_msps() {
+    fn default_targets_are_500_hz_and_8_frames() {
         let targets = SpectrogramTargets::default();
         assert_eq!(targets.target_bin_width, 500.0);
-        assert_eq!(targets.target_megabytes_per_second_per_msps, 1.0);
+        assert_eq!(targets.averaging_count, 8);
+        assert_eq!(retained_row_mb_per_s_per_msps(8), 1.0);
     }
 
     #[test]
@@ -839,7 +844,7 @@ mod tests {
         // is 268435456 bytes, above a typical 128 MiB binding limit.
         let targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let limit = 128 * 1024 * 1024;
         assert_eq!(resolve_fft_size(20e6, 100.0), 262_144);
@@ -851,10 +856,10 @@ mod tests {
     }
 
     #[test]
-    fn device_resolution_clamps_a_tiny_memory_target() {
+    fn device_resolution_clamps_an_oversized_averaging_count() {
         let targets = SpectrogramTargets {
             target_bin_width: 500.0,
-            target_megabytes_per_second_per_msps: 0.001,
+            averaging_count: 8000,
         };
         let limit = 128 * 1024 * 1024;
         assert_eq!(resolve_averaging_count(0.001), 8000);

@@ -24,7 +24,7 @@ use crate::document::{ActiveDocument, ClipId, ProcessorId, RecordingId};
 use crate::hardware::{HardwareParams, SignalSource};
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
-use crate::spectrogram_config::resolve_averaging_count;
+use crate::spectrogram_config::retained_row_mb_per_s_per_msps;
 use crate::ui::Viewport;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -236,7 +236,7 @@ pub enum CoreCommand {
     PreferencesGet,
     PreferencesSet {
         target_bin_width_hz: Option<f64>,
-        target_memory_mb_per_s_per_msps: Option<f64>,
+        averaging_count: Option<usize>,
         processing_batch_target_ms: Option<f64>,
     },
     /// Render a clip's classic spectrogram to a PNG on the headless GPU.
@@ -754,6 +754,27 @@ impl Core {
         Ok(())
     }
 
+    /// Clear all clips and the processors bound to specific clips, keeping
+    /// processors that apply to all matching clips. Resets the playhead and
+    /// analysis for a fresh loop recording without replacing the document or
+    /// restarting IDs.
+    pub fn clear_clips_for_loop_recording(&mut self) {
+        self.document.clear_clips_and_specific_processors();
+        if let Some(analysis) = &mut self.analysis {
+            analysis.reset();
+        }
+        self.playback_state = None;
+        self.playhead = 0.0;
+        self.last_clip_count = 0;
+        self.pending_expiry = None;
+        self.analysis_wait = None;
+        self.last_active_streams.clear();
+        self.agent_transport = false;
+        self.transport_token = self.transport_token.wrapping_add(1);
+        self.last_stopped_recording = None;
+        self.bump_generation();
+    }
+
     pub fn open_document(&mut self, path: &std::path::Path) -> Result<(), CoreError> {
         // Load before stopping so a bad path leaves an active recording alone.
         let document = ActiveDocument::load_from_file(path).map_err(|error| CoreError::Io {
@@ -942,6 +963,7 @@ impl Core {
                 for clip_id in &deleted {
                     self.document.document.clips.remove(clip_id);
                 }
+                self.document.document.remove_processors_for_missing_clips();
                 self.bump_generation();
                 Ok(json!({
                     "deleted": deleted,
@@ -983,15 +1005,15 @@ impl Core {
             CoreCommand::PreferencesGet => Ok(preferences_json(&self.preferences)),
             CoreCommand::PreferencesSet {
                 target_bin_width_hz,
-                target_memory_mb_per_s_per_msps,
+                averaging_count,
                 processing_batch_target_ms,
             } => {
                 let mut spectrogram = self.preferences.spectrogram;
                 if let Some(value) = target_bin_width_hz {
                     spectrogram.target_bin_width_hz = value;
                 }
-                if let Some(value) = target_memory_mb_per_s_per_msps {
-                    spectrogram.target_memory_mb_per_s_per_msps = value;
+                if let Some(value) = averaging_count {
+                    spectrogram.averaging_count = value;
                 }
                 spectrogram.validate().map_err(|error| {
                     CoreError::invalid(format!("invalid spectrogram preference: {error}"))
@@ -1960,8 +1982,7 @@ impl Core {
             "processors": self.processors_json(),
             "spectrogram_targets": {
                 "target_bin_width_hz": self.document.spectrogram_targets.target_bin_width,
-                "target_memory_mb_per_s_per_msps":
-                    self.document.spectrogram_targets.target_megabytes_per_second_per_msps,
+                "averaging_count": self.document.spectrogram_targets.averaging_count,
             },
             "playback": self.playback_json(),
         })
@@ -2014,15 +2035,13 @@ fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -
 }
 
 pub fn preferences_json(preferences: &Preferences) -> Value {
-    let averaging_count =
-        resolve_averaging_count(preferences.spectrogram.target_memory_mb_per_s_per_msps);
     json!({
         "version": preferences.version,
         "spectrogram": {
             "target_bin_width_hz": preferences.spectrogram.target_bin_width_hz,
-            "target_memory_mb_per_s_per_msps":
-                preferences.spectrogram.target_memory_mb_per_s_per_msps,
-            "resolved_averaging_count": averaging_count,
+            "averaging_count": preferences.spectrogram.averaging_count,
+            "retained_row_mb_per_s_per_msps":
+                retained_row_mb_per_s_per_msps(preferences.spectrogram.averaging_count),
         },
         "processing_batch_target_ms": preferences.effective_processing_batch_target_ms(),
         "processing_batch_target_bounds_ms": {
@@ -2487,11 +2506,12 @@ mod tests {
         let mut core = Core::without_gpu(None);
         let reply = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(250.0),
-            target_memory_mb_per_s_per_msps: Some(2.0),
+            averaging_count: Some(4),
             processing_batch_target_ms: Some(30.0),
         });
         assert!(reply.is_ok());
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
+        assert_eq!(core.document.spectrogram_targets.averaging_count, 4);
         assert_eq!(core.preferences.processing_batch_target_ms, 30.0);
 
         // The batch target is not document state: changing it leaves the
@@ -2500,7 +2520,7 @@ mod tests {
         assert!(
             core.execute(CoreCommand::PreferencesSet {
                 target_bin_width_hz: None,
-                target_memory_mb_per_s_per_msps: None,
+                averaging_count: None,
                 processing_batch_target_ms: Some(5.0),
             })
             .is_ok()
@@ -2510,7 +2530,7 @@ mod tests {
 
         let bad = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(0.0),
-            target_memory_mb_per_s_per_msps: None,
+            averaging_count: None,
             processing_batch_target_ms: None,
         });
         assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
@@ -2532,6 +2552,121 @@ mod tests {
 
         assert!(core.remove_processor(processor_id).is_some());
         assert_eq!(core.generation, generation + 1);
+    }
+
+    #[test]
+    fn loop_recording_clear_keeps_processors_for_all_clips() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Clip, ClipDescriptor};
+        use crate::processor::SpecificProcessorParameters;
+
+        let mut core = Core::without_gpu(None);
+        let clip_id = 7;
+        core.document.document.clips.insert(
+            clip_id,
+            Arc::new(Clip {
+                descriptor: ClipDescriptor {
+                    name: "Clip".into(),
+                    frequency: 0.0,
+                    sample_rate: 128.0,
+                    reference_time: 0.0,
+                    chunk_size: 128,
+                    fft_size: 128,
+                    averaging_count: 2,
+                },
+                chunks: ChunkedDeque::new(),
+            }),
+        );
+        let all_clips = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        let specific = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        core.document
+            .document
+            .processors
+            .get_mut(&specific)
+            .unwrap()
+            .associated_clip = Some(clip_id);
+        core.playhead = 12.0;
+        let generation = core.generation;
+
+        core.clear_clips_for_loop_recording();
+
+        assert!(core.document.document.clips.is_empty());
+        assert!(core.document.active_clips.is_empty());
+        assert!(core.document.document.processors.contains_key(&all_clips));
+        assert!(!core.document.document.processors.contains_key(&specific));
+        assert_eq!(core.document.document.processors.len(), 1);
+        assert_eq!(core.playhead, 0.0);
+        assert!(core.generation > generation);
+    }
+
+    #[test]
+    fn deleting_clips_removes_their_associated_processors() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Clip, ClipDescriptor};
+        use crate::processor::SpecificProcessorParameters;
+
+        fn clip() -> Arc<Clip> {
+            Arc::new(Clip {
+                descriptor: ClipDescriptor {
+                    name: "Clip".into(),
+                    frequency: 0.0,
+                    sample_rate: 128.0,
+                    reference_time: 0.0,
+                    chunk_size: 128,
+                    fft_size: 128,
+                    averaging_count: 2,
+                },
+                chunks: ChunkedDeque::new(),
+            })
+        }
+
+        let mut core = Core::without_gpu(None);
+        core.document.document.clips.insert(1, clip());
+        core.document.document.clips.insert(2, clip());
+        let all_clips = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        let first = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        let second = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        core.document
+            .document
+            .processors
+            .get_mut(&first)
+            .unwrap()
+            .associated_clip = Some(1);
+        core.document
+            .document
+            .processors
+            .get_mut(&second)
+            .unwrap()
+            .associated_clip = Some(2);
+
+        let generation = core.generation;
+        core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![1],
+            generation: Some(generation),
+        })
+        .unwrap();
+
+        assert!(!core.document.document.clips.contains_key(&1));
+        assert!(!core.document.document.processors.contains_key(&first));
+        assert!(core.document.document.processors.contains_key(&all_clips));
+        assert!(core.document.document.processors.contains_key(&second));
+
+        // Canvas/keyboard deletion follows the same rule.
+        let mut selection = std::collections::BTreeSet::from([2]);
+        assert!(core.document.delete_selection(&mut selection));
+        assert!(core.document.document.clips.is_empty());
+        assert!(!core.document.document.processors.contains_key(&second));
+        assert!(core.document.document.processors.contains_key(&all_clips));
     }
 
     #[test]

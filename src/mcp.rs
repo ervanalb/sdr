@@ -1388,10 +1388,7 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         "preferences_get" => CoreCommand::PreferencesGet,
         "preferences_set" => CoreCommand::PreferencesSet {
             target_bin_width_hz: optional_f64(arguments, "target_bin_width_hz")?,
-            target_memory_mb_per_s_per_msps: optional_f64(
-                arguments,
-                "target_memory_mb_per_s_per_msps",
-            )?,
+            averaging_count: optional_usize(arguments, "averaging_count")?,
             processing_batch_target_ms: optional_f64(arguments, "processing_batch_target_ms")?,
         },
         "spectrogram_render_png" => CoreCommand::SpectrogramRenderPng {
@@ -1903,7 +1900,7 @@ pub fn tools() -> Value {
             "inputSchema": schema_object(
                 json!({
                     "target_bin_width_hz": { "type": "number", "description": "Target spectrogram bin width in Hz." },
-                    "target_memory_mb_per_s_per_msps": { "type": "number", "description": "Retained-row target memory in MB/s per MSPS." },
+                    "averaging_count": { "type": "integer", "minimum": 1, "description": "Number of STFT frames averaged into each display row." },
                     "processing_batch_target_ms": { "type": "number", "description": "Maximum IQ span grouped into one GPU submission, in milliseconds (5-200). Scheduling only; never changes DSP output." },
                 }),
                 json!([]),
@@ -2056,10 +2053,16 @@ mod tests {
         let prefs = execute_tool(
             &mut core,
             "preferences_set",
-            &json!({ "target_bin_width_hz": 250.0, "processing_batch_target_ms": 30.0 }),
+            &json!({
+                "target_bin_width_hz": 250.0,
+                "averaging_count": 4,
+                "processing_batch_target_ms": 30.0,
+            }),
         )
         .unwrap();
         assert_eq!(prefs["spectrogram"]["target_bin_width_hz"], 250.0);
+        assert_eq!(prefs["spectrogram"]["averaging_count"], 4);
+        assert_eq!(prefs["spectrogram"]["retained_row_mb_per_s_per_msps"], 2.0);
         assert_eq!(prefs["processing_batch_target_ms"], 30.0);
 
         // Out-of-range values clamp to the documented bounds.

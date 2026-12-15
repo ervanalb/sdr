@@ -115,12 +115,20 @@ impl FmProcessorParameters {
 
         ui.label("Frequency:");
         changed |= ui
-            .add(frequency_drag_value(&mut self.frequency, 0.0..=f64::MAX))
+            .add(frequency_drag_value(
+                &mut self.frequency,
+                0.0..=f64::MAX,
+                None,
+            ))
             .changed();
 
         ui.label("Bandwidth:");
         changed |= ui
-            .add(frequency_drag_value(&mut self.bandwidth, 0.0..=f64::MAX))
+            .add(frequency_drag_value(
+                &mut self.bandwidth,
+                0.0..=f64::MAX,
+                None,
+            ))
             .changed();
 
         ui.label("Squelch (dB):");
