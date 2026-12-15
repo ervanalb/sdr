@@ -189,6 +189,17 @@ impl SdrApp {
         )
     }
 
+    /// Drain commands queued by the MCP server for this live session, then run
+    /// the document-epoch branch. This is exactly what a GUI frame does before
+    /// drawing; `SdrApp::ui` calls it, and tests drive it on a constructed app
+    /// because building an eframe/wgpu frame needs a window and display.
+    fn pump_document_commands(&mut self) -> bool {
+        if let Some(receiver) = &self.command_receiver {
+            drain_commands(receiver, &mut self.core);
+        }
+        self.sync_document_epoch()
+    }
+
     fn open_preferences_window(&mut self) {
         self.preferences_window_open = true;
         self.preferences_bin_width_text =
@@ -878,13 +889,9 @@ impl eframe::App for SdrApp {
         }
 
         // Execute commands queued by the MCP server for this live session
-        // before ticking, then run one core tick.
-        if let Some(receiver) = &self.command_receiver {
-            drain_commands(receiver, &mut self.core);
-        }
-        // An MCP document_new/document_open replaced the document; reset GUI
-        // state before drawing this frame's new document.
-        self.sync_document_epoch();
+        // before ticking, then run one core tick. A command may replace the
+        // document; reset GUI state before drawing this frame's new document.
+        self.pump_document_commands();
         let dt = self.core.tick();
 
         if self.core.shutdown_requested {
@@ -1671,6 +1678,105 @@ mod tests {
             &mut clip_settings_window_open,
             &mut document_switch_error,
         ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Build the real `SdrApp` without an eframe/wgpu frame. The GUI-owned
+    /// fields are exactly what `SdrApp::new` builds; only the window-backed
+    /// frame is absent, so tests can drive the real command/epoch branch.
+    fn test_app(core: Core, command_receiver: Option<Receiver<CoreJob>>) -> SdrApp {
+        const BANDS_JSON: &str = include_str!("../../bands.json");
+        let bands_info: BandsInfo = serde_json::from_str(BANDS_JSON).unwrap();
+        let preferences = core.preferences.clone();
+        let seen_document_epoch = core.document_epoch;
+        SdrApp {
+            core,
+            command_receiver,
+            seen_document_epoch,
+            viewport_state: Viewport::new(),
+            document_graphics: DocumentGraphics::new(),
+            processor_graphics: ProcessorGraphics::new(),
+            bands_info,
+            channels: ChannelPlanCatalog::system(),
+            loop_confirmation_pending: None,
+            delete_confirmation_processor: None,
+            preferences_window_open: false,
+            preferences_bin_width_text: preferences_text(
+                preferences.spectrogram.target_bin_width_hz,
+            ),
+            preferences_memory_text: preferences_text(
+                preferences.spectrogram.target_memory_mb_per_s_per_msps,
+            ),
+            preferences_error: None,
+            clip_settings_error: None,
+            clip_settings_window_open: false,
+            document_switch_error: None,
+        }
+    }
+
+    /// The real `SdrApp` epoch branch (drain commands, compare the document
+    /// epoch, reset every per-document GUI field) must fire when an MCP
+    /// `document_open` replaces the document. This drives the same method
+    /// `SdrApp::ui` calls; only constructing the eframe/wgpu frame is skipped,
+    /// which needs a window and display.
+    #[test]
+    fn sdr_app_epoch_branch_resets_stale_gui_state_after_mcp_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdr-gui-app-epoch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.sdr");
+        sdr::document::ActiveDocument::new()
+            .save_to_file(&path)
+            .unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = CoreHandle::new(sender);
+        let mut app = test_app(Core::without_gpu(None), Some(receiver));
+        let seen_epoch = app.seen_document_epoch;
+
+        // Seed every stale per-document field the reset must clear: a canvas
+        // selection and draw order, a pending delete confirmation and loop
+        // action, and an open clip-settings overlay with its error.
+        app.document_graphics.selected.insert(7);
+        app.document_graphics.hovered.insert(9);
+        app.document_graphics.draw_order.push(7);
+        app.delete_confirmation_processor = Some((3, "Old".to_string()));
+        app.loop_confirmation_pending = Some(PendingLoopAction::Play);
+        app.clip_settings_error = Some("old error".to_string());
+        app.clip_settings_window_open = true;
+        app.document_switch_error = Some("old switch error".to_string());
+
+        // `document_open` runs through the same command channel the GUI drains.
+        let call = std::thread::spawn(move || handle.call(CoreCommand::DocumentOpen { path }));
+        let mut reset = false;
+        while !call.is_finished() {
+            reset |= app.pump_document_commands();
+            std::thread::yield_now();
+        }
+        reset |= app.pump_document_commands();
+        call.join().unwrap().unwrap();
+
+        assert!(reset, "the app epoch branch never reset the GUI state");
+        assert_ne!(app.core.document_epoch, seen_epoch);
+        assert_eq!(app.seen_document_epoch, app.core.document_epoch);
+        assert!(app.document_graphics.selected.is_empty());
+        assert!(app.document_graphics.hovered.is_empty());
+        assert!(app.document_graphics.draw_order.is_empty());
+        assert!(app.delete_confirmation_processor.is_none());
+        assert!(app.loop_confirmation_pending.is_none());
+        assert!(app.clip_settings_error.is_none());
+        assert!(!app.clip_settings_window_open);
+        assert!(app.document_switch_error.is_none());
+
+        // A second frame on the same epoch must not reset again.
+        assert!(!app.pump_document_commands());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
