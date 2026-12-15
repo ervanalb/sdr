@@ -31,7 +31,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 /// Length of the loop buffer in seconds.
@@ -205,9 +207,20 @@ pub enum CoreCommand {
 
 pub type CoreReply = Result<Value, CoreError>;
 
+/// How long a frontend thread waits for the owner to execute a command.
+const CORE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Lifecycle of one queued command. The caller and the owner race to transition
+// it out of `QUEUED`; only the winner may execute or cancel.
+const JOB_QUEUED: u8 = 0;
+const JOB_RUNNING: u8 = 1;
+const JOB_DONE: u8 = 2;
+const JOB_CANCELLED: u8 = 3;
+
 pub struct CoreJob {
     pub command: CoreCommand,
     pub reply: Sender<CoreReply>,
+    state: Arc<AtomicU8>,
 }
 
 /// A cloneable handle used by frontend threads to submit commands to the
@@ -224,28 +237,79 @@ impl CoreHandle {
 
     /// Submit a command and wait for the owner to execute it. The timeout
     /// keeps a stalled/closed frontend from hanging an MCP client.
+    ///
+    /// A timed-out job is cancelled if the owner has not started it, so a
+    /// command reported as "cancelled before execution" definitely did not
+    /// mutate state. If the owner had already started, the error says the
+    /// outcome is unknown: callers must not blindly retry a mutating command,
+    /// because the first attempt may still apply. Re-read state with a query
+    /// command (for example `document_get_state`) before deciding to retry.
     pub fn call(&self, command: CoreCommand) -> CoreReply {
+        self.call_with_timeout(command, CORE_CALL_TIMEOUT)
+    }
+
+    fn call_with_timeout(&self, command: CoreCommand, timeout: Duration) -> CoreReply {
         let (reply, receiver) = mpsc::channel();
-        if self.sender.send(CoreJob { command, reply }).is_err() {
+        let state = Arc::new(AtomicU8::new(JOB_QUEUED));
+        if self
+            .sender
+            .send(CoreJob {
+                command,
+                reply,
+                state: Arc::clone(&state),
+            })
+            .is_err()
+        {
             return Err(CoreError::Unavailable {
                 message: "core command loop is not running".to_string(),
             });
         }
-        receiver
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| {
-                Err(CoreError::Unavailable {
-                    message: "core did not respond within 30 s".to_string(),
-                })
-            })
+        match receiver.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(RecvTimeoutError::Timeout) => {
+                let seconds = timeout.as_secs_f64();
+                match state.compare_exchange(
+                    JOB_QUEUED,
+                    JOB_CANCELLED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => Err(CoreError::Unavailable {
+                        message: format!(
+                            "core did not respond within {seconds:.1} s; \
+                             the command was cancelled before execution"
+                        ),
+                    }),
+                    Err(_) => Err(CoreError::Unavailable {
+                        message: format!(
+                            "core did not respond within {seconds:.1} s; \
+                             the command may still execute (outcome unknown)"
+                        ),
+                    }),
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CoreError::Unavailable {
+                message: "core dropped the command without replying; outcome unknown".to_string(),
+            }),
+        }
     }
 }
 
-/// Execute every queued command, returning how many were handled.
+/// Execute every queued command, returning how many were handled. Jobs whose
+/// caller has already timed out are skipped instead of being applied later.
 pub fn drain_commands(receiver: &Receiver<CoreJob>, core: &mut Core) -> usize {
     let mut handled = 0;
     while let Ok(job) = receiver.try_recv() {
+        if job
+            .state
+            .compare_exchange(JOB_QUEUED, JOB_RUNNING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // The caller gave up and cancelled this job before it started.
+            continue;
+        }
         let reply = core.execute(job.command);
+        job.state.store(JOB_DONE, Ordering::SeqCst);
         let _ = job.reply.send(reply);
         handled += 1;
     }
@@ -1439,6 +1503,57 @@ mod tests {
     use super::*;
     use crate::analysis::AnalysisError;
     use crate::hardware::SyntheticSource;
+
+    #[test]
+    fn timed_out_command_is_cancelled_before_the_owner_runs_it() {
+        let (sender, receiver) = mpsc::channel();
+        let handle = CoreHandle::new(sender);
+        let mut core = Core::without_gpu(None);
+
+        let error = handle
+            .call_with_timeout(CoreCommand::DocumentNew, Duration::from_millis(20))
+            .unwrap_err();
+        match error {
+            CoreError::Unavailable { message } => assert!(
+                message.contains("cancelled before execution"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+
+        // The owner drains after the caller gave up: the job must be skipped.
+        assert_eq!(drain_commands(&receiver, &mut core), 0);
+        assert_eq!(core.generation, 0);
+        assert!(core.document.document.clips.is_empty());
+    }
+
+    #[test]
+    fn timed_out_command_already_running_reports_outcome_unknown() {
+        let (sender, receiver) = mpsc::channel();
+        let handle = CoreHandle::new(sender);
+        let owner = std::thread::spawn(move || {
+            let job = receiver.recv().unwrap();
+            // Claim the job first, as the owner does before executing.
+            job.state.store(JOB_RUNNING, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            let mut core = Core::without_gpu(None);
+            let reply = core.execute(job.command);
+            assert_eq!(core.generation, 1);
+            let _ = job.reply.send(reply);
+        });
+
+        let error = handle
+            .call_with_timeout(CoreCommand::DocumentNew, Duration::from_millis(10))
+            .unwrap_err();
+        match error {
+            CoreError::Unavailable { message } => assert!(
+                message.contains("outcome unknown"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        owner.join().unwrap();
+    }
 
     #[test]
     fn analysis_failure_is_reported_in_app_status() {
