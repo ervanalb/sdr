@@ -1280,6 +1280,37 @@ impl ClipChain {
         self.channels.is_empty()
     }
 
+    /// The first live chunk index the current replay session must reach. The
+    /// replay span is `first..frontier`; the channel is caught up once it has
+    /// processed the last replay chunk.
+    fn replay_frontier(&self) -> Option<isize> {
+        Some(self.first_chunk_index? + self.replay_target? as isize)
+    }
+
+    /// Close the active replay session once every chunk of its span has been
+    /// processed, even if no live chunk ever arrives at the frontier.
+    ///
+    /// A replay normally ends when its owner enqueues the chunk at the live
+    /// frontier. On an idle active clip (paused source, fully retained span)
+    /// that chunk never exists, so the owner would stay in `replaying` for as
+    /// long as the recording remains active. A flush has delivered all queued
+    /// replay work; if the high-water mark covers `frontier - 1`, the owner has
+    /// caught up and is functionally identical to having seen the frontier.
+    /// Deferred joiners are kept: they still owe their serialized session.
+    fn complete_replay_if_caught_up(&mut self) {
+        let Some(frontier) = self.replay_frontier() else {
+            return;
+        };
+        let Some(processed) = self.replay_processed else {
+            return;
+        };
+        if processed + 1 < frontier {
+            return;
+        }
+        self.replaying
+            .retain(|channel_id| self.deferred_replays.contains_key(channel_id));
+    }
+
     /// Change the maximum span of one submission without resetting any DSP
     /// state. Buffers grow lazily on the next flush if the new target needs
     /// more room; a smaller target keeps the existing allocation.
@@ -1645,6 +1676,9 @@ impl ClipChain {
     /// more submissions, never a larger batch.
     fn flush(&mut self) {
         self.flush_pending();
+        // An idle active clip never delivers the chunk at the replay frontier,
+        // so close the session here as soon as all of its span is processed.
+        self.complete_replay_if_caught_up();
         // A deferred serialized replay needs the active session's queued work
         // delivered first, and a flush is a safe point to reset the front end:
         // every processor has already queued the chunk the worker delivered.
@@ -4785,6 +4819,139 @@ mod tests {
             chain.next_chunk_index,
             Some(CHUNKS as isize),
             "late join after a flush left the chunk index behind the frontier"
+        );
+    }
+
+    /// Ticket 0128: an active but idle clip never delivers a chunk at the
+    /// replay frontier. The active session must still complete once all of its
+    /// retained span has been processed, so a later joiner's serialized replay
+    /// starts without any new chunk arriving.
+    #[test]
+    fn fm_idle_active_clip_late_join_completes_without_new_chunk() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM idle-clip late-join test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        // Longer than the production flush cadence, with no chunk past the
+        // frontier: the source is paused, so `chunks_processed` never advances.
+        const CHUNKS: usize = 66;
+        const MID: usize = 41;
+        let chunks: Vec<_> = (0..CHUNKS)
+            .map(|index| test_chunk(12_000, index as u32 * 37 + 9))
+            .collect();
+        let parameters_a = fm_parameters(99.4e6);
+        let parameters_b = fm_parameters(100.0e6);
+        let parameters_c = fm_parameters(100.6e6);
+
+        // A processes the whole retained clip and goes idle.
+        let group = crate::processor::new_processor_group();
+        let (a_sender, a_receiver) = channel();
+        let mut a = FmProcessor::new(&parameters_a, a_sender, &device, &queue, group);
+        a.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate() {
+            a.process_chunk(1, index as isize, chunk);
+        }
+        a.flush();
+
+        // B joins and replays part of the span, then flushes. Its target is the
+        // whole live span, but no chunk past it exists.
+        let (b_sender, b_receiver) = channel();
+        let mut b = FmProcessor::new(&parameters_b, b_sender, &device, &queue, group);
+        b.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().take(MID).enumerate() {
+            b.process_chunk(1, index as isize, chunk);
+        }
+        b.flush();
+
+        // C joins behind B's already-flushed span and is deferred.
+        let (c_sender, c_receiver) = channel();
+        let mut c = FmProcessor::new(&parameters_c, c_sender, &device, &queue, group);
+        c.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().enumerate() {
+            c.process_chunk(1, index as isize, chunk);
+        }
+
+        // B finishes its replay. No chunk at `CHUNKS` is ever enqueued.
+        for (index, chunk) in chunks.iter().enumerate().skip(MID) {
+            b.process_chunk(1, index as isize, chunk);
+        }
+        a.flush();
+        b.flush();
+        c.flush();
+
+        let a_output = collect_output(&a_receiver);
+        let b_output = collect_output(&b_receiver);
+        let c_output = collect_output(&c_receiver);
+        assert!(!a_output.0.is_empty(), "early processor produced no IQ");
+        assert!(
+            !b_output.0.is_empty(),
+            "first late processor produced no IQ"
+        );
+        assert!(
+            !c_output.0.is_empty(),
+            "deferred joiner on an idle clip produced no IQ"
+        );
+
+        let solo = |parameters: &FmProcessorParameters| {
+            let group = crate::processor::new_processor_group();
+            let (_, output) = run_composite(
+                &device,
+                &queue,
+                group,
+                &descriptor,
+                std::slice::from_ref(parameters),
+                &chunks,
+            );
+            output.into_iter().next().unwrap()
+        };
+        assert_eq!(
+            a_output.0,
+            solo(&parameters_a).0,
+            "idle replay changed A IQ"
+        );
+        assert_eq!(
+            b_output.0,
+            solo(&parameters_b).0,
+            "idle replay changed B IQ"
+        );
+        assert_eq!(
+            b_output.1,
+            solo(&parameters_b).1,
+            "idle replay changed B audio"
+        );
+        assert_eq!(
+            c_output.0,
+            solo(&parameters_c).0,
+            "deferred joiner on an idle clip differs from solo"
+        );
+        assert_eq!(
+            c_output.1,
+            solo(&parameters_c).1,
+            "deferred joiner audio differs from solo"
+        );
+
+        let chain = a.clips[&1].chain.lock().unwrap();
+        assert!(
+            chain.replaying.is_empty(),
+            "the idle replay session never completed"
+        );
+        assert!(
+            chain.deferred_replays.is_empty(),
+            "the deferred session was never serialized"
+        );
+        assert!(
+            chain.session_raw.is_empty(),
+            "retained span was not released"
+        );
+        assert!(
+            chain.replay_target.is_none() && chain.replay_processed.is_none(),
+            "replay session state leaked after the idle clip completed"
+        );
+        assert_eq!(
+            chain.next_chunk_index,
+            Some(CHUNKS as isize),
+            "no chunk past the frontier should have been consumed"
         );
     }
 
