@@ -10,12 +10,35 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread::JoinHandle,
 };
 
 pub type ProcessorInstanceId = usize;
+
+/// Shared processing epoch used to stop stale work as soon as the document
+/// changes in a way that invalidates processed history.
+///
+/// The owner bumps the epoch and the analysis worker reads it at every chunk
+/// boundary and before flushing. A worker that observes a newer epoch abandons
+/// the rest of its current pass (and any queued work for the older epoch)
+/// without submitting it, then restarts from the newest document snapshot.
+#[derive(Clone, Debug, Default)]
+struct ProcessingEpoch {
+    value: Arc<AtomicU64>,
+}
+
+impl ProcessingEpoch {
+    fn current(&self) -> u64 {
+        self.value.load(Ordering::Acquire)
+    }
+
+    fn bump(&self) -> u64 {
+        self.value.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ClipCursor {
@@ -313,17 +336,25 @@ pub struct Analysis {
     device: wgpu::Device,
     queue: wgpu::Queue,
     prev_document: Document,
+    /// Bumped whenever a document change invalidates processed history, so the
+    /// worker stops stale work immediately instead of at the next chunk event.
+    epoch: ProcessingEpoch,
 }
 
 impl Analysis {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Analysis {
+        let epoch = ProcessingEpoch::default();
+        let worker_epoch = epoch.clone();
         Analysis {
             instance_id_factory: IdFactory::default(),
             processors: BTreeMap::new(),
-            worker: WorkerConnection::spawn(processing_thread_loop),
+            worker: WorkerConnection::spawn(move |receiver| {
+                processing_thread_loop(receiver, worker_epoch)
+            }),
             device,
             queue,
             prev_document: Document::new(),
+            epoch,
         }
     }
 
@@ -348,6 +379,18 @@ impl Analysis {
         &self.queue
     }
 
+    /// Signal that the current processed results are no longer valid.
+    ///
+    /// The epoch bump is observed by the worker at its next chunk boundary:
+    /// it abandons the remaining stale work and does not flush it, then waits
+    /// for the next document snapshot to restart from. Callers that mutate the
+    /// document between core ticks can use this to stop work immediately; the
+    /// next [`Analysis::process`] call restarts from the new state.
+    pub fn invalidate(&self, reason: &str) {
+        let epoch = self.epoch.bump();
+        log::debug!("processing invalidated at epoch {epoch}: {reason}");
+    }
+
     /// Forward the current document to the analysis worker.
     ///
     /// Returns an error if the worker has died. Once failed, processing is
@@ -362,6 +405,13 @@ impl Analysis {
         // the join handle here also detects a death before the next send.
         if let AnalysisStatus::Failed(error) = self.worker.status() {
             return Err(error);
+        }
+
+        // Bump before sending: the worker may still be processing the previous
+        // snapshot and must observe the invalidation without waiting for this
+        // snapshot to be dequeued.
+        if document_invalidates_processing(&self.prev_document, document) {
+            self.invalidate("document change");
         }
 
         let processor_parameters = &document.processors;
@@ -436,6 +486,7 @@ impl Analysis {
             new_processors,
             document: document.clone(),
             active_clips: active_clips.clone(),
+            epoch: self.epoch.current(),
         };
         self.worker.send(msg)?;
         self.prev_document = document.clone();
@@ -455,6 +506,13 @@ impl Analysis {
             return Err(error);
         }
 
+        // Expiry can shift clip start indices or remove clips, invalidating the
+        // cursor and processed history. Signal before sending for the same
+        // reason as `process`.
+        if document_invalidates_processing(&self.prev_document, document) {
+            self.invalidate("document expiry");
+        }
+
         // 1. Call expire on all processor histories
         for processor_state in self.processors.values_mut() {
             processor_state.history.expire(retain_time);
@@ -463,6 +521,7 @@ impl Analysis {
         // 2. Send document snapshot to proecssing thread
         let msg = ProcessingInputMessage::ProcessExpiry {
             document: document.clone(),
+            epoch: self.epoch.current(),
         };
         self.worker.send(msg)?;
         self.prev_document = document.clone();
@@ -507,6 +566,69 @@ fn parameters_require_recreation(
         || current.associated_clip != last.associated_clip
 }
 
+/// Whether moving from `prev` to `current` can invalidate processed history.
+///
+/// This is the owner-side counterpart of the worker's restart check. It is
+/// deliberately a conservative superset: a false positive only abandons a
+/// stale pass, while a false negative is caught by the worker's document diff.
+/// Name-only changes and chunk continuations (recording appends) are not
+/// invalidations, so they preserve the existing behavior.
+fn document_invalidates_processing(prev: &Document, current: &Document) -> bool {
+    if processors_invalidate_processing(&prev.processors, &current.processors) {
+        return true;
+    }
+    if prev.removed_clips(current).next().is_some() || prev.added_clips(current).next().is_some() {
+        return true;
+    }
+    prev.modified_clips(current)
+        .any(|(_clip_id, prev_clip, current_clip)| {
+            let prev = &prev_clip.descriptor;
+            let current = &current_clip.descriptor;
+            if prev.frequency != current.frequency
+                || prev.sample_rate != current.sample_rate
+                || prev.reference_time != current.reference_time
+                || prev.chunk_size != current.chunk_size
+            {
+                return true;
+            }
+
+            let prev_chunks = &prev_clip.chunks;
+            let current_chunks = &current_clip.chunks;
+            if current_chunks.start_index() != prev_chunks.start_index()
+                || current_chunks.end_index() < prev_chunks.end_index()
+            {
+                // The retained region moved (expiry) or shrank.
+                return true;
+            }
+            if current_chunks.end_index() == prev_chunks.end_index() {
+                // The only same-size edit is a content replacement or a
+                // name-only change. This scan is rare and distinguishes them.
+                return !current_chunks.is_continuation_of(prev_chunks);
+            }
+            // Appending chunks (a live recording) is a continuation. Skip the
+            // full comparison here: this path runs every tick while recording.
+            false
+        })
+}
+
+fn processors_invalidate_processing(
+    prev: &BTreeMap<ProcessorId, ProcessorParameters>,
+    current: &BTreeMap<ProcessorId, ProcessorParameters>,
+) -> bool {
+    if prev.len() != current.len() {
+        return true;
+    }
+    prev.iter()
+        .any(|(processor_id, prev)| match current.get(processor_id) {
+            None => true,
+            Some(current) => {
+                prev.enabled != current.enabled
+                    || prev.associated_clip != current.associated_clip
+                    || prev.specific_parameters != current.specific_parameters
+            }
+        })
+}
+
 struct ChildThreadProcessorState {
     processor: Box<dyn Processor>,
     cursor: Cursor,
@@ -528,10 +650,23 @@ enum ProcessingInputMessage {
         new_processors: Vec<(ProcessorInstanceId, Option<ClipId>, Box<dyn Processor>)>,
         document: Document,
         active_clips: BTreeSet<ClipId>,
+        /// Epoch at which this snapshot was produced.
+        epoch: u64,
     },
     ProcessExpiry {
         document: Document,
+        /// Epoch at which this snapshot was produced.
+        epoch: u64,
     },
+}
+
+impl ProcessingInputMessage {
+    fn epoch(&self) -> u64 {
+        match self {
+            ProcessingInputMessage::Process { epoch, .. }
+            | ProcessingInputMessage::ProcessExpiry { epoch, .. } => *epoch,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -541,20 +676,37 @@ enum Event {
     Chunk(ClipId, isize), // ClipId and chunk index
 }
 
-fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage>) {
+fn processing_thread_loop(
+    child_thread_receiver: Receiver<ProcessingInputMessage>,
+    epoch: ProcessingEpoch,
+) {
     let mut prev_document = Document::new();
     let mut prev_active_clips = BTreeSet::new();
     let mut preprocessor_cursor = Cursor::new_empty();
     let mut processors = BTreeMap::<ProcessorInstanceId, ChildThreadProcessorState>::new();
 
-    while let Ok(mut msg) = child_thread_receiver.recv() {
+    'messages: while let Ok(mut msg) = child_thread_receiver.recv() {
         'interrupted: loop {
+            let msg_epoch = msg.epoch();
+            // A message from an older epoch still carries processor lifecycle
+            // changes (add/remove) that the worker must apply, but its
+            // remaining chunks are stale: process the bookkeeping, skip the
+            // pass, and move to the newest queued snapshot.
+            let stale = msg_epoch < epoch.current();
+            if stale {
+                log::debug!(
+                    "discarding stale processing snapshot at epoch {msg_epoch} \
+                     (current epoch {})",
+                    epoch.current()
+                );
+            }
             match msg {
                 ProcessingInputMessage::Process {
                     removed_processors,
                     document: new_document,
                     new_processors,
                     active_clips,
+                    ..
                 } => {
                     // 1. Remove processors
                     for instance_id in removed_processors {
@@ -686,6 +838,7 @@ fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage
                 }
                 ProcessingInputMessage::ProcessExpiry {
                     document: new_document,
+                    ..
                 } => {
                     // 1. Get the document update
                     // and see if we need to restart all processors from the beginning.
@@ -739,10 +892,32 @@ fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage
                 }
             }
 
+            // Apply the bookkeeping above for a stale snapshot, but do not
+            // spend time processing its chunks or flushing its GPU work. The
+            // owner restarts from the newest snapshot.
+            if stale {
+                break;
+            }
+
             // Process from the preprocessor cursor (which will be the earliest)
             let new_document = &prev_document;
             let active_clips = &prev_active_clips;
-            while let Some(event) = preprocessor_cursor.advance(new_document, active_clips) {
+            loop {
+                // Check the epoch before consuming an event so an abandoned
+                // pass never skips a chunk: if newer work has been signalled,
+                // stop here and wait for the newest document snapshot.
+                if epoch.current() != msg_epoch {
+                    log::debug!(
+                        "stopping stale processing pass at epoch {msg_epoch} \
+                         (current epoch {})",
+                        epoch.current()
+                    );
+                    continue 'messages;
+                }
+
+                let Some(event) = preprocessor_cursor.advance(new_document, active_clips) else {
+                    break;
+                };
                 match event {
                     Event::ClipStart(clip_id) => {
                         let clip = new_document.clips.get(&clip_id).unwrap();
@@ -796,18 +971,26 @@ fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage
 
                 // Check for interrupting messages
                 if let Ok(new_msg) = child_thread_receiver.try_recv() {
-                    msg = new_msg;
-                    for processor_state in processors.values_mut() {
-                        processor_state.processor.flush();
+                    // Flushing submits and blocks on queued GPU work. Only do
+                    // that when the current results are still valid; a newer
+                    // epoch means this work is stale and must be dropped.
+                    if new_msg.epoch() <= msg_epoch {
+                        for processor_state in processors.values_mut() {
+                            processor_state.processor.flush();
+                        }
                     }
+                    msg = new_msg;
                     // Continue outer loop to handle new message
                     continue 'interrupted;
                 }
             }
 
-            // Caught up: submit and read back queued GPU work.
-            for processor_state in processors.values_mut() {
-                processor_state.processor.flush();
+            // Caught up: submit and read back queued GPU work, unless the
+            // results were invalidated while this pass was running.
+            if epoch.current() == msg_epoch {
+                for processor_state in processors.values_mut() {
+                    processor_state.processor.flush();
+                }
             }
             break;
         }
@@ -902,23 +1085,277 @@ mod tests {
         new_processors: Vec<(ProcessorInstanceId, Option<ClipId>, Box<dyn Processor>)>,
         document: Document,
     ) -> ProcessingInputMessage {
+        process_message_at_epoch(removed_processors, new_processors, document, 0)
+    }
+
+    fn process_message_at_epoch(
+        removed_processors: Vec<ProcessorInstanceId>,
+        new_processors: Vec<(ProcessorInstanceId, Option<ClipId>, Box<dyn Processor>)>,
+        document: Document,
+        epoch: u64,
+    ) -> ProcessingInputMessage {
         ProcessingInputMessage::Process {
             removed_processors,
             new_processors,
             document,
             active_clips: BTreeSet::new(),
+            epoch,
         }
     }
 
     /// Run the processing thread over `messages`, then disconnect and join.
     fn run_messages(messages: Vec<ProcessingInputMessage>) {
         let (sender, receiver) = channel::<ProcessingInputMessage>();
-        let handle = spawn(move || processing_thread_loop(receiver));
+        let epoch = ProcessingEpoch::default();
+        let handle = spawn(move || processing_thread_loop(receiver, epoch));
         for message in messages {
             sender.send(message).unwrap();
         }
         drop(sender);
         handle.join().unwrap();
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedCall {
+        Reset,
+        Start(ClipId),
+        Chunk(ClipId, isize),
+        End(ClipId),
+        Flush,
+    }
+
+    /// Processor that records every call and can bump the processing epoch
+    /// from inside `process_chunk`, simulating an owner-side invalidation that
+    /// lands while a catch-up pass is running.
+    struct RecordingProcessor {
+        calls: Arc<Mutex<Vec<RecordedCall>>>,
+        epoch: Option<ProcessingEpoch>,
+        bump_on_chunk: usize,
+        chunks_seen: usize,
+        bumped_tx: Option<Sender<()>>,
+    }
+
+    impl RecordingProcessor {
+        fn new(calls: Arc<Mutex<Vec<RecordedCall>>>) -> Self {
+            RecordingProcessor {
+                calls,
+                epoch: None,
+                bump_on_chunk: 0,
+                chunks_seen: 0,
+                bumped_tx: None,
+            }
+        }
+
+        fn record(&self, call: RecordedCall) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl Processor for RecordingProcessor {
+        fn reset(&mut self) {
+            self.record(RecordedCall::Reset);
+        }
+
+        fn start_clip(&mut self, clip_id: ClipId, _descriptor: &ClipDescriptor) {
+            self.record(RecordedCall::Start(clip_id));
+        }
+
+        fn process_chunk(&mut self, clip_id: ClipId, index: isize, _data: &RawIqSamples) {
+            self.chunks_seen += 1;
+            self.record(RecordedCall::Chunk(clip_id, index));
+            if self.chunks_seen == self.bump_on_chunk {
+                if let (Some(epoch), Some(tx)) = (self.epoch.clone(), self.bumped_tx.take()) {
+                    epoch.bump();
+                    tx.send(()).ok();
+                }
+            }
+        }
+
+        fn flush(&mut self) {
+            self.record(RecordedCall::Flush);
+        }
+
+        fn end_clip(&mut self, clip_id: ClipId) {
+            self.record(RecordedCall::End(clip_id));
+        }
+    }
+
+    fn changed_descriptor_clip(document: &mut Document, clip_id: ClipId) {
+        let clip = Arc::make_mut(document.clips.get_mut(&clip_id).unwrap());
+        clip.descriptor.sample_rate *= 0.5;
+    }
+
+    #[test]
+    fn invalidation_stops_stale_pass_without_flushing_and_restarts() {
+        let epoch = ProcessingEpoch::default();
+        let (sender, receiver) = channel::<ProcessingInputMessage>();
+        let worker_epoch = epoch.clone();
+        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (bumped_tx, bumped_rx) = channel::<()>();
+        let mut processor = RecordingProcessor::new(calls.clone());
+        processor.epoch = Some(epoch.clone());
+        processor.bump_on_chunk = 1;
+        processor.bumped_tx = Some(bumped_tx);
+
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![(0, None, Box::new(processor))],
+                test_document(),
+                epoch.current(),
+            ))
+            .unwrap();
+
+        // Wait until the processor has invalidated mid-pass. The new snapshot
+        // is deliberately not queued yet, so the worker must observe the
+        // epoch bump on its own and stop.
+        bumped_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("processor should signal the invalidation");
+
+        // The new document modifies clip 1, which invalidates the cursor and
+        // forces a full restart.
+        let mut changed = test_document();
+        changed_descriptor_clip(&mut changed, 1);
+        sender
+            .send(process_message_at_epoch(
+                vec![],
+                vec![],
+                changed,
+                epoch.current(),
+            ))
+            .unwrap();
+        drop(sender);
+        handle.join().unwrap();
+
+        let calls = calls.lock().unwrap();
+        let reset_at = calls
+            .iter()
+            .position(|call| *call == RecordedCall::Reset)
+            .expect("the changed document must reset processors");
+
+        // The stale pass stopped after its first chunk: the second chunk of
+        // clip 1 and all of clip 2 were never processed, and nothing was
+        // flushed after the invalidation.
+        assert_eq!(
+            &calls[..reset_at],
+            &[RecordedCall::Start(1), RecordedCall::Chunk(1, 0)],
+            "stale work must be dropped, not processed or flushed"
+        );
+
+        // The restarted pass replays the whole final document.
+        assert_eq!(
+            &calls[reset_at + 1..],
+            &[
+                RecordedCall::Start(1),
+                RecordedCall::Chunk(1, 0),
+                RecordedCall::Chunk(1, 1),
+                RecordedCall::End(1),
+                RecordedCall::Start(2),
+                RecordedCall::Chunk(2, 0),
+                RecordedCall::Chunk(2, 1),
+                RecordedCall::End(2),
+                RecordedCall::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_snapshot_is_skipped_but_processor_lifecycle_is_applied() {
+        let epoch = ProcessingEpoch::default();
+        // Simulate the owner bumping the epoch before either snapshot reaches
+        // the worker: both queued snapshots are stale.
+        epoch.bump();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let processor = RecordingProcessor::new(calls.clone());
+
+        let mut changed = test_document();
+        changed.clips.remove(&2);
+        let messages = vec![
+            process_message_at_epoch(
+                vec![],
+                vec![(0, None, Box::new(processor))],
+                test_document(),
+                0,
+            ),
+            process_message_at_epoch(vec![], vec![], changed, epoch.current()),
+        ];
+        let (sender, receiver) = channel::<ProcessingInputMessage>();
+        let worker_epoch = epoch.clone();
+        let handle = spawn(move || processing_thread_loop(receiver, worker_epoch));
+        for message in messages {
+            sender.send(message).unwrap();
+        }
+        drop(sender);
+        handle.join().unwrap();
+
+        // The stale snapshot's clip 2 must never be processed, while the
+        // processor added by that snapshot still exists for the newest one.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                RecordedCall::Start(1),
+                RecordedCall::Chunk(1, 0),
+                RecordedCall::Chunk(1, 1),
+                RecordedCall::End(1),
+                RecordedCall::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn invalidation_predicate_ignores_valid_changes_and_accepts_invalidating_ones() {
+        let base = test_document();
+
+        assert!(!document_invalidates_processing(
+            &Document::new(),
+            &Document::new()
+        ));
+
+        // Appending to a recording clip is a continuation and preserves
+        // current behavior.
+        let mut appended = base.clone();
+        let clip = Arc::make_mut(appended.clips.get_mut(&1).unwrap());
+        clip.chunks.push_back(Chunk::new(RawIqSamples::CF32(
+            vec![Complex::new(1.0, 0.0); clip.descriptor.chunk_size].into_boxed_slice(),
+        )));
+        assert!(!document_invalidates_processing(&base, &appended));
+
+        // A name-only clip change does not affect processed history.
+        let mut renamed = base.clone();
+        Arc::make_mut(renamed.clips.get_mut(&1).unwrap())
+            .descriptor
+            .name = "Renamed".to_string();
+        assert!(!document_invalidates_processing(&base, &renamed));
+
+        // A descriptor change invalidates.
+        let mut changed = base.clone();
+        changed_descriptor_clip(&mut changed, 1);
+        assert!(document_invalidates_processing(&base, &changed));
+
+        // Removing or adding a clip invalidates.
+        let mut removed = base.clone();
+        removed.clips.remove(&2);
+        assert!(document_invalidates_processing(&base, &removed));
+        let mut added = base.clone();
+        added.clips.insert(3, base.clips[&1].clone());
+        assert!(document_invalidates_processing(&base, &added));
+
+        // Processor changes invalidate unless they are name-only.
+        let mut with_processor = base.clone();
+        with_processor.processors.insert(7, parameters(None));
+        assert!(document_invalidates_processing(&base, &with_processor));
+        let mut renamed_processor = with_processor.clone();
+        renamed_processor.processors.get_mut(&7).unwrap().name = "Renamed".to_string();
+        assert!(!document_invalidates_processing(
+            &with_processor,
+            &renamed_processor
+        ));
+        let mut disabled = with_processor.clone();
+        disabled.processors.get_mut(&7).unwrap().enabled = false;
+        assert!(document_invalidates_processing(&with_processor, &disabled));
     }
 
     #[test]
@@ -1054,7 +1491,9 @@ mod tests {
 
     #[test]
     fn live_worker_accepts_messages() {
-        let mut worker = WorkerConnection::spawn(processing_thread_loop);
+        let epoch = ProcessingEpoch::default();
+        let mut worker =
+            WorkerConnection::spawn(move |receiver| processing_thread_loop(receiver, epoch));
         worker
             .send(process_message(vec![], vec![], Document::new()))
             .expect("a live worker must accept messages");
@@ -1081,7 +1520,9 @@ mod tests {
 
     #[test]
     fn processing_thread_assertion_is_surfaced_without_panicking_the_owner() {
-        let mut worker = WorkerConnection::spawn(processing_thread_loop);
+        let epoch = ProcessingEpoch::default();
+        let mut worker =
+            WorkerConnection::spawn(move |receiver| processing_thread_loop(receiver, epoch));
 
         // Seed the worker with an empty document, then send an expiry that
         // adds clips. That trips the worker's internal assertion.
@@ -1091,6 +1532,7 @@ mod tests {
         worker
             .send(ProcessingInputMessage::ProcessExpiry {
                 document: test_document(),
+                epoch: 0,
             })
             .unwrap();
 
@@ -1106,6 +1548,7 @@ mod tests {
         // A later owner send is an ordinary error, not a panic.
         let result = worker.send(ProcessingInputMessage::ProcessExpiry {
             document: Document::new(),
+            epoch: 0,
         });
         assert!(result.is_err());
     }

@@ -582,6 +582,9 @@ pub fn ui(
                     clip_id,
                     proposed_reference_time: clip.descriptor.reference_time,
                 });
+                // Stop stale processing for this edit immediately rather than
+                // waiting for the next core tick to forward the new document.
+                analysis.invalidate("clip drag started");
 
                 // Store drag state back to egui memory
                 ui.ctx().memory_mut(|m| {
@@ -632,6 +635,9 @@ pub fn ui(
                         Arc::make_mut(doc_clip).descriptor.reference_time =
                             state.proposed_reference_time;
                     }
+                    // Invalidate now so the worker stops old work before the
+                    // next core tick forwards the changed document.
+                    analysis.invalidate("clip drag committed");
                     clip_drag_state = None;
                 }
 
