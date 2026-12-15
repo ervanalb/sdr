@@ -619,14 +619,9 @@ impl ClipProcessor {
         fm_perf::bump(Counter::PendingChunks);
         let chunks = pending.fft_chunks;
         if chunks == 0 {
-            self.update_transmission(
-                0.0,
-                pending.chunk_index,
-                Box::new([]),
-                Box::new([]),
-                sender,
-                transmission_id_factory,
-            );
+            // The sub-frame bytes have not completed an FFT frame yet, so no
+            // energy measurement was made. Leaving the squelch state unchanged
+            // keeps an active transmission open across sub-frame chunks.
             return;
         }
 
@@ -715,8 +710,10 @@ impl ClipProcessor {
         }
 
         if istft_rows == 0 {
-            // The inverse transform is still warming up; its state advanced,
-            // but there is nothing to demodulate yet.
+            // The inverse transform is still warming up. Its CPU state and the
+            // matching GPU work have already advanced, so the encoder must
+            // still be submitted; only readback and demodulation are skipped.
+            self.submit_encoder(encoder, chunks_u64, byte_count);
             return;
         }
 
@@ -894,13 +891,7 @@ impl ClipProcessor {
             );
         }
         fm_perf::add(Field::CopyToStaging, copy_start);
-        let submit_start = fm_perf::span();
-        self.queue.submit([encoder.finish()]);
-        fm_perf::add(Field::Submit, submit_start);
-        fm_perf::bump(Counter::Submissions);
-        fm_perf::add_to(Counter::FftChunks, chunks_u64);
-        fm_perf::add_to(Counter::InputBytes, byte_count as u64);
-        fm_perf::max_of(Counter::MaxFftChunksPerSubmission, chunks_u64);
+        self.submit_encoder(encoder, chunks_u64, byte_count);
 
         let mut first_readback = true;
         let iq = if iq_bytes > 0 {
@@ -1023,6 +1014,17 @@ impl ClipProcessor {
                 .ok();
             fm_perf::bump(Counter::PushChunks);
         }
+    }
+
+    /// Submit the recorded GPU chain and account for it in the perf counters.
+    fn submit_encoder(&self, encoder: wgpu::CommandEncoder, chunks: u64, byte_count: usize) {
+        let submit_start = fm_perf::span();
+        self.queue.submit([encoder.finish()]);
+        fm_perf::add(Field::Submit, submit_start);
+        fm_perf::bump(Counter::Submissions);
+        fm_perf::add_to(Counter::FftChunks, chunks);
+        fm_perf::add_to(Counter::InputBytes, byte_count as u64);
+        fm_perf::max_of(Counter::MaxFftChunksPerSubmission, chunks);
     }
 }
 
@@ -2056,6 +2058,181 @@ mod tests {
             }
         }
         output
+    }
+
+    /// Narrow FM channel used by the sub-frame regression tests.
+    const NARROW_BANDWIDTH: f64 = 150e3;
+    /// The headless synthetic source's default chunk size.
+    const SUB_FRAME_CHUNK: usize = 256;
+
+    fn narrow_descriptor(name: &str, chunk_size: usize) -> ClipDescriptor {
+        ClipDescriptor {
+            name: name.into(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 0.0,
+            chunk_size,
+            fft_size: 8192,
+            averaging_count: 8,
+        }
+    }
+
+    fn narrow_parameters() -> FmProcessorParameters {
+        FmProcessorParameters {
+            frequency: 100e6,
+            bandwidth: NARROW_BANDWIDTH,
+            squelch_db: -200.0,
+            squelch_hysteresis_db: 0.0,
+        }
+    }
+
+    fn continuous_tone(len: usize) -> Vec<Complex<f32>> {
+        (0..len)
+            .map(|index| {
+                let phase = std::f32::consts::TAU * 2_000.0 * index as f32 / 2.4e6;
+                Complex::new(0.4 * phase.cos(), 0.4 * phase.sin())
+            })
+            .collect()
+    }
+
+    fn collect_push_chunks(messages: &[FmMessage]) -> (Vec<Complex<f32>>, Vec<f32>) {
+        let mut iq = Vec::new();
+        let mut audio = Vec::new();
+        for message in messages {
+            if let FmMessage::PushChunk {
+                iq_data,
+                audio_data,
+                ..
+            } = message
+            {
+                iq.extend_from_slice(iq_data);
+                audio.extend_from_slice(audio_data);
+            }
+        }
+        (iq, audio)
+    }
+
+    /// A 150 kHz channel at 2.4 MSPS synthesizes 72 samples per FFT chunk, so
+    /// sub-frame document chunks produce no ISTFT output row for many calls.
+    /// The concatenated IQ and audio must match processing the same stream in
+    /// one submission; dropping the zero-row encoders corrupts that state.
+    #[test]
+    fn fm_chain_matches_single_submission_across_zero_row_istft() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM zero-row ISTFT test");
+            return;
+        };
+        let document_chunks = 128;
+        let total = document_chunks * SUB_FRAME_CHUNK;
+        let stream = continuous_tone(total);
+
+        let descriptor = narrow_descriptor("Sub-frame", SUB_FRAME_CHUNK);
+        let mut clip = ClipProcessor::new(&device, &queue, 1, &descriptor, &narrow_parameters())
+            .expect("clip processor");
+        let (mut sender, receiver) = channel();
+        let mut factory = IdFactory::default();
+        let submissions_before = fm_perf::snapshot().counter(Counter::Submissions);
+        for (index, samples) in stream.chunks(SUB_FRAME_CHUNK).enumerate() {
+            let data = RawIqSamples::CF32(samples.to_vec().into_boxed_slice());
+            clip.process_chunk(index as isize, &data, &mut sender, &mut factory);
+            clip.flush(&mut sender, &mut factory);
+        }
+        let submissions = fm_perf::snapshot().counter(Counter::Submissions) - submissions_before;
+        let expected_frames = (total / 1024) as u64;
+        assert!(
+            submissions >= expected_frames,
+            "every completed FFT frame must be submitted, saw {submissions} < {expected_frames}"
+        );
+        let messages: Vec<_> = receiver.try_iter().collect();
+        let (sub_frame_iq, sub_frame_audio) = collect_push_chunks(&messages);
+
+        let reference_descriptor = narrow_descriptor("Reference", total);
+        let mut reference = ClipProcessor::new(
+            &device,
+            &queue,
+            2,
+            &reference_descriptor,
+            &narrow_parameters(),
+        )
+        .expect("reference clip processor");
+        let (mut ref_sender, ref_receiver) = channel();
+        let mut ref_factory = IdFactory::default();
+        reference.process_chunk(
+            0,
+            &RawIqSamples::CF32(stream.into_boxed_slice()),
+            &mut ref_sender,
+            &mut ref_factory,
+        );
+        reference.flush(&mut ref_sender, &mut ref_factory);
+        let reference_messages: Vec<_> = ref_receiver.try_iter().collect();
+        let (reference_iq, reference_audio) = collect_push_chunks(&reference_messages);
+
+        assert!(!reference_iq.is_empty(), "reference should emit IQ");
+        assert_eq!(
+            sub_frame_iq.len(),
+            reference_iq.len(),
+            "IQ sample count differs"
+        );
+        assert_eq!(
+            sub_frame_audio.len(),
+            reference_audio.len(),
+            "audio sample count differs"
+        );
+        assert_eq!(
+            sub_frame_iq, reference_iq,
+            "IQ differs after zero-row ISTFT submissions"
+        );
+        assert_eq!(
+            sub_frame_audio, reference_audio,
+            "audio differs after zero-row ISTFT submissions"
+        );
+    }
+
+    /// Sub-frame chunks must not end an open transmission just because they
+    /// carry no complete FFT frame.
+    #[test]
+    fn fm_chain_keeps_transmission_open_across_sub_frame_chunks() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM sub-frame squelch test");
+            return;
+        };
+        let document_chunks = 128;
+        let total = document_chunks * SUB_FRAME_CHUNK;
+        let stream = continuous_tone(total);
+
+        let descriptor = narrow_descriptor("Sub-frame squelch", SUB_FRAME_CHUNK);
+        let mut clip = ClipProcessor::new(&device, &queue, 1, &descriptor, &narrow_parameters())
+            .expect("clip processor");
+        let (mut sender, receiver) = channel();
+        let mut factory = IdFactory::default();
+        for (index, samples) in stream.chunks(SUB_FRAME_CHUNK).enumerate() {
+            let data = RawIqSamples::CF32(samples.to_vec().into_boxed_slice());
+            clip.process_chunk(index as isize, &data, &mut sender, &mut factory);
+            clip.flush(&mut sender, &mut factory);
+        }
+
+        let messages: Vec<_> = receiver.try_iter().collect();
+        let starts = messages
+            .iter()
+            .filter(|message| matches!(message, FmMessage::StartTransmission { .. }))
+            .count();
+        let ends = messages
+            .iter()
+            .filter(|message| matches!(message, FmMessage::EndTransmission(_)))
+            .count();
+        let pushes = messages
+            .iter()
+            .filter(|message| matches!(message, FmMessage::PushChunk { .. }))
+            .count();
+        assert_eq!(starts, 1, "the tone should open exactly one transmission");
+        assert_eq!(
+            ends, 0,
+            "sub-frame chunks must not close the active transmission"
+        );
+        assert!(
+            pushes > 0,
+            "the transmission should accumulate pushed chunks"
+        );
     }
 
     #[test]
