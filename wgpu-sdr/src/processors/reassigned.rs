@@ -209,6 +209,28 @@ const INCOHERENCE_VARIANCE: f64 = 0.25;
 /// Base rate of a coherent cell, used as the posterior prior.
 const PRIOR_PROBABILITY: f64 = 0.5;
 
+/// Workgroup grid for the confidence pass.
+///
+/// One invocation owns one cell, so [`shared::split_dispatch`] receives the
+/// workgroup count `ceil(cells / WORKGROUP_SIZE)`, not the cell count. The
+/// shader linearizes with
+/// `(workgroup.y * groups.x + workgroup.x) * WORKGROUP_SIZE + local_index`, so
+/// the padded invocation count must fit in a `u32`.
+fn confidence_dispatch(cells: u64, maximum: u32) -> Result<(u32, u32)> {
+    let workgroups = cells.div_ceil(u64::from(WORKGROUP_SIZE));
+    let invocations = workgroups
+        .checked_mul(u64::from(WORKGROUP_SIZE))
+        .ok_or(Error::AddressOverflow {
+            what: "sample index",
+        })?;
+    if invocations > u64::from(u32::MAX) {
+        return Err(Error::AddressOverflow {
+            what: "sample index",
+        });
+    }
+    shared::split_dispatch(workgroups, maximum)
+}
+
 /// WGSL fragment that combines the three spectra into one cell.
 ///
 /// Bindings 5 and 6 hold the windowed and time-ramped spectra written by the
@@ -634,10 +656,7 @@ impl<T> ReassignedSpectrogram<T> {
                 wgpu::BindingResource::Buffer(output_binding),
             ],
         );
-        let (confidence_x, confidence_y) = shared::split_dispatch(
-            u64::from(frames) * u64::from(chunk_samples),
-            self.max_frames,
-        )?;
+        let (confidence_x, confidence_y) = confidence_dispatch(cells, self.max_frames)?;
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1133,6 +1152,27 @@ mod tests {
                 err.emit_to_string(source)
             )
         });
+    }
+
+    #[test]
+    fn confidence_dispatch_counts_workgroups_not_cells() {
+        let maximum = 65_535;
+        // 2 * 128 * 1024 cells = 4096 workgroups of 64 invocations.
+        assert_eq!(
+            confidence_dispatch(2 * 128 * 1024, maximum).unwrap(),
+            (4096, 1)
+        );
+        assert_eq!(confidence_dispatch(1, maximum).unwrap(), (1, 1));
+        assert_eq!(confidence_dispatch(64, maximum).unwrap(), (1, 1));
+        assert_eq!(confidence_dispatch(65, maximum).unwrap(), (2, 1));
+    }
+
+    #[test]
+    fn confidence_dispatch_rejects_a_wrapped_padded_index() {
+        // ceil(u32::MAX / 64) * 64 is u32::MAX + 1, which wraps the shader's
+        // linearized index.
+        let error = confidence_dispatch(u64::from(u32::MAX), 65_535).unwrap_err();
+        assert!(matches!(error, Error::AddressOverflow { what: "sample index" }));
     }
 
     #[test]
