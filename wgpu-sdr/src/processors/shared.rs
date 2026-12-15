@@ -134,6 +134,42 @@ pub(crate) struct DeviceLimits {
     pub(crate) state_workgroups: u32,
 }
 
+/// Workgroups in the overlap-state update dispatch for a complex chunk.
+fn state_workgroups(chunk_size: u32) -> u32 {
+    (chunk_size / 2).div_ceil(WORKGROUP_SIZE)
+}
+
+/// Validate that the widest FFT stage and the overlap-state update both fit
+/// within one dispatch dimension, returning the state-update workgroups.
+fn check_dispatch_limits(plan: &FftPlan, chunk_size: u32, maximum: u32) -> Result<u32> {
+    let widest_groups = plan
+        .stages()
+        .iter()
+        .map(|stage| stage.groups(chunk_size))
+        .max()
+        .unwrap_or(0);
+    let widest_workgroups = widest_groups.div_ceil(WORKGROUP_SIZE);
+    if widest_workgroups > maximum {
+        return Err(Error::ChunkTooLarge {
+            chunk_size,
+            workgroups: widest_workgroups,
+            workgroup_size: WORKGROUP_SIZE,
+            maximum,
+        });
+    }
+
+    let state_workgroups = state_workgroups(chunk_size);
+    if state_workgroups > maximum {
+        return Err(Error::ChunkTooLarge {
+            chunk_size,
+            workgroups: state_workgroups,
+            workgroup_size: WORKGROUP_SIZE,
+            maximum,
+        });
+    }
+    Ok(state_workgroups)
+}
+
 /// Check the device's dispatch limits and return the limits processors store.
 pub(crate) fn device_limits(
     device: &wgpu::Device,
@@ -151,27 +187,17 @@ pub(crate) fn device_limits(
         });
     }
 
-    let widest_groups = plan
-        .stages()
-        .iter()
-        .map(|stage| stage.groups(chunk_size))
-        .max()
-        .unwrap_or(0);
-    let widest_workgroups = widest_groups.div_ceil(WORKGROUP_SIZE);
-    if widest_workgroups > limits.max_compute_workgroups_per_dimension {
-        return Err(Error::ChunkTooLarge {
-            chunk_size,
-            workgroups: widest_workgroups,
-            workgroup_size: WORKGROUP_SIZE,
-            maximum: limits.max_compute_workgroups_per_dimension,
-        });
-    }
+    let state_workgroups = check_dispatch_limits(
+        plan,
+        chunk_size,
+        limits.max_compute_workgroups_per_dimension,
+    )?;
 
     Ok(DeviceLimits {
         buffer_alignment: u64::from(limits.min_storage_buffer_offset_alignment),
         max_frames: limits.max_compute_workgroups_per_dimension,
         max_binding_size: limits.max_storage_buffer_binding_size,
-        state_workgroups: (chunk_size / 2).div_ceil(WORKGROUP_SIZE),
+        state_workgroups,
     })
 }
 
@@ -721,4 +747,54 @@ pub(crate) fn state_shader(chunk_size: u32, workgroup_size: u32, input: InputKin
         prologue: "",
         epilogue: "",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_dispatches_that_fit_both_limits() {
+        let chunk_size = 1 << 20;
+        let plan = FftPlan::new(chunk_size).expect("plan");
+        assert_eq!(
+            check_dispatch_limits(&plan, chunk_size, 65_535).unwrap(),
+            state_workgroups(chunk_size),
+        );
+    }
+
+    #[test]
+    fn rejects_state_dispatch_that_exceeds_the_dimension_limit() {
+        // Choose a per-dimension limit between the widest FFT stage's needs
+        // and the state update's needs, so only the state check rejects it:
+        // a 2^22-point chunk needs 16,384 workgroups for the FFT but 32,768
+        // for the state update.
+        let chunk_size = 1 << 22;
+        let plan = FftPlan::new(chunk_size).expect("plan");
+        let maximum = state_workgroups(chunk_size) - 1;
+
+        let widest = plan
+            .stages()
+            .iter()
+            .map(|stage| stage.groups(chunk_size))
+            .max()
+            .unwrap();
+        assert!(widest.div_ceil(WORKGROUP_SIZE) <= maximum, "FFT stage fits");
+        assert!(
+            state_workgroups(chunk_size) > maximum,
+            "state update does not fit"
+        );
+
+        match check_dispatch_limits(&plan, chunk_size, maximum) {
+            Err(Error::ChunkTooLarge {
+                workgroups,
+                maximum: reported,
+                ..
+            }) => {
+                assert_eq!(workgroups, state_workgroups(chunk_size));
+                assert_eq!(reported, maximum);
+            }
+            other => panic!("expected ChunkTooLarge, got {other:?}"),
+        }
+    }
 }
