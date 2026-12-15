@@ -13,10 +13,13 @@ use std::{
 
 type ProcessorInstanceId = usize;
 
-/// Screen-pixel tolerance around a band's top/bottom edge that starts a
-/// bandwidth resize instead of a retune. The topmost edge wins when the two
-/// handles overlap (a band narrower than twice this tolerance).
-const BAND_HANDLE_HIT_TOLERANCE_PX: f32 = 6.0;
+/// Height of the processor band's header bar, in screen pixels. The bar is the
+/// band's only drag target, mirroring the clip header above a clip.
+const BAND_HEADER_HEIGHT: f32 = 18.0;
+/// Width of each explicit bandwidth-resize grip at the header's ends. Grips are
+/// capped to a third of the header width so a short header still has a retune
+/// region between them.
+const BAND_HEADER_HANDLE_WIDTH: f32 = 14.0;
 /// A bandwidth drag never commits a zero/negative width. The upper bound is
 /// the clip's sample rate: wider target bands cannot be synthesized from that
 /// clip's STFT without exceeding its bins.
@@ -24,11 +27,13 @@ const MIN_BANDWIDTH_HZ: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BandDragMode {
-    /// Drag the band interior: move the center frequency, keep the width.
+    /// Drag the header: move the center frequency, keep the width.
     Retune,
-    /// Drag the top edge: change the width symmetrically about the center.
+    /// Drag the header's left grip: change the width symmetrically about the
+    /// center.
     ResizeTop,
-    /// Drag the bottom edge: change the width symmetrically about the center.
+    /// Drag the header's right grip: change the width symmetrically about the
+    /// center.
     ResizeBottom,
 }
 
@@ -44,8 +49,10 @@ impl BandDragMode {
 
     fn hint(self) -> &'static str {
         match self {
-            BandDragMode::Retune => "drag to retune",
-            BandDragMode::ResizeTop | BandDragMode::ResizeBottom => "drag to resize bandwidth",
+            BandDragMode::Retune => "drag the header to retune",
+            BandDragMode::ResizeTop | BandDragMode::ResizeBottom => {
+                "drag an end grip to resize bandwidth"
+            }
         }
     }
 }
@@ -57,17 +64,48 @@ struct BandSpec {
     bandwidth: f64,
 }
 
-/// Which band region the pointer is in. The top edge is preferred when the
-/// band is too narrow for distinct handles.
-fn band_hit(y: f32, top_y: f32, bottom_y: f32, tolerance: f32) -> Option<BandDragMode> {
-    if (y - top_y).abs() <= tolerance {
+/// Screen rect of a processor band's header bar.
+///
+/// The bar sits just above the band's visible top edge and spans the visible
+/// band width, so a clip that extends past the viewport keeps a header on
+/// screen. When the band reaches the top of the figure, the bar is pinned to
+/// the figure's top edge so it stays reachable.
+fn band_header_rect(visible_band: egui::Rect, figure_rect: egui::Rect) -> egui::Rect {
+    let top = (visible_band.top() - BAND_HEADER_HEIGHT).max(figure_rect.top());
+    egui::Rect::from_min_size(
+        egui::pos2(visible_band.left(), top),
+        egui::vec2(visible_band.width(), BAND_HEADER_HEIGHT),
+    )
+    .intersect(figure_rect)
+}
+
+/// Which drag a press inside a header starts. The center retunes; the end grips
+/// resize bandwidth. A press outside the header starts nothing.
+fn header_hit(pos: egui::Pos2, header_rect: egui::Rect) -> Option<BandDragMode> {
+    if !header_rect.contains(pos) || header_rect.width() <= 0.0 {
+        return None;
+    }
+    let grip = BAND_HEADER_HANDLE_WIDTH.min(header_rect.width() / 3.0);
+    if pos.x <= header_rect.left() + grip {
         Some(BandDragMode::ResizeTop)
-    } else if (y - bottom_y).abs() <= tolerance {
+    } else if pos.x >= header_rect.right() - grip {
         Some(BandDragMode::ResizeBottom)
-    } else if y > top_y && y < bottom_y {
-        Some(BandDragMode::Retune)
     } else {
+        Some(BandDragMode::Retune)
+    }
+}
+
+/// The drag a primary press starts, if any. A drag already in progress blocks a
+/// second one; presses outside the header never start a band drag.
+fn band_drag_start(
+    press: egui::Pos2,
+    header_rect: egui::Rect,
+    drag_active: bool,
+) -> Option<BandDragMode> {
+    if drag_active {
         None
+    } else {
+        header_hit(press, header_rect)
     }
 }
 
@@ -468,6 +506,7 @@ impl ProcessorGraphics {
                     *processor_id,
                     clip_id,
                     document_epoch,
+                    &parameters.name,
                     &mut parameters.specific_parameters,
                     band_drag,
                 ) {
@@ -503,6 +542,8 @@ impl ProcessorGraphics {
 
 /// Draw and edit one processor's target band across the clip's time range.
 ///
+/// The band body is display-only. A header bar above it is the drag target:
+/// dragging the center retunes and dragging either end grip resizes bandwidth.
 /// Returns whether a drag was committed. `specific` is the live processor
 /// parameters; the document is never mutated during a preview, only once on
 /// release.
@@ -518,6 +559,7 @@ fn draw_processor_band(
     processor_id: ProcessorId,
     clip_id: ClipId,
     document_epoch: u64,
+    name: &str,
     specific: &mut SpecificProcessorParameters,
     drag: &mut Option<ProcessorBandDrag>,
 ) -> bool {
@@ -574,26 +616,27 @@ fn draw_processor_band(
         return false;
     }
 
-    let hit_rect = egui::Rect::from_min_max(
-        egui::pos2(
-            band_rect.left(),
-            top_y.min(bottom_y) - BAND_HANDLE_HIT_TOLERANCE_PX,
-        ),
-        egui::pos2(
-            band_rect.right(),
-            top_y.max(bottom_y) + BAND_HANDLE_HIT_TOLERANCE_PX,
-        ),
-    )
-    .intersect(figure_rect);
-
-    let response = ui.interact(
-        hit_rect,
-        ui.scope_id().with("processor_band"),
-        egui::Sense::click_and_drag(),
+    // The header is the band's only drag target. It sits above the band top
+    // and is pinned to the figure edge when the band reaches it. Only the
+    // header senses drags, so a press on the band body never starts a retune
+    // or resize.
+    // Hover-only: clicks and context menus on the band body reach the clip
+    // beneath it, keeping selection and menus working. Registered before the
+    // header so the header stays on top where the two overlap.
+    let body_response = ui.interact(
+        visible_rect,
+        ui.scope_id().with("processor_band_body"),
+        egui::Sense::hover(),
+    );
+    let header_rect = band_header_rect(visible_rect, figure_rect);
+    let header_response = ui.interact(
+        header_rect,
+        ui.scope_id().with("processor_band_header"),
+        egui::Sense::drag(),
     );
 
-    if let Some(pointer) = response.hover_pos()
-        && let Some(mode) = band_hit(pointer.y, top_y, bottom_y, BAND_HANDLE_HIT_TOLERANCE_PX)
+    if let Some(pointer) = header_response.hover_pos()
+        && let Some(mode) = header_hit(pointer, header_rect)
     {
         ui.ctx().set_cursor_icon(mode.cursor());
     }
@@ -604,11 +647,12 @@ fn draw_processor_band(
         ui.ctx().set_cursor_icon(state.mode.cursor());
     }
 
-    // Start only from the region the pointer actually pressed in.
+    // Start only when the press landed in the header. The band body is not a
+    // drag target.
     if drag.is_none()
-        && response.drag_started()
+        && header_response.drag_started()
         && let Some(press) = ui.input(|i| i.pointer.press_origin())
-        && let Some(mode) = band_hit(press.y, top_y, bottom_y, BAND_HANDLE_HIT_TOLERANCE_PX)
+        && let Some(mode) = band_drag_start(press, header_rect, drag.is_some())
     {
         let press_frequency = viewport.canvas_y(press.y - figure_rect.top());
         *drag = Some(ProcessorBandDrag {
@@ -659,9 +703,10 @@ fn draw_processor_band(
         }
     }
 
-    // Visuals: translucent fill, center line, and distinct edge handles.
+    // Visuals: a translucent body with a center line, and an opaque header bar
+    // carrying the label and the drag grips.
     let accent = ui.visuals().selection.bg_fill;
-    let hovered = response.hovered();
+    let hovered = header_response.hovered() || body_response.hovered();
     let fill_alpha = if drag_active {
         90
     } else if hovered {
@@ -689,31 +734,54 @@ fn draw_processor_band(
         figure_painter.hline(
             visible_rect.x_range(),
             edge_y,
-            egui::Stroke::new(3.0, accent),
+            egui::Stroke::new(1.5, accent),
         );
     }
 
+    let header_fill = if drag_active { 235 } else { 210 };
+    figure_painter.rect_filled(
+        header_rect,
+        2.0,
+        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), header_fill),
+    );
+    figure_painter.rect_stroke(
+        header_rect,
+        2.0,
+        egui::Stroke::new(1.0, accent),
+        egui::StrokeKind::Inside,
+    );
+    let grip_y = egui::Rangef::new(header_rect.top() + 4.0, header_rect.bottom() - 4.0);
+    for x in [header_rect.left() + 6.0, header_rect.right() - 6.0] {
+        for dx in [-1.5, 1.5] {
+            figure_painter.vline(x + dx, grip_y, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        }
+    }
+
     let label = format!(
-        "{}  {}",
+        "{name}  {}  {}",
         format_freq_compact(drawn.frequency),
         format_freq_compact(drawn.bandwidth)
     );
-    let label_rect = egui::Rect::from_min_size(
-        egui::pos2(visible_rect.left() + 4.0, visible_rect.top() + 2.0),
-        egui::vec2((visible_rect.width() - 8.0).max(0.0), 14.0),
-    );
+    let label_left = header_rect.left() + BAND_HEADER_HANDLE_WIDTH;
+    let label_right = (header_rect.right() - BAND_HEADER_HANDLE_WIDTH).max(label_left);
     paint_elided_text(
         figure_painter,
-        label_rect,
+        egui::Rect::from_min_max(
+            egui::pos2(label_left, header_rect.top()),
+            egui::pos2(label_right, header_rect.bottom()),
+        ),
         label,
         egui::FontId::proportional(11.0),
-        accent,
+        egui::Color32::BLACK,
         false,
         false,
     );
 
-    let mode_hint = active_mode.map_or("drag to retune or resize", BandDragMode::hint);
-    let _ = response.on_hover_text(format!(
+    let mode_hint = active_mode.map_or(
+        "drag the header to retune, or a grip to resize",
+        BandDragMode::hint,
+    );
+    let _ = header_response.on_hover_text(format!(
         "{} center, {} bandwidth — {mode_hint}",
         format_freq_compact(drawn.frequency),
         format_freq_compact(drawn.bandwidth),
@@ -1046,26 +1114,69 @@ mod tests {
     }
 
     #[test]
-    fn band_hit_prefers_handles_then_the_interior() {
-        let (top, bottom) = (100.0, 200.0);
+    fn band_header_sits_above_the_band_and_pins_to_the_figure_top() {
+        let figure = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let band = egui::Rect::from_min_max(egui::pos2(50.0, 120.0), egui::pos2(250.0, 160.0));
+        let header = band_header_rect(band, figure);
+        assert_eq!(header.left(), band.left());
+        assert_eq!(header.right(), band.right());
+        assert_eq!(header.bottom(), band.top());
+        assert!((header.height() - BAND_HEADER_HEIGHT).abs() < f32::EPSILON);
+
+        // A band reaching the figure top pins its header to the figure instead
+        // of placing it off-screen.
+        let at_top = egui::Rect::from_min_max(egui::pos2(50.0, 0.0), egui::pos2(250.0, 40.0));
+        let pinned = band_header_rect(at_top, figure);
+        assert_eq!(pinned.top(), figure.top());
+        assert!((pinned.height() - BAND_HEADER_HEIGHT).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn header_hit_retunes_in_the_center_and_resizes_at_the_grips() {
+        let header = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(300.0, 118.0));
+        // The center is the retune region.
         assert_eq!(
-            band_hit(102.0, top, bottom, 6.0),
-            Some(BandDragMode::ResizeTop)
-        );
-        assert_eq!(
-            band_hit(198.0, top, bottom, 6.0),
-            Some(BandDragMode::ResizeBottom)
-        );
-        assert_eq!(
-            band_hit(150.0, top, bottom, 6.0),
+            header_hit(egui::pos2(200.0, 109.0), header),
             Some(BandDragMode::Retune)
         );
-        assert_eq!(band_hit(90.0, top, bottom, 6.0), None);
-
-        // A band narrower than the tolerance prefers the top edge.
+        // The end grips resize bandwidth.
         assert_eq!(
-            band_hit(50.0, 49.0, 51.0, 6.0),
+            header_hit(egui::pos2(104.0, 109.0), header),
             Some(BandDragMode::ResizeTop)
+        );
+        assert_eq!(
+            header_hit(egui::pos2(296.0, 109.0), header),
+            Some(BandDragMode::ResizeBottom)
+        );
+        // Elsewhere, including the band body, starts nothing.
+        assert_eq!(header_hit(egui::pos2(200.0, 130.0), header), None);
+        assert_eq!(header_hit(egui::pos2(320.0, 109.0), header), None);
+
+        // A header too narrow for full-width grips keeps a retune region.
+        let narrow = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(130.0, 118.0));
+        assert_eq!(
+            header_hit(egui::pos2(115.0, 109.0), narrow),
+            Some(BandDragMode::Retune)
+        );
+    }
+
+    #[test]
+    fn band_drag_starts_only_from_the_header() {
+        let header = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(300.0, 118.0));
+        // A press on the band body below the header starts no drag.
+        assert_eq!(
+            band_drag_start(egui::pos2(200.0, 140.0), header, false),
+            None
+        );
+        // The header center retunes.
+        assert_eq!(
+            band_drag_start(egui::pos2(200.0, 109.0), header, false),
+            Some(BandDragMode::Retune)
+        );
+        // An active drag blocks a second one.
+        assert_eq!(
+            band_drag_start(egui::pos2(104.0, 109.0), header, true),
+            None
         );
     }
 
