@@ -1076,9 +1076,7 @@ impl ActiveDocument {
         &mut self,
         selection: &BTreeSet<ClipId>,
         max_storage_buffer_binding_size: u64,
-        mut settings_for: impl FnMut(
-            &ClipDescriptor,
-        ) -> Result<(usize, usize), SpectrogramSettingError>,
+        mut settings_for: impl FnMut(&ClipDescriptor) -> Result<(usize, usize), SpectrogramSettingError>,
     ) -> Result<bool, SpectrogramSettingError> {
         let mut updates = Vec::with_capacity(selection.len());
         for clip_id in selection {
@@ -1599,10 +1597,8 @@ mod tests {
 
     #[test]
     fn reset_reports_an_unresolvable_device_and_leaves_clips_unchanged() {
-        let mut document = document_with_clips(&[
-            descriptor(20e6, 4, 1),
-            descriptor(2.4e6, 8192, 8),
-        ]);
+        let mut document =
+            document_with_clips(&[descriptor(20e6, 4, 1), descriptor(2.4e6, 8192, 8)]);
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 100.0,
             target_megabytes_per_second_per_msps: 1.0,
