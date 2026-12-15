@@ -182,13 +182,19 @@ mod tests {
         assert_eq!(FrequencyUnit::select(10_000.0), Some(FrequencyUnit::KHz));
         // kHz / MHz boundary at 10 MHz.
         assert_eq!(FrequencyUnit::select(9_999_999.0), Some(FrequencyUnit::KHz));
-        assert_eq!(FrequencyUnit::select(10_000_000.0), Some(FrequencyUnit::MHz));
+        assert_eq!(
+            FrequencyUnit::select(10_000_000.0),
+            Some(FrequencyUnit::MHz)
+        );
         // MHz / GHz boundary at 10 GHz.
         assert_eq!(
             FrequencyUnit::select(9_999_999_999.0),
             Some(FrequencyUnit::MHz)
         );
-        assert_eq!(FrequencyUnit::select(10_000_000_000.0), Some(FrequencyUnit::GHz));
+        assert_eq!(
+            FrequencyUnit::select(10_000_000_000.0),
+            Some(FrequencyUnit::GHz)
+        );
     }
 
     #[test]
@@ -263,8 +269,7 @@ mod tests {
     #[test]
     fn parser_rejects_invalid_negative_and_non_finite() {
         for input in [
-            "", "   ", "Hz", "k", "abc", "1.2.3", "-500k", "-1", "NaN", "inf",
-            "-inf", "1e", "+",
+            "", "   ", "Hz", "k", "abc", "1.2.3", "-500k", "-1", "NaN", "inf", "-inf", "1e", "+",
         ] {
             assert_eq!(parse_frequency(input), None, "input {input:?}");
         }
