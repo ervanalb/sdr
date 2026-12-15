@@ -556,6 +556,63 @@ mod tests {
     }
 
     #[test]
+    fn associated_clip_is_set_kept_and_cleared_through_mcp() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Clip, ClipDescriptor};
+        use std::sync::Arc;
+
+        let mut core = crate::core::Core::without_gpu(None);
+        core.document.document.clips.insert(
+            0,
+            Arc::new(Clip {
+                descriptor: ClipDescriptor {
+                    name: "Clip".into(),
+                    frequency: 0.0,
+                    sample_rate: 128.0,
+                    reference_time: 0.0,
+                    chunk_size: 128,
+                    fft_size: 128,
+                    averaging_count: 2,
+                },
+                chunks: ChunkedDeque::new(),
+            }),
+        );
+
+        // An integer sets the association.
+        let created = execute_tool(
+            &mut core,
+            "document_set_processor",
+            &json!({ "associated_clip": 0 }),
+        )
+        .unwrap();
+        let processor_id = created["processor_id"].as_u64().unwrap();
+        assert_eq!(created["processor"]["associated_clip"], 0);
+
+        // Omitting the field leaves the association unchanged.
+        let renamed = execute_tool(
+            &mut core,
+            "document_set_processor",
+            &json!({ "processor_id": processor_id, "name": "Renamed" }),
+        )
+        .unwrap();
+        assert_eq!(renamed["processor"]["associated_clip"], 0);
+
+        // An explicit JSON null clears it.
+        let cleared = execute_tool(
+            &mut core,
+            "document_set_processor",
+            &json!({ "processor_id": processor_id, "associated_clip": null }),
+        )
+        .unwrap();
+        assert!(cleared["processor"]["associated_clip"].is_null());
+        assert!(
+            core.document.document.processors[&(processor_id as usize)]
+                .associated_clip
+                .is_none()
+        );
+    }
+
+    #[test]
     fn document_tools_stop_an_active_recording_before_replacing() {
         use crate::core::{PlaybackAction, PlaybackState};
         use crate::document::ActiveDocument;

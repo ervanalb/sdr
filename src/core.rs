@@ -702,6 +702,9 @@ impl Core {
         struct ProcessorPatch {
             name: Option<String>,
             enabled: Option<bool>,
+            // An omitted field is `None` (leave the association unchanged) while
+            // an explicit JSON `null` deserializes to `Some(None)` (clear it).
+            #[serde(deserialize_with = "deserialize_optional_clip")]
             associated_clip: Option<Option<ClipId>>,
             processor_type: Option<String>,
         }
@@ -718,6 +721,16 @@ impl Core {
 
         let patch: ProcessorPatch = serde_json::from_value(patch)
             .map_err(|error| CoreError::invalid(format!("invalid processor patch: {error}")))?;
+
+        // Validate the association before mutating anything. Creating the
+        // processor first and validating afterwards would leave a phantom
+        // processor, an advanced id counter, and an unchanged generation when
+        // the clip is missing.
+        if let Some(Some(clip_id)) = patch.associated_clip {
+            if !self.document.document.clips.contains_key(&clip_id) {
+                return Err(CoreError::not_found("clip", clip_id));
+            }
+        }
 
         let processor_id = match processor_id {
             Some(id) => {
@@ -742,14 +755,6 @@ impl Core {
                 self.document.add_processor(create())
             }
         };
-
-        if let Some(associated) = patch.associated_clip {
-            if let Some(clip_id) = associated {
-                if !self.document.document.clips.contains_key(&clip_id) {
-                    return Err(CoreError::not_found("clip", clip_id));
-                }
-            }
-        }
 
         let processor = {
             let parameters = self
@@ -968,6 +973,17 @@ pub fn preferences_json(preferences: &Preferences) -> Value {
     })
 }
 
+/// Deserialize `associated_clip` so that an explicit JSON `null` becomes
+/// `Some(None)` (clear the association), while an omitted field stays `None`
+/// (leave it unchanged). A plain `Option<Option<ClipId>>` cannot tell the two
+/// apart because serde maps both to the outer `None`.
+fn deserialize_optional_clip<'de, D>(deserializer: D) -> Result<Option<Option<ClipId>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<ClipId>::deserialize(deserializer).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,6 +1176,39 @@ mod tests {
         let parameters = &core.document.document.processors[&(processor_id as usize)];
         assert_eq!(parameters.name, "Renamed");
         assert!(!parameters.enabled);
+    }
+
+    #[test]
+    fn failed_processor_create_with_missing_clip_leaves_no_trace() {
+        let mut core = Core::without_gpu(None);
+        let generation = core.generation;
+
+        let error = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "associated_clip": 999 }),
+                generation: Some(generation),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CoreError::NotFound { ref kind, .. } if kind == "clip"
+        ));
+
+        assert!(core.document.document.processors.is_empty());
+        assert_eq!(core.generation, generation);
+
+        // The id counter must not have advanced either: a successful retry
+        // gets the first processor ID and does not leak a phantom processor.
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({}),
+                generation: Some(generation),
+            })
+            .unwrap();
+        assert_eq!(added["processor_id"], 1);
+        assert_eq!(core.document.document.processors.len(), 1);
     }
 
     #[test]
