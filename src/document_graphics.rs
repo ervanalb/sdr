@@ -707,7 +707,8 @@ impl ClipGraphics {
         viewport: &Viewport,
         is_selected: bool,
         is_hovered: bool,
-    ) -> (egui::Response, egui::Response) {
+        is_being_dragged: bool,
+    ) -> (egui::Response, Option<egui::Response>) {
         let y_top = viewport.screen_space_y(self.descriptor.freq_max());
         let y_bottom = viewport.screen_space_y(self.descriptor.freq_min());
 
@@ -804,17 +805,28 @@ impl ClipGraphics {
         let clip_interact_id = ui.scope_id().with("clip_interact");
         let response = ui.interact(clip_interact_rect, clip_interact_id, egui::Sense::click());
 
-        // Create separate interaction area for the head bar to enable dragging
-        let head_bar_rect = egui::Rect::from_min_max(
-            egui::pos2(clip_rect.min.x, clip_rect.min.y - bar_height),
-            egui::pos2(clip_rect.max.x, clip_rect.min.y),
-        )
-        .intersect(figure_rect);
+        // Create separate interaction area for the head bar to enable dragging.
+        // Only register it when the bar is visible or a drag is in progress so
+        // an unselected, unhovered clip has no invisible interactive strip.
+        let head_bar_response = if head_bar_is_interactive(
+            is_selected,
+            is_hovered,
+            is_being_dragged,
+        ) {
+            let head_bar_rect = egui::Rect::from_min_max(
+                egui::pos2(clip_rect.min.x, clip_rect.min.y - bar_height),
+                egui::pos2(clip_rect.max.x, clip_rect.min.y),
+            )
+            .intersect(figure_rect);
 
-        let head_bar_id = ui.scope_id().with("clip_head_bar");
-        let head_bar_response = ui
-            .interact(head_bar_rect, head_bar_id, egui::Sense::click_and_drag())
-            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            let head_bar_id = ui.scope_id().with("clip_head_bar");
+            Some(
+                ui.interact(head_bar_rect, head_bar_id, egui::Sense::click_and_drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal),
+            )
+        } else {
+            None
+        };
 
         // Draw border based on selection and hover state
         let stroke = if is_selected {
@@ -869,8 +881,13 @@ impl ClipGraphics {
     }
 }
 
-fn read_back(device: &Device, buffer: &Buffer, bytes: u64) -> Option<Vec<u8>> {
-    let slice = buffer.slice(0..bytes);
+/// The head bar only takes input when its name bar is visible (selected or
+/// hovered) or while a clip drag is already in progress.
+fn head_bar_is_interactive(is_selected: bool, is_hovered: bool, is_being_dragged: bool) -> bool {
+    is_selected || is_hovered || is_being_dragged
+}
+
+fn read_back(device: &Device, buffer: &Buffer, bytes: u64) -> Option<Vec<u8>> {    let slice = buffer.slice(0..bytes);
     let (sender, receiver) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         sender.send(result).ok();
@@ -1023,6 +1040,18 @@ mod tests {
             fft_size,
             averaging_count,
         }
+    }
+
+    #[test]
+    fn head_bar_is_inert_until_visible_or_dragging() {
+        // Unselected, unhovered, idle: no invisible interactive strip.
+        assert!(!head_bar_is_interactive(false, false, false));
+        // Visible name bar (selected or hovered) accepts input.
+        assert!(head_bar_is_interactive(true, false, false));
+        assert!(head_bar_is_interactive(false, true, false));
+        // An in-progress drag keeps the head bar interactive even if the
+        // pointer leaves the clip.
+        assert!(head_bar_is_interactive(false, false, true));
     }
 
     #[test]

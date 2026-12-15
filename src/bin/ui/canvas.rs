@@ -506,6 +506,9 @@ pub fn ui(
         ui.push_id(ui.scope_id().with(("clip", clip_id)), |ui| {
             let clip = document_graphics.clips.get(&clip_id).unwrap();
             let is_selected = document_graphics.selected.contains(&clip_id);
+            let is_being_dragged = clip_drag_state
+                .as_ref()
+                .is_some_and(|state| state.clip_id == clip_id);
             let (response, head_bar_response) = clip.draw(
                 ui,
                 &figure_painter,
@@ -513,6 +516,7 @@ pub fn ui(
                 viewport,
                 is_selected,
                 is_hovered,
+                is_being_dragged,
             );
 
             // Draw processor UI on top of clip
@@ -534,8 +538,12 @@ pub fn ui(
                 document_graphics.hovered.insert(clip_id);
             }
 
-            // Handle click interactions
-            if focus_response.clicked() {
+            // Handle click interactions. Clicking the name bar counts as a
+            // click on the clip, just like clicking the body.
+            let head_bar_clicked = head_bar_response
+                .as_ref()
+                .is_some_and(|response| response.clicked());
+            if focus_response.clicked() || head_bar_clicked {
                 // Clicking on a clip should focus the canvas
                 ui_response.request_focus();
 
@@ -565,7 +573,11 @@ pub fn ui(
             let clip = document_graphics.clips.get(&clip_id).unwrap();
 
             // Handle starting drag (disabled during playback)
-            if !playback_enabled && head_bar_response.drag_started() {
+            if !playback_enabled
+                && head_bar_response
+                    .as_ref()
+                    .is_some_and(|response| response.drag_started())
+            {
                 clip_drag_state = Some(ClipDragState {
                     clip_id,
                     proposed_reference_time: clip.descriptor.reference_time,
@@ -582,7 +594,9 @@ pub fn ui(
             if let Some(ref mut state) = clip_drag_state
                 && state.clip_id == clip_id
             {
-                if head_bar_response.dragged() {
+                if let Some(head_bar_response) = &head_bar_response
+                    && head_bar_response.dragged()
+                {
                     let drag = head_bar_response.drag_delta();
                     let time_delta = drag.x as f64 / viewport.scale_x;
                     state.proposed_reference_time = state.proposed_reference_time + time_delta;
@@ -609,7 +623,10 @@ pub fn ui(
                     egui::StrokeKind::Outside,
                 );
 
-                if head_bar_response.drag_stopped() {
+                if head_bar_response
+                    .as_ref()
+                    .is_some_and(|response| response.drag_stopped())
+                {
                     // Apply the time change
                     if let Some(doc_clip) = document.document.clips.get_mut(&clip_id) {
                         Arc::make_mut(doc_clip).descriptor.reference_time =
