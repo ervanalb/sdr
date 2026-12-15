@@ -2,6 +2,7 @@ use egui::epaint::MarginF32;
 use egui::vec2;
 use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
+use sdr::channel_plan::ChannelPlanCatalog;
 use sdr::document::{ActiveDocument, ClipDescriptor};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::format::{format_freq, format_time};
@@ -365,6 +366,7 @@ pub fn ui(
     dt: f64,
     hardware_params: &mut HardwareParams,
     bands_info: &BandsInfo,
+    channels: &ChannelPlanCatalog,
     playback_enabled: bool,
     loop_active: bool,
     scroll_to_playhead: bool,
@@ -1083,6 +1085,45 @@ pub fn ui(
     ui.ctx().memory_mut(|m| {
         m.data
             .insert_temp(clip_drag_state_id, clip_drag_state.clone());
+    });
+
+    // Right-click on the canvas (without a right-drag zoom) offers channel
+    // presets. Clip, transmission, and processor-band widgets are registered
+    // later than the figure and keep their own context menus.
+    let channel_menu_frequency_id = ui.scope_id().with("channel_menu_frequency");
+    if !drag_popup_consumed_pointer
+        && figure_response.clicked_by(egui::PointerButton::Secondary)
+        && let Some(pos) = figure_response.interact_pointer_pos()
+    {
+        let frequency = viewport.canvas_y(pos.y - figure_rect.top());
+        if frequency.is_finite() {
+            ui.ctx()
+                .memory_mut(|m| m.data.insert_temp(channel_menu_frequency_id, frequency));
+        }
+    }
+    figure_response.context_menu(|ui| {
+        let Some(frequency) = ui
+            .ctx()
+            .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id))
+        else {
+            ui.label("No channel presets available.");
+            return;
+        };
+        let candidates = channels.candidates(frequency);
+        if candidates.is_empty() {
+            ui.label("No channel presets at this frequency.");
+            return;
+        }
+        for candidate in candidates {
+            if ui.button(candidate.menu_label()).clicked() {
+                if let Some(parameters) = candidate.specific_parameters() {
+                    let processor_id = document.add_processor(parameters);
+                    processor_graphics.request_focus(processor_id);
+                    document_changed = true;
+                }
+                ui.close();
+            }
+        }
     });
 
     // Draw hover line in X-axis label region (when not playing/recording)

@@ -1,0 +1,444 @@
+//! System-wide channel plans used by the canvas context menu.
+//!
+//! The catalog is read from `channels.json` in the same `.../sdr/` config
+//! directory as `preferences.json`. It is never stored in `.sdr` documents; a
+//! plan only affects processors created after it is loaded.
+//!
+//! Matching rule (ticket 0043): a plan matches when the clicked frequency is
+//! inside `frequency_min..=frequency_max`. The candidate snaps to the nearest
+//! center on the plan's grid (`frequency_min + k * spacing`), with ties
+//! rounding up. This makes the documented 88.1-107.9 MHz / 100 kHz plan snap
+//! a click in (102.85, 103.05) MHz to 102.9 MHz.
+
+use crate::{format::format_freq_compact, preferences::CONFIG_DIR_NAME};
+use serde::Deserialize;
+use std::path::Path;
+
+pub const CHANNEL_PLAN_FILE_NAME: &str = "channels.json";
+pub const CURRENT_VERSION: u32 = 1;
+
+/// One validated creation option for a clicked frequency.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelCandidate {
+    pub plan_name: String,
+    pub processor_key: String,
+    pub frequency: f64,
+    pub bandwidth: f64,
+    pub settings: serde_json::Value,
+}
+
+impl ChannelCandidate {
+    /// Build the processor parameters this candidate describes.
+    ///
+    /// Returns `None` if the plan's type key or settings are not accepted by
+    /// the processor type (the loader normally filters those entries out).
+    pub fn specific_parameters(&self) -> Option<crate::processor::SpecificProcessorParameters> {
+        let mut parameters =
+            crate::processor::SpecificProcessorParameters::from_type_key(&self.processor_key)?;
+        parameters
+            .apply_channel_preset(self.frequency, self.bandwidth, &self.settings)
+            .ok()?;
+        Some(parameters)
+    }
+
+    /// Menu label, using the shared frequency formatter.
+    pub fn menu_label(&self) -> String {
+        let type_name = self
+            .specific_parameters()
+            .map_or(self.processor_key.clone(), |parameters| {
+                parameters.type_name().to_string()
+            });
+        format!(
+            "Add {type_name} — {} at {}",
+            self.plan_name,
+            format_freq_compact(self.frequency)
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ChannelPlan {
+    name: String,
+    processor_key: String,
+    frequency_min: f64,
+    frequency_max: f64,
+    spacing: f64,
+    bandwidth: f64,
+    settings: serde_json::Value,
+}
+
+/// Validated channel plans loaded from a system-wide file.
+#[derive(Clone, Debug, Default)]
+pub struct ChannelPlanCatalog {
+    channels: Vec<ChannelPlan>,
+}
+
+impl ChannelPlanCatalog {
+    /// Load the system catalog at `dirs::config_dir()/sdr/channels.json`.
+    ///
+    /// A missing or unreadable file is not an error: it produces an empty
+    /// catalog (no menu options) with a logged warning. The file is edited
+    /// externally for now, so no built-in plans are created implicitly.
+    pub fn system() -> Self {
+        let Some(path) =
+            dirs::config_dir().map(|dir| dir.join(CONFIG_DIR_NAME).join(CHANNEL_PLAN_FILE_NAME))
+        else {
+            log::warn!("no config directory; no channel plans loaded");
+            return Self::default();
+        };
+        Self::load_from_path(&path)
+    }
+
+    /// Load a catalog from an explicit path. Missing/corrupt whole-file state
+    /// yields an empty catalog; individual invalid entries are skipped.
+    pub fn load_from_path(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(data) => Self::from_json_str(&data, &path.display().to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                log::warn!(
+                    "channel plan file {} not found; no channel plans loaded",
+                    path.display()
+                );
+                Self::default()
+            }
+            Err(error) => {
+                log::warn!(
+                    "could not read channel plan file {}: {}; no channel plans loaded",
+                    path.display(),
+                    error
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// Parse and validate a catalog. Invalid entries are skipped with a
+    /// warning; the returned catalog only contains usable plans.
+    pub fn from_json_str(data: &str, source: &str) -> Self {
+        let raw: RawFile = match serde_json::from_str(data) {
+            Ok(raw) => raw,
+            Err(error) => {
+                log::warn!("could not parse channel plan file {source}: {error}");
+                return Self::default();
+            }
+        };
+
+        if raw.version > CURRENT_VERSION {
+            log::warn!(
+                "channel plan file {source} has unsupported version {} (supported {CURRENT_VERSION}); \
+                 no channel plans loaded",
+                raw.version
+            );
+            return Self::default();
+        }
+
+        let mut channels = Vec::new();
+        for (index, entry) in raw.channels.into_iter().enumerate() {
+            match validate_entry(entry) {
+                Ok(plan) => channels.push(plan),
+                Err(reason) => {
+                    log::warn!("skipping channel plan {} in {source}: {reason}", index + 1)
+                }
+            }
+        }
+        Self { channels }
+    }
+
+    /// Every plan whose range contains `frequency`, snapped to the nearest
+    /// center. One candidate per matching plan, ordered by snapped frequency,
+    /// then plan name, then processor key.
+    pub fn candidates(&self, frequency: f64) -> Vec<ChannelCandidate> {
+        if !frequency.is_finite() {
+            return Vec::new();
+        }
+        let mut candidates: Vec<_> = self
+            .channels
+            .iter()
+            .filter_map(|plan| {
+                let frequency = snap_to_channel_center(
+                    frequency,
+                    plan.frequency_min,
+                    plan.frequency_max,
+                    plan.spacing,
+                )?;
+                Some(ChannelCandidate {
+                    plan_name: plan.name.clone(),
+                    processor_key: plan.processor_key.clone(),
+                    frequency,
+                    bandwidth: plan.bandwidth,
+                    settings: plan.settings.clone(),
+                })
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.frequency
+                .partial_cmp(&b.frequency)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.plan_name.cmp(&b.plan_name))
+                .then_with(|| a.processor_key.cmp(&b.processor_key))
+        });
+        candidates
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.channels.is_empty()
+    }
+}
+
+/// Snap `frequency` to the nearest center on the `frequency_min + k * spacing`
+/// grid inside `frequency_min..=frequency_max`.
+///
+/// Returns `None` when the frequency is outside the plan range or the grid is
+/// invalid. Ties round toward the higher center.
+pub fn snap_to_channel_center(
+    frequency: f64,
+    frequency_min: f64,
+    frequency_max: f64,
+    spacing: f64,
+) -> Option<f64> {
+    if !frequency.is_finite()
+        || !frequency_min.is_finite()
+        || !frequency_max.is_finite()
+        || !spacing.is_finite()
+        || spacing <= 0.0
+        || frequency_min > frequency_max
+    {
+        return None;
+    }
+    if frequency < frequency_min || frequency > frequency_max {
+        return None;
+    }
+
+    // The epsilon keeps an exact upper grid point (for example 107.9 MHz from
+    // 88.1 MHz + 198 * 100 kHz) from slipping to the previous center because
+    // of floating-point division.
+    let max_k = ((frequency_max - frequency_min) / spacing + 1e-9).floor();
+    let k = ((frequency - frequency_min) / spacing)
+        .round()
+        .clamp(0.0, max_k);
+    Some(frequency_min + k * spacing)
+}
+
+fn validate_entry(entry: RawEntry) -> Result<ChannelPlan, String> {
+    if !entry.frequency_min.is_finite()
+        || !entry.frequency_max.is_finite()
+        || entry.frequency_min > entry.frequency_max
+    {
+        return Err("frequency range must be finite with min <= max".to_string());
+    }
+    if !entry.spacing.is_finite() || entry.spacing <= 0.0 {
+        return Err("spacing must be finite and positive".to_string());
+    }
+    if !entry.bandwidth.is_finite() || entry.bandwidth <= 0.0 {
+        return Err("bandwidth must be finite and positive".to_string());
+    }
+
+    let mut parameters =
+        crate::processor::SpecificProcessorParameters::from_type_key(&entry.processor)
+            .ok_or_else(|| format!("unknown processor type {:?}", entry.processor))?;
+
+    // The center grid must contain at least one point in the range.
+    if snap_to_channel_center(
+        entry.frequency_min,
+        entry.frequency_min,
+        entry.frequency_max,
+        entry.spacing,
+    )
+    .is_none()
+    {
+        return Err("frequency range has no valid channel centers".to_string());
+    }
+
+    parameters
+        .apply_channel_preset(entry.frequency_min, entry.bandwidth, &entry.settings)
+        .map_err(|error| format!("invalid processor settings: {error}"))?;
+
+    Ok(ChannelPlan {
+        name: entry.name,
+        processor_key: entry.processor,
+        frequency_min: entry.frequency_min,
+        frequency_max: entry.frequency_max,
+        spacing: entry.spacing,
+        bandwidth: entry.bandwidth,
+        settings: entry.settings,
+    })
+}
+
+fn default_version() -> u32 {
+    CURRENT_VERSION
+}
+
+#[derive(Deserialize)]
+struct RawFile {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    channels: Vec<RawEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawEntry {
+    processor: String,
+    name: String,
+    frequency_min: f64,
+    frequency_max: f64,
+    spacing: f64,
+    bandwidth: f64,
+    #[serde(default)]
+    settings: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = r#"
+    {
+      "version": 1,
+      "channels": [
+        {
+          "processor": "fm",
+          "name": "Broadcast FM",
+          "frequency_min": 88.1e6,
+          "frequency_max": 107.9e6,
+          "spacing": 100e3,
+          "bandwidth": 200e3,
+          "settings": { "squelch_db": -100.0, "squelch_hysteresis_db": 3.0 }
+        }
+      ]
+    }
+    "#;
+
+    #[test]
+    fn example_plan_snaps_a_click_to_the_nearest_center() {
+        let catalog = ChannelPlanCatalog::from_json_str(EXAMPLE, "test");
+        assert!(!catalog.is_empty());
+
+        let candidates = catalog.candidates(102.89e6);
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.frequency, 102.9e6);
+        assert_eq!(candidate.bandwidth, 200e3);
+        assert_eq!(candidate.plan_name, "Broadcast FM");
+        assert_eq!(
+            candidate.menu_label(),
+            "Add FM Demodulator — Broadcast FM at 102.9 MHz"
+        );
+
+        let parameters = candidate.specific_parameters().expect("preset applies");
+        let (frequency, bandwidth) = parameters.band_center_bandwidth();
+        assert_eq!(frequency, 102.9e6);
+        assert_eq!(bandwidth, 200e3);
+    }
+
+    #[test]
+    fn matching_uses_the_whole_range_and_ties_round_up() {
+        // Inside the plan range but between centers.
+        assert_eq!(
+            snap_to_channel_center(102.84e6, 88.1e6, 107.9e6, 100e3),
+            Some(102.8e6)
+        );
+        assert_eq!(
+            snap_to_channel_center(102.85e6, 88.1e6, 107.9e6, 100e3),
+            Some(102.9e6)
+        );
+        // Exact range endpoints are valid centers.
+        assert_eq!(
+            snap_to_channel_center(88.1e6, 88.1e6, 107.9e6, 100e3),
+            Some(88.1e6)
+        );
+        assert_eq!(
+            snap_to_channel_center(107.9e6, 88.1e6, 107.9e6, 100e3),
+            Some(107.9e6)
+        );
+        // Outside the range or invalid grids produce no candidate.
+        assert_eq!(snap_to_channel_center(88.0e6, 88.1e6, 107.9e6, 100e3), None);
+        assert_eq!(snap_to_channel_center(100e6, 107.9e6, 88.1e6, 100e3), None);
+        assert_eq!(snap_to_channel_center(100e6, 90e6, 110e6, 0.0), None);
+        assert_eq!(snap_to_channel_center(f64::NAN, 90e6, 110e6, 1e3), None);
+    }
+
+    #[test]
+    fn multiple_plans_produce_ordered_candidates() {
+        let json = r#"
+        {
+          "version": 1,
+          "channels": [
+            { "processor": "fm", "name": "Later", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 200e3, "bandwidth": 180e3 },
+            { "processor": "fm", "name": "Earlier", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 100e3, "bandwidth": 200e3 }
+          ]
+        }
+        "#;
+        let catalog = ChannelPlanCatalog::from_json_str(json, "test");
+        let candidates = catalog.candidates(100.04e6);
+        assert_eq!(candidates.len(), 2);
+        // Earlier's 100 kHz grid snaps to 100.0; Later's 200 kHz grid also
+        // snaps to 100.0; ties order by plan name.
+        assert_eq!(candidates[0].frequency, 100.0e6);
+        assert_eq!(candidates[1].frequency, 100.0e6);
+        assert_eq!(candidates[0].plan_name, "Earlier");
+        assert_eq!(candidates[1].plan_name, "Later");
+    }
+
+    #[test]
+    fn invalid_entries_are_skipped_without_losing_valid_ones() {
+        let json = r#"
+        {
+          "version": 1,
+          "channels": [
+            { "processor": "nope", "name": "Unknown", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 100e3, "bandwidth": 200e3 },
+            { "processor": "fm", "name": "Bad range", "frequency_min": 110e6, "frequency_max": 90e6,
+              "spacing": 100e3, "bandwidth": 200e3 },
+            { "processor": "fm", "name": "Bad spacing", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 0, "bandwidth": 200e3 },
+            { "processor": "fm", "name": "Bad settings", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 100e3, "bandwidth": 200e3, "settings": { "nope": 1 } },
+            { "processor": "fm", "name": "Good", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 100e3, "bandwidth": 200e3 }
+          ]
+        }
+        "#;
+        let catalog = ChannelPlanCatalog::from_json_str(json, "test");
+        let candidates = catalog.candidates(100e6);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].plan_name, "Good");
+    }
+
+    #[test]
+    fn whole_file_failure_produces_no_options() {
+        assert!(ChannelPlanCatalog::from_json_str("not json", "test").is_empty());
+        assert!(
+            ChannelPlanCatalog::from_json_str(r#"{"version": 2, "channels": []}"#, "test")
+                .is_empty()
+        );
+        assert!(ChannelPlanCatalog::default().candidates(100e6).is_empty());
+    }
+
+    #[test]
+    fn missing_settings_keep_processor_defaults() {
+        let json = r#"
+        {
+          "version": 1,
+          "channels": [
+            { "processor": "fm", "name": "Defaults", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 100e3, "bandwidth": 200e3 }
+          ]
+        }
+        "#;
+        let catalog = ChannelPlanCatalog::from_json_str(json, "test");
+        let parameters = catalog.candidates(100e6)[0]
+            .specific_parameters()
+            .expect("preset applies");
+        match parameters {
+            crate::processor::SpecificProcessorParameters::Fm(fm) => {
+                assert_eq!(fm.frequency, 100e6);
+                assert_eq!(fm.bandwidth, 200e3);
+                assert_eq!(fm.squelch_db, -100.0);
+                assert_eq!(fm.squelch_hysteresis_db, 3.0);
+            }
+        }
+    }
+}

@@ -130,6 +130,59 @@ impl FmProcessorParameters {
 
         changed
     }
+
+    /// Apply a channel-plan preset to these parameters.
+    ///
+    /// `settings` is the plan's type-specific object. Missing fields keep the
+    /// FM defaults; unknown fields are rejected so a typo is reported instead
+    /// of silently ignored.
+    pub fn apply_channel_preset(
+        &mut self,
+        frequency: f64,
+        bandwidth: f64,
+        settings: &serde_json::Value,
+    ) -> Result<(), String> {
+        if !frequency.is_finite() || frequency < 0.0 {
+            return Err("frequency must be finite and non-negative".to_string());
+        }
+        if !bandwidth.is_finite() || bandwidth <= 0.0 {
+            return Err("bandwidth must be finite and positive".to_string());
+        }
+
+        let settings: FmChannelPresetSettings = if settings.is_null() {
+            FmChannelPresetSettings::default()
+        } else {
+            serde_json::from_value(settings.clone())
+                .map_err(|error| format!("invalid FM channel settings: {error}"))?
+        };
+        if !settings.squelch_db.is_finite() || !settings.squelch_hysteresis_db.is_finite() {
+            return Err("FM squelch settings must be finite".to_string());
+        }
+
+        self.frequency = frequency;
+        self.bandwidth = bandwidth;
+        self.squelch_db = settings.squelch_db;
+        self.squelch_hysteresis_db = settings.squelch_hysteresis_db;
+        Ok(())
+    }
+}
+
+/// Type-specific `channels.json` settings for the FM processor.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FmChannelPresetSettings {
+    squelch_db: f64,
+    squelch_hysteresis_db: f64,
+}
+
+impl Default for FmChannelPresetSettings {
+    fn default() -> Self {
+        let defaults = FmProcessorParameters::default();
+        Self {
+            squelch_db: defaults.squelch_db,
+            squelch_hysteresis_db: defaults.squelch_hysteresis_db,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

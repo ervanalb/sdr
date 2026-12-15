@@ -140,6 +140,11 @@ fn processor_ui_id(root: egui::Id, document_epoch: u64, processor_id: ProcessorI
 pub struct ProcessorGraphics {
     uis: BTreeMap<ProcessorInstanceId, Box<dyn ProcessorUi>>,
     filter_enabled: bool,
+    /// In-progress canvas band edit, if any.
+    band_drag: Option<ProcessorBandDrag>,
+    /// Processor created outside the sidebar that should open its name/setup
+    /// editor on the next sidebar frame.
+    pending_focus: Option<ProcessorId>,
 }
 
 impl ProcessorGraphics {
@@ -147,7 +152,16 @@ impl ProcessorGraphics {
         ProcessorGraphics {
             uis: BTreeMap::new(),
             filter_enabled: false,
+            band_drag: None,
+            pending_focus: None,
         }
+    }
+
+    /// Ask the sidebar to focus a processor's name/setup editor on its next
+    /// frame. Used by canvas-created processors so both creation paths behave
+    /// the same.
+    pub fn request_focus(&mut self, processor_id: ProcessorId) {
+        self.pending_focus = Some(processor_id);
     }
 
     /// Render the entire right sidebar with all processors.
@@ -240,6 +254,18 @@ impl ProcessorGraphics {
                 let id = processor_ui_id(processors_root_ui_id, document_epoch, *processor_id);
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
+
+                // A processor created from the canvas gets the same initial
+                // name-edit and Setup focus as one added through the sidebar.
+                if self.pending_focus == Some(*processor_id) {
+                    self.pending_focus = None;
+                    let name = parameters.name.clone();
+                    ui.data_mut(|d| {
+                        d.insert_temp(id.with("processor_name_editing"), Some(name));
+                        d.insert_temp(setup_id, true);
+                    });
+                    show_setup = true;
+                }
 
                 // Apply "enabled" filter
                 if !show_setup && self.filter_enabled && !parameters.enabled {

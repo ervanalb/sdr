@@ -65,6 +65,40 @@ impl SpecificProcessorParameters {
         }
     }
 
+    /// Stable shorthand used by the system-wide channel plan file.
+    pub fn type_key(&self) -> &'static str {
+        match self {
+            SpecificProcessorParameters::Fm(_) => "fm",
+        }
+    }
+
+    /// Construct default parameters for a stable channel-plan type key.
+    pub fn from_type_key(key: &str) -> Option<Self> {
+        match key {
+            "fm" => Some(SpecificProcessorParameters::Fm(
+                FmProcessorParameters::default(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Apply a channel plan's frequency, bandwidth, and type-specific settings.
+    ///
+    /// The processor type validates the settings object; invalid presets are
+    /// rejected so the channel-plan loader can skip them.
+    pub fn apply_channel_preset(
+        &mut self,
+        frequency: f64,
+        bandwidth: f64,
+        settings: &serde_json::Value,
+    ) -> Result<(), String> {
+        match self {
+            SpecificProcessorParameters::Fm(p) => {
+                p.apply_channel_preset(frequency, bandwidth, settings)
+            }
+        }
+    }
+
     /// The frequency range this processor wants to process, as
     /// `(minimum, maximum)` in Hz.
     pub fn target_frequency_band(&self) -> (f64, f64) {

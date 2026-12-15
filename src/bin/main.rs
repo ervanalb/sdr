@@ -2,6 +2,7 @@
 
 use eframe::egui;
 use sdr::band_info::BandsInfo;
+use sdr::channel_plan::ChannelPlanCatalog;
 use sdr::core::{
     AppMode, Core, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction, PlaybackState,
     drain_commands,
@@ -69,6 +70,9 @@ struct SdrApp {
     document_graphics: DocumentGraphics,
     processor_graphics: ProcessorGraphics,
     bands_info: BandsInfo,
+    /// System-wide channel presets used by the canvas context menu. Reloaded at
+    /// startup; it is never part of a document.
+    channels: ChannelPlanCatalog,
     loop_confirmation_pending: Option<PendingLoopAction>,
     delete_confirmation_processor: Option<(ProcessorId, String)>,
     preferences_window_open: bool,
@@ -134,6 +138,7 @@ impl SdrApp {
             processor_graphics: ProcessorGraphics::new(),
             loop_confirmation_pending: None,
             bands_info,
+            channels: ChannelPlanCatalog::system(),
             delete_confirmation_processor: None,
             preferences_bin_width_text: preferences_text(
                 preferences.spectrogram.target_bin_width_hz,
@@ -1344,6 +1349,7 @@ impl eframe::App for SdrApp {
                 document_graphics,
                 processor_graphics,
                 bands_info,
+                channels,
                 clip_settings_window_open,
                 ..
             } = self;
@@ -1358,6 +1364,7 @@ impl eframe::App for SdrApp {
                 dt,
                 &mut core.hardware_params,
                 bands_info,
+                channels,
                 playback_enabled,
                 loop_active,
                 scroll_to_playhead,

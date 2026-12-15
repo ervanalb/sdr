@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod audio;
 pub mod band_info;
+pub mod channel_plan;
 pub mod chunked_deque;
 pub mod core;
 pub mod document;
