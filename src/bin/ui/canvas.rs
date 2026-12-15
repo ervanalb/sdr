@@ -295,6 +295,10 @@ fn clamp_bandwidth(value: f64, min: f64, max: f64, sample_rate: f64) -> f64 {
 
 /// Screen-pixel movement required before the drag axis is chosen.
 const CLIP_DRAG_DEAD_ZONE_PX: f32 = 4.0;
+/// Right-drag movement before zooming. Matches egui's default click distance
+/// so a gesture is either a right-drag zoom or a right-click context menu,
+/// never both.
+const RIGHT_DRAG_DEAD_ZONE_PX: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
@@ -607,7 +611,7 @@ fn secondary_drag_active(
 ) -> bool {
     match (press_origin, pointer) {
         (Some(origin), Some(pointer)) => {
-            canvas_rect.contains(origin) && (pointer - origin).length() > CLIP_DRAG_DEAD_ZONE_PX
+            canvas_rect.contains(origin) && (pointer - origin).length() > RIGHT_DRAG_DEAD_ZONE_PX
         }
         _ => false,
     }
@@ -1957,6 +1961,18 @@ mod tests {
         assert!(!secondary_drag_active(
             Some(origin),
             Some(origin + egui::vec2(2.0, 2.0)),
+            canvas
+        ));
+        // The dead zone matches egui's click threshold: at five pixels this is
+        // still a click, past six it is a zoom.
+        assert!(!secondary_drag_active(
+            Some(origin),
+            Some(origin + egui::vec2(5.0, 0.0)),
+            canvas
+        ));
+        assert!(secondary_drag_active(
+            Some(origin),
+            Some(origin + egui::vec2(7.0, 0.0)),
             canvas
         ));
         // Movement past the dead zone zooms.
