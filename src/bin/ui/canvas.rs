@@ -26,6 +26,17 @@ const AVAILABLE_TIME_GRIDLINES: [f64; 15] = [
 
 const BAR_WIDTH: f32 = 14.;
 
+/// Side effects the canvas asks its host to apply after the frame. Keeping
+/// them in one value lets the canvas add more without widening its argument
+/// list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanvasOutput {
+    /// The document changed and the core generation should be bumped.
+    pub document_changed: bool,
+    /// The user asked to open the clip spectrogram settings overlay.
+    pub open_clip_settings: bool,
+}
+
 #[derive(Clone)]
 struct RxStreamDragState {
     device_id: String,
@@ -92,8 +103,9 @@ pub fn ui(
     scroll_to_playhead: bool,
     processor_graphics: &mut ProcessorGraphics,
     document_epoch: u64,
-) -> bool {
+) -> CanvasOutput {
     let mut document_changed = false;
+    let mut open_clip_settings = false;
     let highest_freq = bands_info.highest_freq;
 
     let ui_size = ui.available_size();
@@ -613,6 +625,22 @@ pub fn ui(
                 }
             }
 
+            // Right-clicking a clip selects it like a regular click, so the
+            // context-menu actions apply to the clip under the pointer.
+            if response.secondary_clicked() {
+                document_graphics.bring_to_top(clip_id);
+                if !document_graphics.selected.contains(&clip_id) {
+                    document_graphics.selected.clear();
+                    document_graphics.selected.insert(clip_id);
+                }
+            }
+            response.context_menu(|ui| {
+                if ui.button("Spectrogram settings...").clicked() {
+                    open_clip_settings = true;
+                    ui.close();
+                }
+            });
+
             // Refresh for the borrow checker
             let clip = document_graphics.clips.get(&clip_id).unwrap();
 
@@ -758,7 +786,10 @@ pub fn ui(
         }
     }
 
-    document_changed
+    CanvasOutput {
+        document_changed,
+        open_clip_settings,
+    }
 }
 
 #[cfg(test)]

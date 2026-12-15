@@ -76,6 +76,9 @@ struct SdrApp {
     preferences_memory_text: String,
     preferences_error: Option<String>,
     clip_settings_error: Option<String>,
+    /// Whether the canvas overlay for per-clip spectrogram settings is open.
+    /// This is GUI-only state; it is never part of the document.
+    clip_settings_window_open: bool,
     document_switch_error: Option<String>,
 }
 
@@ -141,6 +144,7 @@ impl SdrApp {
             preferences_window_open: false,
             preferences_error: None,
             clip_settings_error: None,
+            clip_settings_window_open: false,
             document_switch_error: None,
         }
     }
@@ -158,6 +162,7 @@ impl SdrApp {
             &mut self.delete_confirmation_processor,
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
+            &mut self.clip_settings_window_open,
             &mut self.document_switch_error,
         );
     }
@@ -174,6 +179,7 @@ impl SdrApp {
             &mut self.delete_confirmation_processor,
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
+            &mut self.clip_settings_window_open,
             &mut self.document_switch_error,
         )
     }
@@ -525,6 +531,26 @@ impl SdrApp {
         if let Some(error) = &self.clip_settings_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
+    }
+
+    /// Modal-safe canvas overlay for the per-clip spectrogram settings editor.
+    /// A single `bool` guarantees at most one instance. Closing the window does
+    /// not touch the document. The position defaults to the canvas centre (the
+    /// window is constrained to the screen and stays movable once shown).
+    fn clip_settings_window(&mut self, ctx: &egui::Context, max_storage_buffer_binding_size: u64) {
+        if !self.clip_settings_window_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Clip spectrogram settings")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_pos(ctx.content_rect().center() - egui::vec2(180.0, 140.0))
+            .show(ctx, |ui| {
+                self.clip_settings_ui(ui, max_storage_buffer_binding_size);
+            });
+        self.clip_settings_window_open = open;
     }
 }
 
@@ -1044,12 +1070,6 @@ impl eframe::App for SdrApp {
             .default_size(450.0)
             .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
             .show(root_ui, |ui| {
-                let max_storage_buffer_binding_size = wgpu_render_state
-                    .device
-                    .limits()
-                    .max_storage_buffer_binding_size;
-                self.clip_settings_ui(ui, max_storage_buffer_binding_size);
-                ui.separator();
                 let Self {
                     core,
                     processor_graphics,
@@ -1248,6 +1268,21 @@ impl eframe::App for SdrApp {
                         self.core.loop_enabled = !self.core.loop_enabled;
                     }
                 });
+
+                ui.separator();
+                let clip_settings_enabled = !self.document_graphics.selected.is_empty();
+                if ui
+                    .add_enabled(
+                        clip_settings_enabled,
+                        egui::Button::new("Spectrogram settings..."),
+                    )
+                    .on_disabled_hover_text(
+                        "Select one or more clips to edit their spectrogram settings.",
+                    )
+                    .clicked()
+                {
+                    self.clip_settings_window_open = true;
+                }
             });
 
             let playback_enabled = self.core.playback_state.is_some();
@@ -1263,10 +1298,11 @@ impl eframe::App for SdrApp {
                 document_graphics,
                 processor_graphics,
                 bands_info,
+                clip_settings_window_open,
                 ..
             } = self;
             let analysis = core.analysis.as_mut().expect("GUI core has analysis");
-            let document_changed = self::ui::canvas::ui(
+            let canvas_output = self::ui::canvas::ui(
                 ui,
                 viewport_state,
                 &mut core.document,
@@ -1282,10 +1318,21 @@ impl eframe::App for SdrApp {
                 processor_graphics,
                 core.document_epoch,
             );
-            if document_changed {
+            if canvas_output.document_changed {
                 core.bump_generation();
             }
+            if canvas_output.open_clip_settings {
+                *clip_settings_window_open = true;
+            }
         });
+
+        // The clip settings overlay belongs to the canvas; show it after the
+        // panel so it floats above the clip content.
+        let max_storage_buffer_binding_size = wgpu_render_state
+            .device
+            .limits()
+            .max_storage_buffer_binding_size;
+        self.clip_settings_window(&ctx, max_storage_buffer_binding_size);
 
         // Document switch refusal modal
         if let Some(message) = self.document_switch_error.clone() {
@@ -1388,6 +1435,7 @@ fn reset_gui_document_state(
     delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
+    clip_settings_window_open: &mut bool,
     document_switch_error: &mut Option<String>,
 ) {
     *document_graphics = DocumentGraphics::new();
@@ -1395,6 +1443,7 @@ fn reset_gui_document_state(
     *delete_confirmation_processor = None;
     *loop_confirmation_pending = None;
     *clip_settings_error = None;
+    *clip_settings_window_open = false;
     *document_switch_error = None;
 }
 
@@ -1412,6 +1461,7 @@ fn sync_document_epoch(
     delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
+    clip_settings_window_open: &mut bool,
     document_switch_error: &mut Option<String>,
 ) -> bool {
     if *seen_document_epoch == document_epoch {
@@ -1424,6 +1474,7 @@ fn sync_document_epoch(
         delete_confirmation_processor,
         loop_confirmation_pending,
         clip_settings_error,
+        clip_settings_window_open,
         document_switch_error,
     );
     true
@@ -1473,6 +1524,7 @@ mod tests {
         let mut delete_confirmation = Some((3, "Old".to_string()));
         let mut loop_confirmation = Some(PendingLoopAction::Play);
         let mut clip_settings_error = Some("old error".to_string());
+        let mut clip_settings_window_open = true;
         let mut document_switch_error = Some("old switch error".to_string());
 
         let mut seen_document_epoch = seen_epoch;
@@ -1484,6 +1536,7 @@ mod tests {
             &mut delete_confirmation,
             &mut loop_confirmation,
             &mut clip_settings_error,
+            &mut clip_settings_window_open,
             &mut document_switch_error,
         ));
         assert_eq!(seen_document_epoch, core.document_epoch);
@@ -1494,6 +1547,7 @@ mod tests {
         assert!(delete_confirmation.is_none());
         assert!(loop_confirmation.is_none());
         assert!(clip_settings_error.is_none());
+        assert!(!clip_settings_window_open);
         assert!(document_switch_error.is_none());
 
         // The same epoch must not reset again.
@@ -1505,6 +1559,7 @@ mod tests {
             &mut delete_confirmation,
             &mut loop_confirmation,
             &mut clip_settings_error,
+            &mut clip_settings_window_open,
             &mut document_switch_error,
         ));
 
