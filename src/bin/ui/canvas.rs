@@ -146,11 +146,7 @@ fn rx_stream_response_rect(bar: egui::Rect) -> egui::Rect {
 /// Screen X positions of the passband's low- and high-frequency edges. The
 /// response's horizontal axis spans the sample rate, so the bandwidth maps to
 /// a centered fraction of the bar width.
-fn rx_stream_passband_x(
-    bar: egui::Rect,
-    sample_rate: f64,
-    bandwidth: f64,
-) -> Option<(f32, f32)> {
+fn rx_stream_passband_x(bar: egui::Rect, sample_rate: f64, bandwidth: f64) -> Option<(f32, f32)> {
     if !sample_rate.is_finite()
         || sample_rate == 0.0
         || !bandwidth.is_finite()
@@ -455,22 +451,24 @@ fn clip_drag_popup(
                 .fill(ui.visuals().window_fill)
                 .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                 .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(axis.label());
-                let response = match axis {
-                    DragAxis::Time => ui.add(sdr::ui::duration_delta_drag_value(&mut state.delta)),
-                    DragAxis::Frequency => {
-                        ui.add(sdr::ui::frequency_delta_drag_value(&mut state.delta))
-                    }
-                };
-                if !state.focus_requested {
-                    response.request_focus();
-                    state.focus_requested = true;
-                }
-                lost_focus = response.lost_focus();
-                accept = ui.button("Apply").clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
+                    ui.horizontal(|ui| {
+                        ui.label(axis.label());
+                        let response = match axis {
+                            DragAxis::Time => {
+                                ui.add(sdr::ui::duration_delta_drag_value(&mut state.delta))
+                            }
+                            DragAxis::Frequency => {
+                                ui.add(sdr::ui::frequency_delta_drag_value(&mut state.delta))
+                            }
+                        };
+                        if !state.focus_requested {
+                            response.request_focus();
+                            state.focus_requested = true;
+                        }
+                        lost_focus = response.lost_focus();
+                        accept = ui.button("Apply").clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
                 });
         });
 
@@ -609,8 +607,7 @@ fn secondary_drag_active(
 ) -> bool {
     match (press_origin, pointer) {
         (Some(origin), Some(pointer)) => {
-            canvas_rect.contains(origin)
-                && (pointer - origin).length() > CLIP_DRAG_DEAD_ZONE_PX
+            canvas_rect.contains(origin) && (pointer - origin).length() > CLIP_DRAG_DEAD_ZONE_PX
         }
         _ => false,
     }
@@ -1150,8 +1147,7 @@ pub fn ui(
                         RxStreamDragKind::Bandwidth { positive } => {
                             let bandwidth = state.proposed_bandwidth;
                             let sample_rate = state.proposed_sample_rate;
-                            let per_px =
-                                rx_stream_frequency_per_response_px(rect, sample_rate);
+                            let per_px = rx_stream_frequency_per_response_px(rect, sample_rate);
                             let bandwidth_delta = drag.x as f64 * per_px;
                             state.proposed_bandwidth = bandwidth.map(|bw| {
                                 let resized = resize_span_symmetrically(
@@ -1445,8 +1441,7 @@ pub fn ui(
                     let frequency = viewport.canvas_y(pos.y - figure_rect.top());
                     if frequency.is_finite() {
                         ui.ctx().memory_mut(|m| {
-                            m.data
-                                .insert_temp(channel_menu_frequency_id, frequency)
+                            m.data.insert_temp(channel_menu_frequency_id, frequency)
                         });
                     }
                 }
@@ -1460,13 +1455,7 @@ pub fn ui(
                 let frequency = ui
                     .ctx()
                     .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-                if channel_preset_menu(
-                    ui,
-                    channels,
-                    frequency,
-                    document,
-                    processor_graphics,
-                ) {
+                if channel_preset_menu(ui, channels, frequency, document, processor_graphics) {
                     document_changed = true;
                 }
             });
@@ -1876,10 +1865,7 @@ mod tests {
     fn unit_aware_delta_values_commit_on_both_axes() {
         let time = drag_commit_value(&drag_state(Some(DragAxis::Time), 1.5))
             .expect("nonzero time delta commits");
-        assert_eq!(
-            time.reference_time,
-            drag_original().reference_time + 1.5
-        );
+        assert_eq!(time.reference_time, drag_original().reference_time + 1.5);
         assert_eq!(time.frequency, drag_original().frequency);
 
         let frequency = drag_commit_value(&drag_state(Some(DragAxis::Frequency), -250e3))
@@ -1890,9 +1876,8 @@ mod tests {
         // The unit-aware parser output feeds the same delta field: -250 kHz
         // entered as text is the same commit value.
         let parsed = sdr::format::parse_frequency_delta("-250 kHz").expect("parses");
-        let frequency_from_text =
-            drag_commit_value(&drag_state(Some(DragAxis::Frequency), parsed))
-                .expect("parsed delta commits");
+        let frequency_from_text = drag_commit_value(&drag_state(Some(DragAxis::Frequency), parsed))
+            .expect("parsed delta commits");
         assert_eq!(frequency_from_text, frequency);
     }
 

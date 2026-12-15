@@ -314,10 +314,7 @@ mod tests {
             duration_delta_drag_speed(-0.5),
             DURATION_DRAG_UNIT_FRACTION * 1e-3
         );
-        assert_eq!(
-            duration_delta_drag_speed(1.5),
-            DURATION_DRAG_UNIT_FRACTION
-        );
+        assert_eq!(duration_delta_drag_speed(1.5), DURATION_DRAG_UNIT_FRACTION);
         assert_eq!(
             duration_delta_drag_speed(f64::NAN),
             DURATION_DRAG_UNIT_FRACTION
