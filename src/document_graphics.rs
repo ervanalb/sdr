@@ -808,25 +808,22 @@ impl ClipGraphics {
         // Create separate interaction area for the head bar to enable dragging.
         // Only register it when the bar is visible or a drag is in progress so
         // an unselected, unhovered clip has no invisible interactive strip.
-        let head_bar_response = if head_bar_is_interactive(
-            is_selected,
-            is_hovered,
-            is_being_dragged,
-        ) {
-            let head_bar_rect = egui::Rect::from_min_max(
-                egui::pos2(clip_rect.min.x, clip_rect.min.y - bar_height),
-                egui::pos2(clip_rect.max.x, clip_rect.min.y),
-            )
-            .intersect(figure_rect);
+        let head_bar_response =
+            if head_bar_is_interactive(is_selected, is_hovered, is_being_dragged) {
+                let head_bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(clip_rect.min.x, clip_rect.min.y - bar_height),
+                    egui::pos2(clip_rect.max.x, clip_rect.min.y),
+                )
+                .intersect(figure_rect);
 
-            let head_bar_id = ui.scope_id().with("clip_head_bar");
-            Some(
-                ui.interact(head_bar_rect, head_bar_id, egui::Sense::click_and_drag())
-                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal),
-            )
-        } else {
-            None
-        };
+                let head_bar_id = ui.scope_id().with("clip_head_bar");
+                Some(
+                    ui.interact(head_bar_rect, head_bar_id, egui::Sense::click_and_drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal),
+                )
+            } else {
+                None
+            };
 
         // Draw border based on selection and hover state
         let stroke = if is_selected {
@@ -887,7 +884,8 @@ fn head_bar_is_interactive(is_selected: bool, is_hovered: bool, is_being_dragged
     is_selected || is_hovered || is_being_dragged
 }
 
-fn read_back(device: &Device, buffer: &Buffer, bytes: u64) -> Option<Vec<u8>> {    let slice = buffer.slice(0..bytes);
+fn read_back(device: &Device, buffer: &Buffer, bytes: u64) -> Option<Vec<u8>> {
+    let slice = buffer.slice(0..bytes);
     let (sender, receiver) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         sender.send(result).ok();

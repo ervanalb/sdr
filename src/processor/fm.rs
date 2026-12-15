@@ -1507,11 +1507,7 @@ impl ProcessorUi for FmUi {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    if ui
-                        .button(ui_glyphs::CLOSE)
-                        .on_hover_text("Close")
-                        .clicked()
-                    {
+                    if ui.button(ui_glyphs::CLOSE).on_hover_text("Close").clicked() {
                         close_inspector = true;
                     }
                 });
@@ -1972,8 +1968,7 @@ mod tests {
         assert!(non_finite.is_finite());
         assert!(non_finite >= 0.5 * IQ_PLOT_MARGIN);
 
-        let all_non_finite =
-            iq_plot_half_extent(&[Complex::new(f32::NEG_INFINITY, f32::NAN)]);
+        let all_non_finite = iq_plot_half_extent(&[Complex::new(f32::NEG_INFINITY, f32::NAN)]);
         assert!(all_non_finite.is_finite());
         assert!(all_non_finite > 0.0);
     }
