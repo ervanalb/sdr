@@ -122,8 +122,8 @@ not implemented; the optional `mode` field from ticket 0017 is not accepted.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `preferences_get` | none | Preferences, including resolved averaging count and the effective bounded batch target. |
-| `preferences_set` | `target_bin_width_hz?`, `target_memory_mb_per_s_per_msps?`, `processing_batch_target_ms?` | Updated preferences. |
+| `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, and the effective bounded batch target. |
+| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processing_batch_target_ms?` | Updated preferences. |
 
 ## GUI-to-tool coverage matrix
 
@@ -140,10 +140,10 @@ picker).
 | File > Open... | `src/bin/main.rs` | `document_open` (explicit path instead of a picker) | Covered |
 | File > Save As... | `src/bin/main.rs` | `document_save` (explicit path) | Covered |
 | File > Exit | `src/bin/main.rs` | `app_shutdown` | Covered |
-| Preferences > Default spectrogram... | `src/bin/main.rs` preferences window | `preferences_get`, `preferences_set` | Covered |
-| Target bin width text field | preferences window | `preferences_set.target_bin_width_hz` | Covered |
-| Target memory text field | preferences window | `preferences_set.target_memory_mb_per_s_per_msps` | Covered |
-| Processing batch slider | preferences window | `preferences_set.processing_batch_target_ms` | Covered |
+| Edit > Preferences... | `src/bin/main.rs` preferences window | `preferences_get`, `preferences_set` | Covered |
+| Target bin width input | preferences window | `preferences_set.target_bin_width_hz` | Covered |
+| Averaging window selector | preferences window | `preferences_set.averaging_count` | Covered |
+| Latency input | preferences window | `preferences_set.processing_batch_target_ms` | Covered |
 | View menu (placeholder) | `src/bin/main.rs` | none | Intentional gap: the menu has no action. |
 
 ### Hardware sidebar
@@ -157,7 +157,7 @@ picker).
 | Sample rate slider and drag value | hardware sidebar | `hardware_configure.sample_rate` | Covered |
 | Bandwidth slider and drag value | hardware sidebar | `hardware_configure.bandwidth` | Covered |
 | Per-gain sliders | hardware sidebar | `hardware_configure.gains` | Covered |
-| RX stream marker drag on canvas | `src/bin/ui/canvas.rs` | `hardware_configure.frequency` | Covered |
+| RX stream bar drags on canvas (retune, sample rate, bandwidth) | `src/bin/ui/canvas.rs` | `hardware_configure.frequency`, `.sample_rate`, `.bandwidth` | Covered |
 
 ### Transport and canvas
 
@@ -169,7 +169,6 @@ picker).
 | Stop | transport bar | `job_cancel` (for a running MCP job) | Partial: the GUI Stop button ends an MCP transport job (the job reports the observed state); no tool stops a human GUI transport action. |
 | Play toggle (start/stop) | transport bar | `play_for` | Covered as a bounded job. |
 | Loop toggle | transport bar | none | Gap: no `playback_set_loop`; bounded jobs do not loop. |
-| Spectrogram settings... button | transport bar | none | Gap: per-clip FFT/averaging overrides are not exposed. |
 | Clip click / shift-click / ctrl-click select | canvas | none | Intentional gap: selection is view state with no document effect. |
 | Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
 | Clip body/head drag (time shift) | canvas | none | Gap: no clip move/reschedule tool. |
@@ -194,7 +193,7 @@ picker).
 | Setup toggle and FM frequency field | FM setup | `document_set_processor` has no type-specific fields | Gap: FM frequency is not exposed. |
 | FM bandwidth field | FM setup | none | Gap: processor parameters not exposed. |
 | FM squelch and hysteresis fields | FM setup | none | Gap: processor parameters not exposed. |
-| Delete processor + confirmation | processor header | none | Gap: no `processor_remove` tool. |
+| Delete processor | processor header | none | Gap: no `processor_remove` tool. |
 | Filter > enabled checkbox | processor panel | none | Intentional gap: view filter only. |
 | Transmission list and click-to-inspect/play | FM history | none | Gap: no `processor_get_transmissions`. |
 | Inspector previous/play/pause/next | FM history | none | Gap: transmission playback is not exposed. |
