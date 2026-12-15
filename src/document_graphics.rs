@@ -54,6 +54,13 @@ const MAX_REBUILD_UNIT_CHUNKS: usize = 64;
 /// 60 fps, so the cap does not slow a healthy GPU below realtime.
 const MAX_UNITS_PER_FRAME: usize = 4;
 
+/// Hard cap on `ClipGraphics` allocations started per GUI frame.
+///
+/// Each allocation creates buffers plus three compute pipelines, so a large
+/// multi-select settings edit is spread across frames (ticket 0119) in
+/// addition to the deadline check.
+const MAX_REBUILD_STARTS_PER_FRAME: usize = 4;
+
 /// Wall-clock work budget for one GUI frame's rebuild effort.
 ///
 /// Rounds of 15 ms-of-audio units repeat until this budget is spent, the
@@ -212,12 +219,30 @@ impl RebuildSummary {
     }
 }
 
+/// A rebuild or new-clip graphics allocation waiting for frame budget.
+///
+/// Starting a rebuild allocates buffers and three compute pipelines, so a
+/// multi-clip settings change is spread across frames instead of blocking one
+/// tick (ticket 0119). The old tiles stay visible until the job starts.
+#[derive(Clone, Debug)]
+struct PendingStart {
+    descriptor: ClipDescriptor,
+    start_index: isize,
+    /// Added clip (allocate graphics) versus in-place rebuild of an existing
+    /// clip (release the old tiles, then allocate).
+    new_clip: bool,
+}
+
 pub struct DocumentGraphics {
     pub clips: BTreeMap<ClipId, ClipGraphics>,
     /// Clips whose graphics is being regenerated in place. The partial graphics
     /// already lives in `clips`, so the old tile set is released when the
     /// rebuild starts and there is never a second copy.
     pending: BTreeSet<ClipId>,
+    /// Rebuilds/new clips whose graphics allocation has not started yet,
+    /// because earlier starts used this frame's budget. Keyed by clip for
+    /// deterministic order and cheap supersession when settings change again.
+    deferred_starts: BTreeMap<ClipId, PendingStart>,
     pub prev_document: Document,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
@@ -235,6 +260,7 @@ impl DocumentGraphics {
         DocumentGraphics {
             clips: BTreeMap::new(),
             pending: BTreeSet::new(),
+            deferred_starts: BTreeMap::new(),
             prev_document: Document::new(),
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
@@ -268,12 +294,14 @@ impl DocumentGraphics {
         frame_budget: Duration,
     ) {
         SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
-        let deadline = Instant::now() + frame_budget;
+        let start = Instant::now();
+        let deadline = start + frame_budget;
 
         // Remove clip graphics and any in-flight rebuild for deleted clips.
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
             self.clips.remove(&clip_id);
             self.pending.remove(&clip_id);
+            self.deferred_starts.remove(&clip_id);
             self.draw_order.retain(|&i| i != clip_id);
             self.hovered.remove(&clip_id);
         }
@@ -287,7 +315,6 @@ impl DocumentGraphics {
         let changed: Vec<(ClipId, bool, ClipDescriptor, isize)> = self
             .prev_document
             .modified_clips(document)
-            .filter(|(clip_id, _, _)| self.clips.contains_key(clip_id))
             .map(|(clip_id, prev_clip, new_clip)| {
                 (
                     clip_id,
@@ -300,8 +327,21 @@ impl DocumentGraphics {
             .collect();
         for (clip_id, needs_rebuild, descriptor, start_index) in changed {
             if needs_rebuild {
-                self.rebuilds += 1;
-                self.start_rebuild(device, clip_id, descriptor, start_index);
+                // Defer the allocation: the setup pass below starts as many
+                // jobs as fit the frame budget (ticket 0119). A newer change
+                // for the same clip supersedes the queued job.
+                let new_clip = !self.clips.contains_key(&clip_id);
+                self.deferred_starts.insert(
+                    clip_id,
+                    PendingStart {
+                        descriptor,
+                        start_index,
+                        new_clip,
+                    },
+                );
+            } else if let Some(job) = self.deferred_starts.get_mut(&clip_id) {
+                // Display-only change to a clip whose setup is still queued.
+                job.descriptor = descriptor;
             } else if !self.pending.contains(&clip_id) {
                 // Display-only change to the published graphics. An in-flight
                 // rebuild must keep its layout until the restart check in
@@ -312,26 +352,68 @@ impl DocumentGraphics {
             }
         }
 
-        // Add clip graphics for new clips. Their rows appear as the bounded
-        // work below encodes them.
+        // New clips are allocated by the deferred setup pass as well, so a
+        // burst of added clips cannot block one tick. Their rows appear as the
+        // bounded work below encodes them.
         for (clip_id, new_clip) in self.prev_document.added_clips(document) {
-            self.clips.insert(
+            self.deferred_starts.insert(
                 clip_id,
-                ClipGraphics::new(
-                    device,
-                    new_clip.descriptor.clone(),
-                    new_clip.chunks.start_index(),
-                ),
+                PendingStart {
+                    descriptor: new_clip.descriptor.clone(),
+                    start_index: new_clip.chunks.start_index(),
+                    new_clip: true,
+                },
             );
-            self.draw_order.push(clip_id);
         }
 
         self.prev_document = document.clone();
 
         // Rebuilds get first claim on the frame budget so a settings change
         // cannot starve behind a live recording's appended chunks.
+        self.start_deferred(device, document, deadline);
         self.encode_rebuilds(device, queue, document, deadline);
         self.encode_growth(device, queue, document, deadline);
+    }
+
+    /// Start queued rebuilds and new clips until the frame budget is spent.
+    ///
+    /// One setup always starts so progress advances every frame; subsequent
+    /// setups stop at the deadline or the per-frame start cap. Each setup
+    /// allocates a `ClipGraphics` (buffers plus three compute pipelines), so
+    /// this is the part of a multi-clip settings change that must not run
+    /// unbudgeted (ticket 0119).
+    fn start_deferred(&mut self, device: &Device, document: &Document, deadline: Instant) {
+        let mut started = 0usize;
+        loop {
+            if started > 0
+                && (Instant::now() >= deadline || started >= MAX_REBUILD_STARTS_PER_FRAME)
+            {
+                break;
+            }
+            let Some(clip_id) = self.deferred_starts.keys().next().copied() else {
+                break;
+            };
+            let job = self
+                .deferred_starts
+                .remove(&clip_id)
+                .expect("key taken from the same map");
+            if !document.clips.contains_key(&clip_id) {
+                // Deleted while queued; the deletion pass normally removes
+                // these, but never allocate graphics for a missing clip.
+                continue;
+            }
+            if job.new_clip {
+                self.clips.insert(
+                    clip_id,
+                    ClipGraphics::new(device, job.descriptor, job.start_index),
+                );
+                self.draw_order.push(clip_id);
+            } else {
+                self.rebuilds += 1;
+                self.start_rebuild(device, clip_id, job.descriptor, job.start_index);
+            }
+            started += 1;
+        }
     }
 
     /// Replace a clip's graphics with a fresh one and mark it for in-place
@@ -391,6 +473,12 @@ impl DocumentGraphics {
                 {
                     stop = true;
                     break;
+                }
+                if self.deferred_starts.contains_key(&clip_id) {
+                    // A newer settings change is queued; the old tiles stay
+                    // until its setup starts (the deferred marker is removed
+                    // first, so no double allocation).
+                    continue;
                 }
                 let Some(clip) = document.clips.get(&clip_id) else {
                     abandoned.push(clip_id);
@@ -501,7 +589,10 @@ impl DocumentGraphics {
                 .clips
                 .keys()
                 .copied()
-                .filter(|clip_id| !self.pending.contains(clip_id))
+                .filter(|clip_id| {
+                    !self.pending.contains(clip_id)
+                        && !self.deferred_starts.contains_key(clip_id)
+                })
                 .collect();
             let mut worked = false;
             for clip_id in growth {
@@ -602,6 +693,7 @@ impl DocumentGraphics {
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
             self.clips.remove(&clip_id);
             self.pending.remove(&clip_id);
+            self.deferred_starts.remove(&clip_id);
             self.draw_order.retain(|&i| i != clip_id);
             self.hovered.remove(&clip_id);
         }
@@ -1481,7 +1573,13 @@ mod tests {
         let active = BTreeSet::new();
         for _ in 0..10_000 {
             graphics.process(device, queue, document, &active);
+            let all_present = document
+                .clips
+                .keys()
+                .all(|clip_id| graphics.clips.contains_key(clip_id));
             let caught_up = graphics.pending.is_empty()
+                && graphics.deferred_starts.is_empty()
+                && all_present
                 && graphics.clips.iter().all(|(clip_id, clip_graphics)| {
                     document
                         .clips
@@ -1515,6 +1613,34 @@ mod tests {
         let mut document = Document::new();
         document.clips.insert(0, std::sync::Arc::new(clip));
         document
+    }
+
+    fn document_with_clips(descriptors: &[ClipDescriptor], count: usize) -> Document {
+        let mut document = Document::new();
+        for (clip_id, descriptor) in descriptors.iter().cloned().enumerate() {
+            let mut clip = crate::document::Clip {
+                descriptor: descriptor.clone(),
+                chunks: crate::chunked_deque::ChunkedDeque::new(),
+            };
+            for chunk in constant_chunks(&descriptor, count) {
+                clip.chunks.push_back(chunk);
+            }
+            document.clips.insert(clip_id, std::sync::Arc::new(clip));
+        }
+        document
+    }
+
+    /// Append `count` more retained chunks to `clip_id`.
+    fn append_chunks(document: &mut Document, clip_id: ClipId, count: usize) {
+        let clip = std::sync::Arc::make_mut(
+            document
+                .clips
+                .get_mut(&clip_id)
+                .expect("clip exists in test document"),
+        );
+        for chunk in constant_chunks(&clip.descriptor, count) {
+            clip.chunks.push_back(chunk);
+        }
     }
 
     #[test]
@@ -1832,6 +1958,82 @@ mod tests {
             "one frame submitted {encoded} chunks, more than {} units",
             MAX_UNITS_PER_FRAME
         );
+    }
+
+    #[test]
+    fn multi_clip_rebuild_setup_and_round_zero_are_budgeted() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping multi-clip rebuild scheduling test");
+            return;
+        };
+
+        let descriptor = test_descriptor(128, 2);
+        let unit = one_unit(&descriptor);
+        let descriptors = vec![descriptor; 6];
+        let mut document = document_with_clips(&descriptors, 4 * unit);
+        let mut graphics = DocumentGraphics::new();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+        assert_eq!(graphics.clips.len(), 6);
+
+        // A multi-select settings edit changes every clip in one tick.
+        for clip in document.clips.values_mut() {
+            std::sync::Arc::make_mut(clip).descriptor.fft_size = 256;
+        }
+
+        for frame in 0..6 {
+            let pending_before = graphics.pending.clone();
+            let ends_before: BTreeMap<ClipId, isize> = graphics
+                .clips
+                .iter()
+                .map(|(clip_id, clip)| (*clip_id, clip.end_index))
+                .collect();
+
+            graphics.process_with_budget(
+                &device,
+                &queue,
+                &document,
+                &BTreeSet::new(),
+                Duration::ZERO,
+            );
+
+            // Setup is budgeted to one start per frame, not all six.
+            assert_eq!(
+                graphics.rebuilds,
+                frame as u64 + 1,
+                "frame {frame} must start exactly one deferred rebuild"
+            );
+
+            // Round 0 stops after one unit even though several rebuilds are
+            // pending, so no clip advances by more than a unit in a frame.
+            let mut advanced = 0;
+            for clip_id in &pending_before {
+                let before = ends_before.get(clip_id).copied().unwrap_or(0);
+                let after = graphics
+                    .clips
+                    .get(clip_id)
+                    .map_or(before, |clip| clip.end_index);
+                let delta = after.saturating_sub(before);
+                assert!(
+                    delta <= unit as isize,
+                    "clip {clip_id} advanced {delta} chunks in one frame, more than one unit"
+                );
+                if delta > 0 {
+                    advanced += 1;
+                }
+            }
+            assert!(
+                advanced <= 1,
+                "frame {frame} encoded units for {advanced} pending rebuilds"
+            );
+        }
+
+        assert!(
+            graphics.deferred_starts.is_empty(),
+            "all six setups start across six frames"
+        );
+        process_until_idle(&mut graphics, &device, &queue, &document);
+        assert!(graphics.pending.is_empty());
     }
 
     #[test]
