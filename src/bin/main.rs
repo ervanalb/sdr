@@ -1198,6 +1198,7 @@ impl eframe::App for SdrApp {
                     .add_sized(button_size, record_button)
                     .on_hover_text("Record")
                     .clicked()
+                    && self.core.gui_can_start_transport()
                 {
                     // Toggle record
                     match self.core.playback_state.clone() {
@@ -1244,7 +1245,9 @@ impl eframe::App for SdrApp {
                     .on_hover_text("Stop")
                     .clicked()
                 {
-                    // Stop
+                    // Stop. This also takes ownership from an active MCP
+                    // transport job; the job then reports the observed state
+                    // instead of stopping a newer action.
                     self.core.stop();
                 }
 
@@ -1265,6 +1268,7 @@ impl eframe::App for SdrApp {
                     .add_sized(button_size, play_button)
                     .on_hover_text("Play")
                     .clicked()
+                    && self.core.gui_can_start_transport()
                 {
                     // Toggle play
                     match self.core.playback_state.clone() {

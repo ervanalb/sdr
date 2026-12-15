@@ -379,8 +379,12 @@ fn record_for_duration(
         }
         std::thread::sleep(core.tick_interval().min(deadline - now));
     }
-    core.execute(CoreCommand::RecordingStop { name, path: save })
-        .map_err(|error| format!("could not stop recording: {error:?}"))
+    core.execute(CoreCommand::RecordingStop {
+        name,
+        path: save,
+        recording_id: None,
+    })
+    .map_err(|error| format!("could not stop recording: {error:?}"))
 }
 
 /// Whether a one-shot run should exit as soon as recording finishes.

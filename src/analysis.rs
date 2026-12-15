@@ -332,6 +332,19 @@ impl WorkerConnection {
         }
     }
 
+    /// Stop and join the worker. Test-only: production drops the analysis with
+    /// the process, but tests must not let the worker outlive the GPU device.
+    #[cfg(test)]
+    fn shutdown(&mut self) {
+        let (sender, receiver) = channel();
+        drop(receiver);
+        let old = std::mem::replace(&mut self.sender, sender);
+        drop(old);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// Record the failure and return it. Joining a finished worker guarantees
     /// a panic payload written just before it exited is visible here.
     fn record_failure(&mut self) -> AnalysisError {
@@ -455,6 +468,13 @@ impl Analysis {
     /// Drop all processor instances and histories, for a document switch.
     pub fn reset(&mut self) {
         *self = Analysis::new(self.device.clone(), self.queue.clone());
+    }
+
+    /// Stop the processing worker before the device is dropped. Test-only so
+    /// a GPU test cannot leave the worker racing device teardown at exit.
+    #[cfg(test)]
+    pub fn shutdown_worker(&mut self) {
+        self.worker.shutdown();
     }
 
     /// The device's storage-buffer binding limit, which bounds each waterfall
