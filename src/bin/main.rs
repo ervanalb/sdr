@@ -62,6 +62,9 @@ struct SdrApp {
     /// once per frame.
     core: Core,
     command_receiver: Option<Receiver<CoreJob>>,
+    /// Core document epoch the GUI state was last reset for. A change means an
+    /// MCP (or menu) command replaced the document.
+    seen_document_epoch: u64,
     viewport_state: Viewport,
     document_graphics: DocumentGraphics,
     processor_graphics: ProcessorGraphics,
@@ -119,9 +122,11 @@ impl SdrApp {
         };
 
         let preferences = core.preferences.clone();
+        let seen_document_epoch = core.document_epoch;
         Self {
             core,
             command_receiver,
+            seen_document_epoch,
             viewport_state: Viewport::new(),
             document_graphics: DocumentGraphics::new(),
             processor_graphics: ProcessorGraphics::new(),
@@ -140,6 +145,24 @@ impl SdrApp {
             document_switch_error: None,
             last_memory_delta: None,
         }
+    }
+
+    /// Reset every GUI-owned piece of per-document state. Called whenever the
+    /// document is replaced (File menu, loop confirmation, or MCP), so stale
+    /// selections, ids, drags, and confirmations cannot act on the new
+    /// document. The canvas also discards its drag state when it sees the new
+    /// document epoch.
+    fn reset_document_ui(&mut self) {
+        self.seen_document_epoch = self.core.document_epoch;
+        reset_gui_document_state(
+            &mut self.document_graphics,
+            &mut self.processor_graphics,
+            &mut self.delete_confirmation_processor,
+            &mut self.loop_confirmation_pending,
+            &mut self.clip_settings_error,
+            &mut self.document_switch_error,
+            &mut self.last_memory_delta,
+        );
     }
 
     fn open_preferences_window(&mut self) {
@@ -535,6 +558,11 @@ impl eframe::App for SdrApp {
         if let Some(receiver) = &self.command_receiver {
             drain_commands(receiver, &mut self.core);
         }
+        // An MCP document_new/document_open replaced the document; reset GUI
+        // state before drawing this frame's new document.
+        if self.seen_document_epoch != self.core.document_epoch {
+            self.reset_document_ui();
+        }
         let dt = self.core.tick();
 
         if self.core.shutdown_requested {
@@ -573,8 +601,7 @@ impl eframe::App for SdrApp {
                     if ui.button("New").clicked() {
                         match self.core.new_document() {
                             Ok(()) => {
-                                self.document_graphics = DocumentGraphics::new();
-                                self.processor_graphics = ProcessorGraphics::new();
+                                self.reset_document_ui();
                                 ui.close();
                             }
                             Err(error) => {
@@ -591,8 +618,7 @@ impl eframe::App for SdrApp {
                         {
                             match self.core.open_document(&path) {
                                 Ok(()) => {
-                                    self.document_graphics = DocumentGraphics::new();
-                                    self.processor_graphics = ProcessorGraphics::new();
+                                    self.reset_document_ui();
                                     ui.close();
                                 }
                                 Err(e) => {
@@ -1036,6 +1062,7 @@ impl eframe::App for SdrApp {
                 loop_active,
                 scroll_to_playhead,
                 processor_graphics,
+                core.document_epoch,
             );
         });
 
@@ -1073,8 +1100,7 @@ impl eframe::App for SdrApp {
                             // Clear document and reset playhead
                             match self.core.new_document() {
                                 Ok(()) => {
-                                    self.document_graphics = DocumentGraphics::new();
-                                    self.processor_graphics = ProcessorGraphics::new();
+                                    self.reset_document_ui();
                                     self.core.playhead = 0.0;
 
                                     // Start playback/recording with loop enabled
@@ -1131,5 +1157,91 @@ impl eframe::App for SdrApp {
                     });
                 });
         }
+    }
+}
+
+/// Clear GUI state that is scoped to the active document. Kept as a free
+/// function so the reset can be exercised without constructing the full app.
+fn reset_gui_document_state(
+    document_graphics: &mut DocumentGraphics,
+    processor_graphics: &mut ProcessorGraphics,
+    delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
+    loop_confirmation_pending: &mut Option<PendingLoopAction>,
+    clip_settings_error: &mut Option<String>,
+    document_switch_error: &mut Option<String>,
+    last_memory_delta: &mut Option<SpectrogramMemoryDelta>,
+) {
+    *document_graphics = DocumentGraphics::new();
+    *processor_graphics = ProcessorGraphics::new();
+    *delete_confirmation_processor = None;
+    *loop_confirmation_pending = None;
+    *clip_settings_error = None;
+    *document_switch_error = None;
+    *last_memory_delta = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdr::core::{Core, CoreCommand, CoreHandle, drain_commands};
+
+    #[test]
+    fn mcp_document_open_resets_gui_document_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdr-gui-reset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.sdr");
+        sdr::document::ActiveDocument::new()
+            .save_to_file(&path)
+            .unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = CoreHandle::new(sender);
+        let mut core = Core::without_gpu(None);
+        let seen_epoch = core.document_epoch;
+
+        // Perform document_open through the same command loop the GUI drains.
+        let call = std::thread::spawn(move || handle.call(CoreCommand::DocumentOpen { path }));
+        while !call.is_finished() {
+            drain_commands(&receiver, &mut core);
+            std::thread::yield_now();
+        }
+        drain_commands(&receiver, &mut core);
+        call.join().unwrap().unwrap();
+
+        assert_ne!(core.document_epoch, seen_epoch);
+        let mut document_graphics = DocumentGraphics::new();
+        document_graphics.selected.insert(7);
+        let mut processor_graphics = ProcessorGraphics::new();
+        let mut delete_confirmation = Some((3, "Old".to_string()));
+        let mut loop_confirmation = Some(PendingLoopAction::Play);
+        let mut clip_settings_error = Some("old error".to_string());
+        let mut document_switch_error = Some("old switch error".to_string());
+        let mut last_memory_delta = Some(SpectrogramMemoryDelta::default());
+
+        reset_gui_document_state(
+            &mut document_graphics,
+            &mut processor_graphics,
+            &mut delete_confirmation,
+            &mut loop_confirmation,
+            &mut clip_settings_error,
+            &mut document_switch_error,
+            &mut last_memory_delta,
+        );
+
+        assert!(document_graphics.selected.is_empty());
+        assert!(delete_confirmation.is_none());
+        assert!(loop_confirmation.is_none());
+        assert!(clip_settings_error.is_none());
+        assert!(document_switch_error.is_none());
+        assert!(last_memory_delta.is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

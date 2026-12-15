@@ -332,7 +332,12 @@ pub struct Core {
     pub prev_time: DateTime<Utc>,
     /// Monotonic revision of document structure (clips and processors). MCP
     /// writes pass the generation they read; a mismatch is `stale_document`.
+    /// This is the single revision authority for both the GUI and MCP paths.
     pub generation: u64,
+    /// Monotonic counter bumped only when the document is replaced (new or
+    /// open). Clip and processor ids restart at 0/1 per document, so frontends
+    /// use this to detect a replacement and reset per-document UI state.
+    pub document_epoch: u64,
     pub shutdown_requested: bool,
     pub last_hardware_error: Option<String>,
     /// Set when the analysis worker dies. Processing is disabled until a new
@@ -388,6 +393,7 @@ impl Core {
             preferences_store,
             prev_time: Utc::now(),
             generation: 0,
+            document_epoch: 0,
             shutdown_requested: false,
             last_hardware_error: None,
             last_analysis_error: None,
@@ -624,6 +630,7 @@ impl Core {
         self.last_active_streams.clear();
         // A replaced document also gets a fresh analysis worker.
         self.last_analysis_error = None;
+        self.document_epoch = self.document_epoch.wrapping_add(1);
         self.bump_generation();
     }
 
@@ -2046,6 +2053,32 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn document_replacement_advances_the_document_epoch() {
+        let mut core = Core::without_gpu(None);
+        assert_eq!(core.document_epoch, 0);
+
+        core.execute(CoreCommand::DocumentNew).unwrap();
+        assert_eq!(core.document_epoch, 1);
+
+        // Ordinary mutations bump the generation but not the epoch.
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: None,
+            patch: json!({}),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(core.document_epoch, 1);
+
+        let dir = temp_document_dir("document-epoch");
+        let path = dir.join("document.sdr");
+        ActiveDocument::new().save_to_file(&path).unwrap();
+        core.execute(CoreCommand::DocumentOpen { path }).unwrap();
+        assert_eq!(core.document_epoch, 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

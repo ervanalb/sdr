@@ -37,6 +37,10 @@ struct RxStreamDragState {
 struct ClipDragState {
     clip_id: usize,
     proposed_reference_time: f64,
+    /// Document epoch the drag started in. A drag from a replaced document is
+    /// discarded instead of applying its time to whichever new clip reuses the
+    /// old id.
+    document_epoch: u64,
 }
 
 /// Per-axis scale factors for right-drag zoom. The vertical factor is inverted
@@ -63,6 +67,7 @@ pub fn ui(
     loop_active: bool,
     scroll_to_playhead: bool,
     processor_graphics: &mut ProcessorGraphics,
+    document_epoch: u64,
 ) {
     let highest_freq = bands_info.highest_freq;
 
@@ -483,13 +488,25 @@ pub fn ui(
         }
     }
 
-    // Get clip drag state from egui memory
+    // Get clip drag state from egui memory. A drag that started before the
+    // document was replaced is discarded: clip ids restart per document, so it
+    // would otherwise act on an unrelated new clip.
     let clip_drag_state_id = ui.scope_id().with("clip_drag_state");
     let mut clip_drag_state: Option<ClipDragState> = ui.ctx().memory_mut(|m| {
-        m.data
+        let stored = m
+            .data
             .get_temp::<Option<ClipDragState>>(clip_drag_state_id)
             .flatten()
-            .clone()
+            .clone();
+        match stored {
+            Some(state) if state.document_epoch == document_epoch => Some(state),
+            Some(_) => {
+                m.data
+                    .insert_temp(clip_drag_state_id, None::<ClipDragState>);
+                None
+            }
+            None => None,
+        }
     });
 
     // Sort draw_order by hover state (non-hovered first, hovered last)
@@ -581,6 +598,7 @@ pub fn ui(
                 clip_drag_state = Some(ClipDragState {
                     clip_id,
                     proposed_reference_time: clip.descriptor.reference_time,
+                    document_epoch,
                 });
                 // Stop stale processing for this edit immediately rather than
                 // waiting for the next core tick to forward the new document.
