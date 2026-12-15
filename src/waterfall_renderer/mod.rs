@@ -1,7 +1,39 @@
 use eframe::wgpu;
 use std::ops::Range;
 
+/// Initial vertex-buffer capacity, in tiles.
 const BUFFER_LEN: usize = 4096;
+
+/// Hard cap on the number of tiles submitted in one frame.
+///
+/// Tiles are six vertices each, so this bounds the vertex buffer at about
+/// `MAX_TILES * 6 * size_of::<WaterfallVertex>()` (12 MiB at 65,536 tiles).
+/// Longer clips are clamped and the most recent tiles are drawn.
+const MAX_TILES: usize = 65536;
+
+const VERTICES_PER_TILE: usize = 6;
+
+fn vertex_buffer_size(tiles: usize) -> u64 {
+    (tiles * VERTICES_PER_TILE * std::mem::size_of::<WaterfallVertex>()) as u64
+}
+
+fn create_vertex_buffer(device: &wgpu::Device, tiles: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Waterfall Vertex Buffer"),
+        size: vertex_buffer_size(tiles),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Returns the range of input tiles to draw when only `max_tiles` fit.
+///
+/// The most recent tiles are kept because a clip's newest data is the part a
+/// live or panned view is most likely to show.
+fn tiles_to_draw(total: usize, max_tiles: usize) -> Range<usize> {
+    let start = total.saturating_sub(max_tiles);
+    start..total
+}
 
 /// Everything needed to draw one tile of a clip's waterfall.
 ///
@@ -32,8 +64,13 @@ pub struct WaterfallRenderer {
     render_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     vertex_buffer: wgpu::Buffer,
+    /// Vertex-buffer capacity in tiles.
+    vertex_capacity: usize,
     vertices: Vec<WaterfallVertex>,
     draw_calls: Vec<DrawCall>,
+    /// Whether the tile limit has already been logged for the current
+    /// over-limit streak, so the warning is not repeated every frame.
+    tile_limit_reported: bool,
 }
 
 impl WaterfallRenderer {
@@ -139,19 +176,16 @@ impl WaterfallRenderer {
             cache: None,
         });
 
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Waterfall Vertex Buffer"),
-            size: (BUFFER_LEN * std::mem::size_of::<WaterfallVertex>() * 6) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let vertex_buffer = create_vertex_buffer(device, BUFFER_LEN);
 
         Self {
             render_pipeline,
             bind_group_layout,
             vertex_buffer,
+            vertex_capacity: BUFFER_LEN,
             vertices: vec![],
             draw_calls: vec![],
+            tile_limit_reported: false,
         }
     }
 
@@ -165,7 +199,37 @@ impl WaterfallRenderer {
         self.draw_calls.clear();
         self.vertices.clear();
 
-        for chunk in chunks {
+        // Bound the tile count by both the explicit limit and the device's
+        // maximum buffer size. Drop the oldest tiles when clamping.
+        let device_max_tiles =
+            (device.limits().max_buffer_size / vertex_buffer_size(1)).max(1) as usize;
+        let max_tiles = MAX_TILES.min(device_max_tiles);
+        let draw_start = tiles_to_draw(chunks.len(), max_tiles).start;
+        if draw_start > 0 {
+            if !self.tile_limit_reported {
+                log::warn!(
+                    "waterfall tile count {} exceeds the {max_tiles}-tile limit; \
+                     drawing the most recent {} tiles",
+                    chunks.len(),
+                    chunks.len() - draw_start,
+                );
+                self.tile_limit_reported = true;
+            }
+        } else {
+            self.tile_limit_reported = false;
+        }
+
+        // Grow the vertex buffer to the tiles actually drawn. Growth doubles
+        // to avoid reallocating on every small increase, and never exceeds
+        // `max_tiles` because the input has already been clamped there.
+        let needed_tiles = chunks.len() - draw_start;
+        if needed_tiles > self.vertex_capacity {
+            let new_capacity = needed_tiles.next_power_of_two().min(max_tiles);
+            self.vertex_buffer = create_vertex_buffer(device, new_capacity);
+            self.vertex_capacity = new_capacity;
+        }
+
+        for chunk in chunks.into_iter().skip(draw_start) {
             let x_left = chunk.rect.min.x;
             let x_right = chunk.rect.max.x;
             let y_top = chunk.rect.min.y;
@@ -234,6 +298,12 @@ impl WaterfallRenderer {
             });
         }
 
+        debug_assert!(
+            self.vertices.len() <= self.vertex_capacity * VERTICES_PER_TILE,
+            "waterfall vertices {} exceed buffer capacity {} tiles",
+            self.vertices.len(),
+            self.vertex_capacity,
+        );
         if !self.vertices.is_empty() {
             queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
         }
@@ -258,6 +328,92 @@ pub struct DrawCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiles_to_draw_keeps_the_most_recent_tiles_at_the_limit() {
+        assert_eq!(tiles_to_draw(0, 10), 0..0);
+        assert_eq!(tiles_to_draw(10, 10), 0..10);
+        assert_eq!(tiles_to_draw(11, 10), 1..11);
+        assert_eq!(tiles_to_draw(MAX_TILES + 25, MAX_TILES), 25..MAX_TILES + 25);
+    }
+
+    #[test]
+    fn prepare_grows_the_vertex_buffer_past_the_initial_capacity() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = match pollster::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                eprintln!("no GPU adapter, skipping waterfall buffer growth test: {error}");
+                return;
+            }
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr waterfall buffer growth test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("device");
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test viewport uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tile_data = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test tile data"),
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        // More tiles than the renderer's original fixed capacity of 4096.
+        let tile_count = BUFFER_LEN + 17;
+        let chunks: Vec<WaterfallDrawInfo> = (0..tile_count)
+            .map(|index| {
+                let x = index as f32;
+                WaterfallDrawInfo {
+                    rect: egui::Rect::from_min_max(egui::pos2(x, 0.0), egui::pos2(x + 1.0, 1.0)),
+                    buffer: tile_data.clone(),
+                    spectrum_len: 64,
+                    valid_rows: 2,
+                    min_db: -100.0,
+                    max_db: -20.0,
+                }
+            })
+            .collect();
+
+        let mut renderer = WaterfallRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer.prepare(chunks, &device, &queue, &uniform_buffer);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let validation_error = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_error.is_none(),
+            "prepare raised a validation error: {validation_error:?}"
+        );
+
+        assert_eq!(renderer.draw_calls.len(), tile_count);
+        assert_eq!(renderer.vertices.len(), tile_count * VERTICES_PER_TILE);
+        assert!(renderer.vertex_capacity >= tile_count);
+        assert_eq!(
+            renderer.vertex_buffer.size(),
+            vertex_buffer_size(renderer.vertex_capacity)
+        );
+        assert!(renderer.vertex_buffer.size() >= vertex_buffer_size(tile_count));
+        for draw_call in &renderer.draw_calls {
+            assert!(draw_call.vertices_range.end as usize <= renderer.vertices.len());
+            assert!(
+                draw_call.vertices_range.end as usize
+                    <= renderer.vertex_capacity * VERTICES_PER_TILE
+            );
+        }
+    }
 
     #[test]
     fn render_pipeline_builds() {

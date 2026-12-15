@@ -711,12 +711,16 @@ impl ClipGraphics {
             -20.0
         };
 
+        // Tile rectangles are figure-local, so cull fully off-screen tiles
+        // against the figure size before they reach the vertex buffer.
+        let viewport_width = figure_rect.width();
+        let viewport_height = figure_rect.height();
         let draw_list = self
             .segments
             .iter()
             .enumerate()
             .filter(|(_, segment)| segment.valid_rows > 0)
-            .map(|(index, segment)| {
+            .filter_map(|(index, segment)| {
                 let is_last = index + 1 == self.segments.len();
                 let end_row = if is_last {
                     segment.first_row + segment.valid_rows as u64
@@ -727,7 +731,11 @@ impl ClipGraphics {
                 };
                 let x_start = viewport.screen_space_x(self.row_time(segment.first_row));
                 let x_end = viewport.screen_space_x(self.row_time(end_row));
-                WaterfallDrawInfo {
+                let visible = x_end >= 0.0
+                    && x_start <= viewport_width
+                    && y_bottom >= 0.0
+                    && y_top <= viewport_height;
+                visible.then(|| WaterfallDrawInfo {
                     rect: egui::Rect::from_min_max(
                         egui::pos2(x_start, y_top),
                         egui::pos2(x_end, y_bottom),
@@ -737,7 +745,7 @@ impl ClipGraphics {
                     valid_rows: segment.valid_rows,
                     min_db,
                     max_db,
-                }
+                })
             })
             .collect();
 
