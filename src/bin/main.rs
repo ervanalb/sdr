@@ -770,6 +770,20 @@ impl eframe::App for SdrApp {
         // Request continuous repaints
         ctx.request_repaint();
 
+        // Age out waterfall canvas resources once per frame, even when the
+        // document draws no clip callback (for example after deleting the last
+        // clip or opening a document with no clips). `Callback::prepare` only
+        // runs for drawn clips, so it cannot release these on its own.
+        if let Some(render_state) = frame.wgpu_render_state()
+            && let Some(static_resources) = render_state
+                .renderer
+                .write()
+                .callback_resources
+                .get_mut::<sdr::document_graphics::StaticResources>()
+        {
+            static_resources.begin_frame(ctx.cumulative_frame_nr());
+        }
+
         // Execute commands queued by the MCP server for this live session
         // before ticking, then run one core tick.
         if let Some(receiver) = &self.command_receiver {

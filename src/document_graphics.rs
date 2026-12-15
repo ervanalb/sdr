@@ -947,6 +947,20 @@ pub struct StaticResources {
     instances: HashMap<egui::Id, CanvasResources>,
 }
 
+impl StaticResources {
+    /// Evict canvases that were not drawn in `frame` or the frame before it.
+    ///
+    /// The GUI calls this once per frame so resources are released even when
+    /// the document draws no waterfall callback at all (last clip deleted,
+    /// File > New, or opening a document with no clips). Relying on
+    /// [`CallbackTrait::prepare`] alone left every previous canvas alive
+    /// because an empty document never creates a callback.
+    pub fn begin_frame(&mut self, frame: u64) {
+        self.instances
+            .retain(|_, resources| canvas_still_used(resources.last_used_frame, frame));
+    }
+}
+
 struct CanvasResources {
     viewport_uniform_buffer: wgpu::Buffer,
     waterfall_renderer: WaterfallRenderer,
@@ -1005,10 +1019,10 @@ impl egui_wgpu::CallbackTrait for Callback {
 
         // Release resources for canvases that were not drawn in this frame or
         // the previous one. A clip that is deleted or scrolled away leaves no
-        // further `prepare` calls, so its entry ages out here.
-        static_resources
-            .instances
-            .retain(|_, resources| canvas_still_used(resources.last_used_frame, self.frame));
+        // further `prepare` calls, so its entry ages out here. The GUI also
+        // calls `begin_frame` each frame, which covers documents that draw no
+        // callback at all.
+        static_resources.begin_frame(self.frame);
 
         // Get or create canvas resources
         let resources = static_resources
@@ -1105,6 +1119,56 @@ mod tests {
         assert!(instances.contains_key("live"));
         assert!(instances.contains_key("previous"));
         assert!(!instances.contains_key("gone"));
+    }
+
+    fn canvas_resources(device: &Device, last_used_frame: u64) -> CanvasResources {
+        CanvasResources {
+            viewport_uniform_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Test Viewport Uniform Buffer"),
+                size: std::mem::size_of::<ViewportUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            waterfall_renderer: WaterfallRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm),
+            last_used_frame,
+        }
+    }
+
+    #[test]
+    fn begin_frame_evicts_canvases_without_a_drawn_callback() {
+        let Some((device, _queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping static resource eviction test");
+            return;
+        };
+
+        // An empty document draws no waterfall callback, so only the
+        // frame-level entry point can age these out.
+        let unused = egui::Id::unique("unused canvas");
+        let live = egui::Id::unique("live canvas");
+        let mut resources = StaticResources {
+            target_format: wgpu::TextureFormat::Rgba8Unorm,
+            instances: HashMap::new(),
+        };
+        resources
+            .instances
+            .insert(unused, canvas_resources(&device, 10));
+        resources
+            .instances
+            .insert(live, canvas_resources(&device, 19));
+
+        resources.begin_frame(20);
+        assert!(
+            !resources.instances.contains_key(&unused),
+            "a canvas idle for two frames is released"
+        );
+        assert!(
+            resources.instances.contains_key(&live),
+            "a canvas drawn last frame is retained"
+        );
+
+        // With the document still empty, the next frame releases the rest.
+        resources.begin_frame(21);
+        assert!(resources.instances.is_empty());
     }
 
     #[test]
