@@ -171,7 +171,11 @@ impl ProcessorGraphics {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.button(ui_glyphs::DELETE).clicked() {
+                                            if ui
+                                                .button(ui_glyphs::DELETE)
+                                                .on_hover_text("Delete")
+                                                .clicked()
+                                            {
                                                 *delete_confirmation_processor =
                                                     Some((*processor_id, parameters.name.clone()));
                                             }

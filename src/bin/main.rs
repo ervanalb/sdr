@@ -850,6 +850,7 @@ impl eframe::App for SdrApp {
                 ui.add_enabled_ui(!is_recording, |ui| {
                     if ui
                         .add_sized(button_size, egui::Button::new(ui_glyphs::PREVIOUS))
+                        .on_hover_text("Previous")
                         .clicked()
                     {
                         // Seek to beginning: find earliest clip start time
@@ -861,6 +862,7 @@ impl eframe::App for SdrApp {
 
                     if ui
                         .add_sized(button_size, egui::Button::new(ui_glyphs::NEXT))
+                        .on_hover_text("Next")
                         .clicked()
                     {
                         // Seek to end: find latest clip end time
@@ -877,7 +879,11 @@ impl eframe::App for SdrApp {
                     ui.visuals().widgets.inactive.weak_bg_fill
                 });
 
-                if ui.add_sized(button_size, record_button).clicked() {
+                if ui
+                    .add_sized(button_size, record_button)
+                    .on_hover_text("Record")
+                    .clicked()
+                {
                     // Toggle record
                     match self.core.playback_state.clone() {
                         None => {
@@ -920,6 +926,7 @@ impl eframe::App for SdrApp {
 
                 if ui
                     .add_sized(button_size, egui::Button::new(ui_glyphs::STOP))
+                    .on_hover_text("Stop")
                     .clicked()
                 {
                     // Stop
@@ -939,7 +946,11 @@ impl eframe::App for SdrApp {
                     ui.visuals().widgets.inactive.weak_bg_fill
                 });
 
-                if ui.add_sized(button_size, play_button).clicked() {
+                if ui
+                    .add_sized(button_size, play_button)
+                    .on_hover_text("Play")
+                    .clicked()
+                {
                     // Toggle play
                     match self.core.playback_state.clone() {
                         None => {
@@ -984,7 +995,11 @@ impl eframe::App for SdrApp {
                             ui.visuals().widgets.inactive.weak_bg_fill
                         });
 
-                    if ui.add_sized(button_size, loop_button).clicked() {
+                    if ui
+                        .add_sized(button_size, loop_button)
+                        .on_hover_text("Loop")
+                        .clicked()
+                    {
                         // Toggle loop (only when not playing/recording)
                         self.core.loop_enabled = !self.core.loop_enabled;
                     }

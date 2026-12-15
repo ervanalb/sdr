@@ -1434,7 +1434,9 @@ impl ProcessorUi for FmUi {
                 };
 
                 // Seek backwards button
-                let prev_button = ui.add_enabled(enabled, egui::Button::new(ui_glyphs::PREVIOUS));
+                let prev_button = ui
+                    .add_enabled(enabled, egui::Button::new(ui_glyphs::PREVIOUS))
+                    .on_hover_text("Previous");
                 if prev_button.double_clicked() {
                     // Double-click: go to previous transmission if it exists
                     if inspector.transmission_id > 0 {
@@ -1462,7 +1464,14 @@ impl ProcessorUi for FmUi {
                 }
 
                 // Play button
-                let play_button = ui.add_enabled(enabled, egui::Button::new(play_text));
+                let play_label = if play_text == ui_glyphs::PAUSE {
+                    "Pause"
+                } else {
+                    "Play"
+                };
+                let play_button = ui
+                    .add_enabled(enabled, egui::Button::new(play_text))
+                    .on_hover_text(play_label);
                 if play_button.clicked() {
                     inspector.play_state = match inspector.play_state {
                         PlayState::Play => PlayState::Paused,
@@ -1471,7 +1480,9 @@ impl ProcessorUi for FmUi {
                 }
 
                 // Seek forward button
-                let next_button = ui.add_enabled(enabled, egui::Button::new(ui_glyphs::NEXT));
+                let next_button = ui
+                    .add_enabled(enabled, egui::Button::new(ui_glyphs::NEXT))
+                    .on_hover_text("Next");
                 if next_button.clicked() {
                     if let Some(transmission) =
                         fm_history.transmissions.get(&inspector.transmission_id)
@@ -1496,7 +1507,11 @@ impl ProcessorUi for FmUi {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    if ui.button(ui_glyphs::CLOSE).clicked() {
+                    if ui
+                        .button(ui_glyphs::CLOSE)
+                        .on_hover_text("Close")
+                        .clicked()
+                    {
                         close_inspector = true;
                     }
                 });
