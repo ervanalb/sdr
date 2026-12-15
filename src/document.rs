@@ -495,6 +495,23 @@ fn temporary_save_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
 }
 
+/// Fsync the directory containing `path` so a rename into it is durable across
+/// a power loss. Unix allows opening and syncing a directory; other platforms
+/// run their own durability strategy.
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Reject decoded descriptor values the runtime cannot use. The format has no
 /// per-field validation and no checksum, so the load boundary is the only guard
 /// against corrupted or hand-edited files. A zero or non-finite sample rate, for
@@ -674,14 +691,20 @@ impl ActiveDocument {
         }
     }
 
-    /// Save the document in the version 2 postcard format. Writing is atomic:
-    /// the payload streams to a temporary file beside the target, the header
-    /// length is patched, and the temporary file is renamed into place.
+    /// Save the document in the version 2 postcard format.
+    ///
+    /// Writing is atomic and durable. The payload streams to a temporary file
+    /// beside the target, the header length is patched, the file is flushed and
+    /// `sync_all`ed, the temporary file is renamed into place, and the parent
+    /// directory is synced. If this returns `Ok(())` and the machine later loses
+    /// power, `path` holds either the old complete document or the new complete
+    /// document, never an empty or truncated one.
     pub fn save_to_file(&self, path: &Path) -> Result<(), SaveError> {
         let temporary_path = temporary_save_path(path);
-        let result = self
-            .write_v2(&temporary_path)
-            .and_then(|()| std::fs::rename(&temporary_path, path).map_err(SaveError::Io));
+        let result = self.write_v2(&temporary_path).and_then(|()| {
+            std::fs::rename(&temporary_path, path).map_err(SaveError::Io)?;
+            sync_parent_directory(path).map_err(SaveError::Io)
+        });
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary_path);
         }
@@ -701,6 +724,9 @@ impl ActiveDocument {
         writer.seek(SeekFrom::Start(0))?;
         writer.write_all(&v2_header(payload_len))?;
         writer.flush()?;
+        // Force the payload and patched header to stable storage before the
+        // caller renames the temporary file over the target.
+        writer.get_ref().sync_all()?;
         Ok(())
     }
 
