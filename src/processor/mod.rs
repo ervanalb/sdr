@@ -75,6 +75,29 @@ impl SpecificProcessorParameters {
             }
         }
     }
+
+    /// The target band's center frequency and total bandwidth, in Hz.
+    ///
+    /// Canvas band editing reads and writes the same two fields as the
+    /// sidebar's numeric setup controls.
+    pub fn band_center_bandwidth(&self) -> (f64, f64) {
+        match self {
+            SpecificProcessorParameters::Fm(p) => (p.frequency, p.bandwidth),
+        }
+    }
+
+    /// Replace the target band's center frequency and total bandwidth.
+    ///
+    /// Callers validate/clamp before committing; see the canvas band-drag
+    /// preview helpers.
+    pub fn set_band_center_bandwidth(&mut self, frequency: f64, bandwidth: f64) {
+        match self {
+            SpecificProcessorParameters::Fm(p) => {
+                p.frequency = frequency;
+                p.bandwidth = bandwidth;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

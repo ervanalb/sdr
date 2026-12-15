@@ -1,8 +1,9 @@
 use crate::{
     analysis::Analysis,
     document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
+    format::format_freq_compact,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
-    ui::Viewport,
+    ui::{Viewport, paint_elided_text},
     ui_glyphs,
 };
 use std::{
@@ -11,6 +12,122 @@ use std::{
 };
 
 type ProcessorInstanceId = usize;
+
+/// Screen-pixel tolerance around a band's top/bottom edge that starts a
+/// bandwidth resize instead of a retune. The topmost edge wins when the two
+/// handles overlap (a band narrower than twice this tolerance).
+const BAND_HANDLE_HIT_TOLERANCE_PX: f32 = 6.0;
+/// A bandwidth drag never commits a zero/negative width. The upper bound is
+/// the clip's sample rate: wider target bands cannot be synthesized from that
+/// clip's STFT without exceeding its bins.
+const MIN_BANDWIDTH_HZ: f64 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BandDragMode {
+    /// Drag the band interior: move the center frequency, keep the width.
+    Retune,
+    /// Drag the top edge: change the width symmetrically about the center.
+    ResizeTop,
+    /// Drag the bottom edge: change the width symmetrically about the center.
+    ResizeBottom,
+}
+
+impl BandDragMode {
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            BandDragMode::Retune => egui::CursorIcon::Grab,
+            BandDragMode::ResizeTop | BandDragMode::ResizeBottom => {
+                egui::CursorIcon::ResizeVertical
+            }
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            BandDragMode::Retune => "drag to retune",
+            BandDragMode::ResizeTop | BandDragMode::ResizeBottom => "drag to resize bandwidth",
+        }
+    }
+}
+
+/// A processor's target band, in document units (Hz).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BandSpec {
+    frequency: f64,
+    bandwidth: f64,
+}
+
+/// Which band region the pointer is in. The top edge is preferred when the
+/// band is too narrow for distinct handles.
+fn band_hit(y: f32, top_y: f32, bottom_y: f32, tolerance: f32) -> Option<BandDragMode> {
+    if (y - top_y).abs() <= tolerance {
+        Some(BandDragMode::ResizeTop)
+    } else if (y - bottom_y).abs() <= tolerance {
+        Some(BandDragMode::ResizeBottom)
+    } else if y > top_y && y < bottom_y {
+        Some(BandDragMode::Retune)
+    } else {
+        None
+    }
+}
+
+/// The band a drag would produce. Retuning moves only the center. Resizing
+/// keeps the center fixed and changes the total width by twice the pointer's
+/// frequency delta, so both edges move symmetrically.
+///
+/// The result is always finite: a bad delta leaves the original value intact.
+/// Frequency is free (zero-padded processing supports out-of-clip targets);
+/// bandwidth is clamped above zero and to `max_bandwidth`.
+fn band_drag_preview(
+    original: BandSpec,
+    mode: BandDragMode,
+    delta_hz: f64,
+    max_bandwidth: f64,
+) -> BandSpec {
+    match mode {
+        BandDragMode::Retune => {
+            let frequency = original.frequency + delta_hz;
+            BandSpec {
+                frequency: if frequency.is_finite() {
+                    frequency.max(0.0)
+                } else {
+                    original.frequency
+                },
+                bandwidth: original.bandwidth,
+            }
+        }
+        BandDragMode::ResizeTop | BandDragMode::ResizeBottom => {
+            let bandwidth = original.bandwidth + 2.0 * delta_hz;
+            let max_bandwidth = max_bandwidth.max(MIN_BANDWIDTH_HZ);
+            BandSpec {
+                frequency: original.frequency,
+                bandwidth: if bandwidth.is_finite() {
+                    bandwidth.clamp(MIN_BANDWIDTH_HZ, max_bandwidth)
+                } else {
+                    original.bandwidth
+                },
+            }
+        }
+    }
+}
+
+/// An in-progress canvas band drag. It lives on `ProcessorGraphics` rather
+/// than in egui temporary memory so a band drawn on several clips shares one
+/// state; only the clip that owns the press commits it.
+#[derive(Clone, Debug)]
+struct ProcessorBandDrag {
+    processor_id: ProcessorId,
+    clip_id: ClipId,
+    /// Document epoch the drag started in; processor ids restart per document.
+    document_epoch: u64,
+    mode: BandDragMode,
+    original: BandSpec,
+    /// Pointer frequency where the primary press started.
+    press_frequency: f64,
+    preview: BandSpec,
+    /// Upper bandwidth bound for this drag (the owning clip's sample rate).
+    max_bandwidth: f64,
+}
 
 /// UI id for a processor's temporary egui data (name-edit buffer and Setup
 /// flag). The document epoch is part of the key because processor ids restart
@@ -260,7 +377,14 @@ impl ProcessorGraphics {
         document_changed
     }
 
-    /// Draw processor UI overlays on the canvas for a specific clip
+    /// Draw processor UI overlays on the canvas for a specific clip.
+    ///
+    /// The editable frequency band is drawn from the live
+    /// `ProcessorParameters`, not from the (possibly stale) history, so a
+    /// committed edit is visible immediately. A committed band edit reports a
+    /// document change and stops in-flight processing before the next core
+    /// tick forwards the new document.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_clip(
         &mut self,
         ui: &mut egui::Ui,
@@ -270,19 +394,64 @@ impl ProcessorGraphics {
         dt: f64,
         clip_id: ClipId,
         clip_response: &mut egui::Response,
-        document: &Document,
+        document: &mut Document,
         analysis: &mut Analysis,
-    ) {
-        for (processor_id, parameters) in document.processors.iter() {
+        document_epoch: u64,
+    ) -> bool {
+        // A drag from a replaced document is discarded: processor ids restart
+        // per document.
+        if self
+            .band_drag
+            .as_ref()
+            .is_some_and(|drag| drag.document_epoch != document_epoch)
+        {
+            self.band_drag = None;
+        }
+
+        let Some((start_time, end_time, sample_rate)) = document.clips.get(&clip_id).map(|clip| {
+            (
+                clip.descriptor.time(clip.chunks.start_index() as f64),
+                clip.descriptor.time(clip.chunks.end_index() as f64),
+                clip.descriptor.sample_rate,
+            )
+        }) else {
+            return false;
+        };
+
+        let mut changed = false;
+        let uis = &mut self.uis;
+        let band_drag = &mut self.band_drag;
+        for (processor_id, parameters) in document.processors.iter_mut() {
             // Associated processors overlay only the clip they are bound to.
-            if !parameters.processes_clip(clip_id) {
+            if !parameters.enabled || !parameters.processes_clip(clip_id) {
                 continue;
             }
-            if let Some((instance_id, history)) =
-                analysis.get_processor_instance_and_history_mut(*processor_id)
-                && let Some(processor_ui) = self.uis.get_mut(&instance_id)
-            {
-                ui.push_id(ui.scope_id().with(("processor", processor_id)), |ui| {
+
+            ui.push_id(ui.scope_id().with(("processor", processor_id)), |ui| {
+                // The band is registered before transmission overlays, so
+                // transmission clicks/context menus keep priority in their
+                // own regions.
+                if draw_processor_band(
+                    ui,
+                    figure_painter,
+                    figure_rect,
+                    viewport,
+                    start_time,
+                    end_time,
+                    sample_rate,
+                    *processor_id,
+                    clip_id,
+                    document_epoch,
+                    &mut parameters.specific_parameters,
+                    band_drag,
+                ) {
+                    changed = true;
+                }
+
+                if let Some((instance_id, history)) =
+                    analysis.get_processor_instance_and_history_mut(*processor_id)
+                    && let Some(processor_ui) = uis.get_mut(&instance_id)
+                {
                     processor_ui.draw_clip(
                         history,
                         ui,
@@ -293,10 +462,238 @@ impl ProcessorGraphics {
                         clip_id,
                         clip_response,
                     );
-                });
+                }
+            });
+        }
+
+        if changed {
+            // Invalidate before the next core tick so the worker does not
+            // finish stale work for the old target band.
+            analysis.invalidate("processor band drag committed");
+        }
+        changed
+    }
+}
+
+/// Draw and edit one processor's target band across the clip's time range.
+///
+/// Returns whether a drag was committed. `specific` is the live processor
+/// parameters; the document is never mutated during a preview, only once on
+/// release.
+#[allow(clippy::too_many_arguments)]
+fn draw_processor_band(
+    ui: &mut egui::Ui,
+    figure_painter: &egui::Painter,
+    figure_rect: egui::Rect,
+    viewport: &Viewport,
+    start_time: f64,
+    end_time: f64,
+    sample_rate: f64,
+    processor_id: ProcessorId,
+    clip_id: ClipId,
+    document_epoch: u64,
+    specific: &mut SpecificProcessorParameters,
+    drag: &mut Option<ProcessorBandDrag>,
+) -> bool {
+    let (frequency, bandwidth) = specific.band_center_bandwidth();
+    if !frequency.is_finite() || !bandwidth.is_finite() || bandwidth <= 0.0 {
+        return false;
+    }
+
+    if drag.as_ref().is_some_and(|state| {
+        state.processor_id != processor_id || state.document_epoch != document_epoch
+    }) {
+        return false;
+    }
+
+    // Escape cancels the whole drag without touching the processor.
+    if drag.as_ref().is_some_and(|state| {
+        state.processor_id == processor_id && state.document_epoch == document_epoch
+    }) && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        *drag = None;
+        return false;
+    }
+
+    let drag_active = drag
+        .as_ref()
+        .is_some_and(|state| state.processor_id == processor_id);
+    let active_mode = drag
+        .as_ref()
+        .and_then(|state| (state.processor_id == processor_id).then_some(state.mode));
+    let drawn = drag
+        .as_ref()
+        .filter(|state| state.processor_id == processor_id)
+        .map_or(
+            BandSpec {
+                frequency,
+                bandwidth,
+            },
+            |state| state.preview,
+        );
+
+    let half = 0.5 * drawn.bandwidth;
+    let x_left = figure_rect.left() + viewport.screen_space_x(start_time);
+    let x_right = figure_rect.left() + viewport.screen_space_x(end_time);
+    let top_y = figure_rect.top() + viewport.screen_space_y(drawn.frequency + half);
+    let bottom_y = figure_rect.top() + viewport.screen_space_y(drawn.frequency - half);
+    let center_y = figure_rect.top() + viewport.screen_space_y(drawn.frequency);
+
+    let band_rect = egui::Rect::from_min_max(
+        egui::pos2(x_left.min(x_right), top_y.min(bottom_y)),
+        egui::pos2(x_left.max(x_right), top_y.max(bottom_y)),
+    );
+    let visible_rect = band_rect.intersect(figure_rect);
+    if !visible_rect.is_positive() {
+        return false;
+    }
+
+    let hit_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            band_rect.left(),
+            top_y.min(bottom_y) - BAND_HANDLE_HIT_TOLERANCE_PX,
+        ),
+        egui::pos2(
+            band_rect.right(),
+            top_y.max(bottom_y) + BAND_HANDLE_HIT_TOLERANCE_PX,
+        ),
+    )
+    .intersect(figure_rect);
+
+    let response = ui.interact(
+        hit_rect,
+        ui.scope_id().with("processor_band"),
+        egui::Sense::click_and_drag(),
+    );
+
+    if let Some(pointer) = response.hover_pos()
+        && let Some(mode) = band_hit(pointer.y, top_y, bottom_y, BAND_HANDLE_HIT_TOLERANCE_PX)
+    {
+        ui.ctx().set_cursor_icon(mode.cursor());
+    }
+    if let Some(state) = drag
+        .as_ref()
+        .filter(|state| state.processor_id == processor_id)
+    {
+        ui.ctx().set_cursor_icon(state.mode.cursor());
+    }
+
+    // Start only from the region the pointer actually pressed in.
+    if drag.is_none()
+        && response.drag_started()
+        && let Some(press) = ui.input(|i| i.pointer.press_origin())
+        && let Some(mode) = band_hit(press.y, top_y, bottom_y, BAND_HANDLE_HIT_TOLERANCE_PX)
+    {
+        let press_frequency = viewport.canvas_y(press.y - figure_rect.top());
+        *drag = Some(ProcessorBandDrag {
+            processor_id,
+            clip_id,
+            document_epoch,
+            mode,
+            original: BandSpec {
+                frequency,
+                bandwidth,
+            },
+            press_frequency,
+            preview: BandSpec {
+                frequency,
+                bandwidth,
+            },
+            max_bandwidth: sample_rate,
+        });
+    }
+
+    let mut committed = false;
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    if let Some(state) = drag.as_mut()
+        && state.processor_id == processor_id
+        && state.document_epoch == document_epoch
+        && state.clip_id == clip_id
+    {
+        if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
+            let pointer_frequency = viewport.canvas_y(pointer.y - figure_rect.top());
+            state.preview = band_drag_preview(
+                state.original,
+                state.mode,
+                pointer_frequency - state.press_frequency,
+                state.max_bandwidth,
+            );
+        }
+        if !primary_down {
+            let preview = state.preview;
+            *drag = None;
+            let original = BandSpec {
+                frequency,
+                bandwidth,
+            };
+            if preview != original {
+                specific.set_band_center_bandwidth(preview.frequency, preview.bandwidth);
+                committed = true;
             }
         }
     }
+
+    // Visuals: translucent fill, center line, and distinct edge handles.
+    let accent = ui.visuals().selection.bg_fill;
+    let hovered = response.hovered();
+    let fill_alpha = if drag_active {
+        90
+    } else if hovered {
+        48
+    } else {
+        24
+    };
+    figure_painter.rect_filled(
+        visible_rect,
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), fill_alpha),
+    );
+    figure_painter.rect_stroke(
+        visible_rect,
+        0.0,
+        egui::Stroke::new(1.0, accent),
+        egui::StrokeKind::Inside,
+    );
+    figure_painter.hline(
+        visible_rect.x_range(),
+        center_y,
+        egui::Stroke::new(1.0, accent),
+    );
+    for edge_y in [top_y, bottom_y] {
+        figure_painter.hline(
+            visible_rect.x_range(),
+            edge_y,
+            egui::Stroke::new(3.0, accent),
+        );
+    }
+
+    let label = format!(
+        "{}  {}",
+        format_freq_compact(drawn.frequency),
+        format_freq_compact(drawn.bandwidth)
+    );
+    let label_rect = egui::Rect::from_min_size(
+        egui::pos2(visible_rect.left() + 4.0, visible_rect.top() + 2.0),
+        egui::vec2((visible_rect.width() - 8.0).max(0.0), 14.0),
+    );
+    paint_elided_text(
+        figure_painter,
+        label_rect,
+        label,
+        egui::FontId::proportional(11.0),
+        accent,
+        false,
+        false,
+    );
+
+    let mode_hint = active_mode.map_or("drag to retune or resize", BandDragMode::hint);
+    let _ = response.on_hover_text(format!(
+        "{} center, {} bandwidth — {mode_hint}",
+        format_freq_compact(drawn.frequency),
+        format_freq_compact(drawn.bandwidth),
+    ));
+
+    committed
 }
 
 /// Per-processor clip association selector. "All matching clips" maps to
@@ -613,5 +1010,83 @@ mod tests {
         assert_ne!(processor_ui_id(root, 1, 7), processor_ui_id(root, 2, 7));
         // Distinct processors in the same document stay distinct.
         assert_ne!(processor_ui_id(root, 1, 7), processor_ui_id(root, 1, 8));
+    }
+
+    fn band(frequency: f64, bandwidth: f64) -> BandSpec {
+        BandSpec {
+            frequency,
+            bandwidth,
+        }
+    }
+
+    #[test]
+    fn band_hit_prefers_handles_then_the_interior() {
+        let (top, bottom) = (100.0, 200.0);
+        assert_eq!(
+            band_hit(102.0, top, bottom, 6.0),
+            Some(BandDragMode::ResizeTop)
+        );
+        assert_eq!(
+            band_hit(198.0, top, bottom, 6.0),
+            Some(BandDragMode::ResizeBottom)
+        );
+        assert_eq!(
+            band_hit(150.0, top, bottom, 6.0),
+            Some(BandDragMode::Retune)
+        );
+        assert_eq!(band_hit(90.0, top, bottom, 6.0), None);
+
+        // A band narrower than the tolerance prefers the top edge.
+        assert_eq!(
+            band_hit(50.0, 49.0, 51.0, 6.0),
+            Some(BandDragMode::ResizeTop)
+        );
+    }
+
+    #[test]
+    fn retune_moves_only_the_center_within_finite_nonnegative_values() {
+        let original = band(100e6, 200e3);
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::Retune, 25e3, 2.4e6),
+            band(100.025e6, 200e3)
+        );
+        // Retuning is free (zero padding), but never negative or non-finite.
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::Retune, -200e6, 2.4e6),
+            band(0.0, 200e3)
+        );
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::Retune, f64::NAN, 2.4e6),
+            original
+        );
+    }
+
+    #[test]
+    fn resizing_is_symmetric_about_the_center_and_clamped() {
+        let original = band(100e6, 200e3);
+        // Moving an edge by +50 kHz adds 100 kHz of total bandwidth.
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::ResizeTop, 50e3, 2.4e6),
+            band(100e6, 300e3)
+        );
+        // Both edges use the same math; center never moves.
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::ResizeBottom, 50e3, 2.4e6),
+            band(100e6, 300e3)
+        );
+        // Downward drag narrows, but never to zero or below.
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::ResizeTop, -500e3, 2.4e6),
+            band(100e6, MIN_BANDWIDTH_HZ)
+        );
+        // The clip's sample rate is the upper synthesis bound.
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::ResizeTop, 10e6, 2.4e6),
+            band(100e6, 2.4e6)
+        );
+        assert_eq!(
+            band_drag_preview(original, BandDragMode::ResizeTop, f64::INFINITY, 2.4e6),
+            original
+        );
     }
 }

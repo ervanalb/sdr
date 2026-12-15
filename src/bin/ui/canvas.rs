@@ -879,9 +879,11 @@ pub fn ui(
                 is_being_dragged,
             );
 
-            // Draw processor UI on top of clip
+            // Draw processor UI on top of clip. The band overlay is registered
+            // before the clip's own drag starts below, so a press on a band
+            // handle owns the drag instead of moving the clip.
             let mut focus_response = response.clone();
-            processor_graphics.draw_clip(
+            let processor_changed = processor_graphics.draw_clip(
                 ui,
                 &figure_painter,
                 figure_rect,
@@ -889,9 +891,11 @@ pub fn ui(
                 dt,
                 clip_id,
                 &mut focus_response,
-                &document.document,
+                &mut document.document,
                 analysis,
+                document_epoch,
             );
+            document_changed |= processor_changed;
 
             // Handle hover. The head bar is its own widget above the body, so
             // while the pointer is on the bar the body no longer reports hover.
