@@ -70,6 +70,15 @@ const MAX_REBUILD_STARTS_PER_FRAME: usize = 4;
 /// remaining budget, so `process` never blocks past the frame budget.
 pub const REBUILD_FRAME_BUDGET: Duration = Duration::from_millis(15);
 
+/// Fraction of the frame budget the rebuild phase may use while live clips
+/// are waiting for growth rows (ticket 0120).
+///
+/// Rebuilds get three quarters so a settings change still beats realtime;
+/// growth gets the remaining quarter *plus* one guaranteed unit per frame, so
+/// a recording clip's waterfall never freezes for the length of a rebuild.
+const REBUILD_BUDGET_SHARE_NUM: u32 = 3;
+const REBUILD_BUDGET_SHARE_DEN: u32 = 4;
+
 /// Number of times spectrogram work has been requested. The GUI increments
 /// this every frame; the core tick must never do so. Tests use it to prove
 /// headless idling performs no spectrogram computation.
@@ -127,6 +136,23 @@ fn chunks_for_target_ms(sample_rate: f64, chunk_size: usize, target_ms: f64) -> 
     }
     let chunks = (target_ms / 1_000.0 * sample_rate / chunk_size as f64).floor();
     (chunks as usize).clamp(1, MAX_REBUILD_UNIT_CHUNKS)
+}
+
+/// Deadline for the rebuild phase of a frame.
+///
+/// When live clips also need growth rows, rebuilds yield the last quarter of
+/// the frame (ticket 0120). The growth phase still uses the full frame
+/// deadline, so a pending rebuild cannot consume the whole tick.
+fn rebuild_phase_deadline(
+    start: Instant,
+    frame_budget: Duration,
+    growth_pending: bool,
+) -> Instant {
+    if growth_pending {
+        start + frame_budget * REBUILD_BUDGET_SHARE_NUM / REBUILD_BUDGET_SHARE_DEN
+    } else {
+        start + frame_budget
+    }
 }
 
 /// Wait for the most recently submitted device work to finish, but never past
@@ -243,6 +269,9 @@ pub struct DocumentGraphics {
     /// because earlier starts used this frame's budget. Keyed by clip for
     /// deterministic order and cheap supersession when settings change again.
     deferred_starts: BTreeMap<ClipId, PendingStart>,
+    /// Round-robin position for live-growth clips, so one long clip cannot
+    /// consume every unit when the growth phase is capped (ticket 0120).
+    growth_cursor: usize,
     pub prev_document: Document,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
@@ -261,6 +290,7 @@ impl DocumentGraphics {
             clips: BTreeMap::new(),
             pending: BTreeSet::new(),
             deferred_starts: BTreeMap::new(),
+            growth_cursor: 0,
             prev_document: Document::new(),
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
@@ -284,7 +314,8 @@ impl DocumentGraphics {
     ///
     /// Production passes [`REBUILD_FRAME_BUDGET`]. Tests pass
     /// [`Duration::ZERO`] to make a frame encode exactly one 15 ms-of-audio
-    /// unit of rebuild work, keeping the scheduling assertions deterministic.
+    /// unit of rebuild work (and, while a rebuild is pending, one unit of
+    /// growth), keeping the scheduling assertions deterministic.
     fn process_with_budget(
         &mut self,
         device: &Device,
@@ -369,10 +400,30 @@ impl DocumentGraphics {
         self.prev_document = document.clone();
 
         // Rebuilds get first claim on the frame budget so a settings change
-        // cannot starve behind a live recording's appended chunks.
-        self.start_deferred(device, document, deadline);
-        self.encode_rebuilds(device, queue, document, deadline);
-        self.encode_growth(device, queue, document, deadline);
+        // cannot starve behind a live recording's appended chunks. When live
+        // clips are waiting for growth rows, the rebuild phase yields the tail
+        // of the frame to them (ticket 0120).
+        let growth_pending = self.growth_pending(document);
+        let rebuild_deadline = rebuild_phase_deadline(start, frame_budget, growth_pending);
+        self.start_deferred(device, document, rebuild_deadline);
+        self.encode_rebuilds(device, queue, document, rebuild_deadline);
+        self.encode_growth(device, queue, document, deadline, growth_pending);
+    }
+
+    /// Whether any published clip has retained chunks not yet encoded.
+    ///
+    /// Used to decide whether the rebuild phase must yield part of the frame
+    /// to live growth. Clips whose setup is still queued are counted as
+    /// pending growth only after they start.
+    fn growth_pending(&self, document: &Document) -> bool {
+        self.clips.iter().any(|(clip_id, graphics)| {
+            !self.pending.contains(clip_id)
+                && !self.deferred_starts.contains_key(clip_id)
+                && document
+                    .clips
+                    .get(clip_id)
+                    .is_some_and(|clip| graphics.end_index < clip.chunks.end_index())
+        })
     }
 
     /// Start queued rebuilds and new clips until the frame budget is spent.
@@ -574,31 +625,49 @@ impl DocumentGraphics {
 
     /// Encode live growth and newly added clips with whatever remains of the
     /// frame budget, in 15 ms-of-audio units.
+    ///
+    /// When a rebuild is in flight, one growth unit is guaranteed per frame so
+    /// a recording clip's waterfall never freezes for the length of the
+    /// rebuild, and the rebuild phase gives up the tail of the frame (ticket
+    /// 0120). Growth clips are visited round-robin so the per-frame unit cap
+    /// cannot starve clips later in the map.
     fn encode_growth(
         &mut self,
         device: &Device,
         queue: &Queue,
         document: &Document,
         deadline: Instant,
+        guarantee_unit: bool,
     ) {
+        let growth: Vec<ClipId> = self
+            .clips
+            .keys()
+            .copied()
+            .filter(|clip_id| {
+                !self.pending.contains(clip_id) && !self.deferred_starts.contains_key(clip_id)
+            })
+            .collect();
+        if growth.is_empty() {
+            return;
+        }
+
+        let mut index = self.growth_cursor % growth.len();
+        let mut units_submitted = 0usize;
         loop {
-            if Instant::now() >= deadline {
+            // Only the guaranteed first unit may ignore an already-spent
+            // deadline; everything after it is normal bounded work.
+            let guaranteed = guarantee_unit && units_submitted == 0;
+            if !guaranteed && Instant::now() >= deadline {
                 break;
             }
-            let growth: Vec<ClipId> = self
-                .clips
-                .keys()
-                .copied()
-                .filter(|clip_id| {
-                    !self.pending.contains(clip_id)
-                        && !self.deferred_starts.contains_key(clip_id)
-                })
-                .collect();
-            let mut worked = false;
-            for clip_id in growth {
-                if Instant::now() >= deadline {
-                    break;
-                }
+            if units_submitted >= MAX_UNITS_PER_FRAME {
+                break;
+            }
+
+            let mut processed_any = false;
+            for _ in 0..growth.len() {
+                let clip_id = growth[index];
+                index = (index + 1) % growth.len();
                 let Some(clip) = document.clips.get(&clip_id) else {
                     continue;
                 };
@@ -612,28 +681,38 @@ impl DocumentGraphics {
                 );
                 let target_end = clip.chunks.end_index();
                 let mut take = chunks_this_frame(graphics.end_index, target_end, unit);
-                let mut processed_any = false;
+                if take == 0 {
+                    continue;
+                }
+                let mut failed = false;
                 while take > 0 {
-                    let index = graphics.end_index;
-                    let Some(chunk) = clip.chunks.get(index) else {
+                    let chunk_index = graphics.end_index;
+                    let Some(chunk) = clip.chunks.get(chunk_index) else {
                         break;
                     };
                     graphics.process(device, queue, chunk.as_ref());
-                    processed_any = true;
                     take -= 1;
                     if let Some(error) = graphics.error.take() {
                         self.last_error = Some(error);
+                        failed = true;
                         break;
                     }
                 }
-                if processed_any {
-                    worked = true;
+                if failed {
+                    continue;
                 }
+                processed_any = true;
+                units_submitted += 1;
+                break;
             }
-            if !worked {
+            if !processed_any {
+                break;
+            }
+            if !gpu_caught_up(device, deadline) {
                 break;
             }
         }
+        self.growth_cursor = index;
     }
 
     /// Per-clip progress for every rebuild currently in flight.
@@ -1921,6 +2000,16 @@ mod tests {
             audio_ms_per_frame <= 100.0,
             "one frame must not submit more than a few 15 ms units"
         );
+
+        // While growth is waiting, rebuilds yield the last quarter of the
+        // frame (ticket 0120); otherwise they may use all of it.
+        let budget = Duration::from_millis(15);
+        let start = Instant::now();
+        assert_eq!(rebuild_phase_deadline(start, budget, false), start + budget);
+        assert_eq!(
+            rebuild_phase_deadline(start, budget, true),
+            start + budget * REBUILD_BUDGET_SHARE_NUM / REBUILD_BUDGET_SHARE_DEN
+        );
     }
 
     #[test]
@@ -2034,6 +2123,79 @@ mod tests {
         );
         process_until_idle(&mut graphics, &device, &queue, &document);
         assert!(graphics.pending.is_empty());
+    }
+
+    #[test]
+    fn live_growth_advances_while_a_rebuild_is_in_flight() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping rebuild/growth fairness test");
+            return;
+        };
+
+        let descriptor = test_descriptor(128, 2);
+        let unit = one_unit(&descriptor);
+        let live = ClipDescriptor {
+            name: "Live".into(),
+            ..descriptor.clone()
+        };
+        let mut document = document_with_clips(&[descriptor, live], 4 * unit);
+        let mut graphics = DocumentGraphics::new();
+        process_until_idle(&mut graphics, &device, &queue, &document);
+
+        // Rebuild clip 0 while clip 1 receives new chunks, as a recording
+        // would.
+        std::sync::Arc::make_mut(document.clips.get_mut(&0).unwrap())
+            .descriptor
+            .fft_size = 256;
+        append_chunks(&mut document, 1, 3 * unit);
+
+        // Even with a zero wall budget, the guaranteed growth unit means the
+        // live clip advances on the same frame the rebuild starts.
+        graphics.process_with_budget(
+            &device,
+            &queue,
+            &document,
+            &BTreeSet::new(),
+            Duration::ZERO,
+        );
+        assert_eq!(graphics.rebuilds, 1);
+        assert_eq!(
+            graphics.clips.get(&0).unwrap().end_index,
+            unit as isize,
+            "the rebuild advances one unit"
+        );
+        assert_eq!(
+            graphics.clips.get(&1).unwrap().end_index,
+            5 * unit as isize,
+            "the live clip gains one unit while the rebuild is pending"
+        );
+        let progress = graphics.rebuild_progress();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[0].processed, unit as u64);
+
+        // Subsequent frames keep both moving.
+        for _ in 0..2 {
+            let rebuild_before = graphics.clips.get(&0).unwrap().end_index;
+            let live_before = graphics.clips.get(&1).unwrap().end_index;
+            graphics.process_with_budget(
+                &device,
+                &queue,
+                &document,
+                &BTreeSet::new(),
+                Duration::ZERO,
+            );
+            assert_eq!(
+                graphics.clips.get(&0).unwrap().end_index,
+                rebuild_before + unit as isize,
+                "rebuild progress is not starved by growth"
+            );
+            assert_eq!(
+                graphics.clips.get(&1).unwrap().end_index,
+                live_before + unit as isize,
+                "live growth is not starved by the rebuild"
+            );
+        }
     }
 
     #[test]
