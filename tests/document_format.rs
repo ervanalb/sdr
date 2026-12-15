@@ -244,6 +244,41 @@ fn v2_processors_round_trip() {
 }
 
 #[test]
+fn v2_processor_clip_association_round_trips() {
+    let mut document = ActiveDocument::new();
+    let associated = document.add_processor(default_processor_parameters());
+    let unassociated = document.add_processor(default_processor_parameters());
+    document
+        .document
+        .processors
+        .get_mut(&associated)
+        .unwrap()
+        .associated_clip = Some(7);
+
+    let bytes = save_bytes(&document, "v2-processor-association");
+    let loaded = load_bytes(&bytes, "v2-processor-association-load").unwrap();
+
+    assert_eq!(
+        loaded
+            .document
+            .processors
+            .get(&associated)
+            .unwrap()
+            .associated_clip,
+        Some(7)
+    );
+    assert_eq!(
+        loaded
+            .document
+            .processors
+            .get(&unassociated)
+            .unwrap()
+            .associated_clip,
+        None
+    );
+}
+
+#[test]
 fn processor_ids_are_never_reused() {
     let mut document = ActiveDocument::new();
     assert_eq!(document.add_processor(default_processor_parameters()), 1);
