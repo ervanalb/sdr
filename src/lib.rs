@@ -5,6 +5,8 @@ pub mod chunked_deque;
 pub mod document;
 pub mod document_graphics;
 pub mod duration_ext;
+#[doc(hidden)]
+pub mod fm_perf;
 pub mod format;
 pub mod hardware;
 mod id_factory;
