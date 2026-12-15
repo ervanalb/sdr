@@ -416,16 +416,17 @@ mod tests {
     }
 
     #[test]
-    fn test_bincode_roundtrip() {
-        // Documents are saved with bincode, which encodes structs as sequences
-        // rather than maps. Make sure the deserializer handles that path.
+    fn test_postcard_roundtrip() {
+        // Documents are saved with postcard, which encodes structs as
+        // sequences rather than maps. Make sure the deserializer handles that
+        // path.
         let mut deque = ChunkedDeque::starting_at(-3);
         for i in 0..600 {
             deque.push_back(i);
         }
 
-        let bytes = bincode::serialize(&deque).unwrap();
-        let restored: ChunkedDeque<i32> = bincode::deserialize(&bytes).unwrap();
+        let bytes = postcard::to_stdvec(&deque).unwrap();
+        let restored: ChunkedDeque<i32> = postcard::from_bytes(&bytes).unwrap();
 
         assert_eq!(restored.start_index(), -3);
         assert_eq!(restored.end_index(), 597);

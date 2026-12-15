@@ -9,6 +9,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -198,35 +200,244 @@ impl Document {
     }
 }
 
-/// Magic number for SDR file format: "SDR\0" + version byte
-/// Version 1: 0x53 0x44 0x52 0x00 0x01
-const MAGIC_NUMBER: [u8; 5] = [0x53, 0x44, 0x52, 0x00, 0x01];
+/// Magic number for the SDR file format: "SDR\0".
+const MAGIC: [u8; 4] = [0x53, 0x44, 0x52, 0x00];
+/// Version 2 payloads are postcard-encoded.
+const VERSION_V2: u8 = 0x02;
+/// Version 1 payloads are bincode-encoded behind a magic that includes the
+/// version byte.
+const V1_MAGIC: [u8; 5] = [0x53, 0x44, 0x52, 0x00, 0x01];
 
-/// Wrapper for serialization that includes magic number and version
-#[derive(Serialize, Deserialize)]
-struct SavedDocument {
-    magic: [u8; 5],
-    document: Document,
+/// Fixed v2 header: magic, version, flags, reserved, payload length (u64 LE).
+const HEADER_LEN: u64 = 16;
+const IO_BUFFER_SIZE: usize = 1024 * 1024;
+
+fn v2_header(payload_len: u64) -> [u8; HEADER_LEN as usize] {
+    let mut header = [0u8; HEADER_LEN as usize];
+    header[..4].copy_from_slice(&MAGIC);
+    header[4] = VERSION_V2;
+    header[5] = 0; // flags
+    // header[6..8] is the reserved u16, already zero.
+    header[8..16].copy_from_slice(&payload_len.to_le_bytes());
+    header
 }
 
-impl SavedDocument {
-    fn new(document: Document) -> Self {
-        SavedDocument {
-            magic: MAGIC_NUMBER,
-            document,
+/// Errors raised while opening a document.
+#[derive(Debug)]
+pub enum LoadError {
+    Io(std::io::Error),
+    HeaderTooShort { len: usize },
+    InvalidMagic([u8; 4]),
+    UnsupportedVersion(u8),
+    InvalidHeaderFlags(u8),
+    InvalidReservedHeader(u16),
+    PayloadBeyondEof { declared: u64, available: u64 },
+    TrailingFileBytes { declared: u64, actual: u64 },
+    TrailingPayloadBytes(u64),
+    Postcard(postcard::Error),
+    MalformedLegacy(bincode::Error),
+    TrailingLegacyBytes { consumed: u64, actual: u64 },
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Io(error) => write!(f, "I/O error: {error}"),
+            LoadError::HeaderTooShort { len } => {
+                write!(f, "file header is truncated ({len} of 16 bytes)")
+            }
+            LoadError::InvalidMagic(magic) => {
+                write!(f, "invalid file magic {magic:?}; expected {MAGIC:?}")
+            }
+            LoadError::UnsupportedVersion(version) => write!(
+                f,
+                "unsupported document version {version}; this build reads version {VERSION_V2} \
+                 and legacy version 1"
+            ),
+            LoadError::InvalidHeaderFlags(flags) => {
+                write!(f, "invalid document header flags {flags:#x}")
+            }
+            LoadError::InvalidReservedHeader(reserved) => {
+                write!(f, "invalid non-zero reserved header field {reserved:#x}")
+            }
+            LoadError::PayloadBeyondEof { declared, available } => write!(
+                f,
+                "declared payload length {declared} exceeds the {available} bytes available"
+            ),
+            LoadError::TrailingFileBytes { declared, actual } => write!(
+                f,
+                "file has {actual} payload bytes but the header declares {declared}"
+            ),
+            LoadError::TrailingPayloadBytes(bytes) => {
+                write!(f, "payload has {bytes} trailing bytes")
+            }
+            LoadError::Postcard(error) => write!(f, "invalid postcard document payload: {error}"),
+            LoadError::MalformedLegacy(error) => {
+                write!(f, "malformed legacy bincode document: {error}")
+            }
+            LoadError::TrailingLegacyBytes { consumed, actual } => write!(
+                f,
+                "legacy document has {actual} bytes but only {consumed} were consumed"
+            ),
         }
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LoadError::Io(error) => Some(error),
+            LoadError::Postcard(error) => Some(error),
+            LoadError::MalformedLegacy(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for LoadError {
+    fn from(error: std::io::Error) -> Self {
+        LoadError::Io(error)
+    }
+}
+
+/// Errors raised while saving a document.
+#[derive(Debug)]
+pub enum SaveError {
+    Io(std::io::Error),
+    Postcard(postcard::Error),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::Io(error) => write!(f, "I/O error: {error}"),
+            SaveError::Postcard(error) => write!(f, "could not encode postcard payload: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SaveError::Io(error) => Some(error),
+            SaveError::Postcard(error) => Some(error),
+        }
+    }
+}
+
+impl From<std::io::Error> for SaveError {
+    fn from(error: std::io::Error) -> Self {
+        SaveError::Io(error)
+    }
+}
+
+/// Legacy version 1 schema, decoded with bincode and never written.
+mod legacy_v1 {
+    use super::*;
+
+    #[derive(Deserialize)]
+    pub struct SavedDocument {
+        pub magic: [u8; 5],
+        pub document: Document,
     }
 
-    fn validate_magic(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.magic != MAGIC_NUMBER {
-            return Err(format!(
-                "Invalid file format. Expected magic number {:?}, got {:?}",
-                MAGIC_NUMBER, self.magic
-            )
-            .into());
-        }
-        Ok(())
+    #[derive(Deserialize)]
+    pub struct Document {
+        pub clips: BTreeMap<ClipId, Clip>,
     }
+
+    #[derive(Deserialize)]
+    pub struct Clip {
+        pub descriptor: ClipDescriptor,
+        pub chunks: ChunkedDeque<Chunk>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ClipDescriptor {
+        pub name: String,
+        pub frequency: f64,
+        pub sample_rate: f64,
+        pub reference_time: f64,
+        pub chunk_size: usize,
+    }
+
+    impl SavedDocument {
+        /// Convert a v1 document to the current schema. Clips get the
+        /// spectrogram settings the v1 renderer would have derived from their
+        /// chunk size and sample rate; processors start empty.
+        pub fn into_document(self) -> crate::document::Document {
+            let targets = SpectrogramTargets::default();
+            let clips = self
+                .document
+                .clips
+                .into_iter()
+                .map(|(clip_id, clip)| {
+                    let fft_size =
+                        resolve_fft_size(clip.descriptor.sample_rate, targets.target_bin_width);
+                    let hop = fft_size as f64 / 2.0;
+                    let averaging_count = ((clip.descriptor.chunk_size as f64 / hop).round()
+                        as usize)
+                        .max(1);
+                    let descriptor = crate::document::ClipDescriptor {
+                        name: clip.descriptor.name,
+                        frequency: clip.descriptor.frequency,
+                        sample_rate: clip.descriptor.sample_rate,
+                        reference_time: clip.descriptor.reference_time,
+                        chunk_size: clip.descriptor.chunk_size,
+                        fft_size,
+                        averaging_count,
+                    };
+                    (
+                        clip_id,
+                        Arc::new(crate::document::Clip {
+                            descriptor,
+                            chunks: clip.chunks,
+                        }),
+                    )
+                })
+                .collect();
+            crate::document::Document {
+                clips,
+                processors: BTreeMap::new(),
+            }
+        }
+    }
+}
+
+/// Writes bytes while counting them, so the v2 payload length can be patched
+/// into the header after streaming the payload.
+struct CountingWriter<W> {
+    inner: W,
+    bytes_written: u64,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        CountingWriter {
+            inner,
+            bytes_written: 0,
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.bytes_written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn temporary_save_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.sdr".to_string());
+    path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
 }
 
 /// The active document with runtime state
@@ -349,23 +560,126 @@ impl ActiveDocument {
         }
     }
 
-    pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        let saved = SavedDocument::new(Document {
-            clips: self.document.clips.clone(),
-            processors: self.document.processors.clone(),
+    /// Save the document in the version 2 postcard format. Writing is atomic:
+    /// the payload streams to a temporary file beside the target, the header
+    /// length is patched, and the temporary file is renamed into place.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), SaveError> {
+        let temporary_path = temporary_save_path(path);
+        let result = self.write_v2(&temporary_path).and_then(|()| {
+            std::fs::rename(&temporary_path, path).map_err(SaveError::Io)
         });
-        let file = std::fs::File::create(path)?;
-        bincode::serialize_into(file, &saved)?;
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary_path);
+        }
+        result
+    }
+
+    fn write_v2(&self, path: &Path) -> Result<(), SaveError> {
+        let file = std::fs::File::create(path).map_err(SaveError::Io)?;
+        let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+        writer.write_all(&[0u8; HEADER_LEN as usize])?;
+
+        let counting = postcard::to_io(&self.document, CountingWriter::new(&mut writer))
+            .map_err(SaveError::Postcard)?;
+        let payload_len = counting.bytes_written;
+
+        writer.flush()?;
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(&v2_header(payload_len))?;
+        writer.flush()?;
         Ok(())
     }
 
-    pub fn load_from_file(
-        path: &std::path::Path,
-    ) -> Result<ActiveDocument, Box<dyn std::error::Error>> {
-        let file = std::fs::File::open(path)?;
-        let saved: SavedDocument = bincode::deserialize_from(file)?;
-        saved.validate_magic()?;
-        Ok(ActiveDocument::from_document(saved.document))
+    pub fn load_from_file(path: &Path) -> Result<ActiveDocument, LoadError> {
+        let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
+        let file_len = file.metadata().map_err(LoadError::Io)?.len();
+
+        let mut header = [0u8; HEADER_LEN as usize];
+        let mut read = 0;
+        while read < header.len() {
+            match file.read(&mut header[read..]) {
+                Ok(0) => break,
+                Ok(count) => read += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(LoadError::Io(error)),
+            }
+        }
+
+        // Legacy v1 files start with "SDR\0" + version 1 inside a bincode
+        // payload. The v2 header uses version 0x02 in the same position.
+        if read >= V1_MAGIC.len() && header[..V1_MAGIC.len()] == V1_MAGIC {
+            return Self::load_legacy_v1(file, file_len);
+        }
+        if read < header.len() {
+            return Err(LoadError::HeaderTooShort { len: read });
+        }
+        Self::load_v2(file, file_len, header)
+    }
+
+    fn load_v2(
+        mut file: std::fs::File,
+        file_len: u64,
+        header: [u8; HEADER_LEN as usize],
+    ) -> Result<ActiveDocument, LoadError> {
+        if header[..4] != MAGIC {
+            let mut magic = [0u8; 4];
+            magic.copy_from_slice(&header[..4]);
+            return Err(LoadError::InvalidMagic(magic));
+        }
+        if header[4] != VERSION_V2 {
+            return Err(LoadError::UnsupportedVersion(header[4]));
+        }
+        if header[5] != 0 {
+            return Err(LoadError::InvalidHeaderFlags(header[5]));
+        }
+        let reserved = u16::from_le_bytes([header[6], header[7]]);
+        if reserved != 0 {
+            return Err(LoadError::InvalidReservedHeader(reserved));
+        }
+        let declared = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let available = file_len.saturating_sub(HEADER_LEN);
+        if declared > available {
+            return Err(LoadError::PayloadBeyondEof { declared, available });
+        }
+        if declared < available {
+            return Err(LoadError::TrailingFileBytes {
+                declared,
+                actual: available,
+            });
+        }
+
+        file.seek(SeekFrom::Start(HEADER_LEN))
+            .map_err(LoadError::Io)?;
+        let mut reader = BufReader::with_capacity(IO_BUFFER_SIZE, file).take(declared);
+        let mut scratch = vec![0u8; IO_BUFFER_SIZE];
+        let (document, _) = postcard::from_io::<Document, _>((&mut reader, &mut scratch))
+            .map_err(LoadError::Postcard)?;
+        if reader.limit() != 0 {
+            return Err(LoadError::TrailingPayloadBytes(reader.limit()));
+        }
+        Ok(ActiveDocument::from_document(document))
+    }
+
+    fn load_legacy_v1(
+        mut file: std::fs::File,
+        file_len: u64,
+    ) -> Result<ActiveDocument, LoadError> {
+        file.seek(SeekFrom::Start(0)).map_err(LoadError::Io)?;
+        let saved: legacy_v1::SavedDocument =
+            bincode::deserialize_from(&mut file).map_err(LoadError::MalformedLegacy)?;
+        if saved.magic != V1_MAGIC {
+            let mut magic = [0u8; 4];
+            magic.copy_from_slice(&saved.magic[..4]);
+            return Err(LoadError::InvalidMagic(magic));
+        }
+        let consumed = file.stream_position().map_err(LoadError::Io)?;
+        if consumed != file_len {
+            return Err(LoadError::TrailingLegacyBytes {
+                consumed,
+                actual: file_len,
+            });
+        }
+        Ok(ActiveDocument::from_document(saved.into_document()))
     }
 
     pub fn update(&mut self) {

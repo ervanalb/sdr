@@ -1,0 +1,431 @@
+//! Document format v2 tests: v1 fixtures, postcard round trips, processor
+//! allocation, and typed load errors.
+
+use num_complex::Complex;
+use sdr::chunked_deque::ChunkedDeque;
+use sdr::document::{
+    ActiveDocument, Chunk, Clip, ClipDescriptor, Document, LoadError, ProcessorId,
+};
+use sdr::hardware::RawIqSamples;
+use sdr::processor::ProcessorParameters;
+use sdr::processor::fm::FmProcessorParameters;
+use sdr::processor::SpecificProcessorParameters;
+use sdr::spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const V1_EMPTY: &[u8] = include_bytes!("../testing/fixtures/v1_empty.sdr");
+const V1_ONE_CS8_CLIP: &[u8] = include_bytes!("../testing/fixtures/v1_one_cs8_clip.sdr");
+
+fn temporary_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("sdr-format-v2-{}-{name}", std::process::id()))
+}
+
+fn save_bytes(document: &ActiveDocument, name: &str) -> Vec<u8> {
+    let path = temporary_path(name);
+    document.save_to_file(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    bytes
+}
+
+fn load_bytes(bytes: &[u8], name: &str) -> Result<ActiveDocument, LoadError> {
+    let path = temporary_path(name);
+    std::fs::write(&path, bytes).unwrap();
+    let result = ActiveDocument::load_from_file(&path);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+fn default_processor_parameters() -> SpecificProcessorParameters {
+    SpecificProcessorParameters::Fm(FmProcessorParameters::default())
+}
+
+fn processor(name: &str) -> ProcessorParameters {
+    ProcessorParameters {
+        name: name.to_string(),
+        enabled: true,
+        specific_parameters: default_processor_parameters(),
+        associated_clip: None,
+    }
+}
+
+fn descriptor(name: &str, sample_rate: f64, chunk_size: usize) -> ClipDescriptor {
+    ClipDescriptor {
+        name: name.to_string(),
+        frequency: 100e6,
+        sample_rate,
+        reference_time: 0.0,
+        chunk_size,
+        fft_size: resolve_fft_size(sample_rate, 500.0),
+        averaging_count: resolve_averaging_count(1.0),
+    }
+}
+
+fn cs8_chunk(length: usize, seed: i8) -> Chunk {
+    Chunk::new(RawIqSamples::CS8(
+        (0..length)
+            .map(|index| Complex::new(seed.wrapping_add(index as i8), -(index as i8)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    ))
+}
+
+fn cf32_chunk(length: usize) -> Chunk {
+    Chunk::new(RawIqSamples::CF32(
+        (0..length)
+            .map(|index| Complex::new(index as f32 * 0.25, -(index as f32) * 0.5))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    ))
+}
+
+fn clip_with_chunks(descriptor: ClipDescriptor, chunks: Vec<Chunk>) -> Clip {
+    let mut deque = ChunkedDeque::new();
+    for chunk in chunks {
+        deque.push_back(chunk);
+    }
+    Clip {
+        descriptor,
+        chunks: deque,
+    }
+}
+
+fn assert_document_eq(expected: &Document, actual: &Document) {
+    assert_eq!(
+        expected.clips.keys().collect::<Vec<_>>(),
+        actual.clips.keys().collect::<Vec<_>>()
+    );
+    for (clip_id, expected_clip) in expected.clips.iter() {
+        let actual_clip = actual.clips.get(clip_id).unwrap();
+        assert_eq!(expected_clip.descriptor, actual_clip.descriptor);
+        assert_eq!(
+            expected_clip.chunks.start_index(),
+            actual_clip.chunks.start_index()
+        );
+        assert_eq!(
+            expected_clip.chunks.end_index(),
+            actual_clip.chunks.end_index()
+        );
+        let expected_chunks: Vec<_> = expected_clip.chunks.iter().collect();
+        let actual_chunks: Vec<_> = actual_clip.chunks.iter().collect();
+        assert_eq!(expected_chunks.len(), actual_chunks.len());
+        for (expected_chunk, actual_chunk) in expected_chunks.into_iter().zip(actual_chunks) {
+            match (expected_chunk.as_ref(), actual_chunk.as_ref()) {
+                (RawIqSamples::CS8(expected), RawIqSamples::CS8(actual)) => {
+                    assert_eq!(&expected[..], &actual[..]);
+                }
+                (RawIqSamples::CF32(expected), RawIqSamples::CF32(actual)) => {
+                    assert_eq!(&expected[..], &actual[..]);
+                }
+                _ => panic!("IQ sample formats differ"),
+            }
+        }
+    }
+    assert_eq!(expected.processors, actual.processors);
+}
+
+fn load_fixture(bytes: &[u8], name: &str) -> ActiveDocument {
+    load_bytes(bytes, name).unwrap()
+}
+
+#[test]
+fn v1_empty_fixture_loads() {
+    let document = load_fixture(V1_EMPTY, "v1-empty");
+    assert!(document.document.clips.is_empty());
+    assert!(document.document.processors.is_empty());
+    assert_eq!(document.spectrogram_targets, SpectrogramTargets::default());
+}
+
+#[test]
+fn v1_clip_fixture_restores_legacy_spectrogram_settings() {
+    let document = load_fixture(V1_ONE_CS8_CLIP, "v1-clip");
+    assert_eq!(document.document.clips.len(), 1);
+    assert!(document.document.processors.is_empty());
+
+    let clip = document.document.clips.get(&0).unwrap();
+    assert_eq!(clip.descriptor.name, "Clip 1");
+    assert_eq!(clip.descriptor.frequency, 100e6);
+    assert_eq!(clip.descriptor.sample_rate, 2.4e6);
+    assert_eq!(clip.descriptor.chunk_size, 12_000);
+    // The v1 renderer derived these from sample rate and chunk size.
+    assert_eq!(clip.descriptor.fft_size, 8192);
+    assert_eq!(clip.descriptor.averaging_count, 3);
+    assert_eq!(clip.chunks.start_index(), 0);
+    assert_eq!(clip.chunks.end_index(), 1);
+    match clip.chunks.get(0).unwrap().as_ref() {
+        RawIqSamples::CS8(samples) => {
+            assert_eq!(samples.len(), 16);
+            assert_eq!(samples[0], Complex::new(1, -1));
+        }
+        RawIqSamples::CF32(_) => panic!("fixture should be CS8"),
+    }
+}
+
+#[test]
+fn v2_empty_document_round_trips() {
+    let document = ActiveDocument::new();
+    let bytes = save_bytes(&document, "v2-empty");
+    assert_eq!(&bytes[..4], &[0x53, 0x44, 0x52, 0x00][..]);
+    assert_eq!(bytes[4], 2);
+    assert_eq!(bytes[5], 0);
+    assert_eq!(
+        u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize,
+        bytes.len() - 16
+    );
+
+    let loaded = load_bytes(&bytes, "v2-empty-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    assert_eq!(loaded.document.clips.len(), 0);
+    assert_eq!(loaded.document.processors.len(), 0);
+}
+
+#[test]
+fn v2_multiple_clips_and_both_sample_formats_round_trip() {
+    let mut document = ActiveDocument::new();
+    document.document.clips.insert(
+        2,
+        Arc::new(clip_with_chunks(
+            descriptor("CS8", 2.4e6, 12_000),
+            vec![cs8_chunk(32, 3), cs8_chunk(16, -7)],
+        )),
+    );
+    document.document.clips.insert(
+        9,
+        Arc::new(clip_with_chunks(
+            descriptor("CF32", 48_000.0, 1_024),
+            vec![cf32_chunk(64)],
+        )),
+    );
+
+    let bytes = save_bytes(&document, "v2-clips");
+    let loaded = load_bytes(&bytes, "v2-clips-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    assert_eq!(
+        loaded.document.clips.get(&2).unwrap().descriptor.fft_size,
+        8192
+    );
+    assert_eq!(
+        loaded
+            .document
+            .clips
+            .get(&2)
+            .unwrap()
+            .descriptor
+            .averaging_count,
+        8
+    );
+    assert_eq!(
+        loaded.document.clips.get(&9).unwrap().descriptor.fft_size,
+        128
+    );
+}
+
+#[test]
+fn v2_processors_round_trip() {
+    let mut document = ActiveDocument::new();
+    document.add_processor(default_processor_parameters());
+    document.add_processor(default_processor_parameters());
+    document.document.processors.get_mut(&1).unwrap().enabled = false;
+
+    let bytes = save_bytes(&document, "v2-processors");
+    let loaded = load_bytes(&bytes, "v2-processors-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    assert_eq!(loaded.document.processors.len(), 2);
+    assert_eq!(
+        loaded.document.processors.get(&1).unwrap().name,
+        "FM Demodulator 1"
+    );
+    assert!(!loaded.document.processors.get(&1).unwrap().enabled);
+    assert_eq!(
+        loaded.document.processors.get(&1).unwrap().associated_clip,
+        None
+    );
+}
+
+#[test]
+fn processor_ids_are_never_reused() {
+    let mut document = ActiveDocument::new();
+    assert_eq!(document.add_processor(default_processor_parameters()), 1);
+    assert_eq!(document.add_processor(default_processor_parameters()), 2);
+    assert_eq!(
+        document.document.processors.get(&1).unwrap().name,
+        "FM Demodulator 1"
+    );
+    assert_eq!(
+        document.document.processors.get(&2).unwrap().name,
+        "FM Demodulator 2"
+    );
+
+    let removed = document.remove_processor(1).unwrap();
+    assert_eq!(removed.name, "FM Demodulator 1");
+
+    // ID 1 is not reused even though the name becomes available again.
+    assert_eq!(document.add_processor(default_processor_parameters()), 3);
+    assert_eq!(document.document.processors.len(), 2);
+}
+
+#[test]
+fn processor_allocation_continues_after_load() {
+    let mut source = ActiveDocument::new();
+    source
+        .document
+        .processors
+        .insert(5, processor("Existing 5"));
+    source
+        .document
+        .processors
+        .insert(9, processor("Existing 9"));
+
+    let bytes = save_bytes(&source, "allocation-source");
+    let mut loaded = load_bytes(&bytes, "allocation-load").unwrap();
+    assert_eq!(loaded.document.processors.len(), 2);
+    assert_eq!(loaded.add_processor(default_processor_parameters()), 10);
+    assert_eq!(
+        loaded.document.processors.get(&10).unwrap().name,
+        "FM Demodulator 1"
+    );
+}
+
+#[test]
+fn processors_are_document_scoped() {
+    let mut first = ActiveDocument::new();
+    let first_id: ProcessorId = first.add_processor(default_processor_parameters());
+    let mut second = ActiveDocument::new();
+    let second_id: ProcessorId = second.add_processor(default_processor_parameters());
+
+    assert_eq!(first_id, 1);
+    assert_eq!(second_id, 1);
+    assert_eq!(first.document.processors.len(), 1);
+    assert_eq!(second.document.processors.len(), 1);
+
+    let first_bytes = save_bytes(&first, "scope-first");
+    let second_bytes = save_bytes(&second, "scope-second");
+    let reloaded_first = load_bytes(&first_bytes, "scope-first-load").unwrap();
+    let reloaded_second = load_bytes(&second_bytes, "scope-second-load").unwrap();
+    assert_eq!(reloaded_first.document.processors.len(), 1);
+    assert_eq!(reloaded_second.document.processors.len(), 1);
+    assert_eq!(
+        reloaded_first.document.processors.get(&1).unwrap().name,
+        "FM Demodulator 1"
+    );
+    assert_eq!(
+        reloaded_second.document.processors.get(&1).unwrap().name,
+        "FM Demodulator 1"
+    );
+}
+
+#[test]
+fn v2_byte_output_is_deterministic() {
+    let mut document = ActiveDocument::new();
+    document.document.clips.insert(
+        1,
+        Arc::new(clip_with_chunks(
+            descriptor("Deterministic", 2.4e6, 4_096),
+            vec![cs8_chunk(32, 1)],
+        )),
+    );
+    document.add_processor(default_processor_parameters());
+
+    let first = save_bytes(&document, "deterministic-1");
+    let second = save_bytes(&document, "deterministic-2");
+    assert_eq!(first, second);
+}
+
+#[test]
+fn v2_header_errors_are_typed() {
+    let bytes = save_bytes(&ActiveDocument::new(), "header-base");
+
+    assert!(matches!(
+        load_bytes(&[], "header-empty"),
+        Err(LoadError::HeaderTooShort { len: 0 })
+    ));
+    assert!(matches!(
+        load_bytes(&bytes[..3], "header-short"),
+        Err(LoadError::HeaderTooShort { len: 3 })
+    ));
+    assert!(matches!(
+        load_bytes(&bytes[..10], "header-mid"),
+        Err(LoadError::HeaderTooShort { len: 10 })
+    ));
+
+    let mut bad_magic = bytes.clone();
+    bad_magic[0] = 0x00;
+    assert!(matches!(
+        load_bytes(&bad_magic, "bad-magic"),
+        Err(LoadError::InvalidMagic([0, 0x44, 0x52, 0x00]))
+    ));
+
+    let mut bad_version = bytes.clone();
+    bad_version[4] = 0x07;
+    assert!(matches!(
+        load_bytes(&bad_version, "bad-version"),
+        Err(LoadError::UnsupportedVersion(7))
+    ));
+
+    let mut bad_flags = bytes.clone();
+    bad_flags[5] = 1;
+    assert!(matches!(
+        load_bytes(&bad_flags, "bad-flags"),
+        Err(LoadError::InvalidHeaderFlags(1))
+    ));
+
+    let mut bad_reserved = bytes.clone();
+    bad_reserved[6] = 1;
+    assert!(matches!(
+        load_bytes(&bad_reserved, "bad-reserved"),
+        Err(LoadError::InvalidReservedHeader(1))
+    ));
+
+    let mut beyond_eof = bytes.clone();
+    let declared = u64::from_le_bytes(beyond_eof[8..16].try_into().unwrap()) + 1;
+    beyond_eof[8..16].copy_from_slice(&declared.to_le_bytes());
+    assert!(matches!(
+        load_bytes(&beyond_eof, "beyond-eof"),
+        Err(LoadError::PayloadBeyondEof { .. })
+    ));
+
+    let mut trailing_file = bytes.clone();
+    trailing_file.push(0);
+    assert!(matches!(
+        load_bytes(&trailing_file, "trailing-file"),
+        Err(LoadError::TrailingFileBytes { .. })
+    ));
+}
+
+#[test]
+fn v2_payload_errors_are_typed() {
+    let mut bytes = save_bytes(&ActiveDocument::new(), "payload-base");
+
+    let mut corrupt = bytes.clone();
+    corrupt[16] = 0xff;
+    assert!(matches!(
+        load_bytes(&corrupt, "corrupt-payload"),
+        Err(LoadError::Postcard(_))
+    ));
+
+    // A valid payload with an extra trailing byte and a matching length.
+    bytes.push(0);
+    let declared = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) + 1;
+    bytes[8..16].copy_from_slice(&declared.to_le_bytes());
+    assert!(matches!(
+        load_bytes(&bytes, "trailing-payload"),
+        Err(LoadError::TrailingPayloadBytes(1))
+    ));
+}
+
+#[test]
+fn v1_errors_are_typed() {
+    let truncated = &V1_ONE_CS8_CLIP[..V1_ONE_CS8_CLIP.len() - 4];
+    assert!(matches!(
+        load_bytes(truncated, "v1-truncated"),
+        Err(LoadError::MalformedLegacy(_))
+    ));
+
+    let mut trailing = V1_EMPTY.to_vec();
+    trailing.push(0);
+    assert!(matches!(
+        load_bytes(&trailing, "v1-trailing"),
+        Err(LoadError::TrailingLegacyBytes { .. })
+    ));
+}
