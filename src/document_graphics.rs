@@ -151,8 +151,7 @@ fn rebuild_phase_deadline(start: Instant, frame_budget: Duration, growth_pending
     }
 }
 
-/// Wait for the most recently submitted device work to finish, but never past
-/// `deadline`.
+/// Wait for one unit's own submission to finish, but never past `deadline`.
 ///
 /// This is what makes the frame budget GPU-observable (ticket 0118): after
 /// each 15 ms-of-audio unit the rebuild phase waits for the device before
@@ -161,13 +160,28 @@ fn rebuild_phase_deadline(start: Instant, frame_budget: Duration, growth_pending
 /// normal slower-than-realtime outcome, not an error: the caller stops
 /// submitting and resumes on the next frame. The wait is always bounded by
 /// the remaining frame budget; production never waits indefinitely.
-fn gpu_caught_up(device: &Device, deadline: Instant) -> bool {
+///
+/// The wait targets the unit's own [`wgpu::SubmissionIndex`] (ticket 0123).
+/// The queue is shared with the analysis worker and eframe, so waiting for
+/// "whatever is newest" would include work other threads submitted after this
+/// unit. In-order execution still means earlier submissions complete first;
+/// the targeted wait only stops the wait from extending to later, unrelated
+/// work. `None` means the unit submitted nothing new, so there is nothing to
+/// wait for.
+fn gpu_caught_up(
+    device: &Device,
+    deadline: Instant,
+    submission_index: Option<wgpu::SubmissionIndex>,
+) -> bool {
+    let Some(submission_index) = submission_index else {
+        return true;
+    };
     let timeout = deadline.saturating_duration_since(Instant::now());
     if timeout.is_zero() {
         return false;
     }
     match device.poll(wgpu::PollType::Wait {
-        submission_index: None,
+        submission_index: Some(submission_index),
         timeout: Some(timeout),
     }) {
         Ok(_) => true,
@@ -573,12 +587,15 @@ impl DocumentGraphics {
                 let mut take = chunks_this_frame(graphics.end_index, target_end, unit);
                 let mut processed_any = false;
                 let mut failed = false;
+                let mut submission = None;
                 while take > 0 {
                     let index = graphics.end_index;
                     let Some(chunk) = clip.chunks.get(index) else {
                         break;
                     };
-                    graphics.process(device, queue, chunk.as_ref());
+                    if let Some(index) = graphics.process(device, queue, chunk.as_ref()) {
+                        submission = Some(index);
+                    }
                     processed_any = true;
                     take -= 1;
                     if let Some(error) = graphics.error.take() {
@@ -591,7 +608,7 @@ impl DocumentGraphics {
                     worked = true;
                     units_submitted += 1;
                     // Do not queue another unit until this one has executed.
-                    if !gpu_caught_up(device, deadline) {
+                    if !gpu_caught_up(device, deadline, submission) {
                         stop = true;
                         break;
                     }
@@ -660,6 +677,7 @@ impl DocumentGraphics {
             }
 
             let mut processed_any = false;
+            let mut submission = None;
             for _ in 0..growth.len() {
                 let clip_id = growth[index];
                 index = (index + 1) % growth.len();
@@ -685,7 +703,9 @@ impl DocumentGraphics {
                     let Some(chunk) = clip.chunks.get(chunk_index) else {
                         break;
                     };
-                    graphics.process(device, queue, chunk.as_ref());
+                    if let Some(index) = graphics.process(device, queue, chunk.as_ref()) {
+                        submission = Some(index);
+                    }
                     take -= 1;
                     if let Some(error) = graphics.error.take() {
                         self.last_error = Some(error);
@@ -703,7 +723,9 @@ impl DocumentGraphics {
             if !processed_any {
                 break;
             }
-            if !gpu_caught_up(device, deadline) {
+            // Wait for this unit's own submission; later, unrelated work
+            // submitted to the shared queue must not extend the wait.
+            if !gpu_caught_up(device, deadline, submission) {
                 break;
             }
         }
@@ -1089,7 +1111,17 @@ impl ClipGraphics {
         steady_bytes_per_second(self.descriptor.sample_rate, self.descriptor.averaging_count)
     }
 
-    fn process(&mut self, device: &Device, queue: &Queue, data: &RawIqSamples) {
+    /// Encode one retained chunk and return the last submission it queued.
+    ///
+    /// The owner waits on this index to observe the unit's own device work;
+    /// `None` means the call queued nothing (for example an error, or raw
+    /// samples still accumulating for a batch).
+    fn process(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        data: &RawIqSamples,
+    ) -> Option<wgpu::SubmissionIndex> {
         self.end_index += 1;
         let (bytes, format) = match data {
             RawIqSamples::CS8(samples) => (bytemuck::cast_slice(samples), SampleFormat::I8),
@@ -1100,7 +1132,7 @@ impl ClipGraphics {
                 let message = "waterfall clip received a different IQ sample format".to_string();
                 log::error!("{message}");
                 self.error.get_or_insert(message);
-                return;
+                return None;
             }
             None => {
                 self.format = Some(format);
@@ -1110,7 +1142,7 @@ impl ClipGraphics {
                         let message = format!("could not create waterfall spectrogram: {error}");
                         log::error!("{message}");
                         self.error.get_or_insert(message);
-                        return;
+                        return None;
                     }
                 }
             }
@@ -1126,8 +1158,13 @@ impl ClipGraphics {
         let raw = std::mem::take(&mut self.raw);
         let mut offset = 0;
         let mut batches = 0;
+        let mut submission = None;
         while raw.len() - offset >= batch_bytes && batches < MAX_BATCHES_PER_FRAME {
-            self.process_batch(device, queue, &raw[offset..offset + batch_bytes]);
+            if let Some(index) =
+                self.process_batch(device, queue, &raw[offset..offset + batch_bytes])
+            {
+                submission = Some(index);
+            }
             offset += batch_bytes;
             batches += 1;
             if self.error.is_some() {
@@ -1138,11 +1175,17 @@ impl ClipGraphics {
         if offset > 0 {
             self.raw.drain(..offset);
         }
+        submission
     }
 
-    fn process_batch(&mut self, device: &Device, queue: &Queue, data: &[u8]) {
+    fn process_batch(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        data: &[u8],
+    ) -> Option<wgpu::SubmissionIndex> {
         let Some(spectrogram) = self.spectrogram.as_mut() else {
-            return;
+            return None;
         };
         let format = self.format.expect("format set with spectrogram");
         let frame_bytes = self.fft_size * format.bytes_per_sample();
@@ -1176,7 +1219,7 @@ impl ClipGraphics {
             let message = format!("waterfall spectrogram encode failed: {error}");
             log::error!("{message}");
             self.error.get_or_insert(message);
-            return;
+            return None;
         }
 
         if let Err(error) = self.averager.encode(
@@ -1196,7 +1239,7 @@ impl ClipGraphics {
             let message = format!("waterfall spectrum averaging failed: {error}");
             log::error!("{message}");
             self.error.get_or_insert(message);
-            return;
+            return None;
         }
 
         if let Err(error) = self.quantiles.encode(
@@ -1217,7 +1260,7 @@ impl ClipGraphics {
             let message = format!("waterfall quantile reduction failed: {error}");
             log::error!("{message}");
             self.error.get_or_insert(message);
-            return;
+            return None;
         }
 
         let averaged = self.averaged.clone();
@@ -1242,7 +1285,7 @@ impl ClipGraphics {
 
         self.levels
             .encode(device, &self.quantiles_output, groups as u32, &mut encoder);
-        queue.submit([encoder.finish()]);
+        Some(queue.submit([encoder.finish()]))
     }
 
     fn ensure_segment(&mut self, device: &Device, encoder: &mut wgpu::CommandEncoder) {
@@ -2047,6 +2090,138 @@ mod tests {
         );
     }
 
+    /// Build a compute pipeline whose single dispatch runs long enough that a
+    /// whole-queue wait would visibly exceed the frame budget.
+    fn long_running_pipeline(device: &Device) -> (wgpu::ComputePipeline, Buffer) {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test long-running shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var x = id.x;
+    for (var i = 0u; i < 20000000u; i = i + 1u) {
+        x = x * 1664525u + 1013904223u;
+    }
+    out[id.x % arrayLength(&out)] = x;
+}
+"#
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("test long-running pipeline"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test long-running output"),
+            size: 64 * 4,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        (pipeline, output)
+    }
+
+    #[test]
+    fn rebuild_wait_targets_its_own_submission() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue, adapter)) = gpu_with_info(wgpu::PowerPreference::default()) else {
+            eprintln!("no GPU adapter, skipping targeted submission wait test");
+            return;
+        };
+
+        // The rebuild unit's own submission: a trivial clear.
+        let unit_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test unit buffer"),
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test unit submission"),
+        });
+        encoder.clear_buffer(&unit_buffer, 0, None);
+        let unit_submission = queue.submit([encoder.finish()]);
+
+        // Unrelated work submitted to the same queue afterwards, as the
+        // analysis worker or eframe would.
+        let (pipeline, output) = long_running_pipeline(&device);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test long-running bind group"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: output.as_entire_binding(),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test unrelated submission"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("test unrelated pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        let _unrelated = queue.submit([encoder.finish()]);
+
+        let deadline = Instant::now() + REBUILD_FRAME_BUDGET;
+        let start = Instant::now();
+        assert!(
+            gpu_caught_up(&device, deadline, Some(unit_submission.clone())),
+            "the unit's own submission completes within the frame budget"
+        );
+        assert!(
+            start.elapsed() < REBUILD_FRAME_BUDGET,
+            "the wait must not run past the frame budget"
+        );
+
+        // A second targeted wait reports whether the queue still held work.
+        // `WaitSucceeded` means the unrelated submission was still in flight
+        // and the first wait did not extend to it. The GL backend reports
+        // already-submitted work as complete eagerly, so isolation is not
+        // observable there; the budget assertion above still applies.
+        let status = device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(unit_submission),
+                timeout: Some(Duration::from_millis(100)),
+            })
+            .expect("second targeted poll");
+        if adapter.backend == wgpu::Backend::Gl {
+            assert!(
+                matches!(
+                    status,
+                    wgpu::PollStatus::WaitSucceeded | wgpu::PollStatus::QueueEmpty
+                ),
+                "the targeted wait must not fail: {status:?}"
+            );
+            eprintln!(
+                "adapter {:?} {} reports queued work as complete eagerly; \
+                 per-submission isolation asserted only on fenced backends",
+                adapter.backend, adapter.name
+            );
+        } else {
+            assert_eq!(
+                status,
+                wgpu::PollStatus::WaitSucceeded,
+                "the unrelated submission was still in flight after the unit wait"
+            );
+        }
+
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("drain unrelated work");
+    }
+
     #[test]
     fn multi_clip_rebuild_setup_and_round_zero_are_budgeted() {
         let _ = env_logger::builder().is_test(true).try_init();
@@ -2450,7 +2625,7 @@ mod tests {
             .chunks
             .range(clip.chunks.start_index()..clip.chunks.end_index())
         {
-            reference.process(&device, &queue, chunk.as_ref());
+            let _ = reference.process(&device, &queue, chunk.as_ref());
         }
         assert_eq!(reference.end_index, chunk_count as isize);
 
@@ -2920,7 +3095,7 @@ mod tests {
         // and starts the second one.
         let chunks = SEGMENT_HEIGHT as usize + 1;
         for _ in 0..chunks {
-            graphics.process(&device, &queue, &data);
+            let _ = graphics.process(&device, &queue, &data);
         }
 
         assert_eq!(graphics.segments.len(), 2, "the second tile should start");
@@ -3115,7 +3290,7 @@ mod tests {
         let data = RawIqSamples::CF32(data);
 
         for _ in 0..16 {
-            graphics.process(&device, &queue, &data);
+            let _ = graphics.process(&device, &queue, &data);
         }
 
         assert!(!graphics.segments.is_empty(), "a tile should be created");
