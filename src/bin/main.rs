@@ -1653,6 +1653,62 @@ mod tests {
     }
 
     #[test]
+    fn gui_reset_to_default_clamps_targets_like_creation() {
+        let mut core = Core::without_gpu(None);
+        let mut descriptor = clip_descriptor(4, 1);
+        descriptor.sample_rate = 20e6;
+        insert_clip(&mut core, 0, descriptor);
+        core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
+            target_bin_width: 100.0,
+            target_megabytes_per_second_per_msps: 1.0,
+        };
+        let selection = BTreeSet::from([0]);
+        let generation = core.generation;
+        let limit = 128 * 1024 * 1024;
+
+        // Before 0094 the unclamped resolver produced an over-device FFT and
+        // the whole reset failed. The GUI helper must now apply the clamped
+        // pair creation would use and bump the generation.
+        let (changed, error) =
+            apply_clip_settings_edits(&mut core, &selection, true, None, None, limit);
+        assert!(changed);
+        assert!(error.is_none());
+        assert_eq!(core.generation, generation + 1);
+        let clip = core.document.document.clips.get(&0).unwrap();
+        assert_eq!(
+            (clip.descriptor.fft_size, clip.descriptor.averaging_count),
+            (131_072, 8)
+        );
+    }
+
+    #[test]
+    fn gui_reset_to_default_error_leaves_generation_unchanged() {
+        let mut core = Core::without_gpu(None);
+        let mut descriptor = clip_descriptor(4, 1);
+        descriptor.sample_rate = 20e6;
+        insert_clip(&mut core, 0, descriptor);
+        core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
+            target_bin_width: 100.0,
+            target_megabytes_per_second_per_msps: 1.0,
+        };
+        let selection = BTreeSet::from([0]);
+        let generation = core.generation;
+
+        // A device that cannot fit even the minimum tile still errors, leaves
+        // the clip untouched, and must not invalidate MCP generations.
+        let (changed, error) =
+            apply_clip_settings_edits(&mut core, &selection, true, None, None, 1023);
+        assert!(!changed);
+        assert!(error.is_some());
+        assert_eq!(core.generation, generation);
+        let clip = core.document.document.clips.get(&0).unwrap();
+        assert_eq!(
+            (clip.descriptor.fft_size, clip.descriptor.averaging_count),
+            (4, 1)
+        );
+    }
+
+    #[test]
     fn compact_delta_uses_allocated_total_with_sign_and_zero() {
         let positive = SpectrogramMemoryDelta {
             tile_bytes: 90_000_000,

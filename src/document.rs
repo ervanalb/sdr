@@ -1076,14 +1076,16 @@ impl ActiveDocument {
         &mut self,
         selection: &BTreeSet<ClipId>,
         max_storage_buffer_binding_size: u64,
-        mut settings_for: impl FnMut(&ClipDescriptor) -> (usize, usize),
+        mut settings_for: impl FnMut(
+            &ClipDescriptor,
+        ) -> Result<(usize, usize), SpectrogramSettingError>,
     ) -> Result<bool, SpectrogramSettingError> {
         let mut updates = Vec::with_capacity(selection.len());
         for clip_id in selection {
             let Some(clip) = self.document.clips.get(clip_id) else {
                 continue;
             };
-            let (fft_size, averaging_count) = settings_for(&clip.descriptor);
+            let (fft_size, averaging_count) = settings_for(&clip.descriptor)?;
             validate_spectrogram_settings(
                 fft_size,
                 averaging_count,
@@ -1116,7 +1118,7 @@ impl ActiveDocument {
         self.apply_selected_spectrogram_settings(
             selection,
             max_storage_buffer_binding_size,
-            |descriptor| (fft_size, descriptor.averaging_count),
+            |descriptor| Ok((fft_size, descriptor.averaging_count)),
         )
     }
 
@@ -1131,7 +1133,7 @@ impl ActiveDocument {
         self.apply_selected_spectrogram_settings(
             selection,
             max_storage_buffer_binding_size,
-            |descriptor| (descriptor.fft_size, averaging_count),
+            |descriptor| Ok((descriptor.fft_size, averaging_count)),
         )
     }
 
@@ -1145,10 +1147,19 @@ impl ActiveDocument {
         max_storage_buffer_binding_size: u64,
     ) -> Result<bool, SpectrogramSettingError> {
         let targets = self.spectrogram_targets;
+        // Resolve through the same device-clamped path as clip creation so a
+        // target that only fits after clamping restores the defaults a newly
+        // recorded clip actually gets.
         self.apply_selected_spectrogram_settings(
             selection,
             max_storage_buffer_binding_size,
-            |descriptor| targets.resolve(descriptor.sample_rate),
+            |descriptor| {
+                resolve_for_device(
+                    &targets,
+                    descriptor.sample_rate,
+                    max_storage_buffer_binding_size,
+                )
+            },
         )
     }
 
@@ -1559,6 +1570,60 @@ mod tests {
                 .reset_selected_spectrogram_settings(&BTreeSet::from([0, 1, 2]), u64::MAX)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn reset_clamps_targets_to_the_device_like_clip_creation() {
+        let mut document = document_with_clips(&[descriptor(20e6, 4, 1)]);
+        let targets = SpectrogramTargets {
+            target_bin_width: 100.0,
+            target_megabytes_per_second_per_msps: 1.0,
+        };
+        document.spectrogram_targets = targets;
+        let limit = 128 * 1024 * 1024;
+        let selection = BTreeSet::from([0]);
+
+        // 100 Hz at 20 MSPS resolves to a 262144-bin FFT whose tile exceeds
+        // the binding limit, so creation clamps it to 131072 bins.
+        let expected = resolve_for_device(&targets, 20e6, limit).unwrap();
+        assert_eq!(expected, (131_072, 8));
+
+        assert!(
+            document
+                .reset_selected_spectrogram_settings(&selection, limit)
+                .unwrap()
+        );
+        assert_eq!(settings(&document, 0), expected);
+        assert!(validate_spectrogram_settings(expected.0, expected.1, limit).is_ok());
+    }
+
+    #[test]
+    fn reset_reports_an_unresolvable_device_and_leaves_clips_unchanged() {
+        let mut document = document_with_clips(&[
+            descriptor(20e6, 4, 1),
+            descriptor(2.4e6, 8192, 8),
+        ]);
+        document.spectrogram_targets = SpectrogramTargets {
+            target_bin_width: 100.0,
+            target_megabytes_per_second_per_msps: 1.0,
+        };
+        let selection = BTreeSet::from([0, 1]);
+
+        // A 1023-byte limit cannot fit even the minimum waterfall tile.
+        let error = document
+            .reset_selected_spectrogram_settings(&selection, 1023)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SpectrogramSettingError::DeviceLimit {
+                resource: "waterfall tile",
+                ..
+            }
+        ));
+
+        // Validation happens before mutation, so neither clip changed.
+        assert_eq!(settings(&document, 0), (4, 1));
+        assert_eq!(settings(&document, 1), (8192, 8));
     }
 
     #[test]
