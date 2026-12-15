@@ -322,8 +322,8 @@ impl DragAxis {
 enum DragPhase {
     /// The primary button is still down; pointer movement drives the delta.
     Dragging,
-    /// The pointer was released; the popup stays open and the numeric field
-    /// drives the delta until the drag is accepted or rejected.
+    /// The pointer was released; the popup stays open and the unit-aware
+    /// field drives the delta until the drag is accepted or rejected.
     Editing,
 }
 
@@ -488,7 +488,7 @@ fn clip_drag_popup(
 }
 
 /// The descriptor a commit would write, or `None` when the drag is a no-op
-/// (zero delta, invalid input, or no locked axis). This keeps the zero-delta
+/// (zero or non-finite delta, or no locked axis). This keeps the zero-delta
 /// rule testable without a document or GPU analysis.
 fn drag_commit_value(state: &ClipDragState) -> Option<ClipDescriptor> {
     if drag_commit_decision(state) != DragCommitDecision::Apply {
@@ -2046,14 +2046,27 @@ mod tests {
         assert!((center_y - 100.).abs() < 1e-3);
         assert!((bar.center().y - center_y).abs() < 1e-3);
 
-        // The label sits on a line at the top and the response below it.
+        // The label sits on a line at the top and the response below it. This
+        // zoomed-out bar is only 20 px tall, so the response is clipped to the
+        // remaining 4 px rather than overflowing.
         let label = rx_stream_label_rect(bar);
         let response = rx_stream_response_rect(bar);
         assert!((label.top() - bar.top()).abs() < 1e-3);
         assert!((label.height() - RX_STREAM_LABEL_HEIGHT).abs() < 1e-3);
         assert!((response.top() - label.bottom()).abs() < 1e-3);
-        assert!((response.height() - RX_STREAM_RESPONSE_HEIGHT).abs() < 1e-3);
+        assert!(
+            (response.height() - (bar.bottom() - label.bottom()).min(RX_STREAM_RESPONSE_HEIGHT))
+                .abs()
+                < 1e-3
+        );
         assert!(response.bottom() <= bar.bottom());
+
+        // At a normal zoom the response gets its full text-line height.
+        let tall_bar = egui::Rect::from_min_max(egui::pos2(500., 0.), egui::pos2(556., 220.));
+        assert!((rx_stream_label_rect(tall_bar).height() - RX_STREAM_LABEL_HEIGHT).abs() < 1e-3);
+        assert!(
+            (rx_stream_response_rect(tall_bar).height() - RX_STREAM_RESPONSE_HEIGHT).abs() < 1e-3
+        );
 
         // The response's horizontal axis spans the sample rate, and the
         // passband is centered with a width proportional to the bandwidth.
