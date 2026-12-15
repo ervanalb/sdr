@@ -491,3 +491,49 @@ fn v1_errors_are_typed() {
         Err(LoadError::TrailingLegacyBytes { .. })
     ));
 }
+
+#[test]
+fn v2_invalid_clip_descriptors_are_rejected_with_typed_errors() {
+    // A zero/NaN sample rate produces a NaN clip time and would panic the
+    // analysis sort; the other fields would fail later in graphics or DSP.
+    let cases: [(&str, fn(&mut ClipDescriptor)); 8] = [
+        ("sample_rate", |descriptor| descriptor.sample_rate = 0.0),
+        ("sample_rate", |descriptor| {
+            descriptor.sample_rate = f64::NAN
+        }),
+        ("frequency", |descriptor| descriptor.frequency = f64::NAN),
+        ("reference_time", |descriptor| {
+            descriptor.reference_time = f64::INFINITY
+        }),
+        ("chunk_size", |descriptor| descriptor.chunk_size = 0),
+        ("fft_size", |descriptor| descriptor.fft_size = 6),
+        ("fft_size", |descriptor| descriptor.fft_size = 2),
+        ("averaging_count", |descriptor| {
+            descriptor.averaging_count = 0
+        }),
+    ];
+
+    for (index, (expected_field, mutate)) in cases.into_iter().enumerate() {
+        let mut clip_descriptor = descriptor("Clip 1", 2.4e6, 128);
+        mutate(&mut clip_descriptor);
+
+        let mut document = ActiveDocument::new();
+        document.document.clips.insert(
+            0,
+            Arc::new(Clip {
+                descriptor: clip_descriptor,
+                chunks: ChunkedDeque::new(),
+            }),
+        );
+
+        let saved_name = format!("invalid-descriptor-{index}");
+        let bytes = save_bytes(&document, &saved_name);
+        match load_bytes(&bytes, &format!("{saved_name}-load")) {
+            Err(LoadError::InvalidClipDescriptor { clip_id, field, .. }) => {
+                assert_eq!(clip_id, 0);
+                assert_eq!(field, expected_field);
+            }
+            other => panic!("expected an invalid descriptor error, got {other:?}"),
+        }
+    }
+}

@@ -4,8 +4,8 @@ use crate::{
     id_factory::IdFactory,
     processor::{ProcessorParameters, SpecificProcessorParameters},
     spectrogram_config::{
-        SpectrogramSettingError, SpectrogramTargets, resolve_fft_size, resolve_for_device,
-        validate_spectrogram_settings,
+        MIN_FFT_SIZE, SpectrogramSettingError, SpectrogramTargets, resolve_fft_size,
+        resolve_for_device, validate_spectrogram_settings,
     },
 };
 use chrono::{DateTime, Utc};
@@ -229,17 +229,34 @@ fn v2_header(payload_len: u64) -> [u8; HEADER_LEN as usize] {
 #[derive(Debug)]
 pub enum LoadError {
     Io(std::io::Error),
-    HeaderTooShort { len: usize },
+    HeaderTooShort {
+        len: usize,
+    },
     InvalidMagic([u8; 4]),
     UnsupportedVersion(u8),
     InvalidHeaderFlags(u8),
     InvalidReservedHeader(u16),
-    PayloadBeyondEof { declared: u64, available: u64 },
-    TrailingFileBytes { declared: u64, actual: u64 },
+    PayloadBeyondEof {
+        declared: u64,
+        available: u64,
+    },
+    TrailingFileBytes {
+        declared: u64,
+        actual: u64,
+    },
     TrailingPayloadBytes(u64),
     Postcard(postcard::Error),
     MalformedLegacy(bincode::Error),
-    TrailingLegacyBytes { consumed: u64, actual: u64 },
+    TrailingLegacyBytes {
+        consumed: u64,
+        actual: u64,
+    },
+    /// A clip descriptor carries a value the runtime cannot use.
+    InvalidClipDescriptor {
+        clip_id: ClipId,
+        field: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl std::fmt::Display for LoadError {
@@ -284,6 +301,14 @@ impl std::fmt::Display for LoadError {
             LoadError::TrailingLegacyBytes { consumed, actual } => write!(
                 f,
                 "legacy document has {actual} bytes but only {consumed} were consumed"
+            ),
+            LoadError::InvalidClipDescriptor {
+                clip_id,
+                field,
+                reason,
+            } => write!(
+                f,
+                "clip {clip_id} has an invalid descriptor: {field} {reason}"
             ),
         }
     }
@@ -445,6 +470,44 @@ fn temporary_save_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
 }
 
+/// Reject decoded descriptor values the runtime cannot use. The format has no
+/// per-field validation and no checksum, so the load boundary is the only guard
+/// against corrupted or hand-edited files. A zero or non-finite sample rate, for
+/// example, would make `ClipDescriptor::time` produce NaN and panic the analysis
+/// sort during playback.
+fn validate_clip_descriptor(clip_id: ClipId, descriptor: &ClipDescriptor) -> Result<(), LoadError> {
+    let invalid = |field, reason| LoadError::InvalidClipDescriptor {
+        clip_id,
+        field,
+        reason,
+    };
+    if !descriptor.sample_rate.is_finite() {
+        return Err(invalid("sample_rate", "must be finite"));
+    }
+    if descriptor.sample_rate <= 0.0 {
+        return Err(invalid("sample_rate", "must be greater than zero"));
+    }
+    if !descriptor.frequency.is_finite() {
+        return Err(invalid("frequency", "must be finite"));
+    }
+    if !descriptor.reference_time.is_finite() {
+        return Err(invalid("reference_time", "must be finite"));
+    }
+    if descriptor.chunk_size == 0 {
+        return Err(invalid("chunk_size", "must be greater than zero"));
+    }
+    if descriptor.fft_size < MIN_FFT_SIZE || !descriptor.fft_size.is_power_of_two() {
+        return Err(invalid(
+            "fft_size",
+            "must be a power of two at least MIN_FFT_SIZE",
+        ));
+    }
+    if descriptor.averaging_count < 1 {
+        return Err(invalid("averaging_count", "must be at least 1"));
+    }
+    Ok(())
+}
+
 /// The active document with runtime state
 #[derive(Debug)]
 pub struct ActiveDocument {
@@ -480,8 +543,15 @@ impl ActiveDocument {
         }
     }
 
-    /// Reconstruct the runtime state from a loaded document
-    fn from_document(document: Document) -> ActiveDocument {
+    /// Reconstruct the runtime state from a loaded document.
+    ///
+    /// Every clip descriptor is validated first so a corrupt document fails
+    /// with a typed [`LoadError`] instead of reaching analysis or graphics.
+    fn from_document(document: Document) -> Result<ActiveDocument, LoadError> {
+        for (clip_id, clip) in &document.clips {
+            validate_clip_descriptor(*clip_id, &clip.descriptor)?;
+        }
+
         // Find the highest clip ID and set the factory to one higher
         let max_clip_id = document.clips.keys().max().copied().unwrap_or(0);
         let mut clip_id_factory = IdFactory::default();
@@ -507,7 +577,7 @@ impl ActiveDocument {
         // the loaded document.
         let next_processor_id = document.processors.keys().max().map_or(1, |id| id + 1);
 
-        ActiveDocument {
+        Ok(ActiveDocument {
             document,
             active_clips: BTreeSet::new(),
             spectrogram_targets: SpectrogramTargets::default(),
@@ -516,7 +586,7 @@ impl ActiveDocument {
             recording_id_factory: IdFactory::default(),
             recordings: BTreeMap::new(),
             clip_name_counter,
-        }
+        })
     }
 
     /// Add an enabled processor with default parameters and a unique name.
@@ -661,7 +731,7 @@ impl ActiveDocument {
         if reader.limit() != 0 {
             return Err(LoadError::TrailingPayloadBytes(reader.limit()));
         }
-        Ok(ActiveDocument::from_document(document))
+        Ok(ActiveDocument::from_document(document)?)
     }
 
     fn load_legacy_v1(mut file: std::fs::File, file_len: u64) -> Result<ActiveDocument, LoadError> {
@@ -680,7 +750,7 @@ impl ActiveDocument {
                 actual: file_len,
             });
         }
-        Ok(ActiveDocument::from_document(saved.into_document()))
+        ActiveDocument::from_document(saved.into_document())
     }
 
     pub fn update(&mut self) {
