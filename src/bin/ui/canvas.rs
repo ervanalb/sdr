@@ -295,10 +295,6 @@ fn clamp_bandwidth(value: f64, min: f64, max: f64, sample_rate: f64) -> f64 {
 
 /// Screen-pixel movement required before the drag axis is chosen.
 const CLIP_DRAG_DEAD_ZONE_PX: f32 = 4.0;
-/// Right-drag movement before zooming. Matches egui's default click distance
-/// so a gesture is either a right-drag zoom or a right-click context menu,
-/// never both.
-const RIGHT_DRAG_DEAD_ZONE_PX: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
@@ -601,17 +597,28 @@ fn commit_clip_drag(
     true
 }
 
-/// Whether a secondary-button press has moved far enough from its origin to be
-/// a right-drag zoom rather than a right-click. The press must have started
-/// inside the canvas.
-fn secondary_drag_active(
+/// Whether a secondary-button drag should zoom the canvas.
+///
+/// A right-click without movement is not a drag and still reaches the context
+/// menus. The distance threshold is egui's own click distance, so the gesture
+/// is either a click or a drag and never both. The zoom is exclusive: it does
+/// not run while the clip-drag backdrop is up or while another widget owns a
+/// primary drag, so a secondary drag can never edit a clip or stream behind
+/// an overlay. The press must have started inside the canvas.
+fn right_drag_zooms(
     press_origin: Option<egui::Pos2>,
     pointer: Option<egui::Pos2>,
     canvas_rect: egui::Rect,
+    max_click_dist: f32,
+    popup_open: bool,
+    another_widget_drags: bool,
 ) -> bool {
+    if popup_open || another_widget_drags {
+        return false;
+    }
     match (press_origin, pointer) {
         (Some(origin), Some(pointer)) => {
-            canvas_rect.contains(origin) && (pointer - origin).length() > RIGHT_DRAG_DEAD_ZONE_PX
+            canvas_rect.contains(origin) && (pointer - origin).length() > max_click_dist
         }
         _ => false,
     }
@@ -706,6 +713,32 @@ pub fn ui(
     let min_scale = vec2(min_scale_x, min_scale_y);
     let max_zoom = 1e9;
 
+    // Get clip drag state from egui memory. Read it before the zoom handlers:
+    // its foreground backdrop must suppress the raw-pointer right-drag zoom.
+    // A drag that started before the document was replaced is discarded: clip
+    // ids restart per document, so it would otherwise act on an unrelated new
+    // clip.
+    let clip_drag_state_id = ui.scope_id().with("clip_drag_state");
+    let mut clip_drag_state: Option<ClipDragState> = ui.ctx().memory_mut(|m| {
+        let stored = m
+            .data
+            .get_temp::<Option<ClipDragState>>(clip_drag_state_id)
+            .flatten()
+            .clone();
+        match stored {
+            Some(state) if state.document_epoch == document_epoch => Some(state),
+            Some(_) => {
+                m.data
+                    .insert_temp(clip_drag_state_id, None::<ClipDragState>);
+                None
+            }
+            None => None,
+        }
+    });
+    let clip_drag_popup_open = clip_drag_state
+        .as_ref()
+        .is_some_and(|state| state.axis.is_some());
+
     // Sticky viewport tracking for loop mode
     let sticky_viewport_id = ui.scope_id().with("sticky_viewport_translation");
     let prev_translation_x: Option<f64> = ui
@@ -770,7 +803,14 @@ pub fn ui(
     // instead of the canvas response: clips and processor overlays register
     // later and own the press, but a right-drag over them must still zoom like
     // the empty canvas. A right-click without movement is not a drag and still
-    // reaches the widget's context menu.
+    // reaches the widget's context menu. Widget drags are primary-button-only,
+    // so a secondary drag never edits a widget; the zoom also yields while the
+    // clip-drag backdrop or another primary drag is active.
+    let max_click_dist = ui
+        .ctx()
+        .options(|options| options.input_options.max_click_dist);
+    let another_widget_drags = ui.input(|i| i.pointer.primary_down())
+        && ui.ctx().dragged_id().is_some_and(|id| id != ui_response.id);
     let (secondary_down, secondary_origin, secondary_pointer, secondary_delta) = ui.input(|i| {
         (
             i.pointer.button_down(egui::PointerButton::Secondary),
@@ -779,7 +819,16 @@ pub fn ui(
             i.pointer.delta(),
         )
     });
-    if secondary_down && secondary_drag_active(secondary_origin, secondary_pointer, ui_rect) {
+    if secondary_down
+        && right_drag_zooms(
+            secondary_origin,
+            secondary_pointer,
+            ui_rect,
+            max_click_dist,
+            clip_drag_popup_open,
+            another_widget_drags,
+        )
+    {
         let old_scale_x = viewport.scale_x;
         let old_scale_y = viewport.scale_y;
         let (zoom_x, zoom_y) = drag_zoom_factors(secondary_delta);
@@ -1041,7 +1090,7 @@ pub fn ui(
                 .filter(|state| &state.device_id == device_id && state.channel_idx == channel_idx)
                 .map(|state| state.kind);
             let highlight_kind = active_kind.or(hover_hit.map(RxStreamHit::drag_kind));
-            if response.hovered() || response.dragged() {
+            if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
                 let cursor = match highlight_kind {
                     Some(RxStreamDragKind::Bandwidth { .. }) => egui::CursorIcon::ResizeHorizontal,
                     _ => egui::CursorIcon::ResizeVertical,
@@ -1094,7 +1143,7 @@ pub fn ui(
             // progress is discarded without committing.
             if playback_enabled {
                 drag_state = None;
-            } else if response.drag_started() {
+            } else if response.drag_started_by(egui::PointerButton::Primary) {
                 // Use the press origin: by the time egui reports the drag,
                 // the pointer may already have moved out of a narrow edge.
                 let hit = rx_stream_drag_hit(
@@ -1125,7 +1174,7 @@ pub fn ui(
                 && &state.device_id == device_id
                 && state.channel_idx == channel_idx
             {
-                if response.dragged() {
+                if response.dragged_by(egui::PointerButton::Primary) {
                     // Y axis is flipped, so an upward drag is positive. The
                     // response's horizontal axis increases to the right.
                     let drag = response.drag_delta();
@@ -1197,7 +1246,7 @@ pub fn ui(
                     );
                 }
 
-                if response.drag_stopped() {
+                if response.drag_stopped_by(egui::PointerButton::Primary) {
                     // Apply the proposed values. A sample-rate drag also
                     // commits the clamped bandwidth so it can never exceed the
                     // new rate.
@@ -1277,23 +1326,7 @@ pub fn ui(
     // Get clip drag state from egui memory. A drag that started before the
     // document was replaced is discarded: clip ids restart per document, so it
     // would otherwise act on an unrelated new clip.
-    let clip_drag_state_id = ui.scope_id().with("clip_drag_state");
-    let mut clip_drag_state: Option<ClipDragState> = ui.ctx().memory_mut(|m| {
-        let stored = m
-            .data
-            .get_temp::<Option<ClipDragState>>(clip_drag_state_id)
-            .flatten()
-            .clone();
-        match stored {
-            Some(state) if state.document_epoch == document_epoch => Some(state),
-            Some(_) => {
-                m.data
-                    .insert_temp(clip_drag_state_id, None::<ClipDragState>);
-                None
-            }
-            None => None,
-        }
-    });
+    // (The state was read earlier so the zoom handlers can see the backdrop.)
 
     // A drag whose clip vanished or became active, or whose playback started,
     // is discarded without committing: the document was never modified.
@@ -1318,7 +1351,11 @@ pub fn ui(
                 .show(ui.ctx(), |ui| {
                     ui.allocate_exact_size(ui_rect.size(), egui::Sense::click_and_drag())
                 });
-            let clicked_away = backdrop.inner.1.clicked() || backdrop.inner.1.drag_stopped();
+            let clicked_away = backdrop.inner.1.clicked()
+                || backdrop
+                    .inner
+                    .1
+                    .drag_stopped_by(egui::PointerButton::Primary);
             drag_popup_outcome = clip_drag_popup(ui, ui_rect, state);
             if clicked_away {
                 drag_popup_outcome = DragPopupOutcome::ClickAway;
@@ -1476,9 +1513,11 @@ pub fn ui(
             // leaves these responses un-dragged. A drag is also blocked for
             // active clips and while playback/recording runs, and while
             // another drag popup is open.
+            // Only a primary press starts a clip drag. Egui starts drags for
+            // every pointer button, but a secondary drag is the canvas zoom.
             let head_bar_drag_started = head_bar_response
                 .as_ref()
-                .is_some_and(|response| response.drag_started());
+                .is_some_and(|response| response.drag_started_by(egui::PointerButton::Primary));
             if can_start_clip_drag(
                 clip_drag_state.is_some(),
                 playback_enabled,
@@ -1952,40 +1991,89 @@ mod tests {
     }
 
     #[test]
-    fn right_drag_needs_an_inside_origin_and_real_movement() {
+    fn right_drag_needs_an_inside_origin_real_movement_and_no_other_drag() {
         let canvas = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(800., 400.));
         let origin = egui::pos2(100., 100.);
+        let threshold = 6.0;
 
         // A right-click with only jitter is not a drag and must open menus.
-        assert!(!secondary_drag_active(None, Some(origin), canvas));
-        assert!(!secondary_drag_active(
+        assert!(!right_drag_zooms(
+            None,
+            Some(origin),
+            canvas,
+            threshold,
+            false,
+            false
+        ));
+        assert!(!right_drag_zooms(
             Some(origin),
             Some(origin + egui::vec2(2.0, 2.0)),
-            canvas
+            canvas,
+            threshold,
+            false,
+            false
         ));
-        // The dead zone matches egui's click threshold: at five pixels this is
-        // still a click, past six it is a zoom.
-        assert!(!secondary_drag_active(
+        // The dead zone is egui's click distance: at five pixels this is still
+        // a click, past six it is a zoom. A gesture is never both.
+        assert!(!right_drag_zooms(
             Some(origin),
             Some(origin + egui::vec2(5.0, 0.0)),
-            canvas
+            canvas,
+            threshold,
+            false,
+            false
         ));
-        assert!(secondary_drag_active(
+        assert!(!right_drag_zooms(
+            Some(origin),
+            Some(origin + egui::vec2(6.0, 0.0)),
+            canvas,
+            threshold,
+            false,
+            false
+        ));
+        assert!(right_drag_zooms(
             Some(origin),
             Some(origin + egui::vec2(7.0, 0.0)),
-            canvas
+            canvas,
+            threshold,
+            false,
+            false
         ));
         // Movement past the dead zone zooms.
-        assert!(secondary_drag_active(
+        assert!(right_drag_zooms(
             Some(origin),
             Some(origin + egui::vec2(10.0, 0.0)),
-            canvas
+            canvas,
+            threshold,
+            false,
+            false
         ));
         // A drag that started outside the canvas does not zoom it.
-        assert!(!secondary_drag_active(
+        assert!(!right_drag_zooms(
             Some(egui::pos2(-10., 100.)),
             Some(origin),
-            canvas
+            canvas,
+            threshold,
+            false,
+            false
+        ));
+        // The zoom yields while the clip-drag backdrop or another widget's
+        // primary drag owns the pointer.
+        assert!(!right_drag_zooms(
+            Some(origin),
+            Some(origin + egui::vec2(20.0, 0.0)),
+            canvas,
+            threshold,
+            true,
+            false
+        ));
+        assert!(!right_drag_zooms(
+            Some(origin),
+            Some(origin + egui::vec2(20.0, 0.0)),
+            canvas,
+            threshold,
+            false,
+            true
         ));
     }
 

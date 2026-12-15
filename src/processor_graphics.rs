@@ -647,10 +647,11 @@ fn draw_processor_band(
         ui.ctx().set_cursor_icon(state.mode.cursor());
     }
 
-    // Start only when the press landed in the header. The band body is not a
-    // drag target.
+    // Start only when the press landed in the header and was a primary press.
+    // Egui starts a drag for any pointer button; a secondary drag is the
+    // canvas zoom and must not move the band.
     if drag.is_none()
-        && header_response.drag_started()
+        && header_response.drag_started_by(egui::PointerButton::Primary)
         && let Some(press) = ui.input(|i| i.pointer.press_origin())
         && let Some(mode) = band_drag_start(press, header_rect, drag.is_some())
     {
