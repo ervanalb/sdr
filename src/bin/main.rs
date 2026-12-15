@@ -7,6 +7,7 @@ use sdr::band_info::BandsInfo;
 use sdr::document::{ActiveDocument, ProcessorId, RecordingId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{Hardware, HardwareParams};
+use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::ui::Viewport;
 use sdr::ui_glyphs;
@@ -87,6 +88,12 @@ struct SdrApp {
     bands_info: BandsInfo,
     playhead: f64,
     delete_confirmation_processor: Option<(ProcessorId, String)>,
+    preferences: Preferences,
+    preferences_store: Option<PreferencesStore>,
+    preferences_window_open: bool,
+    preferences_bin_width_text: String,
+    preferences_memory_text: String,
+    preferences_error: Option<String>,
 }
 
 impl SdrApp {
@@ -100,11 +107,24 @@ impl SdrApp {
         const BANDS_JSON: &str = include_str!("../../bands.json");
         let bands_info: BandsInfo = serde_json::from_str(BANDS_JSON).unwrap();
 
+        // Preferences are system-level: load them once and apply the targets to
+        // clips created from now on.
+        let preferences_store = PreferencesStore::system();
+        let preferences = match &preferences_store {
+            Some(store) => store.load(),
+            None => {
+                log::warn!("no config directory available; using default preferences");
+                Preferences::default()
+            }
+        };
+        let mut document = ActiveDocument::new();
+        document.spectrogram_targets = preferences.spectrogram_targets();
+
         Self {
             hardware: Some(Hardware::new()),
             hardware_params: HardwareParams::default(),
             viewport_state: Viewport::new(),
-            document: ActiveDocument::new(),
+            document,
             document_graphics: DocumentGraphics::new(),
             playback_state: None,
             loop_enabled: false,
@@ -118,12 +138,126 @@ impl SdrApp {
             bands_info,
             playhead: 0.,
             delete_confirmation_processor: None,
+            preferences_bin_width_text: preferences_text(
+                preferences.spectrogram.target_bin_width_hz,
+            ),
+            preferences_memory_text: preferences_text(
+                preferences.spectrogram.target_memory_mb_per_s_per_msps,
+            ),
+            preferences,
+            preferences_store,
+            preferences_window_open: false,
+            preferences_error: None,
         }
     }
+
+    /// Apply the system preferences to clips created from now on. Existing
+    /// clips keep the `fft_size`/`averaging_count` baked at creation.
+    fn apply_preferences_to_document(&mut self) {
+        self.document.spectrogram_targets = self.preferences.spectrogram_targets();
+    }
+
+    fn persist_preferences(&self) {
+        let Some(store) = &self.preferences_store else {
+            return;
+        };
+        if let Err(error) = store.save(&self.preferences) {
+            log::warn!("failed to save preferences: {}", error);
+        }
+    }
+
+    fn open_preferences_window(&mut self) {
+        self.preferences_window_open = true;
+        self.preferences_bin_width_text =
+            preferences_text(self.preferences.spectrogram.target_bin_width_hz);
+        self.preferences_memory_text =
+            preferences_text(self.preferences.spectrogram.target_memory_mb_per_s_per_msps);
+        self.preferences_error = None;
+    }
+
+    fn preferences_window(&mut self, ctx: &egui::Context) {
+        if !self.preferences_window_open {
+            return;
+        }
+
+        let mut open = self.preferences_window_open;
+        egui::Window::new("Preferences")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.heading("Default spectrogram");
+                ui.label("These targets apply to newly created clips only.");
+                ui.label("Existing clips keep the settings baked when they were created.");
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.label("Target bin width (Hz):");
+                    ui.text_edit_singleline(&mut self.preferences_bin_width_text);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Target memory (MB/s per MSPS):");
+                    ui.text_edit_singleline(&mut self.preferences_memory_text);
+                });
+
+                let parsed = parse_spectrogram_preferences(
+                    &self.preferences_bin_width_text,
+                    &self.preferences_memory_text,
+                );
+                match parsed {
+                    Ok(spectrogram) => {
+                        self.preferences_error = None;
+                        let updated = Preferences {
+                            spectrogram,
+                            ..Preferences::default()
+                        };
+                        if updated != self.preferences {
+                            self.preferences = updated;
+                            self.apply_preferences_to_document();
+                            self.persist_preferences();
+                        }
+                    }
+                    Err(message) => self.preferences_error = Some(message),
+                }
+
+                if let Some(message) = &self.preferences_error {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                }
+            });
+        self.preferences_window_open = open;
+    }
+}
+
+fn preferences_text(value: f64) -> String {
+    format!("{}", value)
+}
+
+/// Parse the two text fields and validate them. Invalid input is rejected
+/// (the previous valid preferences stay in effect) with a user-visible message.
+fn parse_spectrogram_preferences(
+    bin_width: &str,
+    memory_per_msps: &str,
+) -> Result<SpectrogramPreferences, String> {
+    let target_bin_width_hz: f64 = bin_width
+        .trim()
+        .parse()
+        .map_err(|_| "Target bin width must be a number.".to_string())?;
+    let target_memory_mb_per_s_per_msps: f64 = memory_per_msps
+        .trim()
+        .parse()
+        .map_err(|_| "Target memory usage must be a number.".to_string())?;
+
+    let spectrogram = SpectrogramPreferences {
+        target_bin_width_hz,
+        target_memory_mb_per_s_per_msps,
+    };
+    spectrogram.validate().map_err(|error| error.to_string())?;
+    Ok(spectrogram)
 }
 
 impl eframe::App for SdrApp {
     fn on_exit(&mut self) {
+        self.persist_preferences();
         if let Some(hardware) = self.hardware.take() {
             hardware.shutdown();
         }
@@ -195,6 +329,7 @@ impl eframe::App for SdrApp {
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
                         self.document = ActiveDocument::new();
+                        self.apply_preferences_to_document();
                         self.analysis.reset();
                         self.processor_graphics = ProcessorGraphics::new();
                         ui.close();
@@ -207,6 +342,7 @@ impl eframe::App for SdrApp {
                             match sdr::document::ActiveDocument::load_from_file(&path) {
                                 Ok(document) => {
                                     self.document = document;
+                                    self.apply_preferences_to_document();
                                     self.analysis.reset();
                                     self.processor_graphics = ProcessorGraphics::new();
                                     ui.close();
@@ -233,11 +369,19 @@ impl eframe::App for SdrApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.menu_button("Preferences", |ui| {
+                    if ui.button("Default spectrogram...").clicked() {
+                        self.open_preferences_window();
+                        ui.close();
+                    }
+                });
                 ui.menu_button("View", |ui| {
                     ui.label("Placeholder menu");
                 });
             });
         });
+
+        self.preferences_window(&ctx);
 
         egui::Panel::left("left_sidebar")
             .default_size(300.0)
@@ -609,6 +753,7 @@ impl eframe::App for SdrApp {
                         if ui.button("Yes").clicked() {
                             // Clear document and reset playhead
                             self.document = ActiveDocument::new();
+                            self.apply_preferences_to_document();
                             self.analysis.reset();
                             self.processor_graphics = ProcessorGraphics::new();
                             self.playhead = 0.0;

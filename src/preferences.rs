@@ -1,0 +1,552 @@
+//! System-level user preferences.
+//!
+//! Preferences are shared by the whole application and are never written into
+//! `.sdr` documents. They live in a single `preferences.json` under the user's
+//! config directory (`dirs::config_dir()/sdr/preferences.json`) so tickets that
+//! add more preferences (processing batches, reassigned mode) can extend this
+//! one file instead of introducing another store.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::spectrogram_config::{
+    DEFAULT_TARGET_BIN_WIDTH, DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS, SpectrogramTargets,
+};
+
+/// Version of the on-disk preferences schema written by this build.
+pub const CURRENT_VERSION: u32 = 1;
+/// Directory under the user config directory.
+pub const CONFIG_DIR_NAME: &str = "sdr";
+/// Preferences file name, shared by all preference-owning tickets.
+pub const PREFERENCES_FILE_NAME: &str = "preferences.json";
+
+fn default_target_bin_width_hz() -> f64 {
+    DEFAULT_TARGET_BIN_WIDTH
+}
+
+fn default_target_memory_mb_per_s_per_msps() -> f64 {
+    DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS
+}
+
+/// Default spectrogram targets, exposed as preferences.
+///
+/// The JSON names are deliberately explicit about units so the values are
+/// unambiguous in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpectrogramPreferences {
+    /// Target frequency resolution in Hz.
+    pub target_bin_width_hz: f64,
+    /// Target display-row storage in MB/s per MSPS.
+    pub target_memory_mb_per_s_per_msps: f64,
+}
+
+impl Default for SpectrogramPreferences {
+    fn default() -> Self {
+        SpectrogramPreferences {
+            target_bin_width_hz: default_target_bin_width_hz(),
+            target_memory_mb_per_s_per_msps: default_target_memory_mb_per_s_per_msps(),
+        }
+    }
+}
+
+impl SpectrogramPreferences {
+    /// Both targets must be finite and strictly positive.
+    pub fn validate(&self) -> Result<(), PreferenceValidationError> {
+        if !self.target_bin_width_hz.is_finite() {
+            return Err(PreferenceValidationError::TargetBinWidthNotFinite);
+        }
+        if self.target_bin_width_hz <= 0.0 {
+            return Err(PreferenceValidationError::TargetBinWidthNotPositive);
+        }
+        if !self.target_memory_mb_per_s_per_msps.is_finite() {
+            return Err(PreferenceValidationError::TargetMemoryNotFinite);
+        }
+        if self.target_memory_mb_per_s_per_msps <= 0.0 {
+            return Err(PreferenceValidationError::TargetMemoryNotPositive);
+        }
+        Ok(())
+    }
+
+    /// Replace any invalid field with its default, logging a warning. Used when
+    /// loading a file so a single bad value does not discard valid siblings.
+    fn sanitize(&mut self) {
+        let defaults = SpectrogramPreferences::default();
+        if !self.target_bin_width_hz.is_finite() || self.target_bin_width_hz <= 0.0 {
+            log::warn!(
+                "invalid target_bin_width_hz {} in preferences; using default {}",
+                self.target_bin_width_hz,
+                defaults.target_bin_width_hz
+            );
+            self.target_bin_width_hz = defaults.target_bin_width_hz;
+        }
+        if !self.target_memory_mb_per_s_per_msps.is_finite()
+            || self.target_memory_mb_per_s_per_msps <= 0.0
+        {
+            log::warn!(
+                "invalid target_memory_mb_per_s_per_msps {} in preferences; using default {}",
+                self.target_memory_mb_per_s_per_msps,
+                defaults.target_memory_mb_per_s_per_msps
+            );
+            self.target_memory_mb_per_s_per_msps = defaults.target_memory_mb_per_s_per_msps;
+        }
+    }
+}
+
+impl From<SpectrogramPreferences> for SpectrogramTargets {
+    fn from(preferences: SpectrogramPreferences) -> Self {
+        SpectrogramTargets {
+            target_bin_width: preferences.target_bin_width_hz,
+            target_megabytes_per_second_per_msps: preferences.target_memory_mb_per_s_per_msps,
+        }
+    }
+}
+
+impl From<SpectrogramTargets> for SpectrogramPreferences {
+    fn from(targets: SpectrogramTargets) -> Self {
+        SpectrogramPreferences {
+            target_bin_width_hz: targets.target_bin_width,
+            target_memory_mb_per_s_per_msps: targets.target_megabytes_per_second_per_msps,
+        }
+    }
+}
+
+/// Validation failure for a preference value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreferenceValidationError {
+    TargetBinWidthNotFinite,
+    TargetBinWidthNotPositive,
+    TargetMemoryNotFinite,
+    TargetMemoryNotPositive,
+}
+
+impl fmt::Display for PreferenceValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PreferenceValidationError::TargetBinWidthNotFinite => {
+                write!(f, "target bin width must be a finite number")
+            }
+            PreferenceValidationError::TargetBinWidthNotPositive => {
+                write!(f, "target bin width must be greater than zero")
+            }
+            PreferenceValidationError::TargetMemoryNotFinite => {
+                write!(f, "target memory usage must be a finite number")
+            }
+            PreferenceValidationError::TargetMemoryNotPositive => {
+                write!(f, "target memory usage must be greater than zero")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PreferenceValidationError {}
+
+/// The whole preferences file.
+///
+/// `#[serde(default)]` makes missing fields fall back to defaults, and serde's
+/// normal behavior ignores unknown fields, so older/newer files degrade
+/// gracefully instead of failing to load.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    /// Schema version of this file.
+    pub version: u32,
+    /// Default spectrogram settings for newly created clips.
+    pub spectrogram: SpectrogramPreferences,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Preferences {
+            version: CURRENT_VERSION,
+            spectrogram: SpectrogramPreferences::default(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn validate(&self) -> Result<(), PreferenceValidationError> {
+        self.spectrogram.validate()
+    }
+
+    /// Targets passed to `ActiveDocument` for clips created from now on.
+    pub fn spectrogram_targets(&self) -> SpectrogramTargets {
+        self.spectrogram.into()
+    }
+}
+
+/// Loads and atomically saves `preferences.json`.
+///
+/// The explicit path makes the store testable without touching the real user
+/// config directory.
+#[derive(Clone, Debug)]
+pub struct PreferencesStore {
+    path: PathBuf,
+}
+
+impl PreferencesStore {
+    /// The system store at `dirs::config_dir()/sdr/preferences.json`, if a
+    /// config directory is available.
+    pub fn system() -> Option<Self> {
+        dirs::config_dir()
+            .map(|dir| Self::at(dir.join(CONFIG_DIR_NAME).join(PREFERENCES_FILE_NAME)))
+    }
+
+    /// A store at an explicit path. Used for tests and alternate locations.
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        PreferencesStore { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Load preferences, falling back to defaults on any problem.
+    ///
+    /// A missing file, unreadable file, malformed JSON, unsupported future
+    /// version, or invalid value logs a warning and never fails.
+    pub fn load(&self) -> Preferences {
+        let data = match fs::read_to_string(&self.path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                log::warn!(
+                    "preferences file {} not found; using defaults",
+                    self.path.display()
+                );
+                return Preferences::default();
+            }
+            Err(error) => {
+                log::warn!(
+                    "could not read preferences file {}: {}; using defaults",
+                    self.path.display(),
+                    error
+                );
+                return Preferences::default();
+            }
+        };
+
+        let mut preferences: Preferences = match serde_json::from_str(&data) {
+            Ok(preferences) => preferences,
+            Err(error) => {
+                log::warn!(
+                    "could not parse preferences file {}: {}; using defaults",
+                    self.path.display(),
+                    error
+                );
+                return Preferences::default();
+            }
+        };
+
+        if preferences.version > CURRENT_VERSION {
+            log::warn!(
+                "preferences file {} has unsupported version {} (supported {}); using defaults",
+                self.path.display(),
+                preferences.version,
+                CURRENT_VERSION
+            );
+            return Preferences::default();
+        }
+
+        // Normalize a missing/legacy version and repair invalid values.
+        preferences.version = CURRENT_VERSION;
+        preferences.spectrogram.sanitize();
+        preferences
+    }
+
+    /// Persist preferences with a temporary file followed by a rename, so a
+    /// crash mid-write never leaves a truncated `preferences.json`.
+    pub fn save(&self, preferences: &Preferences) -> io::Result<()> {
+        preferences
+            .validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
+        let mut normalized = preferences.clone();
+        normalized.version = CURRENT_VERSION;
+
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let json = serde_json::to_string_pretty(&normalized)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let temporary_path = temporary_path(&self.path);
+
+        let result = (|| {
+            let mut file = fs::File::create(&temporary_path)?;
+            file.write_all(json.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            fs::rename(&temporary_path, &self.path)
+        })();
+
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary_path);
+        }
+        result
+    }
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| PREFERENCES_FILE_NAME.to_string());
+    path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// A unique temporary directory per test; never touches the real config.
+    fn temp_dir(test_name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sdr-preferences-{test_name}-{}-{nanos}-{counter}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn store_in(dir: &Path) -> PreferencesStore {
+        PreferencesStore::at(dir.join(PREFERENCES_FILE_NAME))
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let dir = temp_dir("missing");
+        let preferences = store_in(&dir).load();
+        assert_eq!(preferences, Preferences::default());
+        assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
+        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 1.0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_file_loads_defaults() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        fs::write(&path, b"{ this is not json").unwrap();
+        assert_eq!(store_in(&dir).load(), Preferences::default());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn partial_file_uses_defaults_for_missing_fields() {
+        let dir = temp_dir("partial");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        fs::write(&path, br#"{"spectrogram":{"target_bin_width_hz":250.0}}"#).unwrap();
+        let preferences = store_in(&dir).load();
+        assert_eq!(preferences.version, CURRENT_VERSION);
+        assert_eq!(preferences.spectrogram.target_bin_width_hz, 250.0);
+        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 1.0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_fields_and_future_version_are_tolerated_or_rejected_safely() {
+        let dir = temp_dir("unknown");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        fs::write(
+            &path,
+            br#"{"version":1,"future_section":{"x":1},"spectrogram":{"target_bin_width_hz":250.0,"target_memory_mb_per_s_per_msps":2.0,"extra":true}}"#,
+        )
+        .unwrap();
+        let preferences = store_in(&dir).load();
+        assert_eq!(preferences.spectrogram.target_bin_width_hz, 250.0);
+        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 2.0);
+
+        fs::write(
+            &path,
+            br#"{"version":999,"spectrogram":{"target_bin_width_hz":250.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(store_in(&dir).load(), Preferences::default());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_loaded_values_fall_back_to_defaults() {
+        let dir = temp_dir("invalid-values");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        fs::write(
+            &path,
+            br#"{"spectrogram":{"target_bin_width_hz":-5.0,"target_memory_mb_per_s_per_msps":2.0}}"#,
+        )
+        .unwrap();
+        let preferences = store_in(&dir).load();
+        assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
+        assert_eq!(preferences.spectrogram.target_memory_mb_per_s_per_msps, 2.0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = temp_dir("round-trip");
+        let store = store_in(&dir);
+        let preferences = Preferences {
+            version: CURRENT_VERSION,
+            spectrogram: SpectrogramPreferences {
+                target_bin_width_hz: 125.0,
+                target_memory_mb_per_s_per_msps: 4.0,
+            },
+        };
+
+        store.save(&preferences).unwrap();
+        assert_eq!(store.load(), preferences);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_only_the_target_file() {
+        let dir = temp_dir("atomic");
+        let store = store_in(&dir);
+
+        // Replacing an existing file must succeed and leave the new contents.
+        store.save(&Preferences::default()).unwrap();
+        let updated = Preferences {
+            spectrogram: SpectrogramPreferences {
+                target_bin_width_hz: 250.0,
+                target_memory_mb_per_s_per_msps: 8.0,
+            },
+            ..Preferences::default()
+        };
+        store.save(&updated).unwrap();
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from(PREFERENCES_FILE_NAME)],
+            "temporary file must be renamed away"
+        );
+        assert_eq!(store.load(), updated);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_rejects_invalid_values_without_writing() {
+        let dir = temp_dir("save-invalid");
+        let store = store_in(&dir);
+        for spectrogram in [
+            SpectrogramPreferences {
+                target_bin_width_hz: 0.0,
+                ..SpectrogramPreferences::default()
+            },
+            SpectrogramPreferences {
+                target_bin_width_hz: -1.0,
+                ..SpectrogramPreferences::default()
+            },
+            SpectrogramPreferences {
+                target_bin_width_hz: f64::NAN,
+                ..SpectrogramPreferences::default()
+            },
+            SpectrogramPreferences {
+                target_bin_width_hz: f64::INFINITY,
+                ..SpectrogramPreferences::default()
+            },
+            SpectrogramPreferences {
+                target_memory_mb_per_s_per_msps: 0.0,
+                ..SpectrogramPreferences::default()
+            },
+            SpectrogramPreferences {
+                target_memory_mb_per_s_per_msps: f64::NAN,
+                ..SpectrogramPreferences::default()
+            },
+        ] {
+            let preferences = Preferences {
+                spectrogram,
+                ..Preferences::default()
+            };
+            assert_eq!(
+                store.save(&preferences).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(!store.path().exists());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validation_requires_finite_positive_targets() {
+        let valid = SpectrogramPreferences::default();
+        assert!(valid.validate().is_ok());
+
+        let cases = [
+            (
+                SpectrogramPreferences {
+                    target_bin_width_hz: f64::NAN,
+                    ..valid
+                },
+                PreferenceValidationError::TargetBinWidthNotFinite,
+            ),
+            (
+                SpectrogramPreferences {
+                    target_bin_width_hz: f64::INFINITY,
+                    ..valid
+                },
+                PreferenceValidationError::TargetBinWidthNotFinite,
+            ),
+            (
+                SpectrogramPreferences {
+                    target_bin_width_hz: 0.0,
+                    ..valid
+                },
+                PreferenceValidationError::TargetBinWidthNotPositive,
+            ),
+            (
+                SpectrogramPreferences {
+                    target_bin_width_hz: -1.0,
+                    ..valid
+                },
+                PreferenceValidationError::TargetBinWidthNotPositive,
+            ),
+            (
+                SpectrogramPreferences {
+                    target_memory_mb_per_s_per_msps: f64::NAN,
+                    ..valid
+                },
+                PreferenceValidationError::TargetMemoryNotFinite,
+            ),
+            (
+                SpectrogramPreferences {
+                    target_memory_mb_per_s_per_msps: 0.0,
+                    ..valid
+                },
+                PreferenceValidationError::TargetMemoryNotPositive,
+            ),
+        ];
+
+        for (preferences, expected) in cases {
+            assert_eq!(preferences.validate(), Err(expected));
+        }
+    }
+
+    #[test]
+    fn preferences_convert_to_spectrogram_targets() {
+        let preferences = Preferences {
+            spectrogram: SpectrogramPreferences {
+                target_bin_width_hz: 125.0,
+                target_memory_mb_per_s_per_msps: 4.0,
+            },
+            ..Preferences::default()
+        };
+        let targets = preferences.spectrogram_targets();
+        assert_eq!(targets.target_bin_width, 125.0);
+        assert_eq!(targets.target_megabytes_per_second_per_msps, 4.0);
+    }
+}

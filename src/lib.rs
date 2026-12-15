@@ -10,6 +10,7 @@ pub mod fm_perf;
 pub mod format;
 pub mod hardware;
 mod id_factory;
+pub mod preferences;
 pub mod processor;
 pub mod processor_graphics;
 pub mod spectrogram_config;
