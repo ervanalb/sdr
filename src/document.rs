@@ -8,6 +8,7 @@ use crate::{
         resolve_for_device, validate_spectrogram_settings,
     },
 };
+use bincode::Options as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -209,6 +210,10 @@ const MAGIC: [u8; 4] = [0x53, 0x44, 0x52, 0x00];
 const VERSION_V2: u8 = 0x02;
 /// Version 1 payloads are bincode-encoded behind a magic that includes the
 /// version byte.
+///
+/// Three incompatible schemas were written under this magic before the
+/// postcard v2 format replaced it; [`ActiveDocument::load_legacy_v1`] probes
+/// all of them.
 const V1_MAGIC: [u8; 5] = [0x53, 0x44, 0x52, 0x00, 0x01];
 
 /// Fixed v2 header: magic, version, flags, reserved, payload length (u64 LE).
@@ -477,6 +482,103 @@ mod legacy_v1 {
             crate::document::Document {
                 clips,
                 processors: BTreeMap::new(),
+            }
+        }
+    }
+}
+
+/// Intermediate version 1 schemas written after `07ace63` and before the
+/// postcard v2 format landed in `1a20ef8`.
+///
+/// Both layouts kept the same magic and version byte but baked `fft_size` and
+/// `averaging_count` into the descriptor. The later layout also serialized the
+/// document-scoped processor map. They are decoded only, never written.
+mod legacy_intermediate {
+    use super::*;
+
+    /// Layout written by `07ace63`: a seven-field descriptor and no processors.
+    #[derive(Deserialize)]
+    pub struct BakedSavedDocument {
+        pub magic: [u8; 5],
+        pub document: BakedDocument,
+    }
+
+    #[derive(Deserialize)]
+    pub struct BakedDocument {
+        pub clips: BTreeMap<ClipId, Clip>,
+    }
+
+    /// Layout written by `73226a8`: a seven-field descriptor and a processor
+    /// map.
+    #[derive(Deserialize)]
+    pub struct ProcessorsSavedDocument {
+        pub magic: [u8; 5],
+        pub document: ProcessorsDocument,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ProcessorsDocument {
+        pub clips: BTreeMap<ClipId, Clip>,
+        pub processors: BTreeMap<ProcessorId, ProcessorParameters>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Clip {
+        pub descriptor: ClipDescriptor,
+        pub chunks: ChunkedDeque<Chunk>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ClipDescriptor {
+        pub name: String,
+        pub frequency: f64,
+        pub sample_rate: f64,
+        pub reference_time: f64,
+        pub chunk_size: usize,
+        pub fft_size: usize,
+        pub averaging_count: usize,
+    }
+
+    impl BakedDocument {
+        pub fn into_document(self) -> crate::document::Document {
+            ProcessorsDocument {
+                clips: self.clips,
+                processors: BTreeMap::new(),
+            }
+            .into_document()
+        }
+    }
+
+    impl ProcessorsDocument {
+        /// Convert to the current schema. Unlike the oldest v1 layout, these
+        /// builds baked the spectrogram settings into the descriptor, so they
+        /// are preserved as-is; `ActiveDocument::from_document` validates them.
+        pub fn into_document(self) -> crate::document::Document {
+            let clips = self
+                .clips
+                .into_iter()
+                .map(|(clip_id, clip)| {
+                    let descriptor = crate::document::ClipDescriptor {
+                        name: clip.descriptor.name,
+                        frequency: clip.descriptor.frequency,
+                        sample_rate: clip.descriptor.sample_rate,
+                        reference_time: clip.descriptor.reference_time,
+                        chunk_size: clip.descriptor.chunk_size,
+                        fft_size: clip.descriptor.fft_size,
+                        averaging_count: clip.descriptor.averaging_count,
+                    };
+                    (
+                        clip_id,
+                        Arc::new(crate::document::Clip {
+                            descriptor,
+                            chunks: clip.chunks,
+                        }),
+                    )
+                })
+                .collect();
+            crate::document::Document {
+                clips,
+                processors: self.processors,
             }
         }
     }
@@ -883,23 +985,89 @@ impl ActiveDocument {
         Ok(ActiveDocument::from_document(document)?)
     }
 
-    fn load_legacy_v1(mut file: std::fs::File, file_len: u64) -> Result<ActiveDocument, LoadError> {
+    /// Decode a legacy bincode value from the start of `file`.
+    ///
+    /// The byte limit prevents a corrupt length field from driving a huge
+    /// allocation; trailing bytes are allowed so the caller can compare the
+    /// stream position against the file length.
+    fn decode_legacy<T: serde::de::DeserializeOwned>(
+        file: &mut std::fs::File,
+        file_len: u64,
+    ) -> Result<(T, u64), LoadError> {
         file.seek(SeekFrom::Start(0)).map_err(LoadError::Io)?;
-        let saved: legacy_v1::SavedDocument =
-            bincode::deserialize_from(&mut file).map_err(LoadError::MalformedLegacy)?;
-        if saved.magic != V1_MAGIC {
-            let mut magic = [0u8; 4];
-            magic.copy_from_slice(&saved.magic[..4]);
-            return Err(LoadError::InvalidMagic(magic));
-        }
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(file_len);
+        let value = options
+            .deserialize_from(&mut *file)
+            .map_err(LoadError::MalformedLegacy)?;
         let consumed = file.stream_position().map_err(LoadError::Io)?;
-        if consumed != file_len {
-            return Err(LoadError::TrailingLegacyBytes {
-                consumed,
-                actual: file_len,
-            });
+        Ok((value, consumed))
+    }
+
+    fn validate_legacy_magic(magic: [u8; 5]) -> Result<(), LoadError> {
+        if magic != V1_MAGIC {
+            let mut bytes = [0u8; 4];
+            bytes.copy_from_slice(&magic[..4]);
+            return Err(LoadError::InvalidMagic(bytes));
         }
-        ActiveDocument::from_document(saved.into_document())
+        Ok(())
+    }
+
+    fn load_legacy_v1(mut file: std::fs::File, file_len: u64) -> Result<ActiveDocument, LoadError> {
+        // Three incompatible bincode layouts were written under the same magic
+        // and version byte. Try the newest first, since it is the only one with
+        // a processor map; every probe must consume the whole file so that a
+        // payload is never decoded under the wrong schema.
+        let mut trailing = None;
+
+        // `73226a8`..`1a20ef8`: seven-field descriptor plus processors.
+        match Self::decode_legacy::<legacy_intermediate::ProcessorsSavedDocument>(
+            &mut file, file_len,
+        ) {
+            Ok((saved, consumed)) if consumed == file_len => {
+                Self::validate_legacy_magic(saved.magic)?;
+                return Self::from_document(saved.document.into_document());
+            }
+            Ok((saved, consumed)) => {
+                Self::validate_legacy_magic(saved.magic)?;
+                trailing = Some((consumed, file_len));
+            }
+            Err(_) => {}
+        }
+
+        // `07ace63`..`73226a8`: seven-field descriptor, no processors.
+        match Self::decode_legacy::<legacy_intermediate::BakedSavedDocument>(&mut file, file_len) {
+            Ok((saved, consumed)) if consumed == file_len => {
+                Self::validate_legacy_magic(saved.magic)?;
+                return Self::from_document(saved.document.into_document());
+            }
+            Ok((saved, consumed)) => {
+                Self::validate_legacy_magic(saved.magic)?;
+                trailing.get_or_insert((consumed, file_len));
+            }
+            Err(_) => {}
+        }
+
+        // The oldest layout (five-field descriptor, no processors).
+        match Self::decode_legacy::<legacy_v1::SavedDocument>(&mut file, file_len) {
+            Ok((saved, consumed)) if consumed == file_len => {
+                Self::validate_legacy_magic(saved.magic)?;
+                Self::from_document(saved.into_document())
+            }
+            Ok((saved, consumed)) => {
+                Self::validate_legacy_magic(saved.magic)?;
+                let (consumed, actual) = trailing.unwrap_or((consumed, file_len));
+                Err(LoadError::TrailingLegacyBytes { consumed, actual })
+            }
+            Err(error) => match trailing {
+                Some((consumed, actual)) => {
+                    Err(LoadError::TrailingLegacyBytes { consumed, actual })
+                }
+                None => Err(error),
+            },
+        }
     }
 
     pub fn update(&mut self) {

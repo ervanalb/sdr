@@ -11,9 +11,12 @@ use sdr::processor::ProcessorParameters;
 use sdr::processor::SpecificProcessorParameters;
 use sdr::processor::fm::FmProcessorParameters;
 use sdr::spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size};
-use std::collections::BTreeSet;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+const V1_MAGIC: [u8; 5] = [0x53, 0x44, 0x52, 0x00, 0x01];
 
 const V1_EMPTY: &[u8] = include_bytes!("../testing/fixtures/v1_empty.sdr");
 const V1_ONE_CS8_CLIP: &[u8] = include_bytes!("../testing/fixtures/v1_one_cs8_clip.sdr");
@@ -79,6 +82,101 @@ fn cf32_chunk(length: usize) -> Chunk {
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     ))
+}
+
+/// Writers mirroring the two intermediate bincode v1 layouts that were
+/// written under the same magic/version byte as the oldest v1 layout. They
+/// exist only in tests so the loader can be exercised without a historical
+/// build.
+#[derive(Serialize)]
+struct BakedSavedFixture {
+    magic: [u8; 5],
+    document: BakedDocumentFixture,
+}
+
+#[derive(Serialize)]
+struct BakedDocumentFixture {
+    clips: BTreeMap<usize, BakedClipFixture>,
+}
+
+#[derive(Serialize)]
+struct BakedClipFixture {
+    descriptor: BakedDescriptorFixture,
+    chunks: ChunkedDeque<Chunk>,
+}
+
+#[derive(Serialize)]
+struct BakedDescriptorFixture {
+    name: String,
+    frequency: f64,
+    sample_rate: f64,
+    reference_time: f64,
+    chunk_size: usize,
+    fft_size: usize,
+    averaging_count: usize,
+}
+
+#[derive(Serialize)]
+struct ProcessorsSavedFixture {
+    magic: [u8; 5],
+    document: ProcessorsDocumentFixture,
+}
+
+#[derive(Serialize)]
+struct ProcessorsDocumentFixture {
+    clips: BTreeMap<usize, BakedClipFixture>,
+    processors: BTreeMap<usize, ProcessorParameters>,
+}
+
+fn baked_clip(name: &str) -> BakedClipFixture {
+    let mut chunks = ChunkedDeque::new();
+    chunks.push_back(cs8_chunk(16, 5));
+    BakedClipFixture {
+        // Deliberately not the values the oldest layout would derive for a
+        // 2.4 MSPS / 12,000-sample clip, so a misdecode is visible.
+        descriptor: BakedDescriptorFixture {
+            name: name.to_string(),
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            reference_time: 12.5,
+            chunk_size: 12_000,
+            fft_size: 512,
+            averaging_count: 7,
+        },
+        chunks,
+    }
+}
+
+fn baked_fixture() -> Vec<u8> {
+    bincode::serialize(&BakedSavedFixture {
+        magic: V1_MAGIC,
+        document: BakedDocumentFixture {
+            clips: BTreeMap::from([(4, baked_clip("Baked"))]),
+        },
+    })
+    .unwrap()
+}
+
+fn processors_fixture() -> Vec<u8> {
+    let processor = ProcessorParameters {
+        name: "Baked FM".to_string(),
+        enabled: false,
+        specific_parameters: SpecificProcessorParameters::Fm(FmProcessorParameters {
+            frequency: 101.7e6,
+            bandwidth: 180e3,
+            squelch_db: -90.0,
+            squelch_hysteresis_db: 2.5,
+        }),
+        associated_clip: Some(4),
+    };
+    bincode::serialize(&ProcessorsSavedFixture {
+        magic: V1_MAGIC,
+        document: ProcessorsDocumentFixture {
+            clips: BTreeMap::from([(4, baked_clip("Baked"))]),
+            processors: BTreeMap::from([(3, processor)]),
+        },
+    })
+    .unwrap()
 }
 
 fn clip_with_chunks(descriptor: ClipDescriptor, chunks: Vec<Chunk>) -> Clip {
@@ -160,6 +258,80 @@ fn v1_clip_fixture_restores_legacy_spectrogram_settings() {
             assert_eq!(samples[0], Complex::new(1, -1));
         }
         RawIqSamples::CF32(_) => panic!("fixture should be CS8"),
+    }
+}
+
+#[test]
+fn v1_baked_layout_loads_and_preserves_baked_settings() {
+    let document = load_fixture(&baked_fixture(), "v1-baked");
+    assert_eq!(document.document.clips.len(), 1);
+    assert!(document.document.processors.is_empty());
+
+    let clip = document.document.clips.get(&4).unwrap();
+    assert_eq!(clip.descriptor.name, "Baked");
+    assert_eq!(clip.descriptor.frequency, 100e6);
+    assert_eq!(clip.descriptor.sample_rate, 2.4e6);
+    assert_eq!(clip.descriptor.reference_time, 12.5);
+    assert_eq!(clip.descriptor.chunk_size, 12_000);
+    // The baked values, not the oldest layout's derived 8192 / 3.
+    assert_eq!(clip.descriptor.fft_size, 512);
+    assert_eq!(clip.descriptor.averaging_count, 7);
+    assert_eq!(clip.chunks.end_index(), 1);
+    match clip.chunks.get(0).unwrap().as_ref() {
+        RawIqSamples::CS8(samples) => assert_eq!(samples.len(), 16),
+        RawIqSamples::CF32(_) => panic!("fixture should be CS8"),
+    }
+}
+
+#[test]
+fn v1_processors_layout_loads_processors() {
+    let document = load_fixture(&processors_fixture(), "v1-processors");
+    assert_eq!(document.document.clips.len(), 1);
+    assert_eq!(document.document.clips[&4].descriptor.fft_size, 512);
+    assert_eq!(document.document.clips[&4].descriptor.averaging_count, 7);
+
+    assert_eq!(document.document.processors.len(), 1);
+    let processor = document.document.processors.get(&3).unwrap();
+    assert_eq!(processor.name, "Baked FM");
+    assert!(!processor.enabled);
+    assert_eq!(processor.associated_clip, Some(4));
+    match &processor.specific_parameters {
+        SpecificProcessorParameters::Fm(parameters) => {
+            assert_eq!(parameters.frequency, 101.7e6);
+            assert_eq!(parameters.bandwidth, 180e3);
+            assert_eq!(parameters.squelch_db, -90.0);
+            assert_eq!(parameters.squelch_hysteresis_db, 2.5);
+        }
+    }
+}
+
+#[test]
+fn v1_intermediate_layouts_reject_trailing_and_truncated_bytes() {
+    for (name, fixture) in [
+        ("v1-baked", baked_fixture()),
+        ("v1-processors", processors_fixture()),
+    ] {
+        let mut trailing = fixture.clone();
+        trailing.push(0);
+        assert!(
+            matches!(
+                load_bytes(&trailing, &format!("{name}-trailing")),
+                Err(LoadError::TrailingLegacyBytes { .. })
+            ),
+            "{name} with a trailing byte should be rejected"
+        );
+
+        // Cut through the clip payload so no layout can decode a complete
+        // value; truncating only the trailing processor map would instead
+        // leave a valid clips-only prefix and be reported as trailing bytes.
+        let truncated = &fixture[..fixture.len() / 2];
+        assert!(
+            matches!(
+                load_bytes(truncated, &format!("{name}-truncated")),
+                Err(LoadError::MalformedLegacy(_))
+            ),
+            "{name} truncated should be malformed"
+        );
     }
 }
 
