@@ -9,6 +9,7 @@ processing it is built on.
   binary in `src/bin/main.rs` and its tests.
 - `wgpu-sdr/`: the GPU-accelerated signal-processing library, with its own
   manifest, public API, tests, README, and licenses.
+- `docs/mcp.md`: the MCP tool reference and the GUI-to-tool coverage matrix.
 
 The two crates are versioned and published independently. `sdr` depends on
 `wgpu-sdr` through the in-repository path `wgpu-sdr`, so a single checkout

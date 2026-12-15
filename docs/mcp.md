@@ -1,0 +1,202 @@
+# MCP surface and GUI coverage
+
+This document is the checked-in source of truth for the MCP tool surface and
+for how each GUI action is exposed to an agent. It accompanies tickets 0015
+(core/headless/basic tools), 0016 (jobs and time-based tools), 0017/0081
+(offscreen PNG rendering), and 0018 (coverage and stdio integration tests).
+
+Both `sdr-headless --mcp stdio` and `sdr-gui --mcp stdio` serve the same tools
+over newline-delimited JSON-RPC 2.0 on stdio. Headless mode has no window and
+does no spectrogram work while idle; spectrograms are computed only for an
+explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
+
+## Conventions
+
+- Clip and processor IDs are document-scoped `u64` values. Mutating document
+  tools accept an optional `generation`; a stale value fails with
+  `stale_document` instead of touching a different object that reused the ID.
+- Long calls (`record_for`, `play_for`, `processor_wait_until_idle`) wait for
+  completion by default and return a job result. `job_status` and `job_cancel`
+  poll or abort them; `notifications/cancelled` is honored.
+- While a job runs, mutating tools are refused with `busy`; read-only tools
+  remain available. In GUI mode the same rule applies while a human
+  playback/recording action is active.
+- A failed tool call returns MCP `isError: true`, with the structured error in
+  `structuredContent.error` and a JSON text block.
+
+### Error codes
+
+`code` is stable API. Additional context fields may accompany it.
+
+| Code | Meaning |
+|---|---|
+| `invalid_argument` | Missing, malformed, or out-of-range argument. |
+| `not_found` | Unknown clip, processor, device, stream, or job. |
+| `stale_document` | The supplied generation is older than the document. |
+| `busy` | A transport action or another long-running job is active. |
+| `unavailable` | The requested capability is absent (for example no GPU). |
+| `hardware` | The hardware source reported a failure. |
+| `io` | A document or PNG path could not be read or written. |
+| `recording_not_finalized` | A document switch could not finalize the capture. |
+
+## Tool surface
+
+### Application
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `app_status` | none | `mode`, `generation`, document counts, playback, hardware, analysis, preferences, and `running_jobs`. |
+| `app_shutdown` | none | Stops capture, saves preferences, and ends the session. |
+| `ping` | none | `{ "pong": true }`. |
+
+### Hardware
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns hardware state. |
+| `hardware_list` | none | Hardware state (alias of `hardware_get_state`). |
+| `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. |
+| `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `active?` | Validated hardware state. All values are checked before any field changes. |
+| `hardware_set_active` | `device_id?`, `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
+
+### Document
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `document_new` | none | New document state. |
+| `document_open` | `path` | Loaded document state. |
+| `document_save` | `path` | `{ saved, generation }`. |
+| `document_get_state` | none | `generation`, clips, processors, spectrogram targets, playback. |
+| `document_list_clips` | none | `generation`, `clips`. |
+| `document_get_clip` | `clip_id` | One clip descriptor and chunk/time range. |
+| `document_delete_clips` | `clip_ids`, `generation?` | `{ deleted, generation }`. Active recording clips are refused. |
+| `document_set_clip_name` | `clip_id`, `name`, `generation?` | `{ clip_id, name, generation }`. |
+| `document_get_processors` | none | `generation`, `processors`. |
+| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` defaults to FM Demodulator. |
+
+### Recording, playback, and jobs
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `record_for` | `seconds`, `start_time?`, `name?`, `output?`, `wait_for_processing?`, `timeout_s?` | Job result; on completion the job result has the finalized clips, time range, generation, and saved path. |
+| `play_for` | `seconds`, `start_time?`, `timeout_s?` | Job result; playback stops with the GUI stop cleanup. |
+| `processor_wait_until_idle` | `processor_id?`, `target_revision?`, `timeout_s?` | Job result; completes when cursors pass the captured target and queued GPU work is flushed. |
+| `job_status` | `job_id?` | One job, or all jobs when `job_id` is omitted. |
+| `job_cancel` | `job_id` | Cancels a job; it still finalizes through the core stop path. |
+
+Job states are `running`, `completed`, `failed`, `cancelled`, and `timed_out`.
+`record_for` defaults to a timeout of `seconds + 30`; other jobs default to 30 s.
+
+### Rendering
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `spectrogram_render_png` | `clip_id`, `output`, `time_range?` (`[start, end]` document seconds), `frequency_range?` (`[low, high]` Hz), `width?`, `height?`, `db_range?` (`[min, max]` dB) | Metadata with `clip_id`, clip name, output path, `width`, `height`, time/frequency mapping, dB range, sample rate, center frequency, FFT size, averaging count, and display rows. |
+
+Defaults are the clip's retained range, the clip band, 1024x512, and adaptive
+dB quantiles. Rendering uses the waterfall jet colormap, reuses classic
+spectrogram settings, and needs a GPU device but no window or eframe. Missing
+GPU support fails with `unavailable`. The reassigned mode from ticket 0006 is
+not implemented; the optional `mode` field from ticket 0017 is not accepted.
+
+### Preferences
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `preferences_get` | none | Preferences, including resolved averaging count and the effective bounded batch target. |
+| `preferences_set` | `target_bin_width_hz?`, `target_memory_mb_per_s_per_msps?`, `processing_batch_target_ms?` | Updated preferences. |
+
+## GUI-to-tool coverage matrix
+
+Every GUI control and keyboard action is either mapped to a tool or listed as an
+intentional gap with a reason. A mapping may be equivalent rather than
+one-for-one (for example, MCP takes an explicit path instead of opening a file
+picker).
+
+### Menus and preferences
+
+| GUI action | Location | MCP coverage | Status |
+|---|---|---|---|
+| File > New | `src/bin/main.rs` | `document_new` | Covered |
+| File > Open... | `src/bin/main.rs` | `document_open` (explicit path instead of a picker) | Covered |
+| File > Save As... | `src/bin/main.rs` | `document_save` (explicit path) | Covered |
+| File > Exit | `src/bin/main.rs` | `app_shutdown` | Covered |
+| Preferences > Default spectrogram... | `src/bin/main.rs` preferences window | `preferences_get`, `preferences_set` | Covered |
+| Target bin width text field | preferences window | `preferences_set.target_bin_width_hz` | Covered |
+| Target memory text field | preferences window | `preferences_set.target_memory_mb_per_s_per_msps` | Covered |
+| Processing batch slider | preferences window | `preferences_set.processing_batch_target_ms` | Covered |
+| View menu (placeholder) | `src/bin/main.rs` | none | Intentional gap: the menu has no action. |
+
+### Hardware sidebar
+
+| GUI action | Location | MCP coverage | Status |
+|---|---|---|---|
+| Enumerate Devices | hardware sidebar | `hardware_enumerate` | Covered |
+| Device Active checkbox | hardware sidebar | `hardware_set_active` (no `stream_index`) | Covered |
+| RX stream Active checkbox | hardware sidebar | `hardware_set_active` with `stream_index` | Covered |
+| Frequency slider and drag value | hardware sidebar | `hardware_configure.frequency` | Covered |
+| Sample rate slider and drag value | hardware sidebar | `hardware_configure.sample_rate` | Covered |
+| Bandwidth slider and drag value | hardware sidebar | `hardware_configure.bandwidth` | Covered |
+| Per-gain sliders | hardware sidebar | `hardware_configure.gains` | Covered |
+| RX stream marker drag on canvas | `src/bin/ui/canvas.rs` | `hardware_configure.frequency` | Covered |
+
+### Transport and canvas
+
+| GUI action | Location | MCP coverage | Status |
+|---|---|---|---|
+| Previous (seek to earliest clip) | transport bar | none (use `play_for.start_time`) | Gap: no persistent seek tool; `play_for` starts at a time but does not move the GUI playhead. |
+| Next (seek to latest clip) | transport bar | none (use `play_for.start_time`) | Gap: same as Previous. |
+| Record toggle (start/stop) | transport bar | `record_for` | Covered as a bounded job. Toggle-off is implicit at the end of the duration. |
+| Stop | transport bar | `job_cancel` (for a running MCP job) | Partial: no tool stops a human GUI transport action; MCP jobs stop themselves. |
+| Play toggle (start/stop) | transport bar | `play_for` | Covered as a bounded job. |
+| Loop toggle | transport bar | none | Gap: no `playback_set_loop`; bounded jobs do not loop. |
+| Spectrogram settings... button | transport bar | none | Gap: per-clip FFT/averaging overrides are not exposed. |
+| Clip click / shift-click / ctrl-click select | canvas | none | Intentional gap: selection is view state with no document effect. |
+| Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
+| Clip body/head drag (time shift) | canvas | none | Gap: no clip move/reschedule tool. |
+| Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
+| Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |
+| Pan: wheel scroll, middle-drag, two-finger | canvas | none | Intentional gap: viewport only. |
+| Zoom: ctrl-wheel, right-drag, pinch | canvas | none | Intentional gap: viewport only. |
+| Background click clears selection | canvas | none | Intentional gap: view state. |
+| Drag delta popup Apply/Cancel, Enter/Escape | canvas | none | Intentional gap: UI for the uncovered clip move action. |
+| Spectrogram GPU memory status bar | status bar | `app_status` / `document_get_state` expose settings, not live allocation | Gap: allocation counters are GUI diagnostics. |
+
+### Processors
+
+| GUI action | Location | MCP coverage | Status |
+|---|---|---|---|
+| Add processor menu (FM Demodulator) | `src/processor_graphics.rs` | `document_set_processor` (omit `processor_id`) | Covered |
+| Enabled checkbox | processor header | `document_set_processor.enabled` | Covered |
+| Click name, edit, Enter to accept | processor header | `document_set_processor.name` | Covered |
+| Escape / focus loss cancels rename | processor header | none | Intentional gap: editing gesture, not a document action. |
+| Clip association combo ("All matching clips" or one clip) | processor header | `document_set_processor.associated_clip` | Covered |
+| Clear association (missing clip) | processor header | `document_set_processor.associated_clip: null` | Covered |
+| Setup toggle and FM frequency field | FM setup | `document_set_processor` has no type-specific fields | Gap: FM frequency is not exposed. |
+| FM bandwidth field | FM setup | none | Gap: processor parameters not exposed. |
+| FM squelch and hysteresis fields | FM setup | none | Gap: processor parameters not exposed. |
+| Delete processor + confirmation | processor header | none | Gap: no `processor_remove` tool. |
+| Filter > enabled checkbox | processor panel | none | Intentional gap: view filter only. |
+| Transmission list and click-to-inspect/play | FM history | none | Gap: no `processor_get_transmissions`. |
+| Inspector previous/play/pause/next | FM history | none | Gap: transmission playback is not exposed. |
+| Transmission right-click > Export audio... | FM history | none | Gap: no `processor_export_audio`. |
+
+## Known gaps versus the 0007 tool list
+
+The surface above deliberately differs from the original 0007 list in these
+ways. These are coverage gaps to schedule, not silent omissions.
+
+- `hardware_configure_device` and `hardware_configure_rx_stream` are merged
+  into `hardware_configure`; `hardware_close` is absent (shutdown closes
+  streams).
+- `playback_stop`, `playback_seek`, `playback_set_loop`, and
+  `playback_get_state` are absent. `play_for`/`record_for` are bounded jobs,
+  and playback state is included in `app_status` and `document_get_state`.
+- `processor_list_types`, `processor_add`, `processor_update`,
+  `processor_remove`, `processor_get_status`, `processor_get_transmissions`,
+  `processor_export_iq`, and `processor_export_audio` are absent.
+  `document_set_processor` covers add/update of common fields only;
+  `processor_wait_until_idle` covers waiting.
+- `spectrum_get` is absent.
+- `spectrogram_render_png` accepts classic rendering only; the reassigned mode
+  depends on ticket 0006.
