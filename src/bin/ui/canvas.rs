@@ -477,6 +477,10 @@ fn clip_drag_popup(
         .fixed_pos(state.anchor + egui::vec2(16.0, 16.0))
         .constrain_to(canvas_rect)
         .show(ui.ctx(), |ui| {
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().window_fill)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(axis.label());
                 let response = ui.add(
@@ -504,6 +508,7 @@ fn clip_drag_popup(
             if state.invalid {
                 ui.colored_label(ui.visuals().error_fg_color, "Enter a finite number.");
             }
+                });
         });
 
     // Defocus commits, but only when the pointer genuinely left the popup.
@@ -572,6 +577,23 @@ fn commit_clip_drag(
     // commit, never during the preview.
     analysis.invalidate("clip drag committed");
     true
+}
+
+/// Whether a secondary-button press has moved far enough from its origin to be
+/// a right-drag zoom rather than a right-click. The press must have started
+/// inside the canvas.
+fn secondary_drag_active(
+    press_origin: Option<egui::Pos2>,
+    pointer: Option<egui::Pos2>,
+    canvas_rect: egui::Rect,
+) -> bool {
+    match (press_origin, pointer) {
+        (Some(origin), Some(pointer)) => {
+            canvas_rect.contains(origin)
+                && (pointer - origin).length() > CLIP_DRAG_DEAD_ZONE_PX
+        }
+        _ => false,
+    }
 }
 
 /// Per-axis scale factors for right-drag zoom. The vertical factor is inverted
@@ -723,13 +745,23 @@ pub fn ui(
         viewport.translation_y += drag.y as f64;
     }
 
-    // Handle right mouse button drag for zooming
-    if ui_response.dragged_by(egui::PointerButton::Secondary) {
-        let pointer_pos = ui.input(|i| i.pointer.latest_pos());
-        let drag = ui_response.drag_delta();
+    // Handle right mouse button drag for zooming. Read the raw pointer state
+    // instead of the canvas response: clips and processor overlays register
+    // later and own the press, but a right-drag over them must still zoom like
+    // the empty canvas. A right-click without movement is not a drag and still
+    // reaches the widget's context menu.
+    let (secondary_down, secondary_origin, secondary_pointer, secondary_delta) = ui.input(|i| {
+        (
+            i.pointer.button_down(egui::PointerButton::Secondary),
+            i.pointer.press_origin(),
+            i.pointer.latest_pos(),
+            i.pointer.delta(),
+        )
+    });
+    if secondary_down && secondary_drag_active(secondary_origin, secondary_pointer, ui_rect) {
         let old_scale_x = viewport.scale_x;
         let old_scale_y = viewport.scale_y;
-        let (zoom_x, zoom_y) = drag_zoom_factors(drag);
+        let (zoom_x, zoom_y) = drag_zoom_factors(secondary_delta);
         viewport.scale_x *= zoom_x;
         viewport.scale_y *= zoom_y;
         viewport.scale_x = viewport
@@ -739,7 +771,7 @@ pub fn ui(
             .scale_y
             .clamp(min_scale.y as f64, (min_scale.y * max_zoom) as f64);
         // Keep pointer position stationary
-        if let Some(pointer_pos) = pointer_pos {
+        if let Some(pointer_pos) = secondary_pointer {
             let pointer_canvas = pointer_pos - figure_rect.min;
             viewport.translation_x = pointer_canvas.x as f64
                 - (pointer_canvas.x as f64 - viewport.translation_x)
@@ -1397,12 +1429,13 @@ pub fn ui(
                 (clip.start_index, clip.end_index)
             };
 
-            // Start a drag only when the clip's own body or head bar owns the
-            // primary press. Processor overlays are registered later, so a
-            // press on one leaves these responses un-dragged. A drag is also
-            // blocked for active clips and while playback/recording runs, and
-            // while another drag popup is open.
-            let body_drag_started = response.drag_started();
+            // Start a drag only from the head bar. The body still senses
+            // clicks and drags for selection and processor overlays, but a
+            // body drag must not move the clip or open the delta editor.
+            // Processor overlays are registered later, so a press on one
+            // leaves these responses un-dragged. A drag is also blocked for
+            // active clips and while playback/recording runs, and while
+            // another drag popup is open.
             let head_bar_drag_started = head_bar_response
                 .as_ref()
                 .is_some_and(|response| response.drag_started());
@@ -1410,7 +1443,7 @@ pub fn ui(
                 clip_drag_state.is_some(),
                 playback_enabled,
                 document.active_clips.contains(&clip_id),
-                body_drag_started || head_bar_drag_started,
+                head_bar_drag_started,
             ) {
                 if let Some(press_pos) = ui.input(|i| i.pointer.press_origin()) {
                     let original = document_graphics
@@ -1843,6 +1876,32 @@ mod tests {
 
         assert_eq!(format_drag_delta(1.5), "1.5");
         assert_eq!(format_drag_delta(-0.0), "0");
+    }
+
+    #[test]
+    fn right_drag_needs_an_inside_origin_and_real_movement() {
+        let canvas = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(800., 400.));
+        let origin = egui::pos2(100., 100.);
+
+        // A right-click with only jitter is not a drag and must open menus.
+        assert!(!secondary_drag_active(None, Some(origin), canvas));
+        assert!(!secondary_drag_active(
+            Some(origin),
+            Some(origin + egui::vec2(2.0, 2.0)),
+            canvas
+        ));
+        // Movement past the dead zone zooms.
+        assert!(secondary_drag_active(
+            Some(origin),
+            Some(origin + egui::vec2(10.0, 0.0)),
+            canvas
+        ));
+        // A drag that started outside the canvas does not zoom it.
+        assert!(!secondary_drag_active(
+            Some(egui::pos2(-10., 100.)),
+            Some(origin),
+            canvas
+        ));
     }
 
     #[test]
