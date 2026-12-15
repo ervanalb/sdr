@@ -383,6 +383,14 @@ fn record_for_duration(
         .map_err(|error| format!("could not stop recording: {error:?}"))
 }
 
+/// Whether a one-shot run should exit as soon as recording finishes.
+///
+/// A requested render must still run after the recording, and an MCP server
+/// must stay up, so both fall through to the code after the recording block.
+fn should_exit_after_recording(options: &Options) -> bool {
+    !options.mcp_stdio && options.render_png.is_none()
+}
+
 /// Render the requested clip to a PNG through the core's GPU render path.
 fn render_png(core: &mut Core, options: &Options) -> Result<serde_json::Value, String> {
     let output = options
@@ -545,7 +553,7 @@ fn run() -> Result<(), String> {
             options.save.clone(),
         )?;
         print_json(&result, options.mcp_stdio)?;
-        if !options.mcp_stdio {
+        if should_exit_after_recording(&options) {
             core.shutdown();
             return Ok(());
         }
@@ -725,6 +733,95 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn recording_exits_early_only_when_no_render_is_requested() {
+        let record_only = parse(&["--record-seconds", "1", "--save", "out.sdr"]).unwrap();
+        assert!(should_exit_after_recording(&record_only));
+
+        let with_render = parse(&[
+            "--record-seconds",
+            "1",
+            "--save",
+            "out.sdr",
+            "--render-png",
+            "out.png",
+            "--render-clip",
+            "0",
+        ])
+        .unwrap();
+        assert!(
+            !should_exit_after_recording(&with_render),
+            "a requested render must fall through after recording"
+        );
+
+        let serving = parse(&["--record-seconds", "1", "--mcp", "stdio"]).unwrap();
+        assert!(!should_exit_after_recording(&serving));
+    }
+
+    #[test]
+    fn cli_record_then_render_writes_a_png() {
+        let Ok((device, queue)) = init_gpu() else {
+            eprintln!("no GPU adapter, skipping record+render test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "sdr-headless-record-render-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let document_path = dir.join("capture.sdr");
+        let png_path = dir.join("capture.png");
+
+        let mut core = Core::new(
+            AppMode::Headless,
+            Some(Box::new(SyntheticSource::realtime())),
+            Some(sdr::analysis::Analysis::new(device, queue)),
+            None,
+        );
+        // Record and save exactly as the one-shot CLI path does.
+        record_for_duration(
+            &mut core,
+            |core| {
+                core.tick();
+            },
+            0.3,
+            Some("Capture".to_string()),
+            Some(document_path.clone()),
+        )
+        .unwrap();
+        let clip_id = *core.document.document.clips.keys().next().unwrap();
+
+        let png_string = png_path.to_str().unwrap().to_string();
+        let clip_string = clip_id.to_string();
+        let options = parse(&[
+            "--record-seconds",
+            "0.3",
+            "--save",
+            document_path.to_str().unwrap(),
+            "--render-png",
+            &png_string,
+            "--render-clip",
+            &clip_string,
+            "--render-size",
+            "320x240",
+        ])
+        .unwrap();
+        // The combined invocation must not exit before the render block.
+        assert!(!should_exit_after_recording(&options));
+        let metadata = render_png(&mut core, &options).unwrap();
+        assert_eq!(metadata["clip_id"], clip_id);
+        assert_eq!(metadata["width"], 320);
+        assert_eq!(metadata["height"], 240);
+
+        let bytes = std::fs::read(&png_path).unwrap();
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
