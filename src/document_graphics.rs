@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use wgpu::{Buffer, BufferUsages, Device, Queue};
 use wgpu_sdr::{RowQuantiles, Spectrogram, SpectrumAverager, TypedBufferSlice};
 
-const TARGET_BIN_SIZE: f64 = 0.5e3; // 0.5 KHz
 const MIN_QUANTILE: f32 = 0.1;
 const MAX_QUANTILE: f32 = 0.999;
 const MIN_MAX_TIME_CONSTANT: f64 = 1.;
@@ -62,6 +61,8 @@ impl DocumentGraphics {
                 sample_rate: prev_sample_rate,
                 reference_time: _,
                 chunk_size: prev_chunk_size,
+                fft_size: prev_fft_size,
+                averaging_count: prev_averaging_count,
             } = prev_clip.descriptor;
             let ClipDescriptor {
                 name: _,
@@ -69,12 +70,16 @@ impl DocumentGraphics {
                 sample_rate,
                 reference_time: _,
                 chunk_size,
+                fft_size,
+                averaging_count,
             } = new_clip.descriptor;
 
             let clip_graphics = self.clips.get_mut(&clip_id).unwrap();
 
             if sample_rate != prev_sample_rate
                 || chunk_size != prev_chunk_size
+                || fft_size != prev_fft_size
+                || averaging_count != prev_averaging_count
                 || !new_clip.chunks.is_continuation_of(&prev_clip.chunks)
             {
                 *clip_graphics = ClipGraphics::new(
@@ -309,9 +314,7 @@ fn storage_buffer(device: &Device, label: &str, size: u64) -> Buffer {
 
 impl ClipGraphics {
     fn new(device: &Device, descriptor: ClipDescriptor, start_index: isize) -> ClipGraphics {
-        // Pick a FFT size that is a power of 2 that is at least `sample_rate / target_bin_size`
-        let min_fft_size = (descriptor.sample_rate / TARGET_BIN_SIZE).ceil() as usize;
-        let fft_size = min_fft_size.next_power_of_two().max(4);
+        let fft_size = descriptor.fft_size;
         assert!(
             SEGMENT_HEIGHT as u64 * fft_size as u64 * 4
                 <= device.limits().max_storage_buffer_binding_size,
@@ -322,9 +325,9 @@ impl ClipGraphics {
             device.limits().max_storage_buffer_binding_size,
         );
 
-        // One display row per document chunk, on average.
+        // One display row every `averaging_count` STFT spectra.
         let hop = fft_size as f64 / 2.0;
-        let frames_per_row = ((descriptor.chunk_size as f64 / hop).round() as usize).max(1);
+        let frames_per_row = descriptor.averaging_count.max(1);
         // Make the batch emit a whole number of display rows.
         let batch_fft_chunks = if frames_per_row % 2 == 0 {
             frames_per_row / 2
@@ -951,6 +954,8 @@ mod tests {
             sample_rate: 48_000.0,
             reference_time: 0.0,
             chunk_size: 128,
+            fft_size: 128,
+            averaging_count: 2,
         };
         let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
         let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
@@ -997,6 +1002,8 @@ mod tests {
             sample_rate: 2.4e6,
             reference_time: 0.0,
             chunk_size: 12_000,
+            fft_size: 8192,
+            averaging_count: 3,
         };
         let mut graphics = ClipGraphics::new(&device, descriptor.clone(), 0);
         let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)

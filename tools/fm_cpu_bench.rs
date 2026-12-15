@@ -154,6 +154,8 @@ fn main() {
         sample_rate,
         reference_time: 0.0,
         chunk_size,
+        fft_size: ((sample_rate / 500.0).ceil() as usize).next_power_of_two().max(4),
+        averaging_count: 8,
     };
     let clip_id = 0usize;
     let chunk_seconds = descriptor.chunk_size as f64 / descriptor.sample_rate;

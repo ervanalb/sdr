@@ -2,6 +2,7 @@ use crate::{
     chunked_deque::ChunkedDeque,
     hardware::{HardwareResult, RawIqSamples, StreamId},
     id_factory::IdFactory,
+    spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,13 +15,18 @@ use std::{
 pub type ClipId = usize;
 pub type RecordingId = usize;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClipDescriptor {
     pub name: String,
     pub frequency: f64,
     pub sample_rate: f64,
     pub reference_time: f64,
     pub chunk_size: usize,
+    /// Baked spectrogram FFT size: the smallest power of two at the target bin
+    /// width when the clip was created.
+    pub fft_size: usize,
+    /// Baked number of STFT spectra averaged into one display row.
+    pub averaging_count: usize,
 }
 
 impl ClipDescriptor {
@@ -219,6 +225,7 @@ impl SavedDocument {
 pub struct ActiveDocument {
     pub document: Document,
     pub active_clips: BTreeSet<ClipId>,
+    pub spectrogram_targets: SpectrogramTargets,
     clip_id_factory: IdFactory,
     recording_id_factory: IdFactory,
     recordings: BTreeMap<RecordingId, RecordingInfo>,
@@ -239,6 +246,7 @@ impl ActiveDocument {
             document: Document {
                 clips: BTreeMap::new(),
             },
+            spectrogram_targets: SpectrogramTargets::default(),
             clip_id_factory: IdFactory::default(),
             recording_id_factory: IdFactory::default(),
             recordings: BTreeMap::new(),
@@ -273,6 +281,7 @@ impl ActiveDocument {
         ActiveDocument {
             document,
             active_clips: BTreeSet::new(),
+            spectrogram_targets: SpectrogramTargets::default(),
             clip_id_factory,
             recording_id_factory: IdFactory::default(),
             recordings: BTreeMap::new(),
@@ -378,6 +387,14 @@ impl ActiveDocument {
                     let clip_id = self.clip_id_factory.create();
                     let clip_name = format!("Clip {}", self.clip_name_counter);
                     self.clip_name_counter += 1;
+                    let fft_size = resolve_fft_size(
+                        descriptor.sample_rate,
+                        self.spectrogram_targets.target_bin_width,
+                    );
+                    let averaging_count = resolve_averaging_count(
+                        self.spectrogram_targets
+                            .target_megabytes_per_second_per_msps,
+                    );
                     self.document.clips.insert(
                         clip_id,
                         Arc::new(Clip {
@@ -387,6 +404,8 @@ impl ActiveDocument {
                                 sample_rate: descriptor.sample_rate,
                                 reference_time: clip_start_time,
                                 chunk_size: descriptor.chunk_size,
+                                fft_size,
+                                averaging_count,
                             },
                             chunks: ChunkedDeque::new(),
                         }),

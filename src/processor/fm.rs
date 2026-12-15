@@ -1934,6 +1934,8 @@ mod tests {
             sample_rate: 2.4e6,
             reference_time: 0.0,
             chunk_size: 12_000,
+            fft_size: 8192,
+            averaging_count: 8,
         };
         let parameters = FmProcessorParameters {
             frequency: 100e6,
@@ -2025,6 +2027,8 @@ mod tests {
             sample_rate: 2.4e6,
             reference_time: 0.0,
             chunk_size: 12_000,
+            fft_size: 8192,
+            averaging_count: 8,
         };
         let parameters = FmProcessorParameters {
             frequency: 100e6,

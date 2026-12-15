@@ -384,6 +384,8 @@ fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage
                                 sample_rate: prev_sample_rate,
                                 reference_time: prev_start_time,
                                 chunk_size: prev_chunk_size,
+                                fft_size: _,
+                                averaging_count: _,
                             } = prev_clip.descriptor;
                             let ClipDescriptor {
                                 name: _,
@@ -391,6 +393,8 @@ fn processing_thread_loop(child_thread_receiver: Receiver<ProcessingInputMessage
                                 sample_rate,
                                 reference_time: start_time,
                                 chunk_size,
+                                fft_size: _,
+                                averaging_count: _,
                             } = new_clip.descriptor;
 
                             let clip_cursor = preprocessor_cursor.get(clip_id);
