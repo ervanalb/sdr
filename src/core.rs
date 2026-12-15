@@ -103,6 +103,12 @@ pub enum CoreError {
     Unavailable {
         message: String,
     },
+    /// A document replacement was refused because the active recording could
+    /// not be finalized first. The current document and playback state are
+    /// left untouched.
+    RecordingNotFinalized {
+        message: String,
+    },
 }
 
 impl CoreError {
@@ -304,14 +310,30 @@ impl Core {
 
             if let Some(state) = &self.playback_state {
                 let recording_id = match &state.action {
-                    PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => Some(id),
+                    PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => {
+                        Some(Rc::clone(id))
+                    }
                     PlaybackAction::Play => None,
                 };
                 if let Some(id) = recording_id {
-                    self.document.update_recording(id, hardware_results);
+                    if self
+                        .document
+                        .update_recording(&id, hardware_results)
+                        .is_err()
+                    {
+                        // The document no longer knows this recording (for
+                        // example, an older build replaced it mid-capture).
+                        // Drop the stale state instead of panicking.
+                        log::warn!(
+                            "recording {id} is missing from the document; stopping playback"
+                        );
+                        self.stop();
+                    }
                 }
                 // Advance the playhead during any playback state.
-                self.playhead += dt;
+                if self.playback_state.is_some() {
+                    self.playhead += dt;
+                }
             }
         }
 
@@ -397,25 +419,64 @@ impl Core {
         }
     }
 
-    pub fn new_document(&mut self) {
-        self.document = ActiveDocument::new();
-        self.apply_preferences_to_document();
-        if let Some(analysis) = &mut self.analysis {
-            analysis.reset();
+    /// Stop an active recording and finalize it in the current document.
+    ///
+    /// If playback state names a recording that this document no longer
+    /// contains, the recording cannot be finalized cleanly, so the caller must
+    /// refuse the document replacement rather than drop the capture.
+    fn finalize_recording_before_document_switch(&mut self) -> Result<(), CoreError> {
+        if !self.is_recording() {
+            return Ok(());
         }
-        self.bump_generation();
+        let recording_id = match self.playback_state.as_ref().map(|state| &state.action) {
+            Some(PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id)) => **id,
+            Some(PlaybackAction::Play) | None => return Ok(()),
+        };
+        if !self.document.is_recording_known(recording_id) {
+            return Err(CoreError::RecordingNotFinalized {
+                message: format!(
+                    "active recording {recording_id} is not present in the document; \
+                     refusing to replace the document and lose the capture"
+                ),
+            });
+        }
+        // Dropping the playback state releases the recording's last strong
+        // reference, so the old document can finalize it (remove its metadata
+        // and clear its active-clip markers).
+        self.stop();
+        self.document.update();
+        Ok(())
     }
 
-    pub fn open_document(&mut self, path: &std::path::Path) -> Result<(), CoreError> {
-        let document = ActiveDocument::load_from_file(path).map_err(|error| CoreError::Io {
-            message: format!("failed to open {}: {error}", path.display()),
-        })?;
+    fn replace_document(&mut self, document: ActiveDocument) {
         self.document = document;
         self.apply_preferences_to_document();
         if let Some(analysis) = &mut self.analysis {
             analysis.reset();
         }
+        // Playback state referred to the old document; reset everything that
+        // can outlive the swap so the next tick starts from a clean slate.
+        self.playback_state = None;
+        self.loop_enabled = false;
+        self.playhead = 0.0;
+        self.last_clip_count = 0;
+        self.last_active_streams.clear();
         self.bump_generation();
+    }
+
+    pub fn new_document(&mut self) -> Result<(), CoreError> {
+        self.finalize_recording_before_document_switch()?;
+        self.replace_document(ActiveDocument::new());
+        Ok(())
+    }
+
+    pub fn open_document(&mut self, path: &std::path::Path) -> Result<(), CoreError> {
+        // Load before stopping so a bad path leaves an active recording alone.
+        let document = ActiveDocument::load_from_file(path).map_err(|error| CoreError::Io {
+            message: format!("failed to open {}: {error}", path.display()),
+        })?;
+        self.finalize_recording_before_document_switch()?;
+        self.replace_document(document);
         Ok(())
     }
 
@@ -467,7 +528,7 @@ impl Core {
             }
             CoreCommand::HardwareGetState => Ok(self.hardware_state_json()),
             CoreCommand::DocumentNew => {
-                self.new_document();
+                self.new_document()?;
                 Ok(self.document_state_json())
             }
             CoreCommand::DocumentOpen { path } => {
@@ -895,7 +956,7 @@ mod tests {
     #[test]
     fn stale_generation_is_rejected_before_touching_ids() {
         let mut core = Core::without_gpu(None);
-        core.new_document();
+        core.new_document().unwrap();
         let current = core.generation;
         let reply = core.execute(CoreCommand::DocumentSetClipName {
             clip_id: 99,
@@ -957,7 +1018,7 @@ mod tests {
     #[test]
     fn delete_clips_returns_deleted_ids() {
         let mut core = Core::without_gpu(None);
-        core.new_document();
+        core.new_document().unwrap();
         let generation = core.generation;
         let error = core
             .execute(CoreCommand::DocumentDeleteClips {
@@ -969,5 +1030,126 @@ mod tests {
             error,
             CoreError::NotFound { ref kind, .. } if kind == "clip"
         ));
+    }
+
+    fn start_recording(core: &mut Core) {
+        let recording_id = core.start_recording();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording_id),
+        });
+    }
+
+    fn temp_document_dir(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sdr-core-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn new_document_while_recording_stops_and_resets() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        start_recording(&mut core);
+        let start = core.prev_time;
+        for i in 1..=3 {
+            core.tick_at(start + chrono::Duration::milliseconds(5 * i));
+        }
+        assert!(core.is_recording());
+        assert_eq!(core.document.document.clips.len(), 1);
+
+        let generation = core.generation;
+        let state = core.execute(CoreCommand::DocumentNew).unwrap();
+
+        assert_eq!(state["playback"]["state"], "stopped");
+        assert!(core.playback_state.is_none());
+        assert!(!core.is_recording());
+        assert_eq!(core.playhead, 0.0);
+        assert!(core.last_active_streams.is_empty());
+        assert!(core.document.document.clips.is_empty());
+        assert!(core.generation > generation);
+
+        // The next tick must not panic and must stay stopped.
+        core.tick_at(start + chrono::Duration::milliseconds(20));
+        assert!(core.playback_state.is_none());
+    }
+
+    #[test]
+    fn open_document_while_recording_stops_and_resets() {
+        let dir = temp_document_dir("open-while-recording");
+        let path = dir.join("document.sdr");
+        ActiveDocument::new().save_to_file(&path).unwrap();
+
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let recording_id = core.start_recording();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::PlayAndRecord(recording_id),
+        });
+        let start = core.prev_time;
+        core.tick_at(start + chrono::Duration::milliseconds(5));
+        assert!(core.is_recording());
+
+        core.execute(CoreCommand::DocumentOpen { path: path.clone() })
+            .unwrap();
+        assert!(core.playback_state.is_none());
+        assert_eq!(core.playhead, 0.0);
+        assert!(core.last_active_streams.is_empty());
+        assert!(core.document.document.clips.is_empty());
+
+        core.tick_at(start + chrono::Duration::milliseconds(10));
+        assert!(core.playback_state.is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_open_keeps_the_active_recording() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        start_recording(&mut core);
+        let start = core.prev_time;
+        core.tick_at(start + chrono::Duration::milliseconds(5));
+
+        let missing = std::env::temp_dir().join("sdr-core-definitely-missing.sdr");
+        let result = core.execute(CoreCommand::DocumentOpen { path: missing });
+        assert!(matches!(result, Err(CoreError::Io { .. })));
+
+        // A failed open is non-lossy: the capture continues.
+        assert!(core.is_recording());
+        assert!(core.playback_state.is_some());
+        core.tick_at(start + chrono::Duration::milliseconds(10));
+        assert!(core.is_recording());
+    }
+
+    #[test]
+    fn dangling_recording_refuses_replacement_then_tick_recovers() {
+        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        // Simulate playback state left pointing at a recording that the
+        // document does not contain.
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(Rc::new(4242)),
+        });
+        let generation = core.generation;
+
+        let result = core.execute(CoreCommand::DocumentNew);
+        match result {
+            Err(CoreError::RecordingNotFinalized { .. }) => {}
+            other => panic!("expected structured refusal, got {other:?}"),
+        }
+
+        // Refusal must leave the document and playback state untouched.
+        assert!(core.playback_state.is_some());
+        assert_eq!(core.generation, generation);
+
+        // The next tick recovers instead of panicking.
+        let start = core.prev_time;
+        core.tick_at(start + chrono::Duration::milliseconds(5));
+        assert!(core.playback_state.is_none());
     }
 }

@@ -73,6 +73,7 @@ struct SdrApp {
     preferences_memory_text: String,
     preferences_error: Option<String>,
     clip_settings_error: Option<String>,
+    document_switch_error: Option<String>,
     last_memory_delta: Option<SpectrogramMemoryDelta>,
 }
 
@@ -136,6 +137,7 @@ impl SdrApp {
             preferences_window_open: false,
             preferences_error: None,
             clip_settings_error: None,
+            document_switch_error: None,
             last_memory_delta: None,
         }
     }
@@ -558,10 +560,18 @@ impl eframe::App for SdrApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
-                        self.core.new_document();
-                        self.document_graphics = DocumentGraphics::new();
-                        self.processor_graphics = ProcessorGraphics::new();
-                        ui.close();
+                        match self.core.new_document() {
+                            Ok(()) => {
+                                self.document_graphics = DocumentGraphics::new();
+                                self.processor_graphics = ProcessorGraphics::new();
+                                ui.close();
+                            }
+                            Err(error) => {
+                                self.document_switch_error = Some(format!(
+                                    "Cannot create a new document while recording: {error:?}"
+                                ));
+                            }
+                        }
                     }
                     if ui.button("Open...").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
@@ -575,7 +585,8 @@ impl eframe::App for SdrApp {
                                     ui.close();
                                 }
                                 Err(e) => {
-                                    eprintln!("Failed to load document: {e:?}");
+                                    self.document_switch_error =
+                                        Some(format!("Cannot open {}: {e:?}", path.display()));
                                 }
                             }
                         }
@@ -993,6 +1004,20 @@ impl eframe::App for SdrApp {
             );
         });
 
+        // Document switch refusal modal
+        if let Some(message) = self.document_switch_error.clone() {
+            egui::Window::new("Document not changed")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                    if ui.button("OK").clicked() {
+                        self.document_switch_error = None;
+                    }
+                });
+        }
+
         // Loop mode confirmation modal
         if let Some(pending_action) = self.loop_confirmation_pending.clone() {
             egui::Window::new("Enable Loop Mode")
@@ -1011,27 +1036,35 @@ impl eframe::App for SdrApp {
 
                         if ui.button("Yes").clicked() {
                             // Clear document and reset playhead
-                            self.core.new_document();
-                            self.document_graphics = DocumentGraphics::new();
-                            self.processor_graphics = ProcessorGraphics::new();
-                            self.core.playhead = 0.0;
+                            match self.core.new_document() {
+                                Ok(()) => {
+                                    self.document_graphics = DocumentGraphics::new();
+                                    self.processor_graphics = ProcessorGraphics::new();
+                                    self.core.playhead = 0.0;
 
-                            // Start playback/recording with loop enabled
-                            self.core.playback_state = match pending_action {
-                                PendingLoopAction::Play => Some(PlaybackState {
-                                    r#loop: true,
-                                    action: PlaybackAction::Play,
-                                }),
-                                PendingLoopAction::Record => {
-                                    let recording_id = self.core.start_recording();
-                                    Some(PlaybackState {
-                                        r#loop: true,
-                                        action: PlaybackAction::Record(recording_id),
-                                    })
+                                    // Start playback/recording with loop enabled
+                                    self.core.playback_state = match pending_action {
+                                        PendingLoopAction::Play => Some(PlaybackState {
+                                            r#loop: true,
+                                            action: PlaybackAction::Play,
+                                        }),
+                                        PendingLoopAction::Record => {
+                                            let recording_id = self.core.start_recording();
+                                            Some(PlaybackState {
+                                                r#loop: true,
+                                                action: PlaybackAction::Record(recording_id),
+                                            })
+                                        }
+                                    };
+
+                                    self.loop_confirmation_pending = None;
                                 }
-                            };
-
-                            self.loop_confirmation_pending = None;
+                                Err(error) => {
+                                    self.document_switch_error = Some(format!(
+                                        "Cannot clear the document while recording: {error:?}"
+                                    ));
+                                }
+                            }
                         }
                     });
                 });
