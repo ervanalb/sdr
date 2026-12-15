@@ -1207,11 +1207,16 @@ struct ClipChain {
     /// already passed them. A replay joins the frontier, so a coherent replay
     /// session never increments this.
     chunks_received_after_flush: u64,
-    /// Diagnostics: peak bytes retained for replay input (`session_raw`,
-    /// `deferred_span`, and `deferred_live`) together with queued but
-    /// unsubmitted input in `raw`. A late join must stay within one retained
-    /// span plus one batch of queued input; it must not reach a whole extra
-    /// span.
+    /// Test-only diagnostics: peak bytes retained for replay input
+    /// (`session_raw`, `deferred_span`, and `deferred_live`) together with
+    /// queued but unsubmitted input in `raw`. A late join must stay within one
+    /// retained span plus one batch of queued input; it must not reach a whole
+    /// extra span.
+    ///
+    /// Updating it scans the retention maps, so it is compiled out of
+    /// production: otherwise every replay enqueue costs O(retained span) and a
+    /// late join becomes quadratic in the clip length (ticket 0131).
+    #[cfg(test)]
     session_retained_peak: usize,
     /// Test-only: retained-span misses encountered while rebuilding a deferred
     /// session. A correct session never skips an index.
@@ -1276,6 +1281,7 @@ impl ClipChain {
             submissions: 0,
             stft_passes: 0,
             chunks_received_after_flush: 0,
+            #[cfg(test)]
             session_retained_peak: 0,
             #[cfg(test)]
             missing_retained_chunks: 0,
@@ -1378,7 +1384,9 @@ impl ClipChain {
     }
 
     /// Bytes currently retained for replay input, plus input queued but not yet
-    /// submitted. Used by the memory regression test to bound a late join.
+    /// submitted. Test-only oracle for the memory regression; production does
+    /// not scan the retention maps (ticket 0131).
+    #[cfg(test)]
     fn retained_replay_bytes(&self) -> usize {
         self.session_raw.values().map(Vec::len).sum::<usize>()
             + self
@@ -1394,6 +1402,7 @@ impl ClipChain {
             + self.raw.len()
     }
 
+    #[cfg(test)]
     fn note_retained_peak(&mut self) {
         let retained = self.retained_replay_bytes();
         self.session_retained_peak = self.session_retained_peak.max(retained);
@@ -1685,6 +1694,7 @@ impl ClipChain {
             participants,
             replay,
         });
+        #[cfg(test)]
         self.note_retained_peak();
     }
 
