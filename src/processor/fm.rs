@@ -1130,6 +1130,11 @@ struct ClipChain {
     replaying: BTreeSet<ChannelId>,
     replay_target: Option<u64>,
     replay_pending_reset: bool,
+    /// Highest replay chunk index already processed by a flush in the current
+    /// session. A channel whose replay is behind this point cannot merge into
+    /// the pending queue (those entries are gone), so it must start a fresh
+    /// serialized replay instead of appending duplicate frames.
+    replay_processed: Option<isize>,
     reset_stft_state: bool,
 
     /// Diagnostics: submissions and shared STFT passes since construction.
@@ -1190,6 +1195,7 @@ impl ClipChain {
             replaying: BTreeSet::new(),
             replay_target: None,
             replay_pending_reset: false,
+            replay_processed: None,
             reset_stft_state: false,
             submissions: 0,
             stft_passes: 0,
@@ -1210,7 +1216,10 @@ impl ClipChain {
             // (see `enqueue_chunk`), so no queued peer chunk is discarded.
             self.replaying.insert(id);
             // Only the first channel of a replay session resets the shared
-            // front end; a channel joining the same session shares its reset.
+            // front end; a channel joining the same session shares its reset
+            // and merges its frames into the session's pending entries as a
+            // participant (see `enqueue_chunk`). Its replay accounting is
+            // therefore never admitted without a reset of its own.
             if self.replaying.len() == 1 {
                 self.replay_pending_reset = true;
             }
@@ -1222,6 +1231,10 @@ impl ClipChain {
     fn unregister(&mut self, id: ChannelId) {
         self.channels.remove(&id);
         self.replaying.remove(&id);
+        if self.replaying.is_empty() {
+            self.replay_target = None;
+            self.replay_processed = None;
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -1325,8 +1338,52 @@ impl ClipChain {
                 self.replaying.remove(&channel_id);
                 if self.replaying.is_empty() {
                     self.replay_target = None;
+                    self.replay_processed = None;
                 }
             } else {
+                // A channel may join a replay session another channel already
+                // owns. Once a chunk of the session is queued it must be joined
+                // as a participant, never appended again: the shared `raw`
+                // stream holds exactly one copy of each frame.
+                let already_processed = self
+                    .replay_processed
+                    .is_some_and(|processed| index <= processed);
+                if already_processed {
+                    // This part of the session was already flushed, so it is
+                    // not in `pending` anymore and cannot be merged. Restart a
+                    // fresh replay session for this channel instead of
+                    // appending duplicate frames after the live frontier. A
+                    // restart is only safe when no other channel is still
+                    // mid-replay; interleaved sessions are rejected rather than
+                    // corrupting the shared stream.
+                    if self.replaying.len() == 1 {
+                        self.flush();
+                        self.pending.clear();
+                        self.raw.clear();
+                        self.raw_consumed = 0;
+                        self.assigned_fft_chunks = 0;
+                        self.reset_stft_state = true;
+                        self.replay_processed = None;
+                        self.replay_target = Some(self.chunks_processed);
+                    } else {
+                        self.chunks_received_after_flush += 1;
+                        log::error!(
+                            "FM chain cannot serialize replay for channel {channel_id:?} \
+                             behind processed chunk {index}"
+                        );
+                        return;
+                    }
+                }
+                if let Some(queued) = self
+                    .pending
+                    .iter_mut()
+                    .find(|queued| queued.chunk_index == index && queued.replay)
+                {
+                    if !queued.participants.contains(&channel_id) {
+                        queued.participants.push(channel_id);
+                    }
+                    return;
+                }
                 self.enqueue_raw(index, bytes, format, channel_id, true);
                 return;
             }
@@ -1689,6 +1746,12 @@ impl ClipChain {
                     }
                 }
             }
+            if item.replay {
+                self.replay_processed =
+                    Some(self.replay_processed.map_or(item.chunk_index, |processed| {
+                        processed.max(item.chunk_index)
+                    }));
+            }
             if segment.last && !item.replay {
                 self.chunks_processed += 1;
             }
@@ -1705,6 +1768,12 @@ impl ClipChain {
                         .results
                         .push_back(ChannelResult::empty(item.chunk_index, item.replay));
                 }
+            }
+            if item.replay {
+                self.replay_processed =
+                    Some(self.replay_processed.map_or(item.chunk_index, |processed| {
+                        processed.max(item.chunk_index)
+                    }));
             }
             if segment.last && !item.replay {
                 self.chunks_processed += 1;
@@ -4268,6 +4337,116 @@ mod tests {
             chain.next_chunk_index,
             Some(chunks.len() as isize),
             "replay left the chunk index behind the live frontier"
+        );
+    }
+
+    /// Ticket 0103: a second processor that joins while another channel's
+    /// replay is still in progress must be serialized into the same session.
+    /// Its frames must join the pending replay entries as a participant rather
+    /// than being appended again after them, so every channel matches its solo
+    /// run with no duplicated or dropped frame.
+    #[test]
+    fn fm_concurrent_late_joins_serialize_replay_and_match_solo() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping FM concurrent late-join test");
+            return;
+        };
+        let descriptor = multi_descriptor();
+        let chunks: Vec<_> = (0..4)
+            .map(|index| test_chunk(12_000, index * 23 + 7))
+            .collect();
+        let parameters_a = fm_parameters(99.4e6);
+        let parameters_b = fm_parameters(100.0e6);
+        let parameters_c = fm_parameters(100.6e6);
+
+        // A advances the chain through the first three chunks.
+        let group = crate::processor::new_processor_group();
+        let (a_sender, a_receiver) = channel();
+        let mut a = FmProcessor::new(&parameters_a, a_sender, &device, &queue, group);
+        a.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().take(3).enumerate() {
+            a.process_chunk(1, index as isize, chunk);
+        }
+        a.flush();
+
+        // B joins and starts replaying 0..1 but has not finished the replay
+        // (the live frontier is chunk 3) when C joins.
+        let (b_sender, b_receiver) = channel();
+        let mut b = FmProcessor::new(&parameters_b, b_sender, &device, &queue, group);
+        b.start_clip(1, &descriptor);
+        b.process_chunk(1, 0, &chunks[0]);
+        b.process_chunk(1, 1, &chunks[1]);
+
+        // C is admitted into B's in-progress replay session and replays the
+        // whole advanced span. Its frames must join B's queued entries.
+        let (c_sender, c_receiver) = channel();
+        let mut c = FmProcessor::new(&parameters_c, c_sender, &device, &queue, group);
+        c.start_clip(1, &descriptor);
+        for (index, chunk) in chunks.iter().take(3).enumerate() {
+            c.process_chunk(1, index as isize, chunk);
+        }
+        // B finishes its replay after C has queued the same frames.
+        b.process_chunk(1, 2, &chunks[2]);
+
+        // The live chunk past the frontier is joined by all three channels.
+        for processor in [&mut a, &mut b, &mut c] {
+            processor.process_chunk(1, 3, &chunks[3]);
+        }
+        for processor in [&mut a, &mut b, &mut c] {
+            processor.flush();
+        }
+
+        let a_output = collect_output(&a_receiver);
+        let b_output = collect_output(&b_receiver);
+        let c_output = collect_output(&c_receiver);
+        assert!(!a_output.0.is_empty(), "early processor produced no IQ");
+        assert!(
+            !b_output.0.is_empty(),
+            "first late processor produced no IQ"
+        );
+        assert!(
+            !c_output.0.is_empty(),
+            "second late processor produced no IQ"
+        );
+
+        // Reference runs cover the whole clip with one processor each.
+        let solo = |parameters: &FmProcessorParameters| {
+            let group = crate::processor::new_processor_group();
+            let (_, output) = run_composite(
+                &device,
+                &queue,
+                group,
+                &descriptor,
+                std::slice::from_ref(parameters),
+                &chunks,
+            );
+            output.into_iter().next().unwrap()
+        };
+        let solo_a = solo(&parameters_a);
+        let solo_b = solo(&parameters_b);
+        let solo_c = solo(&parameters_c);
+
+        assert_eq!(a_output.0, solo_a.0, "concurrent join changed A IQ");
+        assert_eq!(a_output.1, solo_a.1, "concurrent join changed A audio");
+        assert_eq!(b_output.0, solo_b.0, "concurrent join changed B IQ");
+        assert_eq!(b_output.1, solo_b.1, "concurrent join changed B audio");
+        assert_eq!(c_output.0, solo_c.0, "concurrent join changed C IQ");
+        assert_eq!(c_output.1, solo_c.1, "concurrent join changed C audio");
+
+        let chain = a.clips[&1].chain.lock().unwrap();
+        assert_eq!(
+            chain.chunks_received_after_flush, 0,
+            "a concurrent joiner offered a chunk after the frontier passed it"
+        );
+        assert!(chain.replaying.is_empty(), "replay sessions did not finish");
+        assert!(
+            chain.replay_target.is_none(),
+            "replay target leaked after the sessions finished"
+        );
+        assert_eq!(
+            chain.next_chunk_index,
+            Some(chunks.len() as isize),
+            "concurrent joins left the chunk index behind the live frontier"
         );
     }
 
