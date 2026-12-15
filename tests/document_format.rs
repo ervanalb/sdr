@@ -4,7 +4,7 @@
 use num_complex::Complex;
 use sdr::chunked_deque::ChunkedDeque;
 use sdr::document::{
-    ActiveDocument, Chunk, Clip, ClipDescriptor, Document, LoadError, ProcessorId,
+    ActiveDocument, Chunk, Clip, ClipDescriptor, Document, LoadError, MAX_LOADED_ID, ProcessorId,
 };
 use sdr::hardware::RawIqSamples;
 use sdr::processor::ProcessorParameters;
@@ -536,4 +536,59 @@ fn v2_invalid_clip_descriptors_are_rejected_with_typed_errors() {
             other => panic!("expected an invalid descriptor error, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn v2_clip_ids_above_the_load_limit_are_rejected_quickly() {
+    let huge_id = 1usize << 40;
+    let mut document = ActiveDocument::new();
+    document.document.clips.insert(
+        huge_id,
+        Arc::new(clip_with_chunks(
+            descriptor("Clip 1", 2.4e6, 128),
+            Vec::new(),
+        )),
+    );
+
+    let bytes = save_bytes(&document, "huge-clip-id");
+    assert!(matches!(
+        load_bytes(&bytes, "huge-clip-id-load"),
+        Err(LoadError::IdTooLarge { kind: "clip", id, limit })
+            if id == huge_id && limit == MAX_LOADED_ID
+    ));
+}
+
+#[test]
+fn v2_overflowing_clip_names_and_processor_ids_are_rejected() {
+    // A usize::MAX clip number would overflow the name counter.
+    let mut document = ActiveDocument::new();
+    let mut clip_descriptor = descriptor("Clip 1", 2.4e6, 128);
+    clip_descriptor.name = format!("Clip {}", usize::MAX);
+    document.document.clips.insert(
+        0,
+        Arc::new(Clip {
+            descriptor: clip_descriptor,
+            chunks: ChunkedDeque::new(),
+        }),
+    );
+    let bytes = save_bytes(&document, "max-clip-name");
+    assert!(matches!(
+        load_bytes(&bytes, "max-clip-name-load"),
+        Err(LoadError::IdOverflow {
+            kind: "clip name counter"
+        })
+    ));
+
+    // A usize::MAX processor id is rejected instead of wrapping to 0 and
+    // reusing an existing id.
+    let mut document = ActiveDocument::new();
+    document
+        .document
+        .processors
+        .insert(usize::MAX, processor("Existing"));
+    let bytes = save_bytes(&document, "max-processor-id");
+    assert!(matches!(
+        load_bytes(&bytes, "max-processor-id-load"),
+        Err(LoadError::IdTooLarge { kind: "processor", id, .. }) if id == usize::MAX
+    ));
 }

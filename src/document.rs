@@ -215,6 +215,15 @@ const V1_MAGIC: [u8; 5] = [0x53, 0x44, 0x52, 0x00, 0x01];
 const HEADER_LEN: u64 = 16;
 const IO_BUFFER_SIZE: usize = 1024 * 1024;
 
+/// Largest clip or processor id accepted when loading a document.
+///
+/// Ids are container keys, so a corrupt or hand-edited file can name any
+/// `usize`. The loader derives the next id as `max + 1` and must not allocate
+/// or iterate up to an attacker-chosen value; 2^24 (about 16.8 million) is far
+/// above any plausible document and keeps the derived counter well inside
+/// `usize`. Larger ids are rejected with [`LoadError::IdTooLarge`].
+pub const MAX_LOADED_ID: usize = 1 << 24;
+
 fn v2_header(payload_len: u64) -> [u8; HEADER_LEN as usize] {
     let mut header = [0u8; HEADER_LEN as usize];
     header[..4].copy_from_slice(&MAGIC);
@@ -256,6 +265,16 @@ pub enum LoadError {
         clip_id: ClipId,
         field: &'static str,
         reason: &'static str,
+    },
+    /// A clip or processor id is larger than [`MAX_LOADED_ID`].
+    IdTooLarge {
+        kind: &'static str,
+        id: usize,
+        limit: usize,
+    },
+    /// The next-id counter for `kind` overflowed `usize`.
+    IdOverflow {
+        kind: &'static str,
     },
 }
 
@@ -310,6 +329,12 @@ impl std::fmt::Display for LoadError {
                 f,
                 "clip {clip_id} has an invalid descriptor: {field} {reason}"
             ),
+            LoadError::IdTooLarge { kind, id, limit } => {
+                write!(f, "{kind} id {id} exceeds the loader limit of {limit}")
+            }
+            LoadError::IdOverflow { kind } => {
+                write!(f, "could not compute the next {kind} id (counter overflow)")
+            }
         }
     }
 }
@@ -508,6 +533,19 @@ fn validate_clip_descriptor(clip_id: ClipId, descriptor: &ClipDescriptor) -> Res
     Ok(())
 }
 
+/// Derive the next id from the largest loaded id, rejecting ids above the
+/// documented loader limit and any counter overflow.
+fn next_loaded_id(kind: &'static str, max_id: usize) -> Result<usize, LoadError> {
+    if max_id >= MAX_LOADED_ID {
+        return Err(LoadError::IdTooLarge {
+            kind,
+            id: max_id,
+            limit: MAX_LOADED_ID,
+        });
+    }
+    max_id.checked_add(1).ok_or(LoadError::IdOverflow { kind })
+}
+
 /// The active document with runtime state
 #[derive(Debug)]
 pub struct ActiveDocument {
@@ -552,12 +590,12 @@ impl ActiveDocument {
             validate_clip_descriptor(*clip_id, &clip.descriptor)?;
         }
 
-        // Find the highest clip ID and set the factory to one higher
-        let max_clip_id = document.clips.keys().max().copied().unwrap_or(0);
-        let mut clip_id_factory = IdFactory::default();
-        for _ in 0..=max_clip_id {
-            clip_id_factory.create();
-        }
+        // Set the allocator high-water mark directly from `max + 1` rather than
+        // iterating every id below it. An absent maximum is treated as 0, so a
+        // document with no clips still starts at id 1, matching the old
+        // reconstruction loop.
+        let max_clip_id = document.clips.keys().next_back().copied().unwrap_or(0);
+        let clip_id_factory = IdFactory::starting_at(next_loaded_id("clip", max_clip_id)?);
 
         // Find the highest clip number from clip names and set counter
         let max_clip_number = document
@@ -571,11 +609,16 @@ impl ActiveDocument {
             })
             .max()
             .unwrap_or(0);
-        let clip_name_counter = max_clip_number + 1;
+        let clip_name_counter = max_clip_number
+            .checked_add(1)
+            .ok_or(LoadError::IdOverflow {
+                kind: "clip name counter",
+            })?;
 
         // Processor IDs are never reused; continue one past the largest ID in
         // the loaded document.
-        let next_processor_id = document.processors.keys().max().map_or(1, |id| id + 1);
+        let max_processor_id = document.processors.keys().next_back().copied().unwrap_or(0);
+        let next_processor_id = next_loaded_id("processor", max_processor_id)?;
 
         Ok(ActiveDocument {
             document,
