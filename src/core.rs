@@ -246,6 +246,10 @@ pub struct Core {
     /// Clip count at the end of the previous tick. A live recording adds
     /// clips without a command, so a change bumps the generation.
     last_clip_count: usize,
+    /// Retain time from the most recent loop expiry during a tick. The core
+    /// never touches graphics; a spectrogram-rendering frontend takes this and
+    /// passes it to `DocumentGraphics::process_expiry` before `process`.
+    pending_expiry: Option<f64>,
 }
 
 impl Core {
@@ -283,6 +287,7 @@ impl Core {
             last_analysis_error: None,
             last_active_streams: Vec::new(),
             last_clip_count: 0,
+            pending_expiry: None,
         }
     }
 
@@ -363,6 +368,9 @@ impl Core {
             if state.r#loop {
                 let retain_time = self.playhead - LOOP_LENGTH;
                 self.document.expire(retain_time);
+                // Graphics live in the frontend; remember the expiry so it can
+                // update its clip tracking before seeing the new start index.
+                self.pending_expiry = Some(retain_time);
                 if let Some(analysis) = &mut self.analysis {
                     let result = analysis.process_expiry(&self.document.document, retain_time);
                     if let Err(error) = result {
@@ -373,6 +381,15 @@ impl Core {
         }
 
         dt
+    }
+
+    /// Take the retain time of the most recent loop expiry, if the last tick
+    /// expired the document. Frontends that render spectrograms call this once
+    /// per frame and hand the result to `DocumentGraphics::process_expiry`
+    /// before `DocumentGraphics::process`. Consuming the value avoids applying
+    /// an expiry that belongs to a document that has since been replaced.
+    pub fn take_pending_expiry(&mut self) -> Option<f64> {
+        self.pending_expiry.take()
     }
 
     pub fn tick_interval(&self) -> Duration {
@@ -482,6 +499,7 @@ impl Core {
         self.loop_enabled = false;
         self.playhead = 0.0;
         self.last_clip_count = 0;
+        self.pending_expiry = None;
         self.last_active_streams.clear();
         // A replaced document also gets a fresh analysis worker.
         self.last_analysis_error = None;
@@ -523,6 +541,7 @@ impl Core {
     pub fn stop(&mut self) {
         self.loop_enabled = false;
         self.playback_state = None;
+        self.pending_expiry = None;
         self.bump_generation();
     }
 
@@ -993,6 +1012,66 @@ mod tests {
         );
         assert_eq!(clips[0].chunks.len(), 5);
         assert_eq!(clips[0].descriptor.name, "Clip 1");
+    }
+
+    #[test]
+    fn loop_expiry_is_exposed_without_touching_graphics() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Chunk, Clip, ClipDescriptor};
+        use crate::hardware::RawIqSamples;
+        use std::sync::atomic::Ordering;
+
+        let mut core = Core::without_gpu(None);
+        let descriptor = ClipDescriptor {
+            name: "Clip".into(),
+            frequency: 0.0,
+            sample_rate: 128.0,
+            reference_time: 0.0,
+            chunk_size: 128,
+            fft_size: 128,
+            averaging_count: 2,
+        };
+        let chunk = Chunk::new(RawIqSamples::CF32(Vec::new().into_boxed_slice()));
+        let mut chunks = ChunkedDeque::new();
+        for _ in 0..4 {
+            chunks.push_back(chunk.clone());
+        }
+        core.document
+            .document
+            .clips
+            .insert(0, std::sync::Arc::new(Clip { descriptor, chunks }));
+        core.playhead = 122.5;
+        core.playback_state = Some(PlaybackState {
+            r#loop: true,
+            action: PlaybackAction::Play,
+        });
+
+        let calls_before =
+            crate::document_graphics::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
+        let start = core.prev_time;
+        core.tick_at(start + chrono::Duration::milliseconds(1));
+        let calls_after =
+            crate::document_graphics::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
+
+        assert_eq!(core.take_pending_expiry(), Some(122.5 - LOOP_LENGTH));
+        assert_eq!(core.take_pending_expiry(), None, "expiry is consumed once");
+        assert_eq!(
+            core.document.document.clips[&0].chunks.start_index(),
+            2,
+            "the core expired the retained chunks"
+        );
+        assert_eq!(
+            calls_before, calls_after,
+            "the core tick must not touch graphics"
+        );
+
+        // A document replacement drops an expiry that belonged to the old
+        // document, so the GUI cannot apply it to the new tracking.
+        core.tick_at(start + chrono::Duration::milliseconds(2));
+        assert!(core.take_pending_expiry().is_some());
+        core.tick_at(start + chrono::Duration::milliseconds(3));
+        core.new_document().unwrap();
+        assert_eq!(core.take_pending_expiry(), None);
     }
 
     #[test]

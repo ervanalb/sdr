@@ -59,6 +59,9 @@ pub struct DocumentGraphics {
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
     pub draw_order: Vec<ClipId>,
+    /// Number of clip graphics rebuilt from scratch by `process`. Expiry and
+    /// normal clip growth must not increment it; tests assert that.
+    pub rebuilds: u64,
 }
 
 impl DocumentGraphics {
@@ -69,6 +72,7 @@ impl DocumentGraphics {
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
             draw_order: Vec::new(),
+            rebuilds: 0,
         }
     }
 
@@ -96,6 +100,7 @@ impl DocumentGraphics {
             if descriptor_requires_rebuild(&prev_clip.descriptor, &new_clip.descriptor)
                 || !new_clip.chunks.is_continuation_of(&prev_clip.chunks)
             {
+                self.rebuilds += 1;
                 *clip_graphics = ClipGraphics::new(
                     device,
                     new_clip.descriptor.clone(),
@@ -152,10 +157,10 @@ impl DocumentGraphics {
         }
     }
 
-    // Call this after calling .expire() on the document.
-    // It is invalid to call this if the document has been modified
-    // in a way that is not consistent with .expire()
-    // since the last call to .process().
+    // Call this after calling .expire() on the document, and before `process`
+    // on the same frame. It updates the tracking so the advanced chunk start
+    // index is not mistaken for a discontinuity, which would rebuild every
+    // retained tile.
     pub fn process_expiry(&mut self, document: &Document, _retain_time: f64) {
         // Remove clip graphics for deleted clips
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
@@ -164,13 +169,11 @@ impl DocumentGraphics {
             self.hovered.remove(&clip_id);
         }
 
-        if self.prev_document.added_clips(document).next().is_some() {
-            panic!("Clips added--expiry should not add clips");
-        }
-
         // Drop tiles that are entirely before the clip's new start time.
         for (clip_id, clip) in self.clips.iter_mut() {
-            let new_clip = document.clips.get(clip_id).unwrap();
+            let Some(new_clip) = document.clips.get(clip_id) else {
+                continue;
+            };
             let new_start_index = new_clip.chunks.start_index();
             let new_start_time = clip.descriptor.time(new_start_index as f64);
             while let Some(segment) = clip.segments.front() {
@@ -188,7 +191,15 @@ impl DocumentGraphics {
             clip.end_index = clip.end_index.max(new_start_index);
         }
 
-        self.prev_document = document.clone();
+        // Sync the previous document for the clips that already had graphics,
+        // but leave clips added since the last `process` (for example a
+        // recording that started on this tick) out of it so `process` still
+        // creates their graphics instead of silently skipping them.
+        let mut synced = document.clone();
+        for (clip_id, _) in self.prev_document.added_clips(document) {
+            synced.clips.remove(&clip_id);
+        }
+        self.prev_document = synced;
     }
 
     /// Memory counted for every clip's spectrogram, plus the current
@@ -1052,6 +1063,61 @@ mod tests {
         assert_eq!(initial_row(&base, 10), 10);
     }
 
+    #[test]
+    fn forwarding_expiry_removes_the_rebuild_trigger() {
+        let descriptor = test_descriptor(128, 2);
+        let chunk = crate::document::Chunk::new(RawIqSamples::CF32(Vec::new().into_boxed_slice()));
+        let mut active = crate::document::ActiveDocument::new();
+        let mut clip = crate::document::Clip {
+            descriptor: descriptor.clone(),
+            chunks: crate::chunked_deque::ChunkedDeque::new(),
+        };
+        for _ in 0..4 {
+            clip.chunks.push_back(chunk.clone());
+        }
+        active.document.clips.insert(0, std::sync::Arc::new(clip));
+
+        let previous = active.document.clone();
+        let retain_index = 2;
+        let retain_time = descriptor.time(retain_index as f64);
+        active.expire(retain_time);
+
+        let expired = active.document.clips.get(&0).unwrap();
+        let old = previous.clips.get(&0).unwrap();
+        assert_eq!(expired.chunks.start_index(), retain_index);
+        assert!(
+            !expired.chunks.is_continuation_of(&old.chunks),
+            "without forwarding, the advanced start index looks like a discontinuity"
+        );
+
+        // `process` compares against `prev_document`. After forwarding expiry
+        // the synced prev document no longer triggers the rebuild branch.
+        let mut graphics = DocumentGraphics::new();
+        graphics.prev_document = previous;
+        graphics.process_expiry(&active.document, retain_time);
+
+        assert!(
+            graphics
+                .prev_document
+                .modified_clips(&active.document)
+                .next()
+                .is_none(),
+            "the synced clip must not look modified"
+        );
+        assert!(
+            graphics
+                .prev_document
+                .added_clips(&active.document)
+                .next()
+                .is_none()
+        );
+        let synced = graphics.prev_document.clips.get(&0).unwrap();
+        assert!(
+            expired.chunks.is_continuation_of(&synced.chunks),
+            "the synced previous chunks are a continuation of the expired ones"
+        );
+    }
+
     fn gpu() -> Option<(Device, Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter =
@@ -1115,6 +1181,84 @@ mod tests {
     }
 
     #[test]
+    fn expiry_drops_old_tiles_without_rebuilding() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping expiry rebuild test");
+            return;
+        };
+
+        let descriptor = test_descriptor(128, 2);
+        let data: Box<[Complex<f32>]> = (0..descriptor.chunk_size)
+            .map(|_index| Complex::new(0.5, 0.0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let chunk = crate::document::Chunk::new(RawIqSamples::CF32(data));
+        let mut active = crate::document::ActiveDocument::new();
+        let mut clip = crate::document::Clip {
+            descriptor: descriptor.clone(),
+            chunks: crate::chunked_deque::ChunkedDeque::new(),
+        };
+        let total_chunks = SEGMENT_HEIGHT as usize + 4;
+        for _ in 0..total_chunks {
+            clip.chunks.push_back(chunk.clone());
+        }
+        active.document.clips.insert(0, std::sync::Arc::new(clip));
+
+        let mut graphics = DocumentGraphics::new();
+        graphics.process(&device, &queue, &active.document, &BTreeSet::new());
+        let end_before = graphics.clips.get(&0).unwrap().end_index;
+        let segments_before = graphics.clips.get(&0).unwrap().segments.len();
+        assert_eq!(segments_before, 2, "the clip should fill two tiles");
+        assert_eq!(graphics.rebuilds, 0);
+
+        // Expire through the end of the first tile.
+        let retain_index = SEGMENT_HEIGHT as isize + 1;
+        let retain_time = descriptor.time(retain_index as f64);
+        active.expire(retain_time);
+        assert_eq!(
+            active.document.clips.get(&0).unwrap().chunks.start_index(),
+            retain_index
+        );
+
+        graphics.process_expiry(&active.document, retain_time);
+        {
+            let tracked = graphics.clips.get(&0).unwrap();
+            assert_eq!(tracked.start_index, retain_index);
+            assert_eq!(
+                tracked.end_index, end_before,
+                "expiry does not change the clip's end index"
+            );
+            assert!(
+                tracked.segments.len() < segments_before,
+                "the expired tile should be dropped"
+            );
+        }
+        assert_eq!(graphics.rebuilds, 0, "process_expiry never rebuilds");
+
+        // The following frame must neither rebuild nor encode a retained
+        // chunk: only the new start index was forwarded.
+        graphics.process(&device, &queue, &active.document, &BTreeSet::new());
+        assert_eq!(
+            graphics.rebuilds, 0,
+            "forwarded expiry must not rebuild the clip"
+        );
+        let tracked = graphics.clips.get(&0).unwrap();
+        assert_eq!(
+            tracked.end_index, end_before,
+            "no retained chunk should be encoded again"
+        );
+        assert!(
+            tracked.segments.len() < segments_before,
+            "the retained tile is kept and the expired one is gone"
+        );
+
+        // A steady follow-up frame also stays rebuild-free.
+        graphics.process(&device, &queue, &active.document, &BTreeSet::new());
+        assert_eq!(graphics.rebuilds, 0);
+    }
+
+    #[test]
     fn changing_settings_rebuilds_tiles_without_stale_rows() {
         let _ = env_logger::builder().is_test(true).try_init();
         let Some((device, queue)) = gpu() else {
@@ -1158,6 +1302,10 @@ mod tests {
         let clip = document.clips.get_mut(&0).unwrap();
         std::sync::Arc::make_mut(clip).descriptor.fft_size = 256;
         graphics.process(&device, &queue, &document, &BTreeSet::new());
+        assert_eq!(
+            graphics.rebuilds, 1,
+            "a genuine settings change rebuilds the clip once"
+        );
 
         let after = graphics.clips.get(&0).unwrap();
         assert_eq!(after.fft_size, 256);

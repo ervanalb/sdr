@@ -549,6 +549,17 @@ impl eframe::App for SdrApp {
 
         // The GUI frontend is the only place that computes spectrogram tiles.
         // The core tick does not, so headless idling does no spectrogram work.
+        //
+        // A loop tick may have expired the document. Forward that to the
+        // graphics tracking before `process` so the advanced start index is
+        // not mistaken for a discontinuity and the retained tiles are not
+        // rebuilt. Document switches either ran before the tick (MCP commands)
+        // or replace `DocumentGraphics` below; the core clears the pending
+        // expiry when it replaces the document.
+        if let Some(retain_time) = self.core.take_pending_expiry() {
+            self.document_graphics
+                .process_expiry(&self.core.document.document, retain_time);
+        }
         self.document_graphics.process(
             &wgpu_render_state.device,
             &wgpu_render_state.queue,
