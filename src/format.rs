@@ -171,6 +171,131 @@ pub fn format_time(time: f64, precision: i32) -> String {
     format!("{:.*} s", (-precision).max(0) as usize, time)
 }
 
+/// Strip one leading sign from a delta and report the sign separately. The
+/// unit parsers reject negative magnitudes, so signed fields peel the sign
+/// first and then reuse the unsigned parser.
+fn split_sign(text: &str) -> (f64, &str) {
+    if let Some(rest) = text.strip_prefix('-') {
+        (-1.0, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (1.0, rest)
+    } else {
+        (1.0, text)
+    }
+}
+
+/// Parse a signed frequency delta, in Hz. Accepts the same unit suffixes as
+/// [`parse_frequency`] with an optional leading `+` or `-`, so `-250k` is
+/// -250 kHz while the unsigned frequency widget still rejects negatives.
+pub fn parse_frequency_delta(input: &str) -> Option<f64> {
+    let (sign, magnitude) = split_sign(input.trim());
+    Some(sign * parse_frequency(magnitude.trim())?)
+}
+
+/// Compact signed frequency delta using the shared unit thresholds.
+pub fn format_frequency_delta(delta: f64) -> String {
+    if !delta.is_finite() {
+        return UNSUPPORTED_FREQUENCY.to_string();
+    }
+    let sign = if delta.is_sign_negative() && delta != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    format!("{sign}{}", format_freq_compact(delta.abs()))
+}
+
+/// Display unit for a time delta stored in seconds. Deltas below one second
+/// use milliseconds, larger ones seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurationUnit {
+    Milliseconds,
+    Seconds,
+}
+
+impl DurationUnit {
+    pub fn select(delta: f64) -> Option<Self> {
+        if !delta.is_finite() {
+            return None;
+        }
+        Some(if delta.abs() < 1.0 {
+            Self::Milliseconds
+        } else {
+            Self::Seconds
+        })
+    }
+
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Milliseconds => "ms",
+            Self::Seconds => "s",
+        }
+    }
+
+    /// Seconds per one displayed unit.
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::Milliseconds => 1e-3,
+            Self::Seconds => 1.0,
+        }
+    }
+}
+
+/// Seconds per displayed unit for `delta`, defaulting to seconds for invalid
+/// values.
+pub fn duration_unit_scale(delta: f64) -> f64 {
+    DurationUnit::select(delta).map_or(1.0, DurationUnit::scale)
+}
+
+const UNSUPPORTED_DURATION: &str = "XXX s";
+
+/// Compact signed duration using milliseconds or seconds.
+pub fn format_duration_compact(delta: f64) -> String {
+    let Some(unit) = DurationUnit::select(delta) else {
+        return UNSUPPORTED_DURATION.to_string();
+    };
+    let sign = if delta.is_sign_negative() && delta != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    let text = trim_trailing_zeros(&format!("{:.3}", delta.abs() / unit.scale()));
+    format!("{sign}{text} {}", unit.suffix())
+}
+
+/// Parse a signed duration into seconds. Accepts a bare number in seconds or
+/// a case-insensitive `s`/`sec`/`ms`/`msec` suffix: `1.5`, `1500 ms`,
+/// `-0.25s`. Empty, malformed, negative-magnitude, and non-finite inputs are
+/// rejected; the sign is handled separately so deltas may be negative.
+pub fn parse_duration(input: &str) -> Option<f64> {
+    let (sign, rest) = split_sign(input.trim());
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let lowered = rest.to_ascii_lowercase();
+    let (number, multiplier) = if let Some(number) = lowered.strip_suffix("msec") {
+        (number, 1e-3)
+    } else if let Some(number) = lowered.strip_suffix("ms") {
+        (number, 1e-3)
+    } else if let Some(number) = lowered.strip_suffix("sec") {
+        (number, 1.0)
+    } else if let Some(number) = lowered.strip_suffix('s') {
+        (number, 1.0)
+    } else {
+        (lowered.as_str(), 1.0)
+    };
+    let number = number.trim();
+    if number.is_empty() {
+        return None;
+    }
+    let magnitude = number.parse::<f64>().ok()? * multiplier;
+    if !magnitude.is_finite() || magnitude < 0.0 {
+        return None;
+    }
+    Some(sign * magnitude)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +404,50 @@ mod tests {
     fn parser_accepts_zero() {
         assert_eq!(parse_frequency("0"), Some(0.0));
         assert_eq!(parse_frequency("0 Hz"), Some(0.0));
+    }
+
+    #[test]
+    fn signed_frequency_deltas_accept_units_and_negative_values() {
+        assert_eq!(parse_frequency_delta("-250k"), Some(-250e3));
+        assert_eq!(parse_frequency_delta("+1.09 GHz"), Some(1.09e9));
+        assert_eq!(parse_frequency_delta("500 kHz"), Some(500e3));
+        assert_eq!(parse_frequency_delta("0"), Some(0.0));
+        assert_eq!(parse_frequency_delta("-1.5e6"), Some(-1.5e6));
+        // The unsigned parser still rejects negatives.
+        assert_eq!(parse_frequency("-250k"), None);
+        for input in ["", "-", "+", "--1k", "nan", "-inf", "abc"] {
+            assert_eq!(parse_frequency_delta(input), None, "input {input:?}");
+        }
+
+        assert_eq!(format_frequency_delta(-250e3), "-250 kHz");
+        assert_eq!(format_frequency_delta(1.09e9), "1090 MHz");
+        assert_eq!(format_frequency_delta(0.0), "0 Hz");
+        // Negative zero must not print a sign.
+        assert_eq!(format_frequency_delta(-0.0), "0 Hz");
+        assert_eq!(format_frequency_delta(f64::NAN), "XXX Hz");
+    }
+
+    #[test]
+    fn duration_deltas_use_milliseconds_and_seconds() {
+        assert_eq!(parse_duration("1.5"), Some(1.5));
+        assert_eq!(parse_duration("1.5 s"), Some(1.5));
+        assert_eq!(parse_duration("1500ms"), Some(1.5));
+        assert_eq!(parse_duration(" 250 msec "), Some(0.25));
+        assert_eq!(parse_duration("-0.5s"), Some(-0.5));
+        assert_eq!(parse_duration("-500 ms"), Some(-0.5));
+        assert_eq!(parse_duration("0"), Some(0.0));
+        for input in ["", "-", "+", "s", "ms", "--1s", "nan", "inf", "-inf", "abc"] {
+            assert_eq!(parse_duration(input), None, "input {input:?}");
+        }
+
+        assert_eq!(format_duration_compact(0.5), "500 ms");
+        assert_eq!(format_duration_compact(1.5), "1.5 s");
+        assert_eq!(format_duration_compact(-0.5), "-500 ms");
+        assert_eq!(format_duration_compact(0.0), "0 ms");
+        assert_eq!(format_duration_compact(-0.0), "0 ms");
+        assert_eq!(format_duration_compact(f64::NAN), "XXX s");
+        assert_eq!(duration_unit_scale(-0.5), 1e-3);
+        assert_eq!(duration_unit_scale(1.5), 1.0);
+        assert_eq!(duration_unit_scale(f64::NAN), 1.0);
     }
 }

@@ -309,8 +309,8 @@ enum DragAxis {
 impl DragAxis {
     fn label(self) -> &'static str {
         match self {
-            DragAxis::Time => "Δ time (s):",
-            DragAxis::Frequency => "Δ frequency (Hz):",
+            DragAxis::Time => "Δ time:",
+            DragAxis::Frequency => "Δ frequency:",
         }
     }
 
@@ -344,13 +344,10 @@ struct ClipDragState {
     /// Pointer position where the primary press started.
     press_pos: egui::Pos2,
     axis: Option<DragAxis>,
-    /// Signed delta in document units on the locked axis.
+    /// Signed delta in document units on the locked axis. The popup's
+    /// unit-aware widget edits this directly.
     delta: f64,
     phase: DragPhase,
-    /// Numeric editor contents.
-    text: String,
-    /// The numeric field currently holds text that is not a finite number.
-    invalid: bool,
     /// Where the popup should be drawn (last pointer position while dragging).
     anchor: egui::Pos2,
     focus_requested: bool,
@@ -407,18 +404,12 @@ fn preview_descriptor(original: &ClipDescriptor, axis: DragAxis, delta: f64) -> 
     preview
 }
 
-fn parse_drag_delta(text: &str) -> Option<f64> {
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
-}
-
-/// A commit is a no-op when there is no locked axis, the input is invalid or
-/// non-finite, or the delta is exactly zero (which must not touch the document
-/// or restart analysis).
+/// A commit is a no-op when there is no locked axis, the delta is non-finite,
+/// or the delta is exactly zero (which must not touch the document or restart
+/// analysis). The unit-aware field rejects malformed text, so an invalid typed
+/// value can never reach here.
 fn drag_commit_decision(state: &ClipDragState) -> DragCommitDecision {
-    if state.invalid || state.axis.is_none() || !state.delta.is_finite() || state.delta == 0.0 {
+    if state.axis.is_none() || !state.delta.is_finite() || state.delta == 0.0 {
         DragCommitDecision::NoOp
     } else {
         DragCommitDecision::Apply
@@ -436,22 +427,6 @@ fn can_start_clip_drag(
     !drag_open && !playback_enabled && !clip_active && owns_press
 }
 
-fn format_drag_delta(delta: f64) -> String {
-    let mut text = format!("{delta:.6}");
-    if text.contains('.') {
-        while text.ends_with('0') {
-            text.pop();
-        }
-        if text.ends_with('.') {
-            text.pop();
-        }
-    }
-    if text == "-0" {
-        text = "0".to_string();
-    }
-    text
-}
-
 /// Draw the pointer-following delta editor. The popup is on the tooltip layer,
 /// above the canvas backdrop, so its own widgets keep pointer priority.
 fn clip_drag_popup(
@@ -467,7 +442,6 @@ fn clip_drag_popup(
     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
 
     let popup_id = ui.scope_id().with(("clip_drag_popup", state.clip_id));
-    let text_id = ui.scope_id().with(("clip_drag_popup_text", state.clip_id));
     let mut accept = false;
     let mut cancel = false;
     let mut lost_focus = false;
@@ -483,31 +457,20 @@ fn clip_drag_popup(
                 .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(axis.label());
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut state.text)
-                        .id(text_id)
-                        .desired_width(110.0),
-                );
+                let response = match axis {
+                    DragAxis::Time => ui.add(sdr::ui::duration_delta_drag_value(&mut state.delta)),
+                    DragAxis::Frequency => {
+                        ui.add(sdr::ui::frequency_delta_drag_value(&mut state.delta))
+                    }
+                };
                 if !state.focus_requested {
                     response.request_focus();
                     state.focus_requested = true;
-                }
-                if response.changed() {
-                    match parse_drag_delta(&state.text) {
-                        Some(value) => {
-                            state.delta = value;
-                            state.invalid = false;
-                        }
-                        None => state.invalid = true,
-                    }
                 }
                 lost_focus = response.lost_focus();
                 accept = ui.button("Apply").clicked();
                 cancel = ui.button("Cancel").clicked();
             });
-            if state.invalid {
-                ui.colored_label(ui.visuals().error_fg_color, "Enter a finite number.");
-            }
                 });
         });
 
@@ -1304,14 +1267,12 @@ pub fn ui(
         DragPopupOutcome::None => {}
         DragPopupOutcome::Reject => clip_drag_state = None,
         DragPopupOutcome::Accept | DragPopupOutcome::ClickAway => {
-            // Invalid input blocks commit and keeps the popup open. The
-            // click-away was still consumed by the backdrop.
-            let can_commit = clip_drag_state.as_ref().is_some_and(|state| !state.invalid);
-            if can_commit {
-                let state = clip_drag_state.take().expect("checked above");
-                if commit_clip_drag(document, analysis, &state) {
-                    document_changed = true;
-                }
+            // The unit-aware field rejects malformed text, so any state here
+            // holds a finite delta. Commit is still a no-op for zero.
+            if let Some(state) = clip_drag_state.take()
+                && commit_clip_drag(document, analysis, &state)
+            {
+                document_changed = true;
             }
         }
     }
@@ -1469,8 +1430,6 @@ pub fn ui(
                         axis: None,
                         delta: 0.0,
                         phase: DragPhase::Dragging,
-                        text: String::new(),
-                        invalid: false,
                         anchor: press_pos,
                         focus_requested: false,
                     });
@@ -1478,7 +1437,7 @@ pub fn ui(
             }
 
             // Move the preview while the button is down, then hand control to
-            // the popup's numeric field after release. The document is not
+            // the popup's unit-aware field after release. The document is not
             // touched here: analysis only restarts once, on commit.
             let primary_down = ui.input(|i| i.pointer.primary_down());
             if let Some(state) = clip_drag_state.as_mut()
@@ -1498,13 +1457,10 @@ pub fn ui(
                                 viewport.scale_y,
                             );
                             state.anchor = pointer;
-                            state.text = format_drag_delta(state.delta);
                         }
                     }
                     if !primary_down {
                         state.phase = DragPhase::Editing;
-                        state.text = format_drag_delta(state.delta);
-                        state.invalid = false;
                     }
                 }
 
@@ -1730,7 +1686,7 @@ mod tests {
         assert!(commit_clip_drag(
             &mut document,
             &mut analysis,
-            &drag_state(Some(DragAxis::Time), 1.5, false),
+            &drag_state(Some(DragAxis::Time), 1.5),
         ));
         let clip = document.document.clips.get(&1).unwrap();
         assert_eq!(
@@ -1742,7 +1698,7 @@ mod tests {
         assert!(!commit_clip_drag(
             &mut document,
             &mut analysis,
-            &drag_state(Some(DragAxis::Time), 0.0, false),
+            &drag_state(Some(DragAxis::Time), 0.0),
         ));
     }
 
@@ -1758,7 +1714,7 @@ mod tests {
         }
     }
 
-    fn drag_state(axis: Option<DragAxis>, delta: f64, invalid: bool) -> ClipDragState {
+    fn drag_state(axis: Option<DragAxis>, delta: f64) -> ClipDragState {
         ClipDragState {
             clip_id: 1,
             document_epoch: 0,
@@ -1767,8 +1723,6 @@ mod tests {
             axis,
             delta,
             phase: DragPhase::Editing,
-            text: format_drag_delta(delta),
-            invalid,
             anchor: egui::pos2(10.0, 10.0),
             focus_requested: true,
         }
@@ -1822,38 +1776,54 @@ mod tests {
     }
 
     #[test]
-    fn zero_delta_and_invalid_input_are_commit_no_ops() {
+    fn zero_and_non_finite_deltas_are_commit_no_ops() {
         assert_eq!(
-            drag_commit_decision(&drag_state(Some(DragAxis::Time), 1.0, false)),
+            drag_commit_decision(&drag_state(Some(DragAxis::Time), 1.0)),
             DragCommitDecision::Apply
         );
         assert_eq!(
-            drag_commit_decision(&drag_state(Some(DragAxis::Time), 0.0, false)),
+            drag_commit_decision(&drag_state(Some(DragAxis::Time), 0.0)),
             DragCommitDecision::NoOp
         );
         assert_eq!(
-            drag_commit_decision(&drag_state(Some(DragAxis::Time), -0.0, false)),
+            drag_commit_decision(&drag_state(Some(DragAxis::Time), -0.0)),
             DragCommitDecision::NoOp
         );
         assert_eq!(
-            drag_commit_decision(&drag_state(Some(DragAxis::Frequency), f64::NAN, false)),
+            drag_commit_decision(&drag_state(Some(DragAxis::Frequency), f64::NAN)),
             DragCommitDecision::NoOp
         );
         assert_eq!(
-            drag_commit_decision(&drag_state(Some(DragAxis::Time), 1.0, true)),
-            DragCommitDecision::NoOp
-        );
-        assert_eq!(
-            drag_commit_decision(&drag_state(None, 1.0, false)),
+            drag_commit_decision(&drag_state(None, 1.0)),
             DragCommitDecision::NoOp
         );
 
         // A zero delta produces no value at all, so the document is untouched.
-        assert!(drag_commit_value(&drag_state(Some(DragAxis::Time), 0.0, false)).is_none());
-        let value = drag_commit_value(&drag_state(Some(DragAxis::Time), 1.0, false))
-            .expect("nonzero delta commits");
-        assert_eq!(value.reference_time, drag_original().reference_time + 1.0);
-        assert_eq!(value.frequency, drag_original().frequency);
+        assert!(drag_commit_value(&drag_state(Some(DragAxis::Time), 0.0)).is_none());
+    }
+
+    #[test]
+    fn unit_aware_delta_values_commit_on_both_axes() {
+        let time = drag_commit_value(&drag_state(Some(DragAxis::Time), 1.5))
+            .expect("nonzero time delta commits");
+        assert_eq!(
+            time.reference_time,
+            drag_original().reference_time + 1.5
+        );
+        assert_eq!(time.frequency, drag_original().frequency);
+
+        let frequency = drag_commit_value(&drag_state(Some(DragAxis::Frequency), -250e3))
+            .expect("nonzero frequency delta commits");
+        assert_eq!(frequency.frequency, drag_original().frequency - 250e3);
+        assert_eq!(frequency.reference_time, drag_original().reference_time);
+
+        // The unit-aware parser output feeds the same delta field: -250 kHz
+        // entered as text is the same commit value.
+        let parsed = sdr::format::parse_frequency_delta("-250 kHz").expect("parses");
+        let frequency_from_text =
+            drag_commit_value(&drag_state(Some(DragAxis::Frequency), parsed))
+                .expect("parsed delta commits");
+        assert_eq!(frequency_from_text, frequency);
     }
 
     #[test]
@@ -1863,19 +1833,6 @@ mod tests {
         assert!(!can_start_clip_drag(false, true, false, true));
         assert!(!can_start_clip_drag(false, false, true, true));
         assert!(!can_start_clip_drag(false, false, false, false));
-    }
-
-    #[test]
-    fn numeric_delta_parsing_rejects_non_finite_input() {
-        assert_eq!(parse_drag_delta(" 1.5 "), Some(1.5));
-        assert_eq!(parse_drag_delta("-250000"), Some(-250000.0));
-        assert_eq!(parse_drag_delta("nan"), None);
-        assert_eq!(parse_drag_delta("inf"), None);
-        assert_eq!(parse_drag_delta(""), None);
-        assert_eq!(parse_drag_delta("abc"), None);
-
-        assert_eq!(format_drag_delta(1.5), "1.5");
-        assert_eq!(format_drag_delta(-0.0), "0");
     }
 
     #[test]

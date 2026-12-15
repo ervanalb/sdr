@@ -1,4 +1,7 @@
-use crate::format::{format_freq_compact, frequency_unit_scale, parse_frequency};
+use crate::format::{
+    duration_unit_scale, format_duration_compact, format_freq_compact, format_frequency_delta,
+    frequency_unit_scale, parse_duration, parse_frequency, parse_frequency_delta,
+};
 
 /// Fraction of the currently displayed frequency unit moved per logical pixel
 /// of drag. At 0.01, roughly 100 px moves one displayed unit, and the step
@@ -30,6 +33,49 @@ pub fn frequency_drag_value<'a>(
 /// Derived from the displayed unit so the step tracks the prefix shown.
 pub fn frequency_drag_speed(freq: f64) -> f64 {
     frequency_unit_scale(freq) * FREQUENCY_DRAG_UNIT_FRACTION
+}
+
+/// A signed, unit-aware frequency delta widget for a value stored in Hz.
+///
+/// Unlike [`frequency_drag_value`], the value is a delta: negative values and
+/// a leading sign are accepted. Typed input uses the same suffixes as the
+/// frequency widget; malformed text is rejected by the parser and cannot
+/// become the committed delta. The drag speed tracks the magnitude's displayed
+/// unit.
+pub fn frequency_delta_drag_value<'a>(value: &'a mut f64) -> egui::DragValue<'a> {
+    let speed = frequency_delta_drag_speed(*value);
+    egui::DragValue::new(value)
+        .speed(speed)
+        .max_decimals(3)
+        .custom_formatter(|value, _| format_frequency_delta(value))
+        .custom_parser(parse_frequency_delta)
+}
+
+/// Drag speed in Hz per logical pixel for a signed frequency delta.
+pub fn frequency_delta_drag_speed(delta: f64) -> f64 {
+    frequency_unit_scale(delta.abs()) * FREQUENCY_DRAG_UNIT_FRACTION
+}
+
+/// Fraction of the displayed time unit moved per logical pixel of drag.
+pub const DURATION_DRAG_UNIT_FRACTION: f64 = 0.01;
+
+/// A signed, unit-aware duration delta widget for a value stored in seconds.
+///
+/// The displayed unit switches between milliseconds and seconds; typed input
+/// accepts both with a `ms`/`msec`/`s`/`sec` suffix or a bare number in
+/// seconds. Malformed text is rejected and cannot become the committed delta.
+pub fn duration_delta_drag_value<'a>(value: &'a mut f64) -> egui::DragValue<'a> {
+    let speed = duration_delta_drag_speed(*value);
+    egui::DragValue::new(value)
+        .speed(speed)
+        .max_decimals(3)
+        .custom_formatter(|value, _| format_duration_compact(value))
+        .custom_parser(parse_duration)
+}
+
+/// Drag speed in seconds per logical pixel for a signed duration delta.
+pub fn duration_delta_drag_speed(delta: f64) -> f64 {
+    duration_unit_scale(delta.abs()) * DURATION_DRAG_UNIT_FRACTION
 }
 
 pub fn paint_elided_text(
@@ -252,5 +298,29 @@ mod tests {
         assert_eq!(frequency_drag_speed(-1.0), FREQUENCY_DRAG_UNIT_FRACTION);
         assert_eq!(frequency_drag_speed(f64::NAN), FREQUENCY_DRAG_UNIT_FRACTION);
         assert_eq!(frequency_drag_speed(1e12), FREQUENCY_DRAG_UNIT_FRACTION);
+    }
+
+    #[test]
+    fn delta_drag_speeds_track_the_displayed_magnitude_unit() {
+        assert_eq!(
+            frequency_delta_drag_speed(-250e3),
+            frequency_drag_speed(250e3)
+        );
+        assert_eq!(
+            frequency_delta_drag_speed(-1.09e9),
+            frequency_drag_speed(1.09e9)
+        );
+        assert_eq!(
+            duration_delta_drag_speed(-0.5),
+            DURATION_DRAG_UNIT_FRACTION * 1e-3
+        );
+        assert_eq!(
+            duration_delta_drag_speed(1.5),
+            DURATION_DRAG_UNIT_FRACTION
+        );
+        assert_eq!(
+            duration_delta_drag_speed(f64::NAN),
+            DURATION_DRAG_UNIT_FRACTION
+        );
     }
 }
