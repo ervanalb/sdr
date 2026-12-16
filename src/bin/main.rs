@@ -96,12 +96,14 @@ impl SdrApp {
 
         // Preferences are system-level; the core loads them and applies the
         // targets to clips created from now on.
+        let spectrogram_store = sdr::spectrogram_pipeline::SpectrogramStore::new();
         let core = Core::new(
             AppMode::Gui,
             Some(Box::new(Hardware::new())),
-            Some(sdr::analysis::Analysis::new(
+            Some(sdr::analysis::Analysis::new_with_store(
                 wgpu_render_state.device.clone(),
                 wgpu_render_state.queue.clone(),
+                Some(spectrogram_store.clone()),
             )),
             PreferencesStore::system(),
         );
@@ -131,7 +133,7 @@ impl SdrApp {
             core,
             command_receiver,
             seen_document_epoch,
-            document_graphics: DocumentGraphics::new(),
+            document_graphics: DocumentGraphics::new_with_store(Some(spectrogram_store)),
             processor_graphics: ProcessorGraphics::new(),
             loop_confirmation_pending: None,
             bands_info,
@@ -251,9 +253,10 @@ impl SdrApp {
                 ui.separator();
                 ui.heading("Latency");
                 ui.label(
-                    "Maximum IQ span grouped into one GPU submission. Larger batches \
-                     reduce submission and readback overhead at the cost of latency and \
-                     per-batch GPU memory; signal quality is unchanged.",
+                    "Approximate IQ span per batch for the independent processor and \
+                     spectrogram streams. Batch boundaries quantize to each stream's FFT; \
+                     larger targets reduce submission and readback overhead at the cost of \
+                     latency and per-batch GPU memory. Signal quality is unchanged.",
                 );
                 let mut latency_seconds = self.core.preferences.processing_batch_target_ms * 1e-3;
                 let response = ui.add(sdr::ui::duration_drag_value(
@@ -1840,7 +1843,7 @@ fn reset_gui_document_state(
     clip_settings_window_open: &mut bool,
     document_switch_error: &mut Option<String>,
 ) {
-    *document_graphics = DocumentGraphics::new();
+    document_graphics.reset_document_state();
     *processor_graphics = ProcessorGraphics::new();
     *loop_confirmation_pending = None;
     *clip_settings_error = None;

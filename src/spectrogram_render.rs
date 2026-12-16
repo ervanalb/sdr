@@ -1,9 +1,11 @@
 //! Headless spectrogram PNG rendering for a clip.
 //!
-//! The renderer reuses the classic path: raw retained IQ chunks are fed
-//! through wgpu-sdr's [`Spectrogram`] and [`SpectrumAverager`] with the clip's
-//! baked `fft_size` and `averaging_count`, exactly as `DocumentGraphics` does.
-//! The resulting averaged power rows are read back, resampled to the requested
+//! The renderer feeds raw retained IQ chunks through wgpu-sdr's
+//! [`Spectrogram`] and [`SpectrumAverager`] with the clip's baked `fft_size`
+//! and `averaging_count`, matching the live pipeline's transforms. Offline
+//! export batches whole display rows for simplicity; the live pipeline uses
+//! the global processing cadence with a carry buffer for partial rows. The
+//! resulting averaged power rows are read back, resampled to the requested
 //! image size and painted with the waterfall shader's jet colormap and dB
 //! normalization.
 //!

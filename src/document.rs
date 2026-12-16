@@ -258,10 +258,10 @@ pub const MAX_LOADED_ID: usize = 1 << 24;
 /// Largest loaded `averaging_count` the spectrum averager can represent.
 ///
 /// `SpectrumAverager::new` takes the group size as a `u32` and rejects larger
-/// values; `ClipGraphics` unwraps that result. The device-aware check in
-/// [`ActiveDocument::validate_for_device`] is the primary guard, but a loader
-/// without a device must still never accept a value that would panic on the
-/// first graphics frame.
+/// values; the spectrogram pipeline creates it when a clip stream starts. The
+/// device-aware check in [`ActiveDocument::validate_for_device`] is the primary
+/// guard, but a loader without a device must still never accept a value that
+/// would panic on the first processed batch.
 pub const MAX_LOADED_AVERAGING_COUNT: usize = u32::MAX as usize;
 
 fn v2_header(payload_len: u64) -> [u8; HEADER_LEN as usize] {
@@ -818,11 +818,12 @@ impl ActiveDocument {
     }
 
     /// Validate every loaded clip's baked spectrogram settings against the
-    /// device storage-buffer limit that `ClipGraphics` allocates under.
+    /// device storage-buffer limit that the spectrogram pipeline allocates
+    /// under.
     ///
     /// The static descriptor validation only checks format rules; this is the
     /// boundary that keeps a crafted `fft_size`/`averaging_count` from reaching
-    /// `ClipGraphics::new` and panicking there.
+    /// the worker pipeline and panicking there.
     pub fn validate_for_device(
         &self,
         max_storage_buffer_binding_size: u64,

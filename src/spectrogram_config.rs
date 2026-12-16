@@ -166,9 +166,11 @@ pub fn resolve_averaging_count(target_megabytes_per_second_per_msps: f64) -> usi
     count.round().max(1.0) as usize
 }
 
-/// Batch shape used by `ClipGraphics` for an averaging count: the number of
-/// FFT chunks per batch, the resulting spectra per batch, and the number of
-/// averaged display rows per batch.
+/// Row-aligned batch shape for an averaging count: the number of FFT chunks
+/// per batch, the resulting spectra per batch, and the number of averaged
+/// display rows per batch. Offline PNG export and the conservative settings
+/// buffer check use this shape; the live pipeline sizes batches from the
+/// global processing cadence instead.
 pub fn batch_grouping(averaging_count: usize) -> (usize, usize, usize) {
     let frames_per_row = averaging_count.max(1);
     // Make each batch emit a whole number of display rows. An even row uses
@@ -203,10 +205,11 @@ pub fn max_fft_size_for_device(max_storage_buffer_binding_size: u64) -> usize {
 /// GPU memory allocated for one clip's spectrogram, split by accounting
 /// category.
 ///
-/// Basis: the storage buffers `ClipGraphics` allocates (waterfall tiles plus
-/// the input, spectrum, two scratch, averaged, quantile output, and adaptive
-/// level buffers) and the buffers internal to the wgpu-sdr `Spectrogram`
-/// processor (window, twiddle table, and overlap state) when it exists.
+/// Basis: the storage buffers the spectrogram pipeline allocates (waterfall
+/// tiles plus spectrum, two scratch, combined, carry, averaged, quantile
+/// output, and adaptive level buffers) and the buffers internal to the
+/// wgpu-sdr `Spectrogram` processor (window, twiddle table, and overlap state)
+/// when it exists.
 ///
 /// Excluded: pipelines, bind groups, shader modules, textures, the CPU-side
 /// sample queue and readback vector, the waterfall renderer, and every other
@@ -250,14 +253,15 @@ pub fn tile_bytes(fft_size: usize) -> u64 {
         .saturating_mul(TILE_POWER_BYTES)
 }
 
-/// Bytes in the per-clip working buffers for one `(fft_size, averaging_count)`.
-///
-/// Mirrors `ClipGraphics::new`: input (`batch_fft_chunks * fft * complex`),
-/// spectrum output (`spectra_per_batch * fft * f32`), two scratch buffers
+/// Estimated per-clip working buffer bytes for one
+/// `(fft_size, averaging_count)` using the row-aligned offline/calibration
+/// batch shape: input (`batch_fft_chunks * fft * complex`), spectrum output
+/// (`spectra_per_batch * fft * f32`), two scratch buffers
 /// (`spectra_per_batch * fft * complex` each), averaged rows
 /// (`groups_per_batch * fft * f32`), the quantile output
 /// (`groups_per_batch * 2 * f32`), and the GPU-resident level buffer
-/// ([`LEVEL_BUFFER_BYTES`]).
+/// ([`LEVEL_BUFFER_BYTES`]). The live pipeline's actual working set is
+/// reported by its published clip views.
 pub fn working_buffer_bytes(fft_size: usize, averaging_count: usize) -> u64 {
     let (batch_fft_chunks, spectra_per_batch, groups_per_batch) =
         batch_grouping(averaging_count.max(1));
@@ -459,9 +463,10 @@ fn check_limit(
     }
 }
 
-/// Validate explicit per-clip settings against the format rules and the GPU
-/// buffers `ClipGraphics` will allocate. All-or-nothing callers validate every
-/// selected clip before mutating any of them.
+/// Conservatively validate explicit per-clip settings against the format
+/// rules and the GPU storage-buffer limits of a row-aligned spectrogram
+/// batch. All-or-nothing callers validate every selected clip before mutating
+/// any of them.
 pub fn validate_spectrogram_settings(
     fft_size: usize,
     averaging_count: usize,
@@ -487,7 +492,7 @@ pub fn validate_spectrogram_settings(
         return Err(SpectrogramSettingError::BatchInvariant { averaging_count });
     }
 
-    // Mirror the storage buffers created by ClipGraphics.
+    // Bound the row-aligned spectrogram storage buffers.
     let tile = checked_bytes(&[SEGMENT_HEIGHT as usize, fft_size, TILE_POWER_BYTES as usize])?;
     check_limit("waterfall tile", tile, max_storage_buffer_binding_size)?;
     let input = checked_bytes(&[batch_fft_chunks, fft_size, COMPLEX_F32_BYTES as usize])?;

@@ -127,7 +127,7 @@ not implemented; the optional `mode` field from ticket 0017 is not accepted.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, and the effective bounded batch target. |
+| `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, and the effective bounded processing cadence target shared by the independent processor and spectrogram streams. |
 | `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processing_batch_target_ms?` | Updated preferences. |
 
 ## GUI-to-tool coverage matrix

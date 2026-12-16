@@ -1967,7 +1967,7 @@ pub fn tools() -> Value {
                 json!({
                     "target_bin_width_hz": { "type": "number", "description": "Target spectrogram bin width in Hz." },
                     "averaging_count": { "type": "integer", "minimum": 1, "description": "Number of STFT frames averaged into each display row." },
-                    "processing_batch_target_ms": { "type": "number", "description": "Maximum IQ span grouped into one GPU submission, in milliseconds (5-200). Scheduling only; never changes DSP output." },
+                    "processing_batch_target_ms": { "type": "number", "description": "Approximate IQ span per batch for the independent processor and spectrogram streams, in milliseconds (5-200), quantized to each stream's FFT. Scheduling only; never changes DSP output." },
                 }),
                 json!([]),
             ),

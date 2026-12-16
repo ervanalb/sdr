@@ -1,8 +1,10 @@
 pub mod analysis;
 pub mod audio;
 pub mod band_info;
+pub mod batch;
 pub mod channel_plan;
 pub mod chunked_deque;
+pub mod clip_pipeline;
 pub mod clipboard;
 pub mod core;
 pub mod document;
@@ -20,6 +22,7 @@ pub mod processor;
 pub mod processor_graphics;
 pub mod spectrogram_config;
 pub mod spectrogram_levels;
+pub mod spectrogram_pipeline;
 pub mod spectrogram_render;
 pub mod ui;
 pub mod ui_glyphs;

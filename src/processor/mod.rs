@@ -2,8 +2,8 @@ pub mod fm;
 use fm::FmProcessorParameters;
 
 use crate::{
+    batch::IqFormat,
     document::{ClipDescriptor, ClipId},
-    hardware::RawIqSamples,
     ui::Viewport,
 };
 use serde::{Deserialize, Serialize};
@@ -158,17 +158,34 @@ impl ProcessorParameters {
     }
 }
 
+/// One uploaded GPU input batch shared by the clip's processor channels.
+///
+/// The samples are already in `buffer` at offset zero. A processor reads only
+/// the whole FFT chunks that fit in `samples`; bytes past the last complete
+/// chunk remain in the pipeline's remainder buffer.
+pub struct BatchInput<'a> {
+    pub buffer: &'a wgpu::Buffer,
+    pub format: IqFormat,
+    pub samples: u64,
+    pub start_time: f64,
+    /// Reset the shared front end before this batch (the first batch of a
+    /// late-join replay). Subsequent replay and live batches continue its state.
+    pub reset_front_end: bool,
+}
+
 pub trait Processor: Send {
     fn reset(&mut self);
     fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor);
-    fn process_chunk(&mut self, clip_id: ClipId, index: isize, data: &RawIqSamples);
 
-    /// Submit and read back any work queued by `process_chunk`.
+    /// Register this processor's channel as a participant in `batch`.
     ///
-    /// The analysis loop calls this when it has caught up with the document.
-    /// Implementations that do all their work synchronously can leave the
-    /// default empty implementation.
-    fn flush(&mut self) {}
+    /// The processor stream uploads each batch to its input buffer once,
+    /// calls `begin_batch` for every participating processor, then calls
+    /// `flush_clip` to submit the shared STFT and all channels together.
+    fn begin_batch(&mut self, clip_id: ClipId, batch: &BatchInput<'_>);
+
+    /// Submit and read back the pending clip batch for this processor.
+    fn flush_clip(&mut self, clip_id: ClipId);
 
     fn end_clip(&mut self, clip_id: ClipId);
 }
