@@ -3,9 +3,9 @@
 //! The included processors are [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
-//! [`RowQuantiles`], and [`FmDemodulator`]. They share FFT stage rendering,
-//! input readers, buffer validation, and other low-level plumbing through the
-//! private helpers in this module.
+//! [`RowQuantiles`], [`FmDemodulator`], [`AmDemodulator`], and [`RealGain`].
+//! They share FFT stage rendering, input readers, buffer validation, and other
+//! low-level plumbing through the private helpers in this module.
 //!
 //! A processor owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
@@ -27,6 +27,8 @@
 //! | [`SpectrumAverager`]     | real `f32` rows                | group-averaged real `f32` rows    |
 //! | [`RowQuantiles`]         | real `f32` power rows          | low/high dB levels per row        |
 //! | [`FmDemodulator`]        | complex `f32` baseband         | real frequency deviation          |
+//! | [`AmDemodulator`]        | complex `f32` baseband         | real magnitude                    |
+//! | [`RealGain`]             | real `f32`                     | real `f32` with AGC and DC removal |
 //!
 //! Each processor's module documentation has an overview, an example, and its
 //! exact buffer contract.
@@ -85,7 +87,9 @@
 //! region must also fit within the device's
 //! [`max_storage_buffer_binding_size`](wgpu::Limits::max_storage_buffer_binding_size).
 
+pub mod am;
 pub mod fm;
+pub mod gain;
 pub mod istft;
 pub mod real_istft;
 pub mod real_stft;
@@ -98,7 +102,9 @@ pub mod spectrogram;
 pub mod spectrum_average;
 pub mod stft;
 
+pub use am::AmDemodulator;
 pub use fm::FmDemodulator;
+pub use gain::RealGain;
 pub use istft::Istft;
 pub use real_istft::RealIstft;
 pub use real_stft::RealStft;

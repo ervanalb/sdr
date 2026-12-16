@@ -18,7 +18,7 @@ use crate::{
     preferences::normalize_processing_batch_target_ms,
 };
 
-/// FM processing uses a fixed target FFT bin width independent of the
+/// Demodulator processing uses a fixed target FFT bin width independent of the
 /// spectrogram settings.
 pub const FM_TARGET_BIN_SIZE: f64 = 2.5e3;
 
@@ -52,7 +52,7 @@ impl IqFormat {
     }
 }
 
-/// FFT size of the FM shared front-end STFT for a clip sample rate.
+/// FFT size of the shared demodulator front-end STFT for a clip sample rate.
 pub fn fm_stft_fft_size(sample_rate: f64) -> usize {
     if !sample_rate.is_finite() || sample_rate <= 0.0 {
         return 4;
@@ -64,8 +64,8 @@ pub fn fm_stft_fft_size(sample_rate: f64) -> usize {
     (min_fft as usize).next_power_of_two().max(4)
 }
 
-/// Input quantum in samples for a clip's processor cadence: whole FM shared
-/// STFT chunks.
+/// Input quantum in samples for a clip's processor cadence: whole shared
+/// demodulator STFT chunks.
 pub fn processor_quantum_samples(descriptor: &ClipDescriptor) -> usize {
     fm_stft_fft_size(descriptor.sample_rate).max(1)
 }

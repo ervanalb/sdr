@@ -93,7 +93,7 @@
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
 //! by the processor and is not part of the `encode` signature.
 //!
-//! Twelve processors are included. The complex [`Stft`], [`Spectrogram`],
+//! Fourteen processors are included. The complex [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering, input
 //! readers, and GPU plumbing. The spectrogram reduces each spectral sample to
 //! its raw power; the reassigned variant computes two extra FFTs and emits
@@ -114,7 +114,9 @@
 //! real stream by cubic interpolation.
 //!
 //! [`FmDemodulator`] turns a complex baseband stream into real
-//! frequency-deviation samples.
+//! frequency-deviation samples, and [`AmDemodulator`] turns one into real
+//! magnitude samples. [`RealGain`] applies first-order automatic gain control
+//! and DC removal to a real stream.
 //!
 //! Three simple, FFT-free processors round out the set: [`RowPowerSum`]
 //! reduces each row of a complex block to its total power,
@@ -136,7 +138,8 @@ pub mod slice;
 pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
-    FmDemodulator, Istft, RealIstft, RealResampler, RealStft, ReassignedSpectrogram, Resampler,
-    RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, Stft,
+    AmDemodulator, FmDemodulator, Istft, RealGain, RealIstft, RealResampler, RealStft,
+    ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines,
+    SpectrumAverager, Stft,
 };
 pub use slice::{TypedBufferSlice, TypedElement};

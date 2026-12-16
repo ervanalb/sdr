@@ -1,4 +1,7 @@
+pub mod am;
+mod demod;
 pub mod fm;
+use am::AmProcessorParameters;
 use fm::FmProcessorParameters;
 
 use crate::{
@@ -30,6 +33,7 @@ pub fn new_processor_group() -> ProcessorGroup {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SpecificProcessorParameters {
     Fm(FmProcessorParameters),
+    Am(AmProcessorParameters),
 }
 
 impl SpecificProcessorParameters {
@@ -41,6 +45,7 @@ impl SpecificProcessorParameters {
     ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
         match self {
             SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue, group),
+            SpecificProcessorParameters::Am(p) => p.create_processor(device, queue, group),
         }
     }
 
@@ -48,20 +53,27 @@ impl SpecificProcessorParameters {
     pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
         match self {
             SpecificProcessorParameters::Fm(p) => p.draw_setup(ui),
+            SpecificProcessorParameters::Am(p) => p.draw_setup(ui),
         }
     }
 
     /// Get a list of available processor types
     pub fn available_types() -> Vec<(&'static str, fn() -> Self)> {
-        vec![("FM Demodulator", || {
-            SpecificProcessorParameters::Fm(FmProcessorParameters::default())
-        })]
+        vec![
+            ("FM Demodulator", || {
+                SpecificProcessorParameters::Fm(FmProcessorParameters::default())
+            }),
+            ("AM Demodulator", || {
+                SpecificProcessorParameters::Am(AmProcessorParameters::default())
+            }),
+        ]
     }
 
     /// Get the display name for this processor type
     pub fn type_name(&self) -> &'static str {
         match self {
             SpecificProcessorParameters::Fm(_) => "FM Demodulator",
+            SpecificProcessorParameters::Am(_) => "AM Demodulator",
         }
     }
 
@@ -69,6 +81,7 @@ impl SpecificProcessorParameters {
     pub fn type_key(&self) -> &'static str {
         match self {
             SpecificProcessorParameters::Fm(_) => "fm",
+            SpecificProcessorParameters::Am(_) => "am",
         }
     }
 
@@ -77,6 +90,9 @@ impl SpecificProcessorParameters {
         match key {
             "fm" => Some(SpecificProcessorParameters::Fm(
                 FmProcessorParameters::default(),
+            )),
+            "am" => Some(SpecificProcessorParameters::Am(
+                AmProcessorParameters::default(),
             )),
             _ => None,
         }
@@ -96,6 +112,9 @@ impl SpecificProcessorParameters {
             SpecificProcessorParameters::Fm(p) => {
                 p.apply_channel_preset(frequency, bandwidth, settings)
             }
+            SpecificProcessorParameters::Am(p) => {
+                p.apply_channel_preset(frequency, bandwidth, settings)
+            }
         }
     }
 
@@ -104,6 +123,10 @@ impl SpecificProcessorParameters {
     pub fn target_frequency_band(&self) -> (f64, f64) {
         match self {
             SpecificProcessorParameters::Fm(p) => {
+                let half_bandwidth = 0.5 * p.bandwidth;
+                (p.frequency - half_bandwidth, p.frequency + half_bandwidth)
+            }
+            SpecificProcessorParameters::Am(p) => {
                 let half_bandwidth = 0.5 * p.bandwidth;
                 (p.frequency - half_bandwidth, p.frequency + half_bandwidth)
             }
@@ -117,6 +140,7 @@ impl SpecificProcessorParameters {
     pub fn band_center_bandwidth(&self) -> (f64, f64) {
         match self {
             SpecificProcessorParameters::Fm(p) => (p.frequency, p.bandwidth),
+            SpecificProcessorParameters::Am(p) => (p.frequency, p.bandwidth),
         }
     }
 
@@ -127,6 +151,10 @@ impl SpecificProcessorParameters {
     pub fn set_band_center_bandwidth(&mut self, frequency: f64, bandwidth: f64) {
         match self {
             SpecificProcessorParameters::Fm(p) => {
+                p.frequency = frequency;
+                p.bandwidth = bandwidth;
+            }
+            SpecificProcessorParameters::Am(p) => {
                 p.frequency = frequency;
                 p.bandwidth = bandwidth;
             }

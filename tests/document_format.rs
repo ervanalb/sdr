@@ -9,6 +9,7 @@ use sdr::document::{
 use sdr::hardware::RawIqSamples;
 use sdr::processor::ProcessorParameters;
 use sdr::processor::SpecificProcessorParameters;
+use sdr::processor::am::AmProcessorParameters;
 use sdr::processor::fm::FmProcessorParameters;
 use sdr::spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size};
 use serde::Serialize;
@@ -302,6 +303,7 @@ fn v1_processors_layout_loads_processors() {
             assert_eq!(parameters.squelch_db, -90.0);
             assert_eq!(parameters.squelch_hysteresis_db, 2.5);
         }
+        SpecificProcessorParameters::Am(_) => panic!("fixture should decode as FM"),
     }
 }
 
@@ -440,6 +442,35 @@ fn v2_processors_round_trip() {
         loaded.document.processors.get(&1).unwrap().associated_clip,
         None
     );
+}
+
+#[test]
+fn v2_am_processor_round_trips() {
+    let mut document = ActiveDocument::new();
+    let id = document.add_processor(SpecificProcessorParameters::Am(AmProcessorParameters {
+        frequency: 118.5e6,
+        bandwidth: 8_330.0,
+        gain_up_time_constant: 0.25,
+        gain_down_time_constant: 0.02,
+        dc_time_constant: 0.75,
+        target_max_amplitude: 0.9,
+    }));
+    assert_eq!(document.document.processors[&id].name, "AM Demodulator 1");
+
+    let bytes = save_bytes(&document, "v2-am-processor");
+    let loaded = load_bytes(&bytes, "v2-am-processor-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    match &loaded.document.processors[&id].specific_parameters {
+        SpecificProcessorParameters::Am(am) => {
+            assert_eq!(am.frequency, 118.5e6);
+            assert_eq!(am.bandwidth, 8_330.0);
+            assert_eq!(am.gain_up_time_constant, 0.25);
+            assert_eq!(am.gain_down_time_constant, 0.02);
+            assert_eq!(am.dc_time_constant, 0.75);
+            assert_eq!(am.target_max_amplitude, 0.9);
+        }
+        _ => panic!("expected AM processor"),
+    }
 }
 
 #[test]

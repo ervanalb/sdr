@@ -94,7 +94,7 @@ The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
 | `document_redo` | none | `{ redone, generation, can_undo, can_redo }`. |
 | `document_set_clip_name` | `clip_id`, `name`, `generation?` | `{ clip_id, name, generation }`. |
 | `document_get_processors` | none | `generation`, `processors`. |
-| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` defaults to FM Demodulator. |
+| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator or AM Demodulator and defaults to FM Demodulator. |
 
 ### Recording, playback, and jobs
 
@@ -195,20 +195,21 @@ picker).
 
 | GUI action | Location | MCP coverage | Status |
 |---|---|---|---|
-| Add processor menu (FM Demodulator) | `src/processor_graphics.rs` | `document_set_processor` (omit `processor_id`) | Covered |
+| Add processor menu (FM Demodulator / AM Demodulator) | `src/processor_graphics.rs` | `document_set_processor` (omit `processor_id`) | Covered |
 | Enabled checkbox | processor header | `document_set_processor.enabled` | Covered |
 | Click name, edit, Enter to accept | processor header | `document_set_processor.name` | Covered |
 | Escape / focus loss cancels rename | processor header | none | Intentional gap: editing gesture, not a document action. |
 | Clip association combo ("All matching clips" or one clip) | processor header | `document_set_processor.associated_clip` | Covered |
 | Clear association (missing clip) | processor header | `document_set_processor.associated_clip: null` | Covered |
-| Setup toggle and FM frequency field | FM setup | `document_set_processor` has no type-specific fields | Gap: FM frequency is not exposed. |
-| FM bandwidth field | FM setup | none | Gap: processor parameters not exposed. |
+| Setup toggle and FM/AM frequency field | FM/AM setup | `document_set_processor` has no type-specific fields | Gap: frequency is not exposed. |
+| FM/AM bandwidth field | FM/AM setup | none | Gap: processor parameters not exposed. |
 | FM squelch and hysteresis fields | FM setup | none | Gap: processor parameters not exposed. |
+| AM gain up/down and DC time constants, target max amplitude | AM setup | none | Gap: processor parameters not exposed. |
 | Delete processor | processor header | none | Gap: no `processor_remove` tool. |
 | Filter > enabled checkbox | processor panel | none | Intentional gap: view filter only. |
-| Transmission list and click-to-inspect/play | FM history | none | Gap: no `processor_get_transmissions`. |
-| Inspector previous/play/pause/next | FM history | none | Gap: transmission playback is not exposed. |
-| Transmission right-click > Export audio... | FM history | none | Gap: no `processor_export_audio`. |
+| Transmission list and click-to-inspect/play | FM/AM history | none | Gap: no `processor_get_transmissions`. |
+| Inspector previous/play/pause/next | FM/AM history | none | Gap: transmission playback is not exposed. |
+| Transmission right-click > Export audio... | FM/AM history | none | Gap: no `processor_export_audio`. |
 
 ## Known gaps versus the 0007 tool list
 

@@ -26,6 +26,8 @@ wgpu = "30"
 | `SpectrumAverager` | real `f32` rows | group-averaged real `f32` rows |
 | `RowQuantiles` | real `f32` power rows | low/high dB levels per row |
 | `FmDemodulator` | complex `f32` baseband | real frequency-deviation samples |
+| `AmDemodulator` | complex `f32` baseband | real magnitude samples |
+| `RealGain` | real `f32` samples | automatic gain control and DC-removed real `f32` |
 
 Each processor's module documentation contains an overview, a complete example,
 and its exact buffer contract. Run `cargo doc --open` to read it.

@@ -518,6 +518,66 @@ mod tests {
     }
 
     #[test]
+    fn am_plan_applies_agc_preset_and_rejects_bad_settings() {
+        let json = r#"
+        {
+          "version": 1,
+          "channels": [
+            { "processor": "am", "name": "Airband AM", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3,
+              "settings": { "gain_up_time_constant": 0.2, "gain_down_time_constant": 0.02,
+                            "dc_time_constant": 0.4, "target_max_amplitude": 0.9 } },
+            { "processor": "am", "name": "Bad target", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3, "settings": { "target_max_amplitude": 0.0 } },
+            { "processor": "am", "name": "Bad time", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3, "settings": { "dc_time_constant": -1.0 } },
+            { "processor": "am", "name": "Bad key", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3, "settings": { "gain": 2.0 } },
+            { "processor": "am", "name": "Defaults", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3 }
+          ]
+        }
+        "#;
+        let catalog = ChannelPlanCatalog::from_json_str(json, "test");
+        let candidates = catalog.candidates(118e6);
+        assert_eq!(candidates.len(), 2);
+
+        let configured = candidates
+            .iter()
+            .find(|candidate| candidate.plan_name == "Airband AM")
+            .unwrap()
+            .specific_parameters()
+            .expect("preset applies");
+        match configured {
+            crate::processor::SpecificProcessorParameters::Am(am) => {
+                assert_eq!(am.frequency, 118e6);
+                assert_eq!(am.bandwidth, 8.33e3);
+                assert_eq!(am.gain_up_time_constant, 0.2);
+                assert_eq!(am.gain_down_time_constant, 0.02);
+                assert_eq!(am.dc_time_constant, 0.4);
+                assert_eq!(am.target_max_amplitude, 0.9);
+            }
+            _ => panic!("expected AM"),
+        }
+
+        let defaults = candidates
+            .iter()
+            .find(|candidate| candidate.plan_name == "Defaults")
+            .unwrap()
+            .specific_parameters()
+            .expect("preset applies");
+        match defaults {
+            crate::processor::SpecificProcessorParameters::Am(am) => {
+                assert_eq!(am.gain_up_time_constant, 0.1);
+                assert_eq!(am.gain_down_time_constant, 0.01);
+                assert_eq!(am.dc_time_constant, 0.5);
+                assert_eq!(am.target_max_amplitude, 0.8);
+            }
+            _ => panic!("expected AM"),
+        }
+    }
+
+    #[test]
     fn missing_settings_keep_processor_defaults() {
         let json = r#"
         {
@@ -539,6 +599,7 @@ mod tests {
                 assert_eq!(fm.squelch_db, -100.0);
                 assert_eq!(fm.squelch_hysteresis_db, 3.0);
             }
+            crate::processor::SpecificProcessorParameters::Am(_) => panic!("expected FM"),
         }
     }
 }

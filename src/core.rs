@@ -2078,9 +2078,10 @@ impl Core {
                 let create = SpecificProcessorParameters::available_types()
                     .into_iter()
                     .find(|(name, _)| {
+                        let requested_lower = requested.to_ascii_lowercase();
                         name.eq_ignore_ascii_case(requested)
-                            || (name.starts_with("FM")
-                                && requested.to_ascii_lowercase().contains("fm"))
+                            || (name.starts_with("FM") && requested_lower.contains("fm"))
+                            || (name.starts_with("AM") && requested_lower.contains("am"))
                     })
                     .map(|(_, create)| create)
                     .ok_or_else(|| {
@@ -3027,6 +3028,31 @@ mod tests {
         let parameters = &core.document.document.processors[&(processor_id as usize)];
         assert_eq!(parameters.name, "Renamed");
         assert!(!parameters.enabled);
+
+        // AM processors are selectable by display name or shorthand key.
+        let am = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "AM Demodulator" }),
+                generation: None,
+            })
+            .unwrap();
+        let am_id = am["processor_id"].as_u64().unwrap();
+        assert_eq!(am["processor"]["type"], "AM Demodulator");
+        let shorthand = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "am" }),
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(shorthand["processor"]["type"], "AM Demodulator");
+        assert_eq!(
+            core.document.document.processors.len(),
+            3,
+            "both AM requests create processors"
+        );
+        assert_ne!(am_id, processor_id);
     }
 
     #[test]
