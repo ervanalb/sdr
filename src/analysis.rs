@@ -393,6 +393,13 @@ pub struct Analysis {
     device: wgpu::Device,
     queue: wgpu::Queue,
     prev_document: Document,
+    /// Active clips paired with the last snapshot forwarded to the worker.
+    prev_active_clips: BTreeSet<ClipId>,
+    /// Generation and epoch of the last snapshot forwarded. An unchanged
+    /// snapshot is not cloned or sent again; histories are still drained each
+    /// call.
+    forwarded_generation: Option<u64>,
+    forwarded_epoch: u64,
     /// Bumped whenever a document change invalidates processed history, so the
     /// worker stops stale work immediately instead of at the next chunk event.
     epoch: ProcessingEpoch,
@@ -419,6 +426,9 @@ impl Analysis {
             device,
             queue,
             prev_document: Document::new(),
+            prev_active_clips: BTreeSet::new(),
+            forwarded_generation: None,
+            forwarded_epoch: 0,
             epoch,
             processor_group: crate::processor::new_processor_group(),
             progress,
@@ -522,6 +532,21 @@ impl Analysis {
             return Err(error);
         }
 
+        // An idle document does not need a new clone, channel message, or
+        // worker wakeup every GUI frame. Histories still drain worker output
+        // below so completed FM transmissions reach the UI immediately.
+        if self.forwarded_generation == Some(generation)
+            && self.forwarded_epoch == self.epoch.current()
+            && self.prev_document.processors == document.processors
+            && self.prev_document.clips_are_identical(document)
+            && &self.prev_active_clips == active_clips
+        {
+            for processor_state in self.processors.values_mut() {
+                processor_state.history.update();
+            }
+            return Ok(());
+        }
+
         // Bump before sending: the worker may still be processing the previous
         // snapshot and must observe the invalidation without waiting for this
         // snapshot to be dequeued.
@@ -608,6 +633,9 @@ impl Analysis {
         };
         self.worker.send(msg)?;
         self.prev_document = document.clone();
+        self.prev_active_clips = active_clips.clone();
+        self.forwarded_generation = Some(generation);
+        self.forwarded_epoch = self.epoch.current();
         Ok(())
     }
 
@@ -625,16 +653,26 @@ impl Analysis {
             return Err(error);
         }
 
+        let unchanged = self.forwarded_generation == Some(generation)
+            && self.forwarded_epoch == self.epoch.current()
+            && self.prev_document.processors == document.processors
+            && self.prev_document.clips_are_identical(document);
+
+        // 1. Call expire on all processor histories. This runs even when the
+        // document is unchanged because transmission history is pruned by wall
+        // time separately from document chunks.
+        for processor_state in self.processors.values_mut() {
+            processor_state.history.expire(retain_time);
+        }
+        if unchanged {
+            return Ok(());
+        }
+
         // Expiry can shift clip start indices or remove clips, invalidating the
         // cursor and processed history. Signal before sending for the same
         // reason as `process`.
         if document_invalidates_processing(&self.prev_document, document) {
             self.invalidate("document expiry");
-        }
-
-        // 1. Call expire on all processor histories
-        for processor_state in self.processors.values_mut() {
-            processor_state.history.expire(retain_time);
         }
 
         // 2. Send document snapshot to proecssing thread
@@ -645,6 +683,8 @@ impl Analysis {
         };
         self.worker.send(msg)?;
         self.prev_document = document.clone();
+        self.forwarded_generation = Some(generation);
+        self.forwarded_epoch = self.epoch.current();
         Ok(())
     }
 
@@ -1000,8 +1040,8 @@ fn processing_thread_loop(
                         );
                     }
 
-                    prev_document = new_document.clone();
-                    prev_active_clips = active_clips.clone();
+                    prev_document = new_document;
+                    prev_active_clips = active_clips;
                 }
                 ProcessingInputMessage::ProcessExpiry {
                     document: new_document,
@@ -1055,7 +1095,7 @@ fn processing_thread_loop(
                         }
                     }
 
-                    prev_document = new_document.clone();
+                    prev_document = new_document;
                 }
             }
 
@@ -1140,21 +1180,20 @@ fn processing_thread_loop(
                         let clip = new_document.clips.get(&clip_id).unwrap();
                         let chunk = clip.chunks.get(chunk_index).unwrap();
 
-                        // Process with all processors bound to this clip
-                        let work: Vec<_> = processors
-                            .values_mut()
-                            .filter(|ps| ps.cursor.is_before(&preprocessor_cursor))
-                            .filter_map(|ps| {
-                                ps.cursor = preprocessor_cursor.clone();
-                                ps.processes_clip(clip_id).then_some(&mut ps.processor)
-                            })
-                            .collect();
-
                         // Serial by design: `process_chunk` only queues bytes,
                         // while every submit and blocking readback is serial
                         // in `flush`. The pool added contention, not throughput.
-                        for processor in work {
-                            processor.process_chunk(clip_id, chunk_index, chunk.as_ref());
+                        for processor_state in processors.values_mut() {
+                            if processor_state.cursor.is_before(&preprocessor_cursor) {
+                                processor_state.cursor = preprocessor_cursor.clone();
+                                if processor_state.processes_clip(clip_id) {
+                                    processor_state.processor.process_chunk(
+                                        clip_id,
+                                        chunk_index,
+                                        chunk.as_ref(),
+                                    );
+                                }
+                            }
                         }
                         chunks_since_flush += 1;
                     }

@@ -542,6 +542,9 @@ impl DocumentGraphics {
         document: &Document,
         deadline: Instant,
     ) {
+        if self.pending.is_empty() {
+            return;
+        }
         let mut units_submitted = 0usize;
         let mut stop = false;
         loop {
@@ -689,6 +692,9 @@ impl DocumentGraphics {
         deadline: Instant,
         guarantee_unit: bool,
     ) {
+        if !self.growth_pending(document) {
+            return;
+        }
         let growth: Vec<ClipId> = self
             .clips
             .keys()
@@ -823,6 +829,11 @@ impl DocumentGraphics {
     // index is not mistaken for a discontinuity, which would rebuild every
     // retained tile.
     pub fn process_expiry(&mut self, document: &Document, _retain_time: f64) {
+        // Nothing has changed since the last published document, so any start
+        // index updates were already forwarded and there are no tiles to drop.
+        if self.prev_document.clips_are_identical(document) {
+            return;
+        }
         // Remove clip graphics and pending rebuilds for deleted clips.
         for (clip_id, _prev_clip) in self.prev_document.removed_clips(document) {
             self.clips.remove(&clip_id);
@@ -1646,7 +1657,7 @@ impl ClipGraphics {
                 crate::ui::paint_elided_text(
                     &figure_painter,
                     text_rect,
-                    self.descriptor.name.clone(),
+                    &self.descriptor.name,
                     egui::FontId::proportional(14.0),
                     egui::Color32::BLACK,
                     false,
@@ -1800,7 +1811,7 @@ impl egui_wgpu::CallbackTrait for Callback {
 
         // Prepare waterfall draw calls
         resources.waterfall_renderer.prepare(
-            self.waterfall_chunks.clone(),
+            &self.waterfall_chunks,
             device,
             queue,
             &resources.viewport_uniform_buffer,

@@ -1481,7 +1481,6 @@ impl eframe::App for SdrApp {
                 });
             });
 
-        let edit_before = self.core.document.document.clone();
         let mut document_edited = false;
 
         egui::Panel::right("right_sidebar")
@@ -1733,7 +1732,11 @@ impl eframe::App for SdrApp {
         });
 
         if document_edited {
-            apply_gui_document_change(&mut self.core, edit_before, document_edited);
+            // `process` refreshed `prev_document` after the menu shortcuts and
+            // before these panel edits, so it holds the exact pre-edit state.
+            // Reusing it avoids cloning the whole document on every idle frame.
+            let before = self.document_graphics.prev_document.clone();
+            apply_gui_document_change(&mut self.core, before, true);
         }
 
         // The clip settings overlay belongs to the canvas; show it after the

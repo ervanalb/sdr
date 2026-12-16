@@ -899,7 +899,7 @@ fn draw_processor_band(
                 egui::pos2(label_left, header_rect.top()),
                 egui::pos2(label_right, header_rect.bottom()),
             ),
-            label,
+            &label,
             egui::FontId::proportional(14.0),
             egui::Color32::BLACK,
             false,
@@ -911,11 +911,13 @@ fn draw_processor_band(
             BandDragMode::hint,
         );
         if let Some(header_response) = header_response {
-            let _ = header_response.on_hover_text(format!(
-                "{} center, {} bandwidth — {mode_hint}",
-                format_freq_compact(drawn.frequency),
-                format_freq_compact(drawn.bandwidth),
-            ));
+            let _ = header_response.on_hover_ui(|ui| {
+                ui.label(format!(
+                    "{} center, {} bandwidth — {mode_hint}",
+                    format_freq_compact(drawn.frequency),
+                    format_freq_compact(drawn.bandwidth),
+                ));
+            });
         }
     }
 

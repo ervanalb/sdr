@@ -173,7 +173,7 @@ pub fn duration_delta_drag_speed(delta: f64) -> f64 {
 pub fn paint_elided_text(
     painter: &egui::Painter,
     rect: egui::Rect,
-    text: String,
+    text: &str,
     font_id: egui::FontId,
     color: egui::Color32,
     centered: bool,
@@ -181,7 +181,7 @@ pub fn paint_elided_text(
 ) {
     let rect_width = if rotated { rect.height() } else { rect.width() };
 
-    let galley = painter.layout_no_wrap(text.clone(), font_id.clone(), color);
+    let galley = painter.layout_no_wrap(text.to_owned(), font_id.clone(), color);
     let text_width = galley.rect.width();
 
     let galley = if text_width > rect_width {
@@ -190,16 +190,34 @@ pub fn paint_elided_text(
         let available_width = rect_width - ellipsis_width;
 
         if available_width > 0.0 {
-            let mut truncated_text = text.clone();
-            while !truncated_text.is_empty() {
-                let test_galley =
-                    painter.layout_no_wrap(truncated_text.clone(), font_id.clone(), color);
-                if test_galley.rect.width() <= available_width {
-                    break;
+            // Width grows with prefix length, so binary-search the longest
+            // prefix that fits instead of re-laying out every character count.
+            let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+            let mut low = 0usize;
+            let mut high = boundaries.len();
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                let end = if mid == boundaries.len() {
+                    text.len()
+                } else {
+                    boundaries[mid]
+                };
+                let width = painter
+                    .layout_no_wrap(text[..end].to_owned(), font_id.clone(), color)
+                    .rect
+                    .width();
+                if width <= available_width {
+                    low = mid;
+                } else {
+                    high = mid - 1;
                 }
-                truncated_text.pop();
             }
-            let combined = format!("{}...", truncated_text);
+            let end = if low == boundaries.len() {
+                text.len()
+            } else {
+                boundaries[low]
+            };
+            let combined = format!("{}...", &text[..end]);
             let final_galley = painter.layout_no_wrap(combined, font_id, color);
             Some(final_galley)
         } else {

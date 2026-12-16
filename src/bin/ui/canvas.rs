@@ -1303,29 +1303,32 @@ pub fn ui(
             // bar's own frequency mapping is unchanged. The label is vertical
             // in the left column, reading bottom-to-top.
             let label_rect = rx_stream_label_rect(visible_rect);
+            let stream_label = format!("{} RX stream {}", device_id, channel_idx);
             paint_elided_text(
                 &painter,
                 label_rect,
-                format!("{} RX stream {}", device_id, channel_idx),
+                &stream_label,
                 egui::FontId::proportional(12.),
                 visuals.fg_stroke.color,
                 true,
                 true,
             );
 
-            response.clone().on_hover_text(format!(
-                "{device_id} RX stream {channel_idx}\n\
-                 Center: {}\n\
-                 Sample rate: {}\n\
-                 Bandwidth: {}\n\
-                 Drag the top/bottom edges to change sample rate, the slanted\n\
-                 response edges to change bandwidth, or the interior to retune.",
-                format_freq_fixed(current_freq, 3),
-                format_freq_fixed(sample_rate, 3),
-                display_bandwidth
-                    .map(|bw| format_freq_fixed(bw, 3))
-                    .unwrap_or_else(|| "n/a".to_string()),
-            ));
+            response.clone().on_hover_ui(|ui| {
+                ui.label(format!(
+                    "{device_id} RX stream {channel_idx}\n\
+                     Center: {}\n\
+                     Sample rate: {}\n\
+                     Bandwidth: {}\n\
+                     Drag the top/bottom edges to change sample rate, the slanted\n\
+                     response edges to change bandwidth, or the interior to retune.",
+                    format_freq_fixed(current_freq, 3),
+                    format_freq_fixed(sample_rate, 3),
+                    display_bandwidth
+                        .map(|bw| format_freq_fixed(bw, 3))
+                        .unwrap_or_else(|| "n/a".to_string()),
+                ));
+            });
 
             // Filter response: vertical line-art in the column right of the
             // label, spanning the sample-rate box. This is a visualization of
@@ -1559,7 +1562,7 @@ pub fn ui(
                     paint_elided_text(
                         &painter,
                         rect.intersect(ui_rect),
-                        band.description.clone(),
+                        &band.description,
                         egui::FontId::proportional(12.),
                         visuals.fg_stroke.color,
                         true,

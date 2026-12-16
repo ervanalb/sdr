@@ -174,6 +174,19 @@ impl Document {
             .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     }
 
+    /// Whether both documents contain the same clip IDs pointing at the same
+    /// copy-on-write clip data. A clip descriptor or chunk mutation through
+    /// `Arc::make_mut` changes the pointer, so an unchanged snapshot has
+    /// identical arcs.
+    pub fn clips_are_identical(&self, other: &Document) -> bool {
+        self.clips.len() == other.clips.len()
+            && self.clips.iter().zip(other.clips.iter()).all(
+                |((self_id, self_clip), (other_id, other_clip))| {
+                    self_id == other_id && Arc::ptr_eq(self_clip, other_clip)
+                },
+            )
+    }
+
     /// Remove processors bound to clips that are no longer in the document.
     /// Returns whether any processor was removed.
     pub fn remove_processors_for_missing_clips(&mut self) -> bool {
@@ -1892,6 +1905,31 @@ mod tests {
                 .reset_selected_spectrogram_settings(&BTreeSet::new(), u64::MAX)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn clips_are_identical_tracks_shared_arcs_and_mutations() {
+        let document = document_from_descriptors(&[descriptor(2.4e6, 8192, 8)]);
+        let snapshot = document.clone();
+        assert!(document.clips_are_identical(&snapshot));
+
+        // Copy-on-write mutation changes the clip Arc, so the snapshot and the
+        // live document are detected as different without comparing chunks.
+        let mut renamed = document.clone();
+        Arc::make_mut(renamed.clips.get_mut(&0).unwrap())
+            .descriptor
+            .name = "Renamed".into();
+        assert!(!document.clips_are_identical(&renamed));
+
+        let mut extended = document.clone();
+        extended.clips.insert(
+            1,
+            Arc::new(Clip {
+                descriptor: descriptor(2.4e6, 8192, 8),
+                chunks: ChunkedDeque::new(),
+            }),
+        );
+        assert!(!document.clips_are_identical(&extended));
     }
 
     #[test]

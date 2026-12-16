@@ -509,7 +509,7 @@ struct ChannelState {
     audio_staging: wgpu::Buffer,
     power_staging: wgpu::Buffer,
 
-    results: VecDeque<ChannelResult>,
+    results: Vec<ChannelResult>,
 }
 
 impl ChannelState {
@@ -732,7 +732,7 @@ impl ChannelState {
             iq_staging,
             audio_staging,
             power_staging,
-            results: VecDeque::new(),
+            results: Vec::new(),
         })
     }
 
@@ -742,6 +742,20 @@ impl ChannelState {
     /// Only the processor-owned state buffers carry DSP state; every buffer
     /// recreated here is scratch, output, or staging, so growing never resets
     /// the chain.
+    /// Store one channel result, merging adjacent segments of the same
+    /// document chunk as they arrive. Segments were split only to respect the
+    /// batch target, so the merged result matches an unsplit chunk.
+    fn push_result(&mut self, result: ChannelResult) {
+        if let Some(last) = self.results.last_mut()
+            && last.chunk_index == result.chunk_index
+            && last.replay == result.replay
+        {
+            last.merge(result);
+        } else {
+            self.results.push(result);
+        }
+    }
+
     fn reserve(&mut self, device: &wgpu::Device, batch_fft_chunks: usize) {
         let max_fft_chunks = batch_fft_chunks.max(1);
         if max_fft_chunks <= self.allocated_fft_chunks {
@@ -1865,6 +1879,16 @@ impl ClipChain {
     /// performs one readback wait. A backlog larger than the target produces
     /// more submissions, never a larger batch.
     fn flush(&mut self) {
+        // Every processor attached to the chain flushes it in turn, and idle
+        // passes flush after producing no new chunks. Once the queue, raw
+        // buffer, and replay state are empty there is nothing to submit.
+        if self.pending.is_empty()
+            && self.raw_consumed == 0
+            && self.replaying.is_empty()
+            && self.deferred_replays.is_empty()
+        {
+            return;
+        }
         self.flush_pending();
         // An idle active clip never delivers the chunk at the replay frontier,
         // so close the session here as soon as all of its span is processed.
@@ -2135,8 +2159,7 @@ impl ClipChain {
                     for channel_id in &item.participants {
                         if let Some(channel) = self.channels.get_mut(channel_id) {
                             channel
-                                .results
-                                .push_back(ChannelResult::empty(item.chunk_index, item.replay));
+                                .push_result(ChannelResult::empty(item.chunk_index, item.replay));
                         }
                     }
                 }
@@ -2147,8 +2170,7 @@ impl ClipChain {
                         };
                         let Some(encoded) = encoded else {
                             channel
-                                .results
-                                .push_back(ChannelResult::empty(item.chunk_index, item.replay));
+                                .push_result(ChannelResult::empty(item.chunk_index, item.replay));
                             continue;
                         };
                         let (iq_data, audio_data, power_data, cursors) =
@@ -2176,7 +2198,7 @@ impl ClipChain {
                             encoded.resampled_bytes,
                         );
                         fm_perf::add(Field::Parse, parse_start);
-                        channel.results.push_back(ChannelResult {
+                        channel.push_result(ChannelResult {
                             chunk_index: item.chunk_index,
                             replay: item.replay,
                             rows: encoded.istft_rows,
@@ -2205,9 +2227,7 @@ impl ClipChain {
             let item = &pending[segment.pending];
             for channel_id in &item.participants {
                 if let Some(channel) = self.channels.get_mut(channel_id) {
-                    channel
-                        .results
-                        .push_back(ChannelResult::empty(item.chunk_index, item.replay));
+                    channel.push_result(ChannelResult::empty(item.chunk_index, item.replay));
                 }
             }
             if item.replay {
@@ -2223,26 +2243,10 @@ impl ClipChain {
     }
 
     fn take_results(&mut self, channel_id: ChannelId) -> Vec<ChannelResult> {
-        let mut results = self
-            .channels
+        self.channels
             .get_mut(&channel_id)
             .map(|channel| std::mem::take(&mut channel.results))
-            .unwrap_or_default();
-        // Adjacent segments of one document chunk were split only to respect
-        // the batch target; deliver them as the single result the unsplit
-        // chunk would have produced.
-        let mut merged: VecDeque<ChannelResult> = VecDeque::with_capacity(results.len());
-        for result in results.drain(..) {
-            match merged.back_mut() {
-                Some(last)
-                    if last.chunk_index == result.chunk_index && last.replay == result.replay =>
-                {
-                    last.merge(result);
-                }
-                _ => merged.push_back(result),
-            }
-        }
-        merged.into_iter().collect()
+            .unwrap_or_default()
     }
 }
 
@@ -2572,18 +2576,20 @@ fn read_back_many(
     if buffers.is_empty() {
         return Vec::new();
     }
-    let mut receivers = Vec::with_capacity(buffers.len());
-    for &(buffer, bytes, _) in buffers {
-        let (sender, receiver) = std::sync::mpsc::channel();
+    // One channel per batch rather than per buffer: a 5-channel batch maps 15
+    // staging buffers, and per-buffer channels meant 15 allocations per batch.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for (index, &(buffer, bytes, _)) in buffers.iter().enumerate() {
+        let sender = sender.clone();
         let map_start = fm_perf::span();
         buffer
             .slice(0..bytes)
             .map_async(wgpu::MapMode::Read, move |result| {
-                sender.send(result).ok();
+                sender.send((index, result)).ok();
             });
         fm_perf::add(Field::ReadbackMapAsync, map_start);
-        receivers.push(receiver);
     }
+    drop(sender);
 
     let poll_start = fm_perf::span();
     let poll_result = device.poll(wgpu::PollType::wait_indefinitely());
@@ -2596,12 +2602,23 @@ fn read_back_many(
             .collect();
     }
 
+    let mut mapped: Vec<Option<Result<(), wgpu::BufferAsyncError>>> = vec![None; buffers.len()];
+    for _ in 0..buffers.len() {
+        match receiver.recv() {
+            Ok((index, result)) => mapped[index] = Some(result),
+            Err(error) => {
+                log::error!("FM readback callback dropped: {error}");
+                break;
+            }
+        }
+    }
+
     let mut results = Vec::with_capacity(buffers.len());
-    for ((buffer, bytes, kind), receiver) in buffers.iter().zip(receivers) {
+    for (index, &(buffer, bytes, kind)) in buffers.iter().enumerate() {
         let copy_start = fm_perf::span();
-        let data = match receiver.recv() {
-            Ok(Ok(())) if poll_result.is_ok() => {
-                let slice = buffer.slice(0..*bytes);
+        let data = match mapped[index].take() {
+            Some(Ok(())) => {
+                let slice = buffer.slice(0..bytes);
                 let view = slice
                     .get_mapped_range()
                     .expect("FM readback mapped range unavailable");
@@ -2619,18 +2636,14 @@ fn read_back_many(
                 drop(view);
                 buffer.unmap();
                 fm_perf::bump(Counter::Readbacks);
-                fm_perf::add_to(Counter::ReadbackBytes, *bytes);
+                fm_perf::add_to(Counter::ReadbackBytes, bytes);
                 data
             }
-            Ok(Err(error)) => {
+            Some(Err(error)) => {
                 log::error!("FM readback map failed: {error}");
-                ReadbackData::empty(*kind)
+                ReadbackData::empty(kind)
             }
-            Err(error) => {
-                log::error!("FM readback callback dropped: {error}");
-                ReadbackData::empty(*kind)
-            }
-            Ok(Ok(())) => ReadbackData::empty(*kind),
+            None => ReadbackData::empty(kind),
         };
         fm_perf::add(Field::ReadbackCopy, copy_start);
         results.push(data);
@@ -2699,6 +2712,10 @@ impl std::fmt::Debug for FmMessage {
 pub struct FmUi {
     inspector_state: Option<TransmissionInspectorState>,
     player: Option<Player>,
+    /// Cached `iq_plot_half_extent` for the inspected `(transmission, chunk)`.
+    /// The IQ payload is immutable once pushed, so the peak is scanned once
+    /// per inspected chunk rather than once per frame.
+    iq_extent_cache: Option<(TransmissionId, isize, f32)>,
 }
 
 impl FmUi {
@@ -2706,6 +2723,7 @@ impl FmUi {
         FmUi {
             inspector_state: None,
             player: None,
+            iq_extent_cache: None,
         }
     }
 
@@ -3086,10 +3104,21 @@ impl ProcessorUi for FmUi {
                 num_iq_samples / 100
             };
 
-            // Calculate target max value for scaling. This covers every sample
-            // (not just the strided subset that is drawn), so a large point is
-            // never clipped.
-            let target_max_val = iq_plot_half_extent(&chunk.iq_data);
+            // Target max value for scaling; cached per inspected chunk so the
+            // whole IQ payload is not rescanned every frame.
+            let target_max_val = match self.iq_extent_cache {
+                Some((cached_transmission, cached_chunk, extent))
+                    if cached_transmission == inspector.transmission_id
+                        && cached_chunk == chunk_index =>
+                {
+                    extent
+                }
+                _ => {
+                    let extent = iq_plot_half_extent(&chunk.iq_data);
+                    self.iq_extent_cache = Some((inspector.transmission_id, chunk_index, extent));
+                    extent
+                }
+            };
 
             // Store target in memory and animate toward it
             let iq_plot_id = egui::Id::unique((id, inspector.transmission_id, "iq_max"));
