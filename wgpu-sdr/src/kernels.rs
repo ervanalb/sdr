@@ -45,10 +45,13 @@ use crate::fft::Radix;
 ///
 /// A kernel template's `{src_type}` slot is replaced with the WGSL element
 /// type of this binding: `array<f32>` for complex `f32` input or `array<u32>`
-/// for packed complex `i8` input.
+/// for packed complex `i8` or `i16` input.
 pub const SRC_TYPE_F32: &str = "array<f32>";
 /// See [`SRC_TYPE_F32`].
 pub const SRC_TYPE_I8: &str = "array<u32>";
+/// See [`SRC_TYPE_F32`]; complex `i16` input binds one 32-bit word per
+/// complex sample.
+pub const SRC_TYPE_I16: &str = "array<u32>";
 
 /// WGSL helper that multiplies two complex values stored as `vec2<f32>`.
 ///
@@ -187,7 +190,8 @@ pub struct StageOptions<'a> {
     /// Baked into the shader as `const P`, so every stage has a fully static
     /// kernel and no runtime uniforms are needed.
     pub p: u32,
-    /// WGSL type of the `src` binding, [`SRC_TYPE_F32`] or [`SRC_TYPE_I8`].
+    /// WGSL type of the `src` binding: [`SRC_TYPE_F32`], [`SRC_TYPE_I8`], or
+    /// [`SRC_TYPE_I16`].
     pub src_type: &'a str,
     /// Fused I/O and instrumentation.
     pub fusion: &'a IoFusion,
@@ -317,7 +321,8 @@ pub struct StateUpdateOptions<'a> {
     pub chunk_size: u32,
     /// Compute workgroup size in the `x` dimension.
     pub workgroup_size: u32,
-    /// WGSL type of the read-only `src` binding.
+    /// WGSL type of the read-only `src` binding: [`SRC_TYPE_F32`],
+    /// [`SRC_TYPE_I8`], or [`SRC_TYPE_I16`].
     pub src_type: &'a str,
     /// WGSL defining `read_fn`, which reads one complex sample whose index is
     /// relative to the start of the bound source slice.
@@ -656,6 +661,26 @@ fn load_frame(frame: u32, index: u32) -> vec2<f32> {
     return read_input_sample(frame * N + index) * window[index];
 }
 "#;
+        let i16_reader = r#"
+const FULL_SCALE: f32 = 3.276800000e4;
+
+fn read_input_component(component: u32) -> f32 {
+    let signed = bitcast<i32>(component << 16u) >> 16u;
+    return f32(signed) / FULL_SCALE;
+}
+
+fn read_input_sample(sample: u32) -> vec2<f32> {
+    let word = src[sample];
+    return vec2<f32>(
+        read_input_component(word & 0xffffu),
+        read_input_component(word >> 16u),
+    );
+}
+
+fn load_frame(frame: u32, index: u32) -> vec2<f32> {
+    return read_input_sample(frame * N + index) * window[index];
+}
+"#;
         let f32_reader = r#"
 fn load_frame(frame: u32, index: u32) -> vec2<f32> {
     return load_src(frame, index) * window[index];
@@ -670,6 +695,10 @@ fn load_frame(frame: u32, index: u32) -> vec2<f32> {
             (
                 SRC_TYPE_I8,
                 format!("{PLAIN_STORE}\n{store_shifted}\n{i8_reader}"),
+            ),
+            (
+                SRC_TYPE_I16,
+                format!("{PLAIN_STORE}\n{store_shifted}\n{i16_reader}"),
             ),
         ];
 
@@ -724,6 +753,26 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
 }
 "#,
                 "arrayLength(&src) * 2u",
+            ),
+            (
+                SRC_TYPE_I16,
+                r#"
+const FULL_SCALE: f32 = 2.048000000e3;
+
+fn read_input_component(component: u32) -> f32 {
+    let signed = bitcast<i32>(component << 16u) >> 16u;
+    return f32(signed) / FULL_SCALE;
+}
+
+fn read_input_sample(sample: u32) -> vec2<f32> {
+    let word = src[sample];
+    return vec2<f32>(
+        read_input_component(word & 0xffffu),
+        read_input_component(word >> 16u),
+    );
+}
+"#,
+                "arrayLength(&src)",
             ),
         ] {
             let source = render_state_update(&StateUpdateOptions {

@@ -3,9 +3,12 @@
 //! [`ReassignedSpectrogram`] uses the same framing, overlap, windowing, and
 //! input normalization as [`Stft`](super::Stft), but computes two extra
 //! transforms per frame so that every time-frequency cell can be moved to the
-//! energy's actual location. Instead of a dense complex spectrum, each cell
-//! becomes one point `[x, y, power, confidence]`, so the result is a point
-//! cloud that can be rendered or reduced directly.
+//! energy's actual location. Complex `i8` input (two bytes per sample,
+//! interleaved) is divided by 128, complex `i16` input (four bytes per sample,
+//! interleaved) is divided by a construction-time `full_scale`, and complex
+//! `f32` input passes through unchanged. Instead of a dense complex spectrum,
+//! each cell becomes one point `[x, y, power, confidence]`, so the result is a
+//! point cloud that can be rendered or reduced directly.
 //!
 //! # Example
 //!
@@ -52,6 +55,20 @@
 //!     &mut encoder,
 //! )?;
 //! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Complex `i16` input uses a construction-time `full_scale`:
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::ReassignedSpectrogram;
+//!
+//! # fn run_i16(device: &wgpu::Device) -> wgpu_sdr::Result<()> {
+//! // Complex i16 input occupies four bytes per sample and is divided by
+//! // `full_scale` before each transform.
+//! let processor = ReassignedSpectrogram::<i16>::new(device, 1024, 32768.0)?;
+//! assert_eq!(processor.chunk_bytes(), 1024 * 4);
 //! # Ok(())
 //! # }
 //! ```
@@ -168,8 +185,8 @@
 //!
 //! # Buffer contract
 //!
-//! For `n` input chunks, with `sample_bytes` equal to `2` for `i8` input and
-//! `8` for `f32` input:
+//! For `n` input chunks, with `sample_bytes` equal to `2` for `i8` input, `4`
+//! for `i16` input, and `8` for `f32` input:
 //!
 //! | buffer      | shape                    | bytes                                          |
 //! |-------------|--------------------------|------------------------------------------------|
@@ -275,10 +292,12 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 
 /// A reassigned spectrogram processor.
 ///
-/// `T` is the input scalar type: `f32` or `i8`. Input buffers hold
+/// `T` is the input scalar type: `f32`, `i8`, or `i16`. Input buffers hold
 /// [`Complex<T>`] samples; output buffers hold four `f32` values per point. Use
-/// `ReassignedSpectrogram::<f32>::new` or
-/// `ReassignedSpectrogram::<i8>::new`.
+/// `ReassignedSpectrogram::<f32>::new`,
+/// `ReassignedSpectrogram::<i8>::new`, or
+/// `ReassignedSpectrogram::<i16>::new` (which also takes a `full_scale`
+/// normalization divisor).
 ///
 /// See the [module documentation](self) for the transform and point encodings,
 /// an example, and the buffer contract, and the
@@ -918,6 +937,17 @@ impl ReassignedSpectrogram<i8> {
     }
 }
 
+impl ReassignedSpectrogram<i16> {
+    /// Build a reassigned spectrogram processor for complex `i16` input.
+    ///
+    /// Each sample component is converted to `f32` and divided by `full_scale`.
+    /// `full_scale` must be finite and greater than zero. `chunk_size` must be
+    /// a power of two and at least 2.
+    pub fn new(device: &wgpu::Device, chunk_size: usize, full_scale: f32) -> Result<Self> {
+        Self::build(device, chunk_size, shared::i16_input(full_scale)?)
+    }
+}
+
 /// Bytes in one spectrum of `input_chunks` chunks.
 fn spectrum_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
     input_chunks
@@ -1183,13 +1213,14 @@ mod tests {
 
     #[test]
     fn every_generated_shader_validates() {
+        let i16_input = shared::i16_input(2048.0).unwrap();
         for log2 in 1..=12u32 {
             let chunk = 1u32 << log2;
             let plan = FftPlan::new(chunk).unwrap();
             let count = plan.stages().len();
 
             for (index, stage) in plan.stages().iter().enumerate() {
-                for input in [shared::F32_INPUT, shared::I8_INPUT] {
+                for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
                     validate(&shared::stage_shader(
                         chunk,
                         WORKGROUP_SIZE,
@@ -1203,7 +1234,7 @@ mod tests {
                 }
             }
 
-            for input in [shared::F32_INPUT, shared::I8_INPUT] {
+            for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
                 validate(&shared::stage_shader(
                     chunk,
                     WORKGROUP_SIZE,

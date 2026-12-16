@@ -95,7 +95,9 @@
 //!
 //! Fifteen processors are included. The complex [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering, input
-//! readers, and GPU plumbing. The spectrogram reduces each spectral sample to
+//! readers, and GPU plumbing. Complex input is accepted as `f32`, `i8`
+//! (normalized by dividing by 128), or `i16` (normalized by dividing by a
+//! construction-time `full_scale`). The spectrogram reduces each spectral sample to
 //! its raw power; the reassigned variant computes two extra FFTs and emits
 //! `[x, y, power, confidence]` points, where the confidence
 //! comes from a weighted plane fit over each cell's neighborhood; the inverse

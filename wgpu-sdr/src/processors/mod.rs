@@ -16,9 +16,9 @@
 //!
 //! | processor                | input                          | output                            |
 //! |--------------------------|--------------------------------|-----------------------------------|
-//! | [`Stft`]                 | complex `i8` or `f32`          | DC-centered complex spectra       |
-//! | [`Spectrogram`]          | complex `i8` or `f32`          | real power per cell (`f32`)       |
-//! | [`ReassignedSpectrogram`]| complex `i8` or `f32`          | `[x, y, power, confidence]` points |
+//! | [`Stft`]                 | complex `i8`, `i16`, or `f32`  | DC-centered complex spectra       |
+//! | [`Spectrogram`]          | complex `i8`, `i16`, or `f32`  | real power per cell (`f32`)       |
+//! | [`ReassignedSpectrogram`]| complex `i8`, `i16`, or `f32`  | `[x, y, power, confidence]` points |
 //! | [`Istft`]                | DC-centered complex spectra    | complex time samples              |
 //! | [`RealStft`]             | real `f32`                     | one-sided complex spectra         |
 //! | [`RealIstft`]            | one-sided complex spectra      | real `f32` time samples           |
@@ -27,10 +27,14 @@
 //! | [`RowPowerSum`]          | complex `f32` block            | one real power per row            |
 //! | [`SpectrumAverager`]     | real `f32` rows                | group-averaged real `f32` rows    |
 //! | [`RowQuantiles`]         | real `f32` power rows          | low/high dB levels per row        |
-//! | [`IqPowerPeak`]          | complex `i8` or `f32`          | k-th largest dB power per row     |
+//! | [`IqPowerPeak`]          | complex `i8`, `i16`, or `f32`  | k-th largest dB power per row     |
 //! | [`FmDemodulator`]        | complex `f32` baseband         | real frequency deviation          |
 //! | [`AmDemodulator`]        | complex `f32` baseband         | real magnitude                    |
 //! | [`RealGain`]             | real `f32`                     | real `f32` with AGC and DC removal |
+//!
+//! Complex input processors accept `f32`, `i8` (two bytes per sample,
+//! normalized by dividing by 128), or `i16` (four bytes per sample, normalized
+//! by dividing by a construction-time `full_scale`).
 //!
 //! Each processor's module documentation has an overview, an example, and its
 //! exact buffer contract.

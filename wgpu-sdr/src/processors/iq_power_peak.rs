@@ -5,7 +5,9 @@
 //! example, `set_size = 1024` with `rank = 2` reports the second-largest power,
 //! a single-sample P99.9 estimate for receive-level metering.
 //!
-//! Complex `i8` input is divided by 128, so it is normalized to `[-1, 1)`;
+//! Complex `i8` input (two bytes per sample, interleaved) is divided by 128,
+//! so it is normalized to `[-1, 1)`; complex `i16` input (four bytes per
+//! sample, interleaved) is divided by a construction-time `full_scale`; and
 //! complex `f32` input passes through unchanged. Sample power is
 //! `|x|^2 = re^2 + im^2`; the selected power is converted to dB as
 //! `10 * log10(max(power, 1e-30))`.
@@ -45,13 +47,39 @@
 //! # }
 //! ```
 //!
+//! Complex `i16` input uses a construction-time `full_scale`:
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{IqPowerPeak, TypedBufferSlice};
+//!
+//! # fn run_i16(device: &wgpu::Device, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! // Complex i16 input occupies four bytes per sample and is divided by
+//! // `full_scale` before computing sample power.
+//! let mut peak = IqPowerPeak::<i16>::new(device, 1024, 2, 32768.0)?;
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("power peak"),
+//!     size: peak.output_size(1),
+//!     usage: wgpu::BufferUsages::STORAGE,
+//!     mapped_at_creation: false,
+//! });
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! peak.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [1, 1024, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [1, 1, 1])?,
+//!     &mut encoder,
+//! )?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Buffer contract
 //!
 //! For `r` rows, `set_size` samples per row, and `sample_bytes` equal to `2`
-//! for complex `i8` input or `8` for complex `f32` input, both slices need
-//! [`STORAGE`](wgpu::BufferUsages::STORAGE) usage. `i8` input must contain an
-//! even total number of samples so the binding is a whole number of 32-bit
-//! words.
+//! for complex `i8` input, `4` for complex `i16` input, or `8` for complex
+//! `f32` input, both slices need [`STORAGE`](wgpu::BufferUsages::STORAGE)
+//! usage. `i8` input must contain an even total number of samples so the
+//! binding is a whole number of 32-bit words.
 //!
 //! | buffer | shape                    | bytes                      |
 //! |--------|--------------------------|----------------------------|
@@ -80,9 +108,11 @@ const EMPTY_RANK_VALUE: f32 = -1.0;
 
 /// A complex-sample k-th largest power processor.
 ///
-/// `T` is the input scalar type: `f32` or `i8`. Input buffers hold
+/// `T` is the input scalar type: `f32`, `i8`, or `i16`. Input buffers hold
 /// [`Complex<T>`] samples; output buffers hold one `f32` dB value per row. Use
-/// `IqPowerPeak::<f32>::new` or `IqPowerPeak::<i8>::new`.
+/// `IqPowerPeak::<f32>::new`, `IqPowerPeak::<i8>::new`, or
+/// `IqPowerPeak::<i16>::new` (which also takes a `full_scale` normalization
+/// divisor).
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
@@ -320,6 +350,24 @@ impl IqPowerPeak<i8> {
     }
 }
 
+impl IqPowerPeak<i16> {
+    /// Build a power peak processor for complex `i16` input.
+    ///
+    /// Each sample component is converted to `f32` and divided by `full_scale`.
+    /// `full_scale` must be finite and greater than zero. `set_size` is the
+    /// number of samples per row and must be at least one. `rank` is one-based
+    /// (`1` selects the largest power, `2` the second-largest) and must be in
+    /// `1..=8`, no larger than `set_size`.
+    pub fn new(
+        device: &wgpu::Device,
+        set_size: usize,
+        rank: usize,
+        full_scale: f32,
+    ) -> Result<Self> {
+        Self::build(device, set_size, rank, shared::i16_input(full_scale)?)
+    }
+}
+
 /// WGSL for the per-row top-rank reduction.
 fn peak_shader(set_size: u32, rank: u32, input: InputKind) -> String {
     format!(
@@ -397,7 +445,7 @@ fn main(
         workgroup_size = WORKGROUP_SIZE,
         empty_value = EMPTY_RANK_VALUE,
         partial_len = WORKGROUP_SIZE * rank,
-        reader_wgsl = input.reader_wgsl,
+        reader_wgsl = input.reader_wgsl(),
     )
 }
 
@@ -426,7 +474,8 @@ mod tests {
 
     #[test]
     fn generated_shaders_validate() {
-        for input in [shared::F32_INPUT, shared::I8_INPUT] {
+        let i16_input = shared::i16_input(2048.0).unwrap();
+        for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
             for (set_size, rank) in [(1024u32, 2u32), (1024, 8), (1, 1), (7, 5)] {
                 validate(&peak_shader(set_size, rank, input));
             }

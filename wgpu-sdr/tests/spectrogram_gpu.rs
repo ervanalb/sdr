@@ -46,6 +46,48 @@ fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usi
     );
 }
 
+fn i16_case(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    chunk: usize,
+    chunks: usize,
+    full_scale: f32,
+) {
+    let samples = i16_samples(chunks * chunk * 2);
+    let normalized = normalized_f32(&samples, full_scale);
+
+    let mut i16_processor = Spectrogram::<i16>::new(device, chunk, full_scale).expect("new");
+    let actual = spectrogram_output(
+        device,
+        queue,
+        &mut i16_processor,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&samples),
+    );
+
+    let mut f32_processor = Spectrogram::<f32>::new(device, chunk).expect("new");
+    let expected = spectrogram_output(
+        device,
+        queue,
+        &mut f32_processor,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&normalized),
+    );
+
+    assert_eq!(actual.len(), expected.len());
+    let worst = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        worst < 1e-5,
+        "chunk {chunk}, {chunks} chunks, full_scale {full_scale}: max error {worst:e}"
+    );
+}
+
 #[test]
 fn spectrogram_complex_f32_all_chunk_sizes() {
     let Some((device, queue)) = setup() else {
@@ -75,6 +117,73 @@ fn read_powers(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer
         .chunks_exact(4)
         .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
         .collect()
+}
+
+#[test]
+fn spectrogram_complex_i16_matches_f32_for_full_scale_and_custom_scale() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    for full_scale in [32768.0f32, 2048.0] {
+        for chunk in [2usize, 4, 16, 64, 256, 1024] {
+            for chunks in [1usize, 3] {
+                i16_case(&device, &queue, chunk, chunks, full_scale);
+            }
+        }
+    }
+}
+
+#[test]
+fn spectrogram_i16_pipelines_match_f32() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let chunk = 64usize;
+    let chunks = 3usize;
+    let full_scale = 2048.0f32;
+
+    let pipelines = Spectrogram::<i16>::pipelines(&device, chunk, full_scale).expect("pipelines");
+    let mut i16_processor =
+        Spectrogram::<i16>::with_pipelines(&device, chunk, &pipelines).expect("with_pipelines");
+    let samples = i16_samples(chunks * chunk * 2);
+    let actual = spectrogram_output(
+        &device,
+        &queue,
+        &mut i16_processor,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&samples),
+    );
+
+    let normalized = normalized_f32(&samples, full_scale);
+    let mut f32_processor = Spectrogram::<f32>::new(&device, chunk).expect("new");
+    let expected = spectrogram_output(
+        &device,
+        &queue,
+        &mut f32_processor,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&normalized),
+    );
+    assert_eq!(actual.len(), expected.len());
+    let worst = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-5, "pipeline max error {worst:e}");
+
+    let error = Spectrogram::<i16>::with_pipelines(&device, chunk * 2, &pipelines).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::InvalidParameter {
+                name: "chunk_size",
+                ..
+            }
+        ),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
@@ -265,6 +374,30 @@ fn spectrogram_validates_slices() {
     let Some((device, _queue)) = setup() else {
         return;
     };
+    for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+        let error = Spectrogram::<i16>::new(&device, 64, bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidParameter {
+                    name: "full_scale",
+                    ..
+                }
+            ),
+            "unexpected error for full_scale {bad}: {error}"
+        );
+        let error = Spectrogram::<i16>::pipelines(&device, 64, bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidParameter {
+                    name: "full_scale",
+                    ..
+                }
+            ),
+            "unexpected pipelines error for full_scale {bad}: {error}"
+        );
+    }
     let mut processor = Spectrogram::<f32>::new(&device, 64).unwrap();
     let chunk_bytes = processor.chunk_bytes();
     let output_size = processor.output_size(1);
