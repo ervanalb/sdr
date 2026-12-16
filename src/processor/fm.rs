@@ -2775,8 +2775,8 @@ impl ProcessorUi for FmUi {
             ui.push_id(
                 ui.scope_id().with(("transmission", transmission_id)),
                 |ui| {
-                    let start_time = transmission.time(transmission.chunks.start_index() as f64);
-                    let end_time = transmission.time(transmission.chunks.end_index() as f64);
+                    let start_time = transmission.start_time();
+                    let end_time = transmission.end_time();
 
                     // Determine playhead position if this transmission is being inspected
                     let playhead = self
@@ -2884,8 +2884,8 @@ impl ProcessorUi for FmUi {
                     if transmission.chunks.is_empty() {
                         continue;
                     }
-                    let start_time = transmission.time(transmission.chunks.start_index() as f64);
-                    let end_time = transmission.time(transmission.chunks.end_index() as f64);
+                    let start_time = transmission.start_time();
+                    let end_time = transmission.end_time();
                     let duration = end_time - start_time;
 
                     let is_current = self
@@ -2937,8 +2937,8 @@ impl ProcessorUi for FmUi {
             }
 
             // Clamp inspector time to the bounds of the transmission being inspected
-            let start_time = transmission.time(transmission.chunks.start_index() as f64);
-            let end_time = transmission.time(transmission.chunks.end_index() as f64);
+            let start_time = transmission.start_time();
+            let end_time = transmission.end_time();
             if inspector.time > end_time {
                 if inspector.play_state == PlayState::Play {
                     // Advance to next clip if there is one.
@@ -2947,8 +2947,7 @@ impl ProcessorUi for FmUi {
                     if let Some(next_transmission) =
                         fm_history.transmissions.get(&next_transmission_id)
                     {
-                        let next_start_time =
-                            next_transmission.time(next_transmission.chunks.start_index() as f64);
+                        let next_start_time = next_transmission.start_time();
                         inspector.transmission_id = next_transmission_id;
                         inspector.time = next_start_time;
                         self.player = None; // Invalidate the player due to seek
@@ -2994,8 +2993,7 @@ impl ProcessorUi for FmUi {
                         if let Some(prev_transmission) =
                             fm_history.transmissions.get(&prev_transmission_id)
                         {
-                            let prev_start_time = prev_transmission
-                                .time(prev_transmission.chunks.start_index() as f64);
+                            let prev_start_time = prev_transmission.start_time();
                             inspector.transmission_id = prev_transmission_id;
                             inspector.time = prev_start_time;
                             self.player = None; // Invalidate the player due to seek
@@ -3006,8 +3004,7 @@ impl ProcessorUi for FmUi {
                     if let Some(transmission) =
                         fm_history.transmissions.get(&inspector.transmission_id)
                     {
-                        let start_time =
-                            transmission.time(transmission.chunks.start_index() as f64);
+                        let start_time = transmission.start_time();
                         inspector.time = start_time;
                         self.player = None; // Invalidate the player due to seek
                     }
@@ -3037,15 +3034,14 @@ impl ProcessorUi for FmUi {
                     if let Some(transmission) =
                         fm_history.transmissions.get(&inspector.transmission_id)
                     {
-                        let end_time = transmission.time(transmission.chunks.end_index() as f64);
+                        let end_time = transmission.end_time();
 
                         // Try to advance to next transmission
                         let next_transmission_id = inspector.transmission_id + 1;
                         if let Some(next_transmission) =
                             fm_history.transmissions.get(&next_transmission_id)
                         {
-                            let next_start_time = next_transmission
-                                .time(next_transmission.chunks.start_index() as f64);
+                            let next_start_time = next_transmission.start_time();
                             inspector.transmission_id = next_transmission_id;
                             inspector.time = next_start_time;
                             self.player = None; // Invalidate the player due to seek
@@ -3074,10 +3070,7 @@ impl ProcessorUi for FmUi {
             let mut pressed_at = None;
 
             // Find the chunk closest to the inspected time
-            let chunk_index = (transmission.index(inspector.time) as isize).clamp(
-                transmission.chunks.start_index(),
-                transmission.chunks.end_index() - 1,
-            );
+            let chunk_index = transmission.chunk_at_time(inspector.time);
             let chunk = &transmission.chunks[chunk_index];
             ui.label(format!("Chunk index: {}", chunk_index));
             ui.label(format!("Audio samples: {}", chunk.audio_data.len()));
@@ -3215,7 +3208,8 @@ impl ProcessorUi for FmUi {
                 if let Some(player) = &mut self.player {
                     // Feed new audio data to the audio player
                     let start = player.next_seq_num;
-                    let end = (transmission.index(time + AUDIO_LOOKAHEAD_DURATION) as isize)
+                    let end = transmission
+                        .chunk_boundary_at_time(time + AUDIO_LOOKAHEAD_DURATION)
                         .min(transmission.chunks.end_index());
                     if end > start {
                         let bufs =
@@ -3246,8 +3240,9 @@ impl ProcessorUi for FmUi {
                                 // (playhead) synchronized to the actual audio
                                 // rate.
                                 if let Some(last_played_seq_num) = last_played_seq_num {
-                                    let player_time = transmission.time(last_played_seq_num as f64);
-                                    let chunk_time = transmission.time(chunk_index as f64);
+                                    let player_time = transmission
+                                        .chunk_start_time(last_played_seq_num as f64 as isize);
+                                    let chunk_time = transmission.chunk_start_time(chunk_index);
                                     // Apply strong LPF since we have relatively poor
                                     // introspection into audio
                                     let new_adj = (player_time - chunk_time) as f32;
@@ -3393,9 +3388,12 @@ pub struct FmTransmission {
     active: bool,
     clip_id: ClipId,
     clip_name: String,
-    reference_time: f64,
+    /// Document chunk period, used for the first chunk's nominal start time
+    /// and as a duration fallback for an empty pushed chunk.
     period: f64,
     iq_sample_rate: f64,
+    /// Start time before the first chunk arrives.
+    initial_time: f64,
     chunks: ChunkedDeque<FmTransmissionChunk>,
 }
 
@@ -3412,32 +3410,105 @@ impl FmTransmission {
             active: true,
             clip_id,
             clip_name,
-            reference_time,
             period,
             iq_sample_rate,
+            initial_time: reference_time + start_index as f64 * period,
             chunks: ChunkedDeque::starting_at(start_index),
         }
     }
 
     fn push(&mut self, iq_data: Box<[Complex<f32>]>, audio_data: Arc<[f32]>) {
+        // A result chunk contains the output samples completed by the document
+        // chunks processed since the previous result. Its duration comes from
+        // its sample count, which at narrow bandwidths spans many document
+        // chunks rather than one.
+        let duration = if !iq_data.is_empty()
+            && self.iq_sample_rate.is_finite()
+            && self.iq_sample_rate > 0.0
+        {
+            iq_data.len() as f64 / self.iq_sample_rate
+        } else if !audio_data.is_empty() {
+            audio_data.len() as f64 / audio::SAMPLE_RATE
+        } else {
+            self.period
+        };
+        let start_time = self.end_time();
+        let end_time = start_time + duration;
         self.chunks.push_back(FmTransmissionChunk {
             iq_data,
             audio_data,
+            start_time,
+            end_time,
         });
     }
 
+    fn start_time(&self) -> f64 {
+        self.chunks
+            .front()
+            .map_or(self.initial_time, |chunk| chunk.start_time)
+    }
+
+    fn end_time(&self) -> f64 {
+        self.chunks
+            .back()
+            .map_or(self.initial_time, |chunk| chunk.end_time)
+    }
+
+    /// Logical chunk index containing `time`, clamped to the stored range.
+    fn chunk_at_time(&self, time: f64) -> isize {
+        let start = self.chunks.start_index();
+        let end = self.chunks.end_index();
+        if start >= end {
+            return start;
+        }
+        let mut low = start;
+        let mut high = end;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.chunks[mid].start_time <= time {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        (low - 1).clamp(start, end - 1)
+    }
+
+    /// First logical chunk index whose start time is at or after `time`.
+    fn chunk_boundary_at_time(&self, time: f64) -> isize {
+        let start = self.chunks.start_index();
+        let end = self.chunks.end_index();
+        let mut low = start;
+        let mut high = end;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.chunks[mid].start_time < time {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    fn chunk_start_time(&self, index: isize) -> f64 {
+        if self.chunks.is_empty() {
+            return self.initial_time;
+        }
+        let clamped = index.clamp(self.chunks.start_index(), self.chunks.end_index() - 1);
+        self.chunks[clamped].start_time
+    }
+
     fn prune_old_data(&mut self, retain_time: f64) -> bool {
-        let cutoff_index = self.index(retain_time) as isize;
-        self.chunks.remove_front(cutoff_index);
+        let cutoff = if retain_time >= self.end_time() {
+            self.chunks.end_index()
+        } else if retain_time <= self.start_time() {
+            self.chunks.start_index()
+        } else {
+            self.chunk_at_time(retain_time)
+        };
+        self.chunks.remove_front(cutoff);
         !self.chunks.is_empty()
-    }
-
-    fn time(&self, index: f64) -> f64 {
-        self.reference_time + index * self.period
-    }
-
-    fn index(&self, time: f64) -> f64 {
-        (time - self.reference_time) / self.period
     }
 
     fn export_iq_data(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
@@ -3490,6 +3561,8 @@ pub struct FmTransmissionChunk {
     /// Shared with playback so feeding the audio queue does not copy the
     /// chunk payload. The transmission history keeps the sole owned copy.
     pub audio_data: Arc<[f32]>,
+    start_time: f64,
+    end_time: f64,
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -5622,5 +5695,60 @@ mod tests {
             "shared STFT must not run per processor, got {} passes",
             chain.stft_passes
         );
+    }
+
+    /// At narrow bandwidths one result chunk carries output completed over
+    /// many document chunks. Its timeline duration must follow its samples,
+    /// not the document chunk period.
+    #[test]
+    fn fm_transmission_timeline_uses_chunk_durations() {
+        let sample_rate = 14_062.5;
+        let mut transmission =
+            FmTransmission::new(1, "Narrow".into(), 100.0, 14, 0.005, sample_rate);
+        let start = 100.0 + 14.0 * 0.005;
+        assert_eq!(transmission.start_time(), start);
+        assert_eq!(transmission.end_time(), start);
+
+        let first_duration = 1024.0 / sample_rate;
+        transmission.push(
+            vec![Complex::new(0.0, 0.0); 1024].into_boxed_slice(),
+            vec![0.0f32; 3496].into(),
+        );
+        assert!((transmission.end_time() - (start + first_duration)).abs() < 1e-9);
+        assert!(
+            transmission.end_time() - transmission.start_time() > 0.07,
+            "a narrowband result chunk spans many document chunk periods"
+        );
+
+        let second_duration = 512.0 / sample_rate;
+        transmission.push(
+            vec![Complex::new(0.0, 0.0); 512].into_boxed_slice(),
+            vec![0.0f32; 1748].into(),
+        );
+        assert!(
+            (transmission.end_time() - (start + first_duration + second_duration)).abs() < 1e-9
+        );
+        assert_eq!(transmission.chunk_at_time(start + 0.5 * first_duration), 14);
+        assert_eq!(
+            transmission.chunk_at_time(start + first_duration + 0.5 * second_duration),
+            15
+        );
+        assert_eq!(transmission.chunk_start_time(14), start);
+        assert!((transmission.chunk_start_time(15) - (start + first_duration)).abs() < 1e-9);
+        assert_eq!(
+            transmission.chunk_boundary_at_time(start + 0.5 * first_duration),
+            15
+        );
+        assert_eq!(
+            transmission.chunk_boundary_at_time(start + first_duration + 0.5 * second_duration),
+            16
+        );
+
+        assert!(transmission.prune_old_data(start + 0.5 * first_duration));
+        assert_eq!(transmission.chunks.start_index(), 14);
+        assert!(transmission.prune_old_data(start + first_duration + 0.5 * second_duration));
+        assert_eq!(transmission.chunks.start_index(), 15);
+        assert!(!transmission.prune_old_data(200.0));
+        assert!(transmission.chunks.is_empty());
     }
 }
