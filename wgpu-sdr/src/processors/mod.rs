@@ -3,7 +3,8 @@
 //! The included processors are [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
-//! [`RowQuantiles`], [`FmDemodulator`], [`AmDemodulator`], and [`RealGain`].
+//! [`RowQuantiles`], [`IqPowerPeak`], [`FmDemodulator`], [`AmDemodulator`],
+//! and [`RealGain`].
 //! They share FFT stage rendering, input readers, buffer validation, and other
 //! low-level plumbing through the private helpers in this module.
 //!
@@ -26,6 +27,7 @@
 //! | [`RowPowerSum`]          | complex `f32` block            | one real power per row            |
 //! | [`SpectrumAverager`]     | real `f32` rows                | group-averaged real `f32` rows    |
 //! | [`RowQuantiles`]         | real `f32` power rows          | low/high dB levels per row        |
+//! | [`IqPowerPeak`]          | complex `i8` or `f32`          | k-th largest dB power per row     |
 //! | [`FmDemodulator`]        | complex `f32` baseband         | real frequency deviation          |
 //! | [`AmDemodulator`]        | complex `f32` baseband         | real magnitude                    |
 //! | [`RealGain`]             | real `f32`                     | real `f32` with AGC and DC removal |
@@ -90,6 +92,7 @@
 pub mod am;
 pub mod fm;
 pub mod gain;
+pub mod iq_power_peak;
 pub mod istft;
 pub mod real_istft;
 pub mod real_stft;
@@ -105,6 +108,7 @@ pub mod stft;
 pub use am::AmDemodulator;
 pub use fm::FmDemodulator;
 pub use gain::RealGain;
+pub use iq_power_peak::IqPowerPeak;
 pub use istft::Istft;
 pub use real_istft::RealIstft;
 pub use real_stft::RealStft;

@@ -12,6 +12,7 @@ use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::Hardware;
 use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
 use sdr::processor_graphics::ProcessorGraphics;
+use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
 use sdr::spectrogram_config::SpectrogramMemoryDelta;
 use sdr::ui_glyphs;
 use std::collections::BTreeSet;
@@ -82,6 +83,84 @@ struct SdrApp {
     /// This is GUI-only state; it is never part of the document.
     clip_settings_window_open: bool,
     document_switch_error: Option<String>,
+}
+
+/// Draw a horizontal VU meter for one receive stream from its filtered peak
+/// level in dBFS.
+fn receive_meter_ui(ui: &mut egui::Ui, reading: Option<sdr::receive_meter::MeterReading>) {
+    let peak = reading
+        .map(|reading| reading.peak_db)
+        .unwrap_or(METER_DB_FLOOR);
+
+    ui.label(egui::RichText::new("Receive peak power").strong());
+    let width = ui.available_width().max(40.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+
+    let db_to_x = |db: f32| -> f32 {
+        let clamped = db.clamp(METER_DB_FLOOR, METER_DB_CEILING);
+        let t = (clamped - METER_DB_FLOOR) / (METER_DB_CEILING - METER_DB_FLOOR);
+        rect.left() + t * rect.width()
+    };
+
+    // Colored scale zones behind the reading.
+    for (start, end, color) in [
+        (METER_DB_FLOOR, -18.0, egui::Color32::from_rgb(45, 110, 200)),
+        (-18.0, -6.0, egui::Color32::from_rgb(40, 140, 60)),
+        (-6.0, METER_DB_CEILING, egui::Color32::from_rgb(190, 55, 45)),
+    ] {
+        let x0 = db_to_x(start);
+        let x1 = db_to_x(end);
+        if x1 > x0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x0, rect.top() + 1.0),
+                    egui::pos2(x1, rect.bottom() - 1.0),
+                ),
+                0.0,
+                color.gamma_multiply(0.35),
+            );
+        }
+    }
+
+    if reading.is_some() {
+        let peak_x = db_to_x(peak);
+        if peak_x > rect.left() + 1.0 {
+            let bar_color = if peak > -6.0 {
+                egui::Color32::from_rgb(230, 70, 60)
+            } else if peak > -18.0 {
+                egui::Color32::from_rgb(80, 200, 100)
+            } else {
+                egui::Color32::from_rgb(70, 140, 230)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+                    egui::pos2(peak_x, rect.bottom() - 1.0),
+                ),
+                1.0,
+                bar_color,
+            );
+        }
+        painter.vline(
+            peak_x,
+            rect.top()..=rect.bottom(),
+            egui::Stroke::new(2.0, egui::Color32::WHITE),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        2.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    ui.label(egui::RichText::new(format!("Peak: {peak:.1} dBFS")).strong());
+    response.on_hover_ui(|ui| {
+        ui.label("Filtered receive peak power (P99.9 estimate):");
+        ui.label(format!("{peak:.1} dBFS"));
+    });
 }
 
 impl SdrApp {
@@ -1297,6 +1376,22 @@ impl eframe::App for SdrApp {
 
         self.preferences_window(&ctx);
 
+        let stream_meter_readings: Vec<(String, usize, Option<sdr::receive_meter::MeterReading>)> =
+            self.core
+                .last_active_streams
+                .iter()
+                .map(|(stream_id, descriptor)| {
+                    (
+                        descriptor.device_id.clone(),
+                        descriptor.stream_index,
+                        self.core
+                            .receive_meter
+                            .as_ref()
+                            .and_then(|meter| meter.reading(*stream_id)),
+                    )
+                })
+                .collect();
+
         egui::Panel::left("left_sidebar")
             .default_size(300.0)
             .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
@@ -1442,32 +1537,17 @@ impl eframe::App for SdrApp {
                                                         }
                                                     }
 
-                                                    // Peak meter
-                                                    // TODO: fix by moving into hardware
-                                                    /*
-                                                    let mut peak = None;
-                                                    for active_stream in
-                                                        self.stream_history.active_streams.values()
-                                                    {
-                                                        if &active_stream.descriptor.device_id
-                                                            == device_id
-                                                            && active_stream.descriptor.stream_index
-                                                                == stream_index
-                                                        {
-                                                            peak = Some((
-                                                                active_stream.peak,
-                                                                active_stream.overload,
-                                                            ));
-                                                        }
+                                                    if stream.active {
+                                                        ui.separator();
+                                                        let reading = stream_meter_readings
+                                                            .iter()
+                                                            .find(|(reading_device, reading_stream, _)| {
+                                                                reading_device == device_id
+                                                                    && *reading_stream == stream_index
+                                                            })
+                                                            .and_then(|(_, _, reading)| *reading);
+                                                        receive_meter_ui(ui, reading);
                                                     }
-                                                    if let Some((peak, overload)) = peak {
-                                                        ui.label(format!(
-                                                            "Peak: {:.1} dBFS {}",
-                                                            20. * peak.log10(),
-                                                            if overload { "O" } else { "" }
-                                                        ));
-                                                    }
-                                                    */
                                                 },
                                             );
                                         }

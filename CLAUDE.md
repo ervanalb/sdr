@@ -270,8 +270,9 @@ Chunk sizes are powers of two (`Stft`/`Spectrogram` need at least 2;
 `RealStft` at least 4).
 
 The processor set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
-`RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`, and the
-FFT-free `RowPowerSum`/`SpectrumAverager`/`RowQuantiles`.
+`RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`,
+`AmDemodulator`, `RealGain`, and the FFT-free
+`RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
 
 ### wgpu-sdr testing and docs
 

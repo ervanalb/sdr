@@ -20,6 +20,11 @@ const SCROLL_SPEED: f32 = 1.0;
 const WHEEL_ZOOM_SPEED: f32 = 1.0;
 const DRAG_ZOOM_SPEED: f32 = 1.01;
 const TARGET_GRIDLINE_SEPARATION: f32 = 40.;
+/// Soft time-viewport margin beyond the current clip bounds.
+const TIME_VIEWPORT_MARGIN: f64 = 5.0;
+/// Soft time-viewport bounds when the document has no clips.
+const EMPTY_DOCUMENT_TIME_MIN: f64 = -5.0;
+const EMPTY_DOCUMENT_TIME_MAX: f64 = 20.0;
 
 const AVAILABLE_FREQUENCY_GRIDLINES: [f64; 15] = [
     1e2, 5e2, 1e3, 5e3, 1e4, 5e4, 1e5, 5e5, 1e6, 5e6, 1e7, 5e7, 1e8, 5e8, 1e9,
@@ -48,6 +53,39 @@ const ALLOCATION_BAR_OFFSET: f32 = 180.;
 const LEFT_MARGIN: f32 = 210.;
 /// Pointer distance from an edge, in pixels, that counts as grabbing it.
 const RX_STREAM_HANDLE_TOLERANCE: f32 = 5.;
+
+/// Viewport transform snapshot used to detect changes between frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewportSnapshot {
+    translation_x: f64,
+    translation_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+}
+
+impl ViewportSnapshot {
+    fn capture(viewport: &Viewport) -> Self {
+        Self {
+            translation_x: viewport.translation_x,
+            translation_y: viewport.translation_y,
+            scale_x: viewport.scale_x,
+            scale_y: viewport.scale_y,
+        }
+    }
+}
+
+/// Playhead-follow state for the current playback/recording operation.
+///
+/// While a transport operation runs, the viewport scrolls to keep the moving
+/// playhead visible. A user viewport change that pushes the playhead out of
+/// view frees the viewport; bringing the playhead back into view resumes
+/// following.
+#[derive(Clone, Copy, Debug, Default)]
+struct PlayheadFollowState {
+    moving: bool,
+    freed: bool,
+    last_viewport: Option<ViewportSnapshot>,
+}
 
 /// A clipboard command requested by a canvas context menu. Keyboard shortcuts
 /// and the Edit menu are handled by the host with the same helpers.
@@ -388,6 +426,8 @@ fn paint_rx_stream_response(
 
 /// Screen-pixel movement required before the drag axis is chosen.
 const CLIP_DRAG_DEAD_ZONE_PX: f32 = 4.0;
+/// Screen-pixel distance within which a dragged clip edge snaps to a target.
+const CLIP_DRAG_SNAP_PX: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
@@ -443,6 +483,8 @@ struct ClipDragState {
     /// The current `delta_text` could not be parsed. Commit is blocked until
     /// the text parses again, so malformed input cannot apply a stale delta.
     invalid: bool,
+    /// The current drag delta is aligned to a snap target.
+    snapped: bool,
     phase: DragPhase,
     /// Where the popup should be drawn (last pointer position while dragging).
     anchor: egui::Pos2,
@@ -487,6 +529,56 @@ fn drag_delta_for_axis(axis: DragAxis, total: egui::Vec2, scale_x: f64, scale_y:
         // positive frequency.
         DragAxis::Frequency => -(total.y as f64) / scale_y,
     }
+}
+
+/// Time positions a dragged clip can snap to: the start and end of every other
+/// clip, plus `t = 0`.
+fn time_snap_targets(document: &ActiveDocument, dragged_clip_id: usize) -> Vec<f64> {
+    let mut targets = vec![0.0];
+    for (clip_id, clip) in &document.document.clips {
+        if *clip_id == dragged_clip_id {
+            continue;
+        }
+        let descriptor = &clip.descriptor;
+        targets.push(descriptor.time(clip.chunks.start_index() as f64));
+        targets.push(descriptor.time(clip.chunks.end_index() as f64));
+    }
+    targets
+}
+
+/// Adjust a raw time delta so the dragged clip's start or end snaps to the
+/// nearest target within `threshold`, if any. Returns the adjusted delta and
+/// whether it snapped.
+fn snap_time_delta(
+    original: &ClipDescriptor,
+    start_index: isize,
+    end_index: isize,
+    raw_delta: f64,
+    targets: &[f64],
+    threshold: f64,
+) -> (f64, bool) {
+    if !raw_delta.is_finite() || !threshold.is_finite() || threshold < 0.0 {
+        return (raw_delta, false);
+    }
+    let start = original.time(start_index as f64) + raw_delta;
+    let end = original.time(end_index as f64) + raw_delta;
+    let mut best: Option<(f64, f64)> = None;
+    for &target in targets {
+        if !target.is_finite() {
+            continue;
+        }
+        for edge in [start, end] {
+            let distance = (target - edge).abs();
+            if distance <= threshold
+                && best.is_none_or(|(best_distance, _)| distance < best_distance)
+            {
+                best = Some((distance, target - edge));
+            }
+        }
+    }
+    best.map_or((raw_delta, false), |(_, correction)| {
+        (raw_delta + correction, true)
+    })
 }
 
 /// Copy `original` with only the locked axis moved. The other field is left
@@ -638,12 +730,6 @@ fn clip_drag_popup(
                             edit_state.store(ui.ctx(), response.id);
                         }
                         lost_focus = response.lost_focus();
-                        // A valid edit that only lost focus is shown in the
-                        // canonical unit format; invalid text stays visible
-                        // (and marked) so the user can correct it.
-                        if lost_focus && !state.invalid {
-                            state.delta_text = format_drag_delta(axis, state.delta);
-                        }
                         accept = ui.button("Apply").clicked();
                         cancel = ui.button("Cancel").clicked();
                     });
@@ -895,14 +981,79 @@ fn zoom_around_anchor(
 ) {
     let old_scale_x = viewport.scale_x;
     let old_scale_y = viewport.scale_y;
-    viewport.scale_x =
-        (viewport.scale_x * zoom).clamp(min_scale.x as f64, (min_scale.x * max_zoom) as f64);
-    viewport.scale_y =
-        (viewport.scale_y * zoom).clamp(min_scale.y as f64, (min_scale.y * max_zoom) as f64);
+    let (zoom_x, zoom_y) = uniform_zoom_factors(viewport, zoom, min_scale, max_zoom);
+    viewport.scale_x *= zoom_x;
+    viewport.scale_y *= zoom_y;
     viewport.translation_x = anchor.x as f64
         - (anchor.x as f64 - viewport.translation_x) * (viewport.scale_x / old_scale_x);
     viewport.translation_y = anchor.y as f64
         - (anchor.y as f64 - viewport.translation_y) * (viewport.scale_y / old_scale_y);
+}
+
+/// Per-axis zoom factors for an aspect-preserving (square) zoom.
+///
+/// Both axes use the same factor unless the current scales cannot satisfy
+/// their limits together; when either axis reaches its scale limit, both stop
+/// so the axes stay in step.
+fn uniform_zoom_factors(
+    viewport: &Viewport,
+    zoom: f64,
+    min_scale: egui::Vec2,
+    max_zoom: f32,
+) -> (f64, f64) {
+    let min_x = min_scale.x as f64 / viewport.scale_x;
+    let max_x = min_scale.x as f64 * max_zoom as f64 / viewport.scale_x;
+    let min_y = min_scale.y as f64 / viewport.scale_y;
+    let max_y = min_scale.y as f64 * max_zoom as f64 / viewport.scale_y;
+
+    let min_factor = min_x.max(min_y);
+    let max_factor = max_x.min(max_y);
+    if min_factor <= max_factor {
+        let factor = zoom.clamp(min_factor, max_factor);
+        (factor, factor)
+    } else {
+        (zoom.clamp(min_x, max_x), zoom.clamp(min_y, max_y))
+    }
+}
+
+/// Clamp horizontal panning to the soft time bounds.
+///
+/// When zoomed out wider than the bounds, the viewport may extend past them but
+/// must still cover the bounds, so the bounds cannot be scrolled out of view.
+fn clamp_time_viewport(viewport: &mut Viewport, width: f64, limit_min: f64, limit_max: f64) {
+    if !width.is_finite() || width <= 0.0 || viewport.scale_x <= 0.0 {
+        return;
+    }
+    let visible_left = -viewport.translation_x / viewport.scale_x;
+    let span = width / viewport.scale_x;
+    let min_left = limit_min.min(limit_max - span);
+    let max_left = limit_min.max(limit_max - span);
+    let clamped_left = visible_left.clamp(min_left, max_left);
+    viewport.translation_x = -clamped_left * viewport.scale_x;
+}
+
+/// Whether `time` lies within the `width`-pixel viewport.
+fn time_is_in_viewport(viewport: &Viewport, time: f64, width: f64) -> bool {
+    let time_x = viewport.scale_x * time;
+    let viewport_left = -viewport.translation_x;
+    time_x >= viewport_left && time_x <= viewport_left + width
+}
+
+/// Pan horizontally only if `time` is outside the `width`-pixel viewport,
+/// aligning it to the nearest edge.
+fn reveal_time_in_viewport(viewport: &mut Viewport, time: f64, width: f64) {
+    let time_x = viewport.scale_x * time;
+    let viewport_left = -viewport.translation_x;
+    let viewport_right = viewport_left + width;
+
+    // If the time is offscreen to the left, left-align it
+    if time_x < viewport_left {
+        viewport.translation_x = -time_x;
+    }
+    // If the time is offscreen to the right, right-align it
+    else if time_x > viewport_right {
+        viewport.translation_x = -(time_x - width);
+    }
 }
 
 pub fn ui(
@@ -995,6 +1146,19 @@ pub fn ui(
         .ctx()
         .memory_mut(|m| *m.data.get_temp_mut_or_default(sticky_viewport_id));
 
+    let follow_state_id = ui.scope_id().with("playhead_follow_state");
+    let mut follow_state: PlayheadFollowState = ui
+        .ctx()
+        .memory_mut(|m| *m.data.get_temp_mut_or_default(follow_state_id));
+    // A viewport edit from outside the canvas (for example viewport_set)
+    // counts as a user viewport change during the operation.
+    let mut viewport_changed_by_user = playback_enabled
+        && follow_state.moving
+        && follow_state
+            .last_viewport
+            .is_some_and(|last| last != ViewportSnapshot::capture(viewport));
+    let viewport_before_input = ViewportSnapshot::capture(viewport);
+
     // Handle scroll and zoom
     if ui.rect_contains_pointer(ui_rect) {
         let (scroll_delta, zoom_delta, pointer_pos, multi_touch_active) = ui.input(|i| {
@@ -1013,14 +1177,9 @@ pub fn ui(
             let old_scale_x = viewport.scale_x;
             let old_scale_y = viewport.scale_y;
             let zoom = zoom_delta.powf(WHEEL_ZOOM_SPEED) as f64;
-            viewport.scale_x *= zoom;
-            viewport.scale_y *= zoom;
-            viewport.scale_x = viewport
-                .scale_x
-                .clamp(min_scale.x as f64, (min_scale.x * max_zoom) as f64);
-            viewport.scale_y = viewport
-                .scale_y
-                .clamp(min_scale.y as f64, (min_scale.y * max_zoom) as f64);
+            let (zoom_x, zoom_y) = uniform_zoom_factors(viewport, zoom, min_scale, max_zoom);
+            viewport.scale_x *= zoom_x;
+            viewport.scale_y *= zoom_y;
 
             // Keep pointer position stationary
             if let Some(pointer_pos) = pointer_pos {
@@ -1121,6 +1280,8 @@ pub fn ui(
         viewport.translation_y += multi_touch.translation_delta.y as f64;
     }
 
+    viewport_changed_by_user |= ViewportSnapshot::capture(viewport) != viewport_before_input;
+
     //let max_translation_x =
     //    (viewport.scale_x * overall_size.x as f64 - figure_size.x as f64).max(0.0);
     let max_translation_y = (viewport.scale_y * highest_freq - figure_size.y as f64).max(0.0);
@@ -1165,18 +1326,50 @@ pub fn ui(
 
     // Scroll to playhead if requested
     if scroll_to_playhead {
-        let playhead_x = viewport.scale_x * *playhead;
-        let viewport_left = -viewport.translation_x;
-        let viewport_right = viewport_left + figure_size.x as f64;
+        reveal_time_in_viewport(viewport, *playhead, figure_size.x as f64);
+    }
 
-        // If playhead is offscreen to the left, left-align it
-        if playhead_x < viewport_left {
-            viewport.translation_x = -playhead_x;
+    // Soft time bounds: +/- 5 s around the current clip range, or a default
+    // range when the document is empty. These apply outside continuous mode,
+    // which clamps to its loop window above.
+    if !loop_active {
+        let (limit_min, limit_max) = match (
+            document.document.earliest_time(),
+            document.document.latest_time(),
+        ) {
+            (Some(earliest), Some(latest)) => (
+                earliest - TIME_VIEWPORT_MARGIN,
+                latest + TIME_VIEWPORT_MARGIN,
+            ),
+            _ => (EMPTY_DOCUMENT_TIME_MIN, EMPTY_DOCUMENT_TIME_MAX),
+        };
+        clamp_time_viewport(viewport, figure_size.x as f64, limit_min, limit_max);
+    }
+
+    // While the playhead is moving, keep it in view. A user viewport change
+    // that moves it out of view frees the viewport; putting the playhead back
+    // into view resumes following. Auto-follow runs after the soft time clamp
+    // so following the playhead can move beyond the clip margins.
+    if playback_enabled {
+        if !follow_state.moving {
+            follow_state.freed = false;
         }
-        // If playhead is offscreen to the right, right-align it
-        else if playhead_x > viewport_right {
-            viewport.translation_x = -(playhead_x - figure_size.x as f64);
+        follow_state.moving = true;
+        let playhead_visible = time_is_in_viewport(viewport, *playhead, figure_size.x as f64);
+        if follow_state.freed {
+            if playhead_visible {
+                follow_state.freed = false;
+            }
+        } else if viewport_changed_by_user && !playhead_visible {
+            follow_state.freed = true;
         }
+    } else {
+        follow_state.moving = false;
+        follow_state.freed = false;
+    }
+    let follow_playhead = playback_enabled && !follow_state.freed;
+    if follow_playhead {
+        reveal_time_in_viewport(viewport, *playhead, figure_size.x as f64);
     }
 
     viewport.translation_y = viewport
@@ -1211,7 +1404,12 @@ pub fn ui(
                 gridline_text_color,
             );
 
-            painter.vline(x, figure_rect.top()..=figure_rect.bottom(), gridline_stroke);
+            let stroke = if val == 0.0 {
+                egui::Stroke::new(2.0, gridline_stroke.color)
+            } else {
+                gridline_stroke
+            };
+            painter.vline(x, figure_rect.top()..=figure_rect.bottom(), stroke);
         }
     }
     // Y-axis gridlines
@@ -1656,6 +1854,7 @@ pub fn ui(
 
     document_graphics.hovered.clear();
     let mut processor_band_clicked = false;
+    let mut commit_snapped_drop = false;
 
     for (clip_id, is_hovered) in sorted_draw_order.into_iter() {
         ui.push_id(ui.scope_id().with(("clip", clip_id)), |ui| {
@@ -1741,7 +1940,7 @@ pub fn ui(
                 .as_ref()
                 .is_some_and(|response| response.hovered());
             if sdr::document_graphics::clip_keeps_hover(
-                focus_response.hovered(),
+                focus_response.hovered() || overlay.band_hovered,
                 head_bar_hovered,
                 is_being_dragged,
             ) {
@@ -1901,6 +2100,7 @@ pub fn ui(
                         delta: 0.0,
                         delta_text: String::new(),
                         invalid: false,
+                        snapped: false,
                         phase: DragPhase::Dragging,
                         anchor: press_pos,
                         focus_requested: false,
@@ -1922,12 +2122,29 @@ pub fn ui(
                             state.axis = axis_for_drag(total);
                         }
                         if let Some(axis) = state.axis {
-                            state.delta = drag_delta_for_axis(
+                            let raw_delta = drag_delta_for_axis(
                                 axis,
                                 total,
                                 viewport.scale_x,
                                 viewport.scale_y,
                             );
+                            let (delta, snapped) =
+                                if axis == DragAxis::Time && viewport.scale_x > 0.0 {
+                                    let targets = time_snap_targets(document, clip_id);
+                                    let threshold = CLIP_DRAG_SNAP_PX as f64 / viewport.scale_x;
+                                    snap_time_delta(
+                                        &state.original,
+                                        start_index,
+                                        end_index,
+                                        raw_delta,
+                                        &targets,
+                                        threshold,
+                                    )
+                                } else {
+                                    (raw_delta, false)
+                                };
+                            state.delta = delta;
+                            state.snapped = snapped;
                             state.anchor = pointer;
                         }
                     }
@@ -1940,6 +2157,9 @@ pub fn ui(
                             state.delta_text = format_drag_delta(axis, state.delta);
                         }
                         state.invalid = false;
+                        if state.snapped && state.axis.is_some() {
+                            commit_snapped_drop = true;
+                        }
                     }
                 }
 
@@ -1977,6 +2197,15 @@ pub fn ui(
                 clip_drag_state = None;
             }
         });
+    }
+
+    // Dropping on a snapped position commits directly instead of opening the
+    // adjustment popup.
+    if commit_snapped_drop
+        && let Some(state) = clip_drag_state.take()
+        && commit_clip_drag(document, analysis, &state)
+    {
+        document_changed = true;
     }
 
     // A primary click on the canvas outside every processor band clears the
@@ -2074,11 +2303,28 @@ pub fn ui(
         }
     }
 
-    // Clear selection if background is clicked
+    // Show the text caret over background spots where a click moves the
+    // playhead.
+    if !playback_enabled
+        && !drag_popup_consumed_pointer
+        && clip_drag_state.is_none()
+        && figure_response.hovered()
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+
+    // Clear selection if background is clicked; also move the playhead there
+    // when stopped, since no clip owns the click.
     if !drag_popup_consumed_pointer && figure_response.clicked_by(egui::PointerButton::Primary) {
         let modifiers = ui.input(|i| i.modifiers);
         if !modifiers.shift && !modifiers.ctrl && !modifiers.command {
             document_graphics.selected.clear();
+        }
+        if !playback_enabled && let Some(pointer_pos) = figure_response.interact_pointer_pos() {
+            let time = viewport.canvas_x(pointer_pos.x - figure_rect.left());
+            if time.is_finite() {
+                *playhead = time;
+            }
         }
     }
 
@@ -2108,6 +2354,11 @@ pub fn ui(
             }
         }
     }
+
+    follow_state.last_viewport = Some(ViewportSnapshot::capture(viewport));
+    ui.ctx().memory_mut(|m| {
+        m.data.insert_temp(follow_state_id, follow_state);
+    });
 
     CanvasOutput {
         document_changed,
@@ -2218,6 +2469,7 @@ mod tests {
                 .map(|axis| format_drag_delta(axis, delta))
                 .unwrap_or_default(),
             invalid: false,
+            snapped: false,
             phase: DragPhase::Editing,
             anchor: egui::pos2(10.0, 10.0),
             focus_requested: true,

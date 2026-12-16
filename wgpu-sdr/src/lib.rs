@@ -93,7 +93,7 @@
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
 //! by the processor and is not part of the `encode` signature.
 //!
-//! Fourteen processors are included. The complex [`Stft`], [`Spectrogram`],
+//! Fifteen processors are included. The complex [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering, input
 //! readers, and GPU plumbing. The spectrogram reduces each spectral sample to
 //! its raw power; the reassigned variant computes two extra FFTs and emits
@@ -122,7 +122,8 @@
 //! reduces each row of a complex block to its total power,
 //! [`SpectrumAverager`] averages fixed groups of real rows into one row, and
 //! [`RowQuantiles`] reports adaptive low and high dB levels for each row of a
-//! power spectrum.
+//! power spectrum, and [`IqPowerPeak`] reports the k-th largest dB power
+//! sample of each fixed-size row.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -138,7 +139,7 @@ pub mod slice;
 pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
-    AmDemodulator, FmDemodulator, Istft, RealGain, RealIstft, RealResampler, RealStft,
+    AmDemodulator, FmDemodulator, IqPowerPeak, Istft, RealGain, RealIstft, RealResampler, RealStft,
     ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines,
     SpectrumAverager, Stft,
 };

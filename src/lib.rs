@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod preferences;
 pub mod processor;
 pub mod processor_graphics;
+pub mod receive_meter;
 pub mod spectrogram_config;
 pub mod spectrogram_levels;
 pub mod spectrogram_pipeline;

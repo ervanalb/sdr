@@ -78,6 +78,8 @@ pub struct ProcessorOverlayOutput {
     pub changed: bool,
     /// Whether a primary press or click landed on a processor band.
     pub band_clicked: bool,
+    /// Whether a processor band or its header is hovered or being dragged.
+    pub band_hovered: bool,
     /// Band body responses, one per drawn band, so the canvas can keep the
     /// clip's context menu working over a band body.
     pub band_body_responses: Vec<egui::Response>,
@@ -87,6 +89,7 @@ pub struct ProcessorOverlayOutput {
 struct BandDrawOutcome {
     changed: bool,
     band_clicked: bool,
+    band_hovered: bool,
     body_response: egui::Response,
 }
 
@@ -596,12 +599,14 @@ impl ProcessorGraphics {
             return ProcessorOverlayOutput {
                 changed: false,
                 band_clicked: false,
+                band_hovered: false,
                 band_body_responses: Vec::new(),
             };
         };
 
         let mut changed = false;
         let mut band_clicked = false;
+        let mut band_hovered = false;
         let mut band_body_responses = Vec::new();
         let uis = &mut self.uis;
         let band_drag = &mut self.band_drag;
@@ -640,6 +645,7 @@ impl ProcessorGraphics {
                         parameters.start_time = Some(start_time);
                     }
                     band_clicked |= outcome.band_clicked;
+                    band_hovered |= outcome.band_hovered;
                     band_body_responses.push(outcome.body_response);
                 }
 
@@ -670,6 +676,7 @@ impl ProcessorGraphics {
         ProcessorOverlayOutput {
             changed,
             band_clicked,
+            band_hovered,
             band_body_responses,
         }
     }
@@ -962,6 +969,7 @@ fn draw_processor_band(
     Some(BandDrawOutcome {
         changed: committed,
         band_clicked: body_clicked || header_pressed || band_clicked_here || dragging_now,
+        band_hovered: hovered || dragging_now,
         body_response,
     })
 }

@@ -25,6 +25,7 @@ wgpu = "30"
 | `RowPowerSum` | a block of complex `f32` | one real power value per row |
 | `SpectrumAverager` | real `f32` rows | group-averaged real `f32` rows |
 | `RowQuantiles` | real `f32` power rows | low/high dB levels per row |
+| `IqPowerPeak<T>` | complex `i8` or `f32` samples | k-th largest dB power per fixed-size row |
 | `FmDemodulator` | complex `f32` baseband | real frequency-deviation samples |
 | `AmDemodulator` | complex `f32` baseband | real magnitude samples |
 | `RealGain` | real `f32` samples | automatic gain control and DC-removed real `f32` |

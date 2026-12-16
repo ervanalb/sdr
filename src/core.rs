@@ -433,6 +433,9 @@ pub struct Core {
         usize,
         std::sync::Arc<crate::hardware::ReceiveStreamDescriptor>,
     )>,
+    /// GPU-assisted receive-level meter, present in GUI mode when a GPU is
+    /// available. Headless mode does no meter work.
+    pub receive_meter: Option<crate::receive_meter::ReceiveMeter>,
     /// Clip count at the end of the previous tick. A live recording adds
     /// clips without a command, so a change bumps the generation.
     last_clip_count: usize,
@@ -484,6 +487,19 @@ impl Core {
             Some(analysis) => analysis.max_storage_buffer_binding_size(),
             None => u64::from(wgpu::Limits::default().max_storage_buffer_binding_size),
         };
+        let receive_meter = if mode == AppMode::Gui {
+            analysis.as_ref().and_then(|analysis| {
+                match crate::receive_meter::ReceiveMeter::new(analysis.device(), analysis.queue()) {
+                    Ok(meter) => Some(meter),
+                    Err(error) => {
+                        log::warn!("receive meter disabled: {error}");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
 
         Core {
             mode,
@@ -505,6 +521,7 @@ impl Core {
             last_hardware_error: None,
             last_analysis_error: None,
             last_active_streams: Vec::new(),
+            receive_meter,
             last_clip_count: 0,
             pending_expiry: None,
             max_storage_buffer_binding_size,
@@ -549,6 +566,9 @@ impl Core {
             let hardware_results = source.update(&mut self.hardware_params);
             self.last_hardware_error = source.last_error();
             self.last_active_streams = hardware_results.active_streams.clone();
+            if let Some(meter) = &mut self.receive_meter {
+                meter.push_chunks(&hardware_results.chunks);
+            }
 
             if let Some(state) = &self.playback_state {
                 let recording_id = match &state.action {
@@ -581,6 +601,10 @@ impl Core {
                     self.playhead += dt;
                 }
             }
+        }
+
+        if let Some(meter) = &mut self.receive_meter {
+            meter.poll(dt);
         }
 
         self.document.update();
