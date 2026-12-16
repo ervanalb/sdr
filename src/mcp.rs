@@ -1384,7 +1384,13 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         "document_set_processor" => {
             let processor_id = optional_usize(arguments, "processor_id")?;
             let mut patch = Map::new();
-            for key in ["name", "enabled", "associated_clip"] {
+            for key in [
+                "name",
+                "enabled",
+                "associated_clip",
+                "start_time",
+                "end_time",
+            ] {
                 if let Some(value) = arguments.get(key) {
                     patch.insert(key.to_string(), value.clone());
                 }
@@ -1950,6 +1956,14 @@ pub fn tools() -> Value {
                         "type": ["integer", "null"],
                         "description": "Optional clip ID to restrict the processor; null clears it.",
                     },
+                    "start_time": {
+                        "type": ["number", "null"],
+                        "description": "Optional document time where processing starts; null clears it.",
+                    },
+                    "end_time": {
+                        "type": ["number", "null"],
+                        "description": "Optional document time where processing ends; null clears it.",
+                    },
                     "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!([]),
@@ -2262,6 +2276,31 @@ mod tests {
                 .associated_clip
                 .is_none()
         );
+
+        // Start time uses the same null-clears/omitted-keeps convention.
+        let timed = execute_tool(
+            &mut core,
+            "document_set_processor",
+            &json!({ "processor_id": processor_id, "start_time": 12.5, "end_time": 20.0 }),
+        )
+        .unwrap();
+        assert_eq!(timed["processor"]["start_time"], 12.5);
+        assert_eq!(timed["processor"]["end_time"], 20.0);
+        let untouched = execute_tool(
+            &mut core,
+            "document_set_processor",
+            &json!({ "processor_id": processor_id, "name": "Timed" }),
+        )
+        .unwrap();
+        assert_eq!(untouched["processor"]["start_time"], 12.5);
+        let cleared_time = execute_tool(
+            &mut core,
+            "document_set_processor",
+            &json!({ "processor_id": processor_id, "start_time": null, "end_time": null }),
+        )
+        .unwrap();
+        assert!(cleared_time["processor"]["start_time"].is_null());
+        assert!(cleared_time["processor"]["end_time"].is_null());
     }
 
     #[test]

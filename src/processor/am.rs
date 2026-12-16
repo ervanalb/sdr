@@ -248,6 +248,10 @@ impl Processor for AmProcessor {
         self.inner.reset();
     }
 
+    fn reset_clip(&mut self, clip_id: ClipId) {
+        self.inner.reset_clip(clip_id);
+    }
+
     fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
         self.inner.start_clip(clip_id, descriptor);
     }

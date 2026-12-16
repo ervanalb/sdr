@@ -244,6 +244,11 @@ impl Processor for DemodProcessor {
         self.sender.send(DemodMessage::Reset).ok();
     }
 
+    fn reset_clip(&mut self, clip_id: ClipId) {
+        self.clips.remove(&clip_id);
+        self.sender.send(DemodMessage::ResetClip(clip_id)).ok();
+    }
+
     fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
         match self.clips.entry(clip_id) {
             Entry::Vacant(e) => {
@@ -1676,6 +1681,7 @@ fn read_back_many(
 
 pub enum DemodMessage {
     Reset,
+    ResetClip(ClipId),
     StartTransmission {
         transmission_id: TransmissionId,
         clip_id: ClipId,
@@ -1695,6 +1701,7 @@ impl std::fmt::Debug for DemodMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Reset => write!(f, "Reset"),
+            Self::ResetClip(clip_id) => f.debug_tuple("ResetClip").field(clip_id).finish(),
             Self::StartTransmission {
                 transmission_id,
                 clip_id,
@@ -2378,6 +2385,10 @@ impl ProcessorHistory for DemodHistory {
                 DemodMessage::Reset => {
                     self.transmissions.clear();
                 }
+                DemodMessage::ResetClip(clip_id) => {
+                    self.transmissions
+                        .retain(|_, transmission| transmission.clip_id != clip_id);
+                }
                 DemodMessage::StartTransmission {
                     transmission_id,
                     clip_id,
@@ -2813,7 +2824,9 @@ mod tests {
                     output.iq.extend_from_slice(&iq_data);
                     output.audio.extend_from_slice(&audio_data);
                 }
-                DemodMessage::EndTransmission(_) | DemodMessage::Reset => {}
+                DemodMessage::EndTransmission(_)
+                | DemodMessage::Reset
+                | DemodMessage::ResetClip(_) => {}
             }
         }
         output

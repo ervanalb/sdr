@@ -30,6 +30,29 @@ pub fn new_processor_group() -> ProcessorGroup {
     NEXT_PROCESSOR_GROUP.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Whether a processor's output is scoped to each clip or spans the timeline.
+///
+/// This is an immutable property of the processor type, not a user-editable
+/// document field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessorScope {
+    /// Output is produced independently per clip. Unrelated clip changes do
+    /// not invalidate this processor's output for other clips.
+    PerClip,
+    /// Output spans the timeline. Any timeline edit re-runs the processor over
+    /// all data from the oldest edit onward.
+    Global,
+}
+
+impl ProcessorScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProcessorScope::PerClip => "per-clip",
+            ProcessorScope::Global => "global",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SpecificProcessorParameters {
     Fm(FmProcessorParameters),
@@ -37,6 +60,14 @@ pub enum SpecificProcessorParameters {
 }
 
 impl SpecificProcessorParameters {
+    /// Scope of this processor type. Immutable per processor type.
+    pub fn scope(&self) -> ProcessorScope {
+        match self {
+            SpecificProcessorParameters::Fm(_) => ProcessorScope::PerClip,
+            SpecificProcessorParameters::Am(_) => ProcessorScope::PerClip,
+        }
+    }
+
     pub fn create_instance(
         &self,
         device: &wgpu::Device,
@@ -173,9 +204,25 @@ pub struct ProcessorParameters {
     /// missing FFT bins instead of skipping the clip.
     #[serde(default)]
     pub associated_clip: Option<ClipId>,
+    /// Optional document time at which this processor's range begins. Samples
+    /// before this time are skipped.
+    #[serde(default)]
+    pub start_time: Option<f64>,
+    /// Optional document time at which this processor's range ends. Samples
+    /// at or after this time are skipped.
+    #[serde(default)]
+    pub end_time: Option<f64>,
 }
 
 impl ProcessorParameters {
+    /// Whether a change from `self` to `other` invalidates this processor's
+    /// accumulated state or output. Name and start-time edits are excluded.
+    pub fn invalidates_processing_state(&self, other: &Self) -> bool {
+        self.enabled != other.enabled
+            || self.associated_clip != other.associated_clip
+            || self.specific_parameters != other.specific_parameters
+    }
+
     /// Whether this processor should receive events for `clip_id`.
     ///
     /// An association narrows the candidate set; processors run on every
@@ -203,6 +250,8 @@ pub struct BatchInput<'a> {
 
 pub trait Processor: Send {
     fn reset(&mut self);
+    /// Drop state and accumulated output for one clip so it can restart.
+    fn reset_clip(&mut self, clip_id: ClipId);
     fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor);
 
     /// Register this processor's channel as a participant in `batch`.
@@ -267,6 +316,8 @@ mod tests {
             enabled: true,
             specific_parameters: SpecificProcessorParameters::Fm(FmProcessorParameters::default()),
             associated_clip,
+            start_time: None,
+            end_time: None,
         }
     }
 
@@ -293,5 +344,35 @@ mod tests {
             parameters.specific_parameters.target_frequency_band(),
             (99.9e6, 100.1e6)
         );
+    }
+    #[test]
+    fn processor_scopes_are_per_clip_and_immutable() {
+        let fm = SpecificProcessorParameters::Fm(FmProcessorParameters::default());
+        let am = SpecificProcessorParameters::Am(AmProcessorParameters::default());
+        assert_eq!(fm.scope(), ProcessorScope::PerClip);
+        assert_eq!(am.scope(), ProcessorScope::PerClip);
+        assert_eq!(fm.type_key(), "fm");
+        assert_eq!(am.type_key(), "am");
+    }
+    #[test]
+    fn processing_invalidation_ignores_name_and_start_time() {
+        let mut before = parameters(None);
+        let mut after = before.clone();
+        after.name = "Renamed".into();
+        after.start_time = Some(4.0);
+        after.end_time = Some(8.0);
+        assert!(!before.invalidates_processing_state(&after));
+        after.enabled = false;
+        assert!(before.invalidates_processing_state(&after));
+        after.enabled = true;
+        after.associated_clip = Some(2);
+        assert!(before.invalidates_processing_state(&after));
+        after.associated_clip = None;
+        after
+            .specific_parameters
+            .set_band_center_bandwidth(1.0e6, 100.0e3);
+        assert!(before.invalidates_processing_state(&after));
+        before.enabled = true;
+        assert!(before.invalidates_processing_state(&after));
     }
 }

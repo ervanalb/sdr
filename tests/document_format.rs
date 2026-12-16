@@ -52,6 +52,8 @@ fn processor(name: &str) -> ProcessorParameters {
         enabled: true,
         specific_parameters: default_processor_parameters(),
         associated_clip: None,
+        start_time: None,
+        end_time: None,
     }
 }
 
@@ -126,7 +128,16 @@ struct ProcessorsSavedFixture {
 #[derive(Serialize)]
 struct ProcessorsDocumentFixture {
     clips: BTreeMap<usize, BakedClipFixture>,
-    processors: BTreeMap<usize, ProcessorParameters>,
+    processors: BTreeMap<usize, LegacyProcessorFixture>,
+}
+
+/// Processor parameters matching the legacy layout before `start_time`.
+#[derive(Serialize)]
+struct LegacyProcessorFixture {
+    name: String,
+    enabled: bool,
+    specific_parameters: SpecificProcessorParameters,
+    associated_clip: Option<usize>,
 }
 
 fn baked_clip(name: &str) -> BakedClipFixture {
@@ -159,7 +170,7 @@ fn baked_fixture() -> Vec<u8> {
 }
 
 fn processors_fixture() -> Vec<u8> {
-    let processor = ProcessorParameters {
+    let processor = LegacyProcessorFixture {
         name: "Baked FM".to_string(),
         enabled: false,
         specific_parameters: SpecificProcessorParameters::Fm(FmProcessorParameters {
@@ -296,6 +307,7 @@ fn v1_processors_layout_loads_processors() {
     assert_eq!(processor.name, "Baked FM");
     assert!(!processor.enabled);
     assert_eq!(processor.associated_clip, Some(4));
+    assert_eq!(processor.start_time, None);
     match &processor.specific_parameters {
         SpecificProcessorParameters::Fm(parameters) => {
             assert_eq!(parameters.frequency, 101.7e6);
@@ -428,6 +440,8 @@ fn v2_processors_round_trip() {
     document.add_processor(default_processor_parameters());
     document.add_processor(default_processor_parameters());
     document.document.processors.get_mut(&1).unwrap().enabled = false;
+    document.document.processors.get_mut(&1).unwrap().start_time = Some(12.5);
+    document.document.processors.get_mut(&1).unwrap().end_time = Some(22.5);
 
     let bytes = save_bytes(&document, "v2-processors");
     let loaded = load_bytes(&bytes, "v2-processors-load").unwrap();
@@ -438,6 +452,14 @@ fn v2_processors_round_trip() {
         "FM Demodulator 1"
     );
     assert!(!loaded.document.processors.get(&1).unwrap().enabled);
+    assert_eq!(
+        loaded.document.processors.get(&1).unwrap().start_time,
+        Some(12.5)
+    );
+    assert_eq!(
+        loaded.document.processors.get(&1).unwrap().end_time,
+        Some(22.5)
+    );
     assert_eq!(
         loaded.document.processors.get(&1).unwrap().associated_clip,
         None

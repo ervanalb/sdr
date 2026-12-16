@@ -733,6 +733,7 @@ fn clip_context_menu(
     open_clip_settings: &mut bool,
     clipboard_has_clips: bool,
     clipboard_action: &mut Option<ClipboardAction>,
+    continuous_start_time: Option<f64>,
 ) -> bool {
     if ui.button("Cut").clicked() {
         *clipboard_action = Some(ClipboardAction::Cut);
@@ -755,7 +756,14 @@ fn clip_context_menu(
         ui.close();
     }
     ui.separator();
-    channel_preset_menu(ui, channels, frequency, document, processor_graphics)
+    channel_preset_menu(
+        ui,
+        channels,
+        frequency,
+        document,
+        processor_graphics,
+        continuous_start_time,
+    )
 }
 
 /// Render the channel-preset entries and create the chosen processor.
@@ -769,6 +777,7 @@ fn channel_preset_menu(
     frequency: Option<f64>,
     document: &mut ActiveDocument,
     processor_graphics: &mut ProcessorGraphics,
+    continuous_start_time: Option<f64>,
 ) -> bool {
     match channel_preset_menu_state(channels, frequency) {
         ChannelPresetMenu::NoFrequency => {
@@ -784,7 +793,8 @@ fn channel_preset_menu(
             for candidate in candidates {
                 if ui.button(candidate.menu_label()).clicked() {
                     if let Some(parameters) = candidate.specific_parameters() {
-                        let processor_id = document.add_processor(parameters);
+                        let processor_id =
+                            document.add_processor_at(parameters, continuous_start_time);
                         processor_graphics.request_focus(processor_id);
                         changed = true;
                     }
@@ -912,6 +922,7 @@ pub fn ui(
     processor_graphics: &mut ProcessorGraphics,
     document_epoch: u64,
     clipboard_has_clips: bool,
+    continuous_start_time: Option<f64>,
 ) -> CanvasOutput {
     let mut document_changed = false;
     let mut open_clip_settings = false;
@@ -944,7 +955,7 @@ pub fn ui(
     let figure_size = figure_rect.size();
     let min_scale_y = figure_size.y / highest_freq as f32;
     let min_scale_x = if loop_active {
-        // When loop mode is active, set min_scale_x so the entire loop fits in the viewport
+        // When continuous mode is active, set min_scale_x so the entire loop fits in the viewport
         figure_size.x / LOOP_LENGTH as f32
     } else {
         min_scale_y * 1e6 // Difference in dynamic range between default scales of X and Y axes
@@ -978,7 +989,7 @@ pub fn ui(
         .as_ref()
         .is_some_and(|state| state.axis.is_some());
 
-    // Sticky viewport tracking for loop mode
+    // Sticky viewport tracking for continuous mode
     let sticky_viewport_id = ui.scope_id().with("sticky_viewport_translation");
     let prev_translation_x: Option<f64> = ui
         .ctx()
@@ -1115,7 +1126,7 @@ pub fn ui(
     let max_translation_y = (viewport.scale_y * highest_freq - figure_size.y as f64).max(0.0);
     let offset_y = figure_size.y as f64;
 
-    // Clamp translation_x in loop mode to keep viewport within loop window
+    // Clamp translation_x in continuous mode to keep viewport within loop window
     let new_translation_x = if loop_active {
         let loop_start_time = *playhead - LOOP_LENGTH;
         let loop_end_time = *playhead;
@@ -1679,6 +1690,7 @@ pub fn ui(
                 &mut document.document,
                 analysis,
                 document_epoch,
+                continuous_start_time,
             );
             document_changed |= overlay.changed;
             processor_band_clicked |= overlay.band_clicked;
@@ -1714,6 +1726,7 @@ pub fn ui(
                         &mut open_clip_settings,
                         clipboard_has_clips,
                         &mut clipboard_action,
+                        continuous_start_time,
                     ) {
                         document_changed = true;
                     }
@@ -1814,6 +1827,7 @@ pub fn ui(
                     &mut open_clip_settings,
                     clipboard_has_clips,
                     &mut clipboard_action,
+                    continuous_start_time,
                 ) {
                     document_changed = true;
                 }
@@ -1832,6 +1846,7 @@ pub fn ui(
                         &mut open_clip_settings,
                         clipboard_has_clips,
                         &mut clipboard_action,
+                        continuous_start_time,
                     ) {
                         document_changed = true;
                     }
@@ -2009,7 +2024,14 @@ pub fn ui(
         let frequency = ui
             .ctx()
             .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-        if channel_preset_menu(ui, channels, frequency, document, processor_graphics) {
+        if channel_preset_menu(
+            ui,
+            channels,
+            frequency,
+            document,
+            processor_graphics,
+            continuous_start_time,
+        ) {
             document_changed = true;
         }
     });

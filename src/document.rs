@@ -306,6 +306,12 @@ pub enum LoadError {
         field: &'static str,
         reason: &'static str,
     },
+    /// A loaded processor carries a value the runtime cannot use.
+    InvalidProcessorParameters {
+        processor_id: ProcessorId,
+        field: &'static str,
+        reason: &'static str,
+    },
     /// A loaded clip's baked spectrogram settings do not fit this device.
     InvalidClipSpectrogramSettings {
         clip_id: ClipId,
@@ -374,6 +380,14 @@ impl std::fmt::Display for LoadError {
             } => write!(
                 f,
                 "clip {clip_id} has an invalid descriptor: {field} {reason}"
+            ),
+            LoadError::InvalidProcessorParameters {
+                processor_id,
+                field,
+                reason,
+            } => write!(
+                f,
+                "processor {processor_id} has an invalid parameter: {field} {reason}"
             ),
             LoadError::InvalidClipSpectrogramSettings {
                 clip_id,
@@ -545,7 +559,29 @@ mod legacy_intermediate {
     #[derive(Deserialize)]
     pub struct ProcessorsDocument {
         pub clips: BTreeMap<ClipId, Clip>,
-        pub processors: BTreeMap<ProcessorId, ProcessorParameters>,
+        pub processors: BTreeMap<ProcessorId, LegacyProcessorParameters>,
+    }
+
+    /// Processor parameters before optional `start_time` was added.
+    #[derive(Deserialize)]
+    pub struct LegacyProcessorParameters {
+        pub name: String,
+        pub enabled: bool,
+        pub specific_parameters: SpecificProcessorParameters,
+        pub associated_clip: Option<ClipId>,
+    }
+
+    impl LegacyProcessorParameters {
+        fn into_current(self) -> ProcessorParameters {
+            ProcessorParameters {
+                name: self.name,
+                enabled: self.enabled,
+                specific_parameters: self.specific_parameters,
+                associated_clip: self.associated_clip,
+                start_time: None,
+                end_time: None,
+            }
+        }
     }
 
     #[derive(Deserialize)]
@@ -604,7 +640,11 @@ mod legacy_intermediate {
                 .collect();
             crate::document::Document {
                 clips,
-                processors: self.processors,
+                processors: self
+                    .processors
+                    .into_iter()
+                    .map(|(processor_id, processor)| (processor_id, processor.into_current()))
+                    .collect(),
             }
         }
     }
@@ -774,6 +814,22 @@ impl ActiveDocument {
         for (clip_id, clip) in &document.clips {
             validate_clip_descriptor(*clip_id, &clip.descriptor)?;
         }
+        for (processor_id, processor) in &document.processors {
+            for (field, value) in [
+                ("start_time", processor.start_time),
+                ("end_time", processor.end_time),
+            ] {
+                if let Some(value) = value
+                    && !value.is_finite()
+                {
+                    return Err(LoadError::InvalidProcessorParameters {
+                        processor_id: *processor_id,
+                        field,
+                        reason: "must be finite",
+                    });
+                }
+            }
+        }
 
         // Set the allocator high-water mark directly from `max + 1` rather than
         // iterating every id below it. An absent maximum is treated as 0, so a
@@ -863,6 +919,15 @@ impl ActiveDocument {
         &mut self,
         specific_parameters: SpecificProcessorParameters,
     ) -> ProcessorId {
+        self.add_processor_at(specific_parameters, None)
+    }
+
+    /// Add an enabled processor with an optional document start time.
+    pub fn add_processor_at(
+        &mut self,
+        specific_parameters: SpecificProcessorParameters,
+        start_time: Option<f64>,
+    ) -> ProcessorId {
         let processor_id = self.next_processor_id;
         self.next_processor_id += 1;
         let name = self.unique_processor_name(specific_parameters.type_name());
@@ -873,6 +938,8 @@ impl ActiveDocument {
                 enabled: true,
                 specific_parameters,
                 associated_clip: None,
+                start_time,
+                end_time: None,
             },
         );
         processor_id

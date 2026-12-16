@@ -2,7 +2,7 @@ use crate::{
     clip_pipeline::{ProcessorPipelineEngine, SpectrogramEngine},
     document::{ClipId, Document, ProcessorId},
     id_factory::IdFactory,
-    processor::{Processor, ProcessorHistory, ProcessorParameters},
+    processor::{Processor, ProcessorHistory, ProcessorParameters, ProcessorScope},
     spectrogram_pipeline::SpectrogramStore,
 };
 use std::{
@@ -204,7 +204,8 @@ pub struct Analysis {
     forwarded_epoch: u64,
     forwarded_target_ms: Option<f64>,
     epoch: ProcessingEpoch,
-    processor_group: crate::processor::ProcessorGroup,
+    per_clip_processor_group: crate::processor::ProcessorGroup,
+    global_processor_group: crate::processor::ProcessorGroup,
     progress: Arc<Mutex<WorkerProgress>>,
     spectrogram_store: Option<SpectrogramStore>,
 }
@@ -261,7 +262,8 @@ impl Analysis {
             forwarded_epoch: 0,
             forwarded_target_ms: None,
             epoch,
-            processor_group: crate::processor::new_processor_group(),
+            per_clip_processor_group: crate::processor::new_processor_group(),
+            global_processor_group: crate::processor::new_processor_group(),
             progress,
             spectrogram_store: spectrogram_store_for_reset,
         }
@@ -391,15 +393,23 @@ impl Analysis {
             keep
         });
 
+        let per_clip_group = self.per_clip_processor_group;
+        let global_group = self.global_processor_group;
+        let group_for = |scope: ProcessorScope| match scope {
+            ProcessorScope::PerClip => per_clip_group,
+            ProcessorScope::Global => global_group,
+        };
+
         let mut new_processors = vec![];
         for (processor_id, processor_parameters) in processor_parameters.iter() {
             if !processor_parameters.enabled {
                 continue;
             }
             if !self.processors.contains_key(processor_id) {
+                let scope = processor_parameters.specific_parameters.scope();
                 let (processor, history) = processor_parameters
                     .specific_parameters
-                    .create_instance(&self.device, &self.queue, self.processor_group);
+                    .create_instance(&self.device, &self.queue, group_for(scope));
                 let instance_id = self.instance_id_factory.create();
                 self.processors.insert(
                     *processor_id,
@@ -409,7 +419,14 @@ impl Analysis {
                         history,
                     },
                 );
-                new_processors.push((instance_id, processor_parameters.associated_clip, processor));
+                new_processors.push(NewProcessor {
+                    instance_id,
+                    associated_clip: processor_parameters.associated_clip,
+                    start_time: processor_parameters.start_time,
+                    end_time: processor_parameters.end_time,
+                    scope,
+                    processor,
+                });
             }
         }
 
@@ -418,17 +435,25 @@ impl Analysis {
             if parameters_require_recreation(&processor_state.last_parameters, parameters) {
                 removed_processors.push(processor_state.instance_id);
                 let instance_id = self.instance_id_factory.create();
+                let scope = parameters.specific_parameters.scope();
                 let (processor, history) = parameters.specific_parameters.create_instance(
                     &self.device,
                     &self.queue,
-                    self.processor_group,
+                    group_for(scope),
                 );
                 *processor_state = MainThreadProcessorState {
                     instance_id,
                     last_parameters: parameters.clone(),
                     history,
                 };
-                new_processors.push((instance_id, parameters.associated_clip, processor));
+                new_processors.push(NewProcessor {
+                    instance_id,
+                    associated_clip: parameters.associated_clip,
+                    start_time: parameters.start_time,
+                    end_time: parameters.end_time,
+                    scope,
+                    processor,
+                });
             } else {
                 processor_state.last_parameters = parameters.clone();
             }
@@ -553,6 +578,8 @@ fn parameters_require_recreation(
 ) -> bool {
     current.specific_parameters != last.specific_parameters
         || current.associated_clip != last.associated_clip
+        || current.start_time != last.start_time
+        || current.end_time != last.end_time
 }
 
 fn document_invalidates_processing(prev: &Document, current: &Document) -> bool {
@@ -587,6 +614,81 @@ fn document_invalidates_processing(prev: &Document, current: &Document) -> bool 
         })
 }
 
+fn clip_chunks_discontinuous(
+    prev_clip: &crate::document::Clip,
+    current_clip: &crate::document::Clip,
+) -> bool {
+    let prev_chunks = &prev_clip.chunks;
+    let current_chunks = &current_clip.chunks;
+    if current_chunks.end_index() < prev_chunks.end_index()
+        || current_chunks.start_index() < prev_chunks.start_index()
+    {
+        return true;
+    }
+    if current_chunks.start_index() == prev_chunks.start_index() {
+        return current_chunks.end_index() == prev_chunks.end_index()
+            && !current_chunks.is_continuation_of(prev_chunks);
+    }
+    // The front moved forward: this is an expiry trim when the retained
+    // overlap still matches the previous chunks.
+    if current_chunks.start_index() >= prev_chunks.end_index() {
+        return true;
+    }
+    let overlap_start = current_chunks.start_index();
+    let overlap_end = prev_chunks.end_index().min(current_chunks.end_index());
+    !prev_chunks
+        .range(overlap_start..overlap_end)
+        .eq(current_chunks.range(overlap_start..overlap_end))
+}
+
+/// Clips whose per-clip processor streams must restart. Unchanged clips and
+/// clips that only gained newly captured chunks keep their state.
+fn clips_requiring_processor_reset(prev: &Document, current: &Document) -> BTreeSet<ClipId> {
+    let mut changed = BTreeSet::new();
+    for (clip_id, prev_clip) in &prev.clips {
+        let Some(current_clip) = current.clips.get(clip_id) else {
+            continue;
+        };
+        if Arc::ptr_eq(prev_clip, current_clip) {
+            continue;
+        }
+        let prev_descriptor = &prev_clip.descriptor;
+        let current_descriptor = &current_clip.descriptor;
+        let descriptor_changed = prev_descriptor.frequency != current_descriptor.frequency
+            || prev_descriptor.sample_rate != current_descriptor.sample_rate
+            || prev_descriptor.reference_time != current_descriptor.reference_time
+            || prev_descriptor.chunk_size != current_descriptor.chunk_size;
+        if descriptor_changed || clip_chunks_discontinuous(prev_clip, current_clip) {
+            changed.insert(*clip_id);
+        }
+    }
+    changed
+}
+
+/// Clips whose spectrogram must rebuild from retained chunks. Moving or
+/// renaming a clip does not change its samples, so it is excluded.
+fn clips_requiring_spectrogram_rebuild(prev: &Document, current: &Document) -> BTreeSet<ClipId> {
+    let mut changed = BTreeSet::new();
+    for (clip_id, prev_clip) in &prev.clips {
+        let Some(current_clip) = current.clips.get(clip_id) else {
+            continue;
+        };
+        if Arc::ptr_eq(prev_clip, current_clip) {
+            continue;
+        }
+        let prev_descriptor = &prev_clip.descriptor;
+        let current_descriptor = &current_clip.descriptor;
+        let descriptor_changed = prev_descriptor.sample_rate != current_descriptor.sample_rate
+            || prev_descriptor.chunk_size != current_descriptor.chunk_size
+            || prev_descriptor.fft_size != current_descriptor.fft_size
+            || prev_descriptor.averaging_count != current_descriptor.averaging_count;
+        if descriptor_changed || clip_chunks_discontinuous(prev_clip, current_clip) {
+            changed.insert(*clip_id);
+        }
+    }
+    changed
+}
+
 fn processors_invalidate_processing(
     prev: &BTreeMap<ProcessorId, ProcessorParameters>,
     current: &BTreeMap<ProcessorId, ProcessorParameters>,
@@ -600,6 +702,8 @@ fn processors_invalidate_processing(
             Some(current) => {
                 prev.enabled != current.enabled
                     || prev.associated_clip != current.associated_clip
+                    || prev.start_time != current.start_time
+                    || prev.end_time != current.end_time
                     || prev.specific_parameters != current.specific_parameters
             }
         })
@@ -638,10 +742,19 @@ fn document_resets_pipelines(prev: &Document, current: &Document) -> bool {
         })
 }
 
+struct NewProcessor {
+    instance_id: ProcessorInstanceId,
+    associated_clip: Option<ClipId>,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    scope: ProcessorScope,
+    processor: Box<dyn Processor>,
+}
+
 enum ProcessingInputMessage {
     Process {
         removed_processors: Vec<ProcessorInstanceId>,
-        new_processors: Vec<(ProcessorInstanceId, Option<ClipId>, Box<dyn Processor>)>,
+        new_processors: Vec<NewProcessor>,
         document: Document,
         active_clips: BTreeSet<ClipId>,
         epoch: u64,
@@ -724,7 +837,8 @@ fn processing_thread_loop(
     epoch: ProcessingEpoch,
     progress: Arc<Mutex<WorkerProgress>>,
 ) {
-    let mut engine = ProcessorPipelineEngine::new(device, queue);
+    let mut per_clip_engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
+    let mut global_engine = ProcessorPipelineEngine::new(device, queue);
     let mut prev_document = Document::new();
     let mut prev_active_clips = BTreeSet::new();
 
@@ -749,14 +863,33 @@ fn processing_thread_loop(
                 ..
             } => {
                 for processor_id in removed_processors {
-                    engine.remove_processor(processor_id);
+                    per_clip_engine.remove_processor(processor_id);
+                    global_engine.remove_processor(processor_id);
                 }
-                for (processor_id, associated_clip, processor) in new_processors {
-                    engine.add_processor(processor_id, associated_clip, processor);
+                for new_processor in new_processors {
+                    match new_processor.scope {
+                        ProcessorScope::PerClip => per_clip_engine.add_processor(
+                            new_processor.instance_id,
+                            new_processor.associated_clip,
+                            new_processor.start_time,
+                            new_processor.end_time,
+                            new_processor.processor,
+                        ),
+                        ProcessorScope::Global => global_engine.add_processor(
+                            new_processor.instance_id,
+                            new_processor.associated_clip,
+                            new_processor.start_time,
+                            new_processor.end_time,
+                            new_processor.processor,
+                        ),
+                    }
                 }
-                let reset = document_resets_pipelines(&prev_document, &document);
-                engine.set_target_ms(target_ms);
-                engine.sync_document(&document, reset);
+                let per_clip_changed = clips_requiring_processor_reset(&prev_document, &document);
+                let reset_global = document_resets_pipelines(&prev_document, &document);
+                per_clip_engine.set_target_ms(target_ms);
+                per_clip_engine.sync_per_clip_document(&document, &per_clip_changed);
+                global_engine.set_target_ms(target_ms);
+                global_engine.sync_document(&document, reset_global);
                 prev_document = document;
                 prev_active_clips = active_clips;
                 if stale {
@@ -765,9 +898,12 @@ fn processing_thread_loop(
                     // spend no GPU time advancing its data.
                     continue;
                 }
-                let aborted = engine.advance(&prev_document, &prev_active_clips, &|| {
-                    epoch.current() != msg_epoch
-                });
+                let aborted =
+                    per_clip_engine.advance(&prev_document, &prev_active_clips, &|| {
+                        epoch.current() != msg_epoch
+                    }) || global_engine.advance(&prev_document, &prev_active_clips, &|| {
+                        epoch.current() != msg_epoch
+                    });
                 if aborted {
                     log::debug!(
                         "stopping stale processing pass at epoch {msg_epoch} \
@@ -777,7 +913,8 @@ fn processing_thread_loop(
                     continue;
                 }
                 publish_progress(
-                    &engine,
+                    &per_clip_engine,
+                    &global_engine,
                     &prev_document,
                     &progress,
                     msg_generation,
@@ -785,12 +922,20 @@ fn processing_thread_loop(
                 );
             }
             ProcessingInputMessage::ProcessExpiry { document, .. } => {
+                // Keep clip streams and bookkeeping current even for a stale
+                // snapshot so a later Process does not mistake expiry trims for
+                // structural clip edits.
+                per_clip_engine.set_target_ms(target_ms);
+                global_engine.set_target_ms(target_ms);
+                per_clip_engine.apply_expiry(&document);
+                global_engine.apply_expiry(&document);
                 if stale {
+                    prev_document = document;
                     continue;
                 }
-                engine.set_target_ms(target_ms);
-                engine.apply_expiry(&document);
-                let aborted = engine.advance(&document, &prev_active_clips, &|| {
+                let aborted = per_clip_engine.advance(&document, &prev_active_clips, &|| {
+                    epoch.current() != msg_epoch
+                }) || global_engine.advance(&document, &prev_active_clips, &|| {
                     epoch.current() != msg_epoch
                 });
                 prev_document = document;
@@ -802,7 +947,14 @@ fn processing_thread_loop(
                     );
                     continue;
                 }
-                publish_progress(&engine, &prev_document, &progress, msg_generation, "expiry");
+                publish_progress(
+                    &per_clip_engine,
+                    &global_engine,
+                    &prev_document,
+                    &progress,
+                    msg_generation,
+                    "expiry",
+                );
             }
         }
     }
@@ -836,9 +988,9 @@ fn spectrogram_thread_loop(
                 active_clips,
                 ..
             } => {
-                let reset = document_resets_pipelines(&prev_document, &document);
+                let rebuild = clips_requiring_spectrogram_rebuild(&prev_document, &document);
                 engine.set_target_ms(target_ms);
-                engine.sync_document(&document, reset);
+                engine.sync_document(&document, &rebuild);
                 prev_document = document;
                 prev_active_clips = active_clips;
                 if stale {
@@ -878,18 +1030,20 @@ fn spectrogram_thread_loop(
 }
 
 fn publish_progress(
-    engine: &ProcessorPipelineEngine,
+    per_clip_engine: &ProcessorPipelineEngine,
+    global_engine: &ProcessorPipelineEngine,
     document: &Document,
     progress: &Arc<Mutex<WorkerProgress>>,
     generation: u64,
     reason: &str,
 ) {
-    let ends = engine.processed_ends(document);
-    let positions = engine
-        .processor_ids()
-        .into_iter()
-        .map(|instance_id| (instance_id, ends.clone()))
-        .collect();
+    let mut positions = BTreeMap::new();
+    for engine in [per_clip_engine, global_engine] {
+        let ends = engine.processed_ends(document);
+        for instance_id in engine.processor_ids() {
+            positions.insert(instance_id, ends.clone());
+        }
+    }
     if let Ok(mut progress) = progress.lock()
         && generation >= progress.generation
     {
@@ -988,5 +1142,66 @@ mod tests {
             .process(&empty, &BTreeSet::new(), 1)
             .expect("process empty");
         assert!(wait_for(|| store.snapshot().is_empty()));
+    }
+    #[test]
+    fn clip_change_classification_isolates_owning_clip() {
+        let prev = test_document();
+        let mut current = prev.clone();
+        let clip = std::sync::Arc::make_mut(current.clips.get_mut(&1).unwrap());
+        clip.descriptor.reference_time = 5.0;
+        assert_eq!(
+            clips_requiring_processor_reset(&prev, &current),
+            BTreeSet::from([1])
+        );
+        assert!(
+            clips_requiring_spectrogram_rebuild(&prev, &current).is_empty(),
+            "moving a clip does not change spectrogram data"
+        );
+
+        let mut renamed = prev.clone();
+        std::sync::Arc::make_mut(renamed.clips.get_mut(&1).unwrap())
+            .descriptor
+            .name = "Renamed".into();
+        assert!(clips_requiring_processor_reset(&prev, &renamed).is_empty());
+        assert!(clips_requiring_spectrogram_rebuild(&prev, &renamed).is_empty());
+
+        let mut expired = prev.clone();
+        std::sync::Arc::make_mut(expired.clips.get_mut(&1).unwrap())
+            .chunks
+            .remove_front(1);
+        assert!(
+            clips_requiring_processor_reset(&prev, &expired).is_empty(),
+            "expiry trims must not restart processors"
+        );
+        assert!(clips_requiring_spectrogram_rebuild(&prev, &expired).is_empty());
+
+        let mut content_changed = prev.clone();
+        let changed_chunk = Chunk::new(RawIqSamples::CF32(
+            vec![Complex::new(1.0, 1.0); 256].into_boxed_slice(),
+        ));
+        let mut chunks = ChunkedDeque::starting_at(1);
+        chunks.push_back(changed_chunk);
+        for index in 2..4 {
+            chunks.push_back(prev.clips[&1].chunks.get(index).unwrap().clone());
+        }
+        std::sync::Arc::make_mut(content_changed.clips.get_mut(&1).unwrap()).chunks = chunks;
+        assert_eq!(
+            clips_requiring_processor_reset(&prev, &content_changed),
+            BTreeSet::from([1])
+        );
+        assert_eq!(
+            clips_requiring_spectrogram_rebuild(&prev, &content_changed),
+            BTreeSet::from([1])
+        );
+
+        let mut fft_changed = prev.clone();
+        std::sync::Arc::make_mut(fft_changed.clips.get_mut(&1).unwrap())
+            .descriptor
+            .fft_size = 256;
+        assert!(clips_requiring_processor_reset(&prev, &fft_changed).is_empty());
+        assert_eq!(
+            clips_requiring_spectrogram_rebuild(&prev, &fft_changed),
+            BTreeSet::from([1])
+        );
     }
 }

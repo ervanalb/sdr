@@ -36,6 +36,8 @@ pub type ProcessorInstanceId = usize;
 struct WorkerProcessor {
     processor: Box<dyn Processor>,
     associated_clip: Option<ClipId>,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
 }
 
 impl WorkerProcessor {
@@ -43,6 +45,74 @@ impl WorkerProcessor {
         self.associated_clip
             .map_or(true, |associated| associated == clip_id)
     }
+
+    /// First clip sample coordinate this processor should receive, relative
+    /// to the clip's `reference_time`.
+    fn start_sample(&self, clip: &Clip) -> i128 {
+        let (clip_start, clip_end) = clip_sample_bounds(clip);
+        let Some(start_time) = self.start_time else {
+            return clip_start;
+        };
+        if !start_time.is_finite() {
+            return clip_start;
+        }
+        let offset = (start_time - clip.descriptor.reference_time) * clip.descriptor.sample_rate;
+        if offset.is_nan() || offset <= clip_start as f64 {
+            clip_start
+        } else if offset >= clip_end as f64 {
+            clip_end
+        } else {
+            (offset.ceil() as i128).clamp(clip_start, clip_end)
+        }
+    }
+
+    /// Exclusive clip sample coordinate where this processor's range ends, or
+    /// `None` when it extends to the clip end.
+    fn end_sample(&self, clip: &Clip) -> Option<i128> {
+        let end_time = self.end_time?;
+        if !end_time.is_finite() {
+            return None;
+        }
+        let (clip_start, _) = clip_sample_bounds(clip);
+        let offset = (end_time - clip.descriptor.reference_time) * clip.descriptor.sample_rate;
+        if offset.is_nan() || offset <= clip_start as f64 {
+            Some(clip_start)
+        } else {
+            Some((offset.ceil() as i128).max(clip_start))
+        }
+    }
+
+    /// Whether a batch starting at `start_sample` belongs to this processor's
+    /// time range.
+    fn batch_in_range(&self, clip: &Clip, start_sample: i128) -> bool {
+        start_sample >= self.start_sample(clip)
+            && self
+                .end_sample(clip)
+                .is_none_or(|end_sample| start_sample < end_sample)
+    }
+}
+
+fn clip_sample_bounds(clip: &Clip) -> (i128, i128) {
+    let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
+    (
+        clip.chunks.start_index() as i128 * chunk_size,
+        clip.chunks.end_index() as i128 * chunk_size,
+    )
+}
+
+/// Latest exclusive end sample among processors that process `clip_id`, or
+/// `None` if any processor has no end bound.
+fn stream_end_sample(
+    processors: &BTreeMap<ProcessorInstanceId, WorkerProcessor>,
+    clip: &Clip,
+    clip_id: ClipId,
+) -> Option<i128> {
+    let mut latest = None;
+    for processor in processors.values().filter(|p| p.processes(clip_id)) {
+        let end = processor.end_sample(clip)?;
+        latest = Some(latest.map_or(end, |current: i128| current.max(end)));
+    }
+    latest
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,19 +150,33 @@ struct BatchStream {
     processed_samples: u64,
     /// Chunk index this stream last synchronized with.
     source_start_index: isize,
+    /// Optional exclusive sample bound for this stream. `None` follows the
+    /// clip's current end.
+    end_sample: Option<i128>,
+    /// Whether fetching reached `end_sample`.
+    range_end_reached: bool,
     finished: bool,
     error: Option<String>,
 }
 
 impl BatchStream {
-    fn new(device: &Device, clip: &Clip, quantum_samples: usize, target_ms: f64) -> BatchStream {
+    fn new(
+        device: &Device,
+        clip: &Clip,
+        quantum_samples: usize,
+        target_ms: f64,
+        start_sample: i128,
+        end_sample: Option<i128>,
+    ) -> BatchStream {
         let descriptor = &clip.descriptor;
         let quantum_samples = quantum_samples.max(1);
         let cadence = BatchCadence::new(target_ms, descriptor.sample_rate, quantum_samples);
         let input_capacity_samples = cadence.max_batch_samples().max(1);
         let input_buffer = create_input_buffer(device, input_capacity_samples);
         let start_index = clip.chunks.start_index();
-        let start_sample = start_index as i128 * descriptor.chunk_size as i128;
+        let (clip_start, clip_end) = clip_sample_bounds(clip);
+        let start_sample = start_sample.clamp(clip_start, clip_end);
+        let chunk_size = descriptor.chunk_size.max(1) as i128;
         BatchStream {
             quantum_samples,
             cadence,
@@ -101,13 +185,48 @@ impl BatchStream {
             format: None,
             pending_raw: Vec::new(),
             pending_start_sample: start_sample,
-            next_fetch_chunk: start_index,
+            next_fetch_chunk: start_sample.div_euclid(chunk_size) as isize,
             stream_start_sample: start_sample,
             processed_samples: 0,
             source_start_index: start_index,
+            end_sample,
+            range_end_reached: false,
             finished: false,
             error: None,
         }
+    }
+
+    fn set_end_sample(&mut self, clip: &Clip, end_sample: Option<i128>) {
+        if self.end_sample == end_sample {
+            return;
+        }
+        self.end_sample = end_sample;
+        self.pending_raw.clear();
+        self.format = None;
+        self.range_end_reached = false;
+        let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
+        self.next_fetch_chunk = self
+            .pending_start_sample
+            .div_euclid(chunk_size)
+            .max(clip.chunks.start_index() as i128) as isize;
+    }
+
+    /// Restart before any samples have been processed, moving the retained
+    /// stream start to `start_sample`.
+    fn restart_from_sample(&mut self, clip: &Clip, start_sample: i128) {
+        let (clip_start, clip_end) = clip_sample_bounds(clip);
+        let start_sample = start_sample.clamp(clip_start, clip_end);
+        let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
+        self.format = None;
+        self.pending_raw.clear();
+        self.pending_start_sample = start_sample;
+        self.next_fetch_chunk = start_sample.div_euclid(chunk_size) as isize;
+        self.stream_start_sample = start_sample;
+        self.processed_samples = 0;
+        self.source_start_index = clip.chunks.start_index();
+        self.range_end_reached = false;
+        self.finished = false;
+        self.error = None;
     }
 
     fn ensure_input_capacity(&mut self, device: &Device, samples: u64) {
@@ -135,7 +254,10 @@ impl BatchStream {
 
     fn fill_pending(&mut self, clip: &Clip) {
         let required = self.cadence.required_samples();
-        while self.pending_samples() < required && self.next_fetch_chunk < clip.chunks.end_index() {
+        while self.pending_samples() < required
+            && self.next_fetch_chunk < clip.chunks.end_index()
+            && !self.range_end_reached
+        {
             let Some(chunk) = clip.chunks.get(self.next_fetch_chunk) else {
                 self.next_fetch_chunk += 1;
                 continue;
@@ -152,8 +274,35 @@ impl BatchStream {
                 None => self.format = Some(format),
                 _ => {}
             }
+            let bytes_per_sample = format.bytes_per_sample();
+            let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
+            let chunk_start_sample = self.next_fetch_chunk as i128 * chunk_size;
+            let data = IqFormat::bytes_of(chunk.as_ref());
+            let mut local_start = 0usize;
+            let mut local_end = data.len();
+            if self.pending_raw.is_empty() && chunk_start_sample < self.pending_start_sample {
+                let skip_samples = (self.pending_start_sample - chunk_start_sample) as usize;
+                local_start = skip_samples.saturating_mul(bytes_per_sample);
+            }
+            if let Some(end_sample) = self.end_sample {
+                if end_sample <= chunk_start_sample {
+                    self.range_end_reached = true;
+                    self.next_fetch_chunk = clip.chunks.end_index();
+                    break;
+                }
+                let chunk_end_sample = chunk_start_sample + chunk_size;
+                if end_sample <= chunk_end_sample {
+                    let keep_samples = (end_sample - chunk_start_sample) as usize;
+                    local_end = local_end.min(keep_samples.saturating_mul(bytes_per_sample));
+                    self.range_end_reached = true;
+                }
+            }
+            if local_start >= local_end {
+                self.next_fetch_chunk += 1;
+                continue;
+            }
             self.pending_raw
-                .extend_from_slice(IqFormat::bytes_of(chunk.as_ref()));
+                .extend_from_slice(&data[local_start..local_end]);
             self.next_fetch_chunk += 1;
         }
     }
@@ -169,7 +318,8 @@ impl BatchStream {
         self.fill_pending(clip);
         let pending = self.pending_samples();
         let required = self.cadence.required_samples();
-        let fetched_all = self.next_fetch_chunk >= clip.chunks.end_index();
+        let fetched_all =
+            self.next_fetch_chunk >= clip.chunks.end_index() || self.range_end_reached;
         if pending >= required && required > 0 {
             let start_sample = self.pending_start_sample;
             return BatchPeek::Ready(BatchPlan {
@@ -179,7 +329,7 @@ impl BatchStream {
                 start_time: self.batch_start_time(&clip.descriptor, start_sample),
             });
         }
-        if !active && fetched_all {
+        if (!active || self.range_end_reached) && fetched_all {
             if pending > 0 {
                 let start_sample = self.pending_start_sample;
                 return BatchPeek::Ready(BatchPlan {
@@ -280,20 +430,39 @@ struct ProcessorClipPipeline {
     fm_processors: Vec<ProcessorInstanceId>,
     /// Attached processors that still need a catch-up replay.
     replay_pending: BTreeSet<ProcessorInstanceId>,
+    /// Processors whose range ended and that have been closed on this clip.
+    ended_processors: BTreeSet<ProcessorInstanceId>,
 }
 
 impl ProcessorClipPipeline {
-    fn new(device: &Device, clip_id: ClipId, clip: &Clip, target_ms: f64) -> Self {
+    fn new(
+        device: &Device,
+        clip_id: ClipId,
+        clip: &Clip,
+        target_ms: f64,
+        start_sample: i128,
+        end_sample: Option<i128>,
+    ) -> Self {
         let descriptor = clip.descriptor.clone();
         let quantum = processor_quantum_samples(&descriptor);
-        let stream = BatchStream::new(device, clip, quantum, target_ms);
+        let stream = BatchStream::new(device, clip, quantum, target_ms, start_sample, end_sample);
         ProcessorClipPipeline {
             clip_id,
             descriptor,
             stream,
             fm_processors: Vec::new(),
             replay_pending: BTreeSet::new(),
+            ended_processors: BTreeSet::new(),
         }
+    }
+
+    fn update_stream_end(
+        &mut self,
+        processors: &BTreeMap<ProcessorInstanceId, WorkerProcessor>,
+        clip: &Clip,
+    ) {
+        let end_sample = stream_end_sample(processors, clip, self.clip_id);
+        self.stream.set_end_sample(clip, end_sample);
     }
 
     fn processed_end_chunk(&self, clip: &Clip) -> isize {
@@ -307,6 +476,7 @@ impl ProcessorClipPipeline {
         &mut self,
         processor_id: ProcessorInstanceId,
         processors: &mut BTreeMap<ProcessorInstanceId, WorkerProcessor>,
+        clip: &Clip,
     ) {
         if self.fm_processors.contains(&processor_id) {
             return;
@@ -317,13 +487,26 @@ impl ProcessorClipPipeline {
         if !entry.processes(self.clip_id) {
             return;
         }
+        let start_sample = entry.start_sample(clip);
+        if self.stream.processed_samples == 0 && start_sample < self.stream.stream_start_sample {
+            self.stream.restart_from_sample(clip, start_sample);
+        }
+        self.ended_processors.remove(&processor_id);
         entry.processor.start_clip(self.clip_id, &self.descriptor);
-        self.fm_processors.push(processor_id);
+        let processed_end = self.stream.absolute_processed_end();
         if self.stream.processed_samples > 0 {
-            self.replay_pending.insert(processor_id);
+            if start_sample < processed_end {
+                self.fm_processors.push(processor_id);
+                self.replay_pending.insert(processor_id);
+            } else if self.stream.finished {
+                entry.processor.end_clip(self.clip_id);
+            } else {
+                self.fm_processors.push(processor_id);
+            }
         } else {
             // A previously finished empty stream must re-evaluate the new
             // processor from the clip start.
+            self.fm_processors.push(processor_id);
             self.stream.finished = false;
         }
     }
@@ -362,7 +545,14 @@ impl SpectrogramClipPipeline {
         let descriptor = clip.descriptor.clone();
         let start_index = clip.chunks.start_index();
         let quantum = spectrogram_quantum_samples(&descriptor);
-        let stream = BatchStream::new(device, clip, quantum, target_ms);
+        let stream = BatchStream::new(
+            device,
+            clip,
+            quantum,
+            target_ms,
+            clip_sample_bounds(clip).0,
+            None,
+        );
         let spectrogram = SpectrogramPipeline::new(
             device,
             queue,
@@ -467,6 +657,8 @@ impl ProcessorPipelineEngine {
         &mut self,
         processor_id: ProcessorInstanceId,
         associated_clip: Option<ClipId>,
+        start_time: Option<f64>,
+        end_time: Option<f64>,
         processor: Box<dyn Processor>,
     ) {
         self.processors.insert(
@@ -474,11 +666,31 @@ impl ProcessorPipelineEngine {
             WorkerProcessor {
                 processor,
                 associated_clip,
+                start_time,
+                end_time,
             },
         );
-        for pipeline in self.clips.values_mut() {
-            pipeline.attach_processor(processor_id, &mut self.processors);
-        }
+    }
+
+    fn first_start_sample(
+        processors: &BTreeMap<ProcessorInstanceId, WorkerProcessor>,
+        clip: &Clip,
+        clip_id: ClipId,
+    ) -> i128 {
+        processors
+            .values()
+            .filter(|processor| processor.processes(clip_id))
+            .map(|processor| processor.start_sample(clip))
+            .min()
+            .unwrap_or_else(|| clip_sample_bounds(clip).0)
+    }
+
+    fn stream_end(
+        processors: &BTreeMap<ProcessorInstanceId, WorkerProcessor>,
+        clip: &Clip,
+        clip_id: ClipId,
+    ) -> Option<i128> {
+        stream_end_sample(processors, clip, clip_id)
     }
 
     pub fn remove_processor(&mut self, processor_id: ProcessorInstanceId) {
@@ -489,6 +701,7 @@ impl ProcessorPipelineEngine {
             if pipeline.fm_processors.contains(&processor_id) {
                 pipeline.fm_processors.retain(|id| *id != processor_id);
                 pipeline.replay_pending.remove(&processor_id);
+                pipeline.ended_processors.remove(&processor_id);
                 entry.processor.end_clip(*clip_id);
             }
         }
@@ -519,10 +732,19 @@ impl ProcessorPipelineEngine {
                 if !needed {
                     continue;
                 }
-                let mut pipeline = ProcessorClipPipeline::new(device, *clip_id, clip, *target_ms);
+                let start_sample = Self::first_start_sample(processors, clip, *clip_id);
+                let end_sample = Self::stream_end(processors, clip, *clip_id);
+                let mut pipeline = ProcessorClipPipeline::new(
+                    device,
+                    *clip_id,
+                    clip,
+                    *target_ms,
+                    start_sample,
+                    end_sample,
+                );
                 let ids: Vec<_> = processors.keys().copied().collect();
                 for processor_id in ids {
-                    pipeline.attach_processor(processor_id, processors);
+                    pipeline.attach_processor(processor_id, processors, clip);
                 }
                 clips.insert(*clip_id, pipeline);
             }
@@ -547,18 +769,26 @@ impl ProcessorPipelineEngine {
                     pipeline.sync_descriptor(&clip.descriptor);
                     let ids: Vec<_> = processors.keys().copied().collect();
                     for processor_id in ids {
-                        pipeline.attach_processor(processor_id, processors);
+                        pipeline.attach_processor(processor_id, processors, clip);
                     }
                 } else {
                     let needed = processors.values().any(|p| p.processes(*clip_id));
                     if !needed {
                         continue;
                     }
-                    let mut pipeline =
-                        ProcessorClipPipeline::new(device, *clip_id, clip, *target_ms);
+                    let start_sample = Self::first_start_sample(processors, clip, *clip_id);
+                    let end_sample = Self::stream_end(processors, clip, *clip_id);
+                    let mut pipeline = ProcessorClipPipeline::new(
+                        device,
+                        *clip_id,
+                        clip,
+                        *target_ms,
+                        start_sample,
+                        end_sample,
+                    );
                     let ids: Vec<_> = processors.keys().copied().collect();
                     for processor_id in ids {
-                        pipeline.attach_processor(processor_id, processors);
+                        pipeline.attach_processor(processor_id, processors, clip);
                     }
                     clips.insert(*clip_id, pipeline);
                 }
@@ -574,11 +804,110 @@ impl ProcessorPipelineEngine {
                 pipeline
                     .replay_pending
                     .retain(|processor_id| processors.contains_key(processor_id));
+                pipeline
+                    .ended_processors
+                    .retain(|processor_id| processors.contains_key(processor_id));
             }
         }
 
         for pipeline in clips.values_mut() {
             pipeline.stream.set_target_ms(*target_ms, device);
+            if let Some(clip) = document.clips.get(&pipeline.clip_id) {
+                pipeline.update_stream_end(processors, clip);
+            }
+        }
+    }
+
+    /// Synchronize one engine of per-clip processors. Only clips in
+    /// `changed_clips` (plus clips added or removed by the document) are
+    /// restarted; unchanged clips keep their streams, channels, and outputs.
+    pub fn sync_per_clip_document(
+        &mut self,
+        document: &Document,
+        changed_clips: &BTreeSet<ClipId>,
+    ) {
+        let ProcessorPipelineEngine {
+            device,
+            processors,
+            clips,
+            target_ms,
+            ..
+        } = self;
+
+        let missing: Vec<ClipId> = clips
+            .keys()
+            .filter(|clip_id| !document.clips.contains_key(clip_id))
+            .copied()
+            .collect();
+        let mut reset_clips: BTreeSet<ClipId> = missing.into_iter().collect();
+        reset_clips.extend(
+            changed_clips.iter().copied().filter(|clip_id| {
+                clips.contains_key(clip_id) || document.clips.contains_key(clip_id)
+            }),
+        );
+        for clip_id in reset_clips {
+            if let Some(mut pipeline) = clips.remove(&clip_id) {
+                for processor_id in pipeline.fm_processors.drain(..) {
+                    if let Some(entry) = processors.get_mut(&processor_id) {
+                        entry.processor.reset_clip(clip_id);
+                    }
+                }
+                pipeline.replay_pending.clear();
+            }
+        }
+
+        for (clip_id, clip) in &document.clips {
+            if let Some(pipeline) = clips.get_mut(clip_id) {
+                pipeline.sync_descriptor(&clip.descriptor);
+                let new_start = clip.chunks.start_index();
+                if pipeline.stream.source_start_index != new_start {
+                    pipeline.handle_expiry(clip, new_start);
+                }
+                let ids: Vec<_> = processors.keys().copied().collect();
+                for processor_id in ids {
+                    pipeline.attach_processor(processor_id, processors, clip);
+                }
+            } else {
+                let needed = processors.values().any(|p| p.processes(*clip_id));
+                if !needed {
+                    continue;
+                }
+                let start_sample = Self::first_start_sample(processors, clip, *clip_id);
+                let end_sample = Self::stream_end(processors, clip, *clip_id);
+                let mut pipeline = ProcessorClipPipeline::new(
+                    device,
+                    *clip_id,
+                    clip,
+                    *target_ms,
+                    start_sample,
+                    end_sample,
+                );
+                let ids: Vec<_> = processors.keys().copied().collect();
+                for processor_id in ids {
+                    pipeline.attach_processor(processor_id, processors, clip);
+                }
+                clips.insert(*clip_id, pipeline);
+            }
+        }
+
+        for pipeline in clips.values_mut() {
+            let live: Vec<_> = pipeline
+                .fm_processors
+                .iter()
+                .copied()
+                .filter(|processor_id| processors.contains_key(processor_id))
+                .collect();
+            pipeline.fm_processors = live;
+            pipeline
+                .replay_pending
+                .retain(|processor_id| processors.contains_key(processor_id));
+            pipeline
+                .ended_processors
+                .retain(|processor_id| processors.contains_key(processor_id));
+            pipeline.stream.set_target_ms(*target_ms, device);
+            if let Some(clip) = document.clips.get(&pipeline.clip_id) {
+                pipeline.update_stream_end(processors, clip);
+            }
         }
     }
 
@@ -595,7 +924,7 @@ impl ProcessorPipelineEngine {
             if let Some(mut pipeline) = clips.remove(&clip_id) {
                 for processor_id in pipeline.fm_processors.drain(..) {
                     if let Some(entry) = processors.get_mut(&processor_id) {
-                        entry.processor.end_clip(clip_id);
+                        entry.processor.reset_clip(clip_id);
                     }
                 }
                 pipeline.replay_pending.clear();
@@ -670,6 +999,10 @@ impl ProcessorPipelineEngine {
                     }
                     pipeline.stream.finished = true;
                     for processor_id in &pipeline.fm_processors {
+                        if pipeline.ended_processors.contains(processor_id) {
+                            continue;
+                        }
+                        pipeline.ended_processors.insert(*processor_id);
                         if let Some(entry) = processors.get_mut(processor_id) {
                             entry.processor.end_clip(clip_id);
                         }
@@ -682,10 +1015,14 @@ impl ProcessorPipelineEngine {
             if should_stop() {
                 return true;
             }
+            let Some(clip) = document.clips.get(&clip_id) else {
+                continue;
+            };
             let Some(pipeline) = clips.get_mut(&clip_id) else {
                 continue;
             };
-            if let Err(error) = execute_processor_batch(device, queue, processors, pipeline, &plan)
+            if let Err(error) =
+                execute_processor_batch(device, queue, processors, pipeline, clip, &plan)
             {
                 log::error!("clip {clip_id} processor batch: {error}");
                 pipeline.stream.error.get_or_insert(error);
@@ -753,7 +1090,7 @@ impl SpectrogramEngine {
         }
     }
 
-    pub fn sync_document(&mut self, document: &Document, reset: bool) {
+    pub fn sync_document(&mut self, document: &Document, rebuild_clips: &BTreeSet<ClipId>) {
         let SpectrogramEngine {
             device,
             queue,
@@ -762,11 +1099,23 @@ impl SpectrogramEngine {
             clips,
             target_ms,
         } = self;
-        if reset {
-            let old_ids: BTreeSet<ClipId> = clips.keys().copied().collect();
-            clips.clear();
-            store.clear();
-            for (clip_id, clip) in &document.clips {
+        let previously_present: BTreeSet<ClipId> = clips.keys().copied().collect();
+        let mut to_publish = BTreeSet::new();
+
+        let missing: Vec<ClipId> = clips
+            .keys()
+            .filter(|clip_id| !document.clips.contains_key(clip_id))
+            .copied()
+            .collect();
+        for clip_id in missing {
+            clips.remove(&clip_id);
+            store.remove(clip_id);
+        }
+
+        for clip_id in rebuild_clips {
+            store.remove(*clip_id);
+            clips.remove(clip_id);
+            if let Some(clip) = document.clips.get(clip_id) {
                 let pipeline = SpectrogramClipPipeline::new(
                     device,
                     queue,
@@ -774,37 +1123,40 @@ impl SpectrogramEngine {
                     *clip_id,
                     clip,
                     *target_ms,
-                    old_ids.contains(clip_id),
+                    previously_present.contains(clip_id),
                 );
                 clips.insert(*clip_id, pipeline);
+                to_publish.insert(*clip_id);
             }
-        } else {
-            let missing: Vec<ClipId> = clips
-                .keys()
-                .filter(|clip_id| !document.clips.contains_key(clip_id))
-                .copied()
-                .collect();
-            for clip_id in missing {
-                clips.remove(&clip_id);
-                store.remove(clip_id);
-            }
-            for (clip_id, clip) in &document.clips {
-                if let Some(pipeline) = clips.get_mut(clip_id) {
+        }
+
+        for (clip_id, clip) in &document.clips {
+            if let Some(pipeline) = clips.get_mut(clip_id) {
+                if pipeline.descriptor != clip.descriptor {
                     pipeline.sync_descriptor(&clip.descriptor);
-                } else {
-                    let pipeline = SpectrogramClipPipeline::new(
-                        device, queue, pipelines, *clip_id, clip, *target_ms, false,
-                    );
-                    clips.insert(*clip_id, pipeline);
+                    to_publish.insert(*clip_id);
                 }
+                let new_start = clip.chunks.start_index();
+                if pipeline.stream.source_start_index != new_start {
+                    pipeline.handle_expiry(clip, new_start);
+                    to_publish.insert(*clip_id);
+                }
+            } else {
+                let pipeline = SpectrogramClipPipeline::new(
+                    device, queue, pipelines, *clip_id, clip, *target_ms, false,
+                );
+                clips.insert(*clip_id, pipeline);
+                to_publish.insert(*clip_id);
             }
         }
 
         for pipeline in clips.values_mut() {
             pipeline.set_target_ms(*target_ms, device);
         }
-        for pipeline in clips.values_mut() {
-            if let Some(clip) = document.clips.get(&pipeline.clip_id) {
+        for clip_id in to_publish {
+            if let Some(pipeline) = clips.get_mut(&clip_id)
+                && let Some(clip) = document.clips.get(&clip_id)
+            {
                 pipeline.publish(store, clip);
             }
         }
@@ -917,11 +1269,46 @@ fn execute_processor_batch(
     queue: &Queue,
     processors: &mut BTreeMap<ProcessorInstanceId, WorkerProcessor>,
     pipeline: &mut ProcessorClipPipeline,
+    clip: &Clip,
     plan: &BatchPlan,
 ) -> Result<(), String> {
+    let mut ended_now = Vec::new();
+    for processor_id in &pipeline.fm_processors {
+        if pipeline.ended_processors.contains(processor_id) {
+            continue;
+        }
+        if processors.get(processor_id).is_some_and(|entry| {
+            entry
+                .end_sample(clip)
+                .is_some_and(|end_sample| plan.start_sample >= end_sample)
+        }) {
+            ended_now.push(*processor_id);
+        }
+    }
+    for processor_id in ended_now {
+        pipeline.ended_processors.insert(processor_id);
+        if let Some(entry) = processors.get_mut(&processor_id) {
+            entry.processor.end_clip(pipeline.clip_id);
+        }
+    }
+
+    let participants: Vec<ProcessorInstanceId> = pipeline
+        .fm_processors
+        .iter()
+        .copied()
+        .filter(|processor_id| {
+            !pipeline.ended_processors.contains(processor_id)
+                && processors
+                    .get(processor_id)
+                    .is_some_and(|entry| entry.batch_in_range(clip, plan.start_sample))
+        })
+        .collect();
+    if participants.is_empty() {
+        return Ok(());
+    }
     let format = pipeline.stream.upload_batch(device, queue, plan)?;
     let fm_chunks = plan.samples / pipeline.stream.quantum_samples as u64;
-    if fm_chunks == 0 || pipeline.fm_processors.is_empty() {
+    if fm_chunks == 0 {
         return Ok(());
     }
     let batch = BatchInput {
@@ -931,12 +1318,12 @@ fn execute_processor_batch(
         start_time: plan.start_time,
         reset_front_end: false,
     };
-    for processor_id in &pipeline.fm_processors {
+    for processor_id in &participants {
         if let Some(entry) = processors.get_mut(processor_id) {
             entry.processor.begin_batch(pipeline.clip_id, &batch);
         }
     }
-    for processor_id in &pipeline.fm_processors {
+    for processor_id in &participants {
         if let Some(entry) = processors.get_mut(processor_id) {
             entry.processor.flush_clip(pipeline.clip_id);
         }
@@ -1036,85 +1423,128 @@ fn process_replays(
         let Some(pipeline) = clips.get(&clip_id) else {
             continue;
         };
-        let Some(format) = pipeline.stream.format else {
-            continue;
-        };
-        let replay_processors: Vec<_> = pipeline.replay_pending.iter().copied().collect();
-        let range_start = pipeline.stream.stream_start_sample;
-        let range_end = pipeline.stream.absolute_processed_end();
-        let Some(bytes) = read_sample_range(clip, format, range_start, range_end) else {
-            log::error!("clip {clip_id}: retained samples unavailable for replay");
+        if pipeline.stream.format.is_none() {
             if let Some(pipeline) = clips.get_mut(&clip_id) {
                 pipeline.replay_pending.clear();
             }
             continue;
-        };
-        let total_samples = bytes.len() as u64 / format.bytes_per_sample() as u64;
-        let quantum = pipeline.stream.quantum_samples;
-        let sample_rate = pipeline.descriptor.sample_rate;
-        let reference_time = pipeline.descriptor.reference_time;
-        let target_ms = pipeline.stream.cadence.target_ms();
-        let mut cadence = BatchCadence::new(target_ms, sample_rate, quantum);
-        let mut offset_samples = 0u64;
-        let mut first_batch = true;
-        while offset_samples < total_samples {
-            let remaining = total_samples - offset_samples;
-            let required = cadence.required_samples();
-            let samples = remaining.min(required);
-            let byte_start = offset_samples as usize * format.bytes_per_sample();
-            let byte_end = (offset_samples + samples) as usize * format.bytes_per_sample();
-            {
-                let pipeline = clips.get_mut(&clip_id).unwrap();
-                pipeline.stream.ensure_input_capacity(device, samples);
-                upload_bytes(
-                    queue,
-                    &pipeline.stream.input_buffer,
-                    &bytes[byte_start..byte_end],
-                );
-            }
-            let start_sample = range_start + offset_samples as i128;
-            let start_time = reference_time + start_sample as f64 / sample_rate;
-            {
-                let pipeline = clips.get_mut(&clip_id).unwrap();
-                let batch = BatchInput {
-                    buffer: &pipeline.stream.input_buffer,
-                    format,
-                    samples,
-                    start_time,
-                    reset_front_end: first_batch,
-                };
-                for processor_id in &replay_processors {
-                    if let Some(entry) = processors.get_mut(processor_id) {
-                        entry.processor.begin_batch(clip_id, &batch);
-                    }
-                }
-                for processor_id in &replay_processors {
-                    if let Some(entry) = processors.get_mut(processor_id) {
-                        entry.processor.flush_clip(clip_id);
-                    }
-                }
-            }
-            offset_samples += samples;
-            first_batch = false;
-            if samples == required {
-                cadence.commit_batch();
-            } else {
-                break;
-            }
         }
-        if let Some(pipeline) = clips.get_mut(&clip_id) {
-            pipeline
-                .replay_pending
-                .retain(|processor_id| !replay_processors.contains(processor_id));
-            if pipeline.stream.finished {
-                for processor_id in &replay_processors {
-                    if let Some(entry) = processors.get_mut(processor_id) {
+        let replay_processors: Vec<_> = pipeline.replay_pending.iter().copied().collect();
+        for processor_id in replay_processors {
+            if should_stop() {
+                return true;
+            }
+            let Some(entry) = processors.get(&processor_id) else {
+                if let Some(pipeline) = clips.get_mut(&clip_id) {
+                    pipeline.replay_pending.remove(&processor_id);
+                }
+                continue;
+            };
+            let range_start = entry.start_sample(clip);
+            let end_sample = entry.end_sample(clip);
+            let Some(pipeline) = clips.get(&clip_id) else {
+                continue;
+            };
+            let processed_end = pipeline.stream.absolute_processed_end();
+            let range_end = end_sample.map_or(processed_end, |end| processed_end.min(end));
+            let finished = pipeline.stream.finished;
+            let in_list = pipeline.fm_processors.contains(&processor_id);
+            let format = pipeline.stream.format.expect("checked above");
+            if range_start >= range_end {
+                if let Some(pipeline) = clips.get_mut(&clip_id) {
+                    pipeline.replay_pending.remove(&processor_id);
+                }
+                let end_reached = finished
+                    || end_sample.is_some_and(|end| processed_end >= end || range_start >= end);
+                if end_reached && in_list {
+                    if let Some(pipeline) = clips.get_mut(&clip_id) {
+                        pipeline.ended_processors.insert(processor_id);
+                    }
+                    if let Some(entry) = processors.get_mut(&processor_id) {
                         entry.processor.end_clip(clip_id);
                     }
                 }
-                pipeline
-                    .fm_processors
-                    .retain(|processor_id| !replay_processors.contains(processor_id));
+                continue;
+            }
+            let Some(bytes) = read_sample_range(clip, format, range_start, range_end) else {
+                log::error!("clip {clip_id}: retained samples unavailable for replay");
+                if let Some(pipeline) = clips.get_mut(&clip_id) {
+                    pipeline.replay_pending.remove(&processor_id);
+                }
+                continue;
+            };
+            let total_samples = bytes.len() as u64 / format.bytes_per_sample() as u64;
+            let quantum = pipeline.stream.quantum_samples;
+            let sample_rate = pipeline.descriptor.sample_rate;
+            let reference_time = pipeline.descriptor.reference_time;
+            let target_ms = pipeline.stream.cadence.target_ms();
+            let mut cadence = BatchCadence::new(target_ms, sample_rate, quantum);
+            let mut offset_samples = 0u64;
+            let mut first_batch = true;
+            while offset_samples < total_samples {
+                if should_stop() {
+                    return true;
+                }
+                let remaining = total_samples - offset_samples;
+                let required = cadence.required_samples();
+                let samples = remaining.min(required);
+                let byte_start = offset_samples as usize * format.bytes_per_sample();
+                let byte_end = (offset_samples + samples) as usize * format.bytes_per_sample();
+                {
+                    let pipeline = clips.get_mut(&clip_id).unwrap();
+                    pipeline.stream.ensure_input_capacity(device, samples);
+                    upload_bytes(
+                        queue,
+                        &pipeline.stream.input_buffer,
+                        &bytes[byte_start..byte_end],
+                    );
+                }
+                let start_sample = range_start + offset_samples as i128;
+                let start_time = reference_time + start_sample as f64 / sample_rate;
+                {
+                    let pipeline = clips.get_mut(&clip_id).unwrap();
+                    let batch = BatchInput {
+                        buffer: &pipeline.stream.input_buffer,
+                        format,
+                        samples,
+                        start_time,
+                        reset_front_end: first_batch,
+                    };
+                    if let Some(entry) = processors.get_mut(&processor_id) {
+                        entry.processor.begin_batch(clip_id, &batch);
+                    }
+                    if let Some(entry) = processors.get_mut(&processor_id) {
+                        entry.processor.flush_clip(clip_id);
+                    }
+                }
+                offset_samples += samples;
+                first_batch = false;
+                if samples == required {
+                    cadence.commit_batch();
+                } else {
+                    break;
+                }
+            }
+            let should_end = {
+                let Some(pipeline) = clips.get_mut(&clip_id) else {
+                    continue;
+                };
+                pipeline.replay_pending.remove(&processor_id);
+                let in_list = pipeline.fm_processors.contains(&processor_id);
+                let end_reached = pipeline.stream.finished
+                    || end_sample
+                        .is_some_and(|end| pipeline.stream.absolute_processed_end() >= end);
+                if in_list && end_reached {
+                    pipeline.ended_processors.insert(processor_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_end {
+                if let Some(entry) = processors.get_mut(&processor_id) {
+                    entry.processor.end_clip(clip_id);
+                }
             }
         }
     }
@@ -1188,6 +1618,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum MockCall {
         Reset,
+        ResetClip(ClipId),
         Start(ClipId),
         End(ClipId),
         Begin {
@@ -1206,6 +1637,13 @@ mod tests {
     impl Processor for MockProcessor {
         fn reset(&mut self) {
             self.calls.lock().unwrap().push(MockCall::Reset);
+        }
+
+        fn reset_clip(&mut self, clip_id: ClipId) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(MockCall::ResetClip(clip_id));
         }
 
         fn start_clip(&mut self, clip_id: ClipId, _descriptor: &ClipDescriptor) {
@@ -1263,10 +1701,10 @@ mod tests {
         engine.set_target_ms(15.0);
         spectrogram_engine.set_target_ms(15.0);
         let (calls, processor) = mock();
-        engine.add_processor(1, None, processor);
+        engine.add_processor(1, None, None, None, processor);
         let document = document_with_samples(descriptor("Clip"), 4, 0.1);
         engine.sync_document(&document, false);
-        spectrogram_engine.sync_document(&document, false);
+        spectrogram_engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         assert!(!spectrogram_engine.advance(&document, &BTreeSet::new(), &|| false));
 
@@ -1332,7 +1770,7 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device, queue);
         engine.set_target_ms(15.0);
         let (first_calls, first) = mock();
-        engine.add_processor(1, None, first);
+        engine.add_processor(1, None, None, None, first);
         engine.sync_document(&document, false);
         assert!(!engine.advance(&document, &active, &|| false));
 
@@ -1345,7 +1783,7 @@ mod tests {
         );
 
         let (second_calls, second) = mock();
-        engine.add_processor(2, None, second);
+        engine.add_processor(2, None, None, None, second);
         engine.sync_document(&document, false);
         assert!(!engine.advance(&document, &active, &|| false));
 
@@ -1402,6 +1840,7 @@ mod tests {
 
     impl Processor for BlockingMock {
         fn reset(&mut self) {}
+        fn reset_clip(&mut self, _clip_id: ClipId) {}
         fn start_clip(&mut self, _clip_id: ClipId, _descriptor: &ClipDescriptor) {}
         fn begin_batch(&mut self, _clip_id: ClipId, _batch: &BatchInput<'_>) {}
         fn flush_clip(&mut self, _clip_id: ClipId) {
@@ -1429,6 +1868,8 @@ mod tests {
         processor_engine.add_processor(
             1,
             None,
+            None,
+            None,
             Box::new(BlockingMock {
                 entered: Some(entered_sender),
                 release: Some(release_receiver),
@@ -1437,7 +1878,7 @@ mod tests {
         let document = document_with_samples(descriptor("Clip"), 4, 0.1);
         processor_engine.sync_document(&document, false);
         spectrogram_engine.set_target_ms(15.0);
-        spectrogram_engine.sync_document(&document, false);
+        spectrogram_engine.sync_document(&document, &BTreeSet::new());
 
         let thread_document = document.clone();
         let handle = std::thread::spawn(move || {
@@ -1560,7 +2001,7 @@ mod tests {
         );
         let mut solo_engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         solo_engine.set_target_ms(15.0);
-        solo_engine.add_processor(1, None, Box::new(solo_processor));
+        solo_engine.add_processor(1, None, None, None, Box::new(solo_processor));
         solo_engine.sync_document(&document, false);
         assert!(!solo_engine.advance(&document, &active, &|| false));
         let solo_output = collect_fm_output(&solo_receiver);
@@ -1571,14 +2012,14 @@ mod tests {
         let first_processor = FmProcessor::new(&parameters, first_sender, &device, &queue, group);
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
-        engine.add_processor(1, None, Box::new(first_processor));
+        engine.add_processor(1, None, None, None, Box::new(first_processor));
         engine.sync_document(&document, false);
         assert!(!engine.advance(&document, &active, &|| false));
         let first_output = collect_fm_output(&first_receiver);
 
         let (late_sender, late_receiver) = channel();
         let late_processor = FmProcessor::new(&parameters, late_sender, &device, &queue, group);
-        engine.add_processor(2, None, Box::new(late_processor));
+        engine.add_processor(2, None, None, None, Box::new(late_processor));
         engine.sync_document(&document, false);
         assert!(!engine.advance(&document, &active, &|| false));
 
@@ -1589,5 +2030,347 @@ mod tests {
         );
         assert_fm_close(&late_output, &solo_output);
         assert_fm_close(&first_output, &solo_output);
+    }
+    #[test]
+    fn start_time_skips_earlier_clip_samples() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping clip pipeline start-time test");
+            return;
+        };
+        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let (calls, processor) = mock();
+        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        engine.set_target_ms(15.0);
+        let start_time = 0.0256; // sample 512 of 1024 at 20 kHz
+        engine.add_processor(1, None, Some(start_time), None, processor);
+        engine.sync_document(&document, false);
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+
+        let calls = calls.lock().unwrap().clone();
+        assert!(matches!(calls.first(), Some(MockCall::Start(1))));
+        assert!(matches!(calls.last(), Some(MockCall::End(1))));
+        let begins: Vec<(u64, f64)> = calls
+            .iter()
+            .filter_map(|call| match call {
+                MockCall::Begin {
+                    samples,
+                    start_time,
+                    ..
+                } => Some((*samples, *start_time)),
+                _ => None,
+            })
+            .collect();
+        assert!(!begins.is_empty());
+        assert_eq!(begins.iter().map(|(samples, _)| samples).sum::<u64>(), 512);
+        assert!(
+            begins.iter().all(|(_, time)| *time >= start_time - 1e-9),
+            "no batch should start before the processor start time"
+        );
+        assert!((begins[0].1 - start_time).abs() < 1e-9);
+        let pipeline = engine.clips.get(&1).expect("clip pipeline");
+        assert_eq!(pipeline.stream.stream_start_sample, 512);
+        assert_eq!(pipeline.stream.processed_samples, 512);
+    }
+
+    #[test]
+    fn late_join_with_start_time_replays_only_from_start_time() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping clip pipeline replay start-time test");
+            return;
+        };
+        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let mut active = BTreeSet::new();
+        active.insert(1);
+        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        engine.set_target_ms(15.0);
+        let (first_calls, first) = mock();
+        engine.add_processor(1, None, None, None, first);
+        engine.sync_document(&document, false);
+        assert!(!engine.advance(&document, &active, &|| false));
+        let first_initial = first_calls.lock().unwrap().clone();
+
+        let (second_calls, second) = mock();
+        let start_time = 0.0256; // sample 512; processed tail ends at 896
+        engine.add_processor(2, None, Some(start_time), None, second);
+        engine.sync_document(&document, false);
+        assert!(!engine.advance(&document, &active, &|| false));
+
+        assert_eq!(
+            *first_calls.lock().unwrap(),
+            first_initial,
+            "late-start replay must not disturb already-current processors"
+        );
+        let second_replay = second_calls.lock().unwrap().clone();
+        assert!(matches!(second_replay.first(), Some(MockCall::Start(1))));
+        let begins: Vec<(u64, f64, bool)> = second_replay
+            .iter()
+            .filter_map(|call| match call {
+                MockCall::Begin {
+                    samples,
+                    start_time,
+                    reset_front_end,
+                    ..
+                } => Some((*samples, *start_time, *reset_front_end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            begins.iter().map(|(samples, _, _)| samples).sum::<u64>(),
+            384
+        );
+        assert!(begins.iter().all(|(_, time, _)| *time >= start_time - 1e-9));
+        assert!((begins[0].1 - start_time).abs() < 1e-9);
+        assert_eq!(
+            begins
+                .iter()
+                .map(|(_, _, reset)| *reset)
+                .collect::<Vec<_>>(),
+            vec![true, false]
+        );
+    }
+
+    #[test]
+    fn per_clip_sync_resets_only_changed_or_removed_clips() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping per-clip sync test");
+            return;
+        };
+        let mut document = document_with_samples(descriptor("One"), 4, 0.1);
+        let mut clip_two = document.clips.get(&1).unwrap().as_ref().clone();
+        clip_two.descriptor.name = "Two".into();
+        clip_two.descriptor.reference_time = 10.0;
+        document.clips.insert(2, Arc::new(clip_two));
+
+        let (calls, processor) = mock();
+        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        engine.set_target_ms(15.0);
+        engine.add_processor(1, None, None, None, processor);
+        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+
+        // Delete clip 1: only clip 1 is removed and reset.
+        calls.lock().unwrap().clear();
+        document.clips.remove(&1);
+        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        assert!(!engine.clips.contains_key(&1));
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+        {
+            let calls = calls.lock().unwrap();
+            assert!(calls.contains(&MockCall::ResetClip(1)));
+            assert!(!calls.contains(&MockCall::ResetClip(2)));
+            assert!(!calls.contains(&MockCall::Reset));
+        }
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+
+        // Move clip 2: only clip 2 restarts.
+        calls.lock().unwrap().clear();
+        Arc::make_mut(document.clips.get_mut(&2).unwrap())
+            .descriptor
+            .reference_time = 20.0;
+        engine.sync_per_clip_document(&document, &BTreeSet::from([2]));
+        {
+            let calls = calls.lock().unwrap();
+            assert!(calls.contains(&MockCall::ResetClip(2)));
+            assert!(!calls.contains(&MockCall::ResetClip(1)));
+        }
+        assert_eq!(engine.clips[&2].stream.processed_samples, 0);
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+    }
+
+    #[test]
+    fn spectrogram_sync_preserves_other_clips_on_move_and_delete() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping spectrogram isolation test");
+            return;
+        };
+        let mut document = document_with_samples(descriptor("One"), 4, 0.1);
+        let mut clip_two = document.clips.get(&1).unwrap().as_ref().clone();
+        clip_two.descriptor.name = "Two".into();
+        clip_two.descriptor.reference_time = 10.0;
+        document.clips.insert(2, Arc::new(clip_two));
+
+        let store = SpectrogramStore::new();
+        let mut engine = SpectrogramEngine::new(device, queue, store.clone());
+        engine.set_target_ms(15.0);
+        engine.sync_document(&document, &BTreeSet::new());
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+        let rows_for = |clip_id: ClipId| -> u64 {
+            store
+                .snapshot()
+                .get(&clip_id)
+                .expect("spectrogram view")
+                .segments
+                .iter()
+                .map(|segment| segment.valid_rows as u64)
+                .sum()
+        };
+        let rows_two = rows_for(2);
+        assert!(rows_two > 0);
+        let view_one_before = store.snapshot()[&1].clone();
+
+        // Moving a clip updates only its descriptor; no spectrogram rebuild.
+        Arc::make_mut(document.clips.get_mut(&2).unwrap())
+            .descriptor
+            .reference_time = 30.0;
+        engine.sync_document(&document, &BTreeSet::new());
+        assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+        assert_eq!(rows_for(2), rows_two);
+        assert!(
+            Arc::ptr_eq(&view_one_before, &store.snapshot()[&1]),
+            "moving clip 2 must leave clip 1's published view untouched"
+        );
+        let view_two_moved = store.snapshot()[&2].clone();
+        assert_eq!(
+            view_two_moved.descriptor.reference_time, 30.0,
+            "the moved clip's view should reflect the new time"
+        );
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        assert_eq!(rows_for(2), rows_two);
+        assert!(Arc::ptr_eq(&view_two_moved, &store.snapshot()[&2]));
+
+        // Deleting clip 1 leaves clip 2's spectrogram untouched.
+        document.clips.remove(&1);
+        engine.sync_document(&document, &BTreeSet::new());
+        assert!(!engine.clips.contains_key(&1));
+        assert!(!store.snapshot().contains_key(&1));
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+        assert_eq!(rows_for(2), rows_two);
+        assert!(
+            Arc::ptr_eq(&view_two_moved, &store.snapshot()[&2]),
+            "deleting clip 1 must leave clip 2's published view untouched"
+        );
+    }
+    #[test]
+    fn finished_clip_late_join_does_not_replay_on_later_sync() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping finished late-join test");
+            return;
+        };
+        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        engine.set_target_ms(15.0);
+        let (_first_calls, first) = mock();
+        engine.add_processor(1, None, None, None, first);
+        engine.sync_document(&document, false);
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+
+        let (second_calls, second) = mock();
+        engine.add_processor(2, None, None, None, second);
+        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        let after_replay = second_calls.lock().unwrap().clone();
+        assert!(
+            after_replay
+                .iter()
+                .any(|call| matches!(call, MockCall::Start(1)))
+        );
+        assert!(
+            after_replay
+                .iter()
+                .any(|call| matches!(call, MockCall::End(1)))
+        );
+
+        // A later sync must not attach and replay the completed processor
+        // again on the finished clip.
+        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        assert_eq!(*second_calls.lock().unwrap(), after_replay);
+    }
+
+    #[test]
+    fn per_clip_sync_trims_expired_clip_without_resetting() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping per-clip expiry trim test");
+            return;
+        };
+        let mut document = document_with_samples(descriptor("One"), 4, 0.1);
+        let mut clip_two = document.clips.get(&1).unwrap().as_ref().clone();
+        clip_two.descriptor.name = "Two".into();
+        clip_two.descriptor.reference_time = 10.0;
+        document.clips.insert(2, Arc::new(clip_two));
+
+        let (calls, processor) = mock();
+        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        engine.set_target_ms(15.0);
+        engine.add_processor(1, None, None, None, processor);
+        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
+
+        calls.lock().unwrap().clear();
+        Arc::make_mut(document.clips.get_mut(&1).unwrap())
+            .chunks
+            .remove_front(1);
+        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        {
+            let calls = calls.lock().unwrap();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| matches!(call, MockCall::ResetClip(_)))
+            );
+        }
+        assert_eq!(engine.clips[&1].stream.source_start_index, 1);
+        assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
+    }
+    #[test]
+    fn end_time_stops_processing_at_range_end() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping clip pipeline end-time test");
+            return;
+        };
+        let document = document_with_samples(descriptor("Clip"), 4, 0.1); // 1024 samples @ 20 kHz
+
+        let (calls, processor) = mock();
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
+        engine.set_target_ms(15.0);
+        engine.add_processor(1, None, None, Some(0.0256), processor);
+        engine.sync_document(&document, false);
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        let calls = calls.lock().unwrap().clone();
+        let begins: Vec<(u64, f64)> = calls
+            .iter()
+            .filter_map(|call| match call {
+                MockCall::Begin {
+                    samples,
+                    start_time,
+                    ..
+                } => Some((*samples, *start_time)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(begins.iter().map(|(samples, _)| samples).sum::<u64>(), 512);
+        assert!(begins.iter().all(|(_, time)| *time < 0.0256));
+        assert!(calls.contains(&MockCall::End(1)));
+
+        let (calls, processor) = mock();
+        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        engine.set_target_ms(15.0);
+        engine.add_processor(1, None, Some(0.0256), Some(0.0384), processor);
+        engine.sync_document(&document, false);
+        assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
+        let calls = calls.lock().unwrap().clone();
+        let begins: Vec<(u64, f64)> = calls
+            .iter()
+            .filter_map(|call| match call {
+                MockCall::Begin {
+                    samples,
+                    start_time,
+                    ..
+                } => Some((*samples, *start_time)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(begins.iter().map(|(samples, _)| samples).sum::<u64>(), 256);
+        assert!((begins[0].1 - 0.0256).abs() < 1e-9);
+        assert!(begins.iter().all(|(_, time)| *time < 0.0384));
+        assert!(calls.contains(&MockCall::End(1)));
     }
 }

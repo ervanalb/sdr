@@ -3,7 +3,7 @@ use crate::{
     document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
     format::format_freq_compact,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
-    ui::{Viewport, paint_elided_text},
+    ui::{Viewport, optional_duration_drag_value, paint_elided_text},
     ui_glyphs,
 };
 use std::{
@@ -281,6 +281,7 @@ impl ProcessorGraphics {
         analysis: &mut Analysis,
         dt: f64,
         document_epoch: u64,
+        continuous_start_time: Option<f64>,
     ) -> bool {
         let mut document_changed = false;
         ui.add_space(8.0);
@@ -296,7 +297,8 @@ impl ProcessorGraphics {
                         for (type_name, create_fn) in SpecificProcessorParameters::available_types()
                         {
                             if ui.button(type_name).clicked() {
-                                let next_id = document.add_processor(create_fn());
+                                let next_id =
+                                    document.add_processor_at(create_fn(), continuous_start_time);
                                 document_changed = true;
                                 let name = document
                                     .document
@@ -356,6 +358,7 @@ impl ProcessorGraphics {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (processor_id, parameters) in processors.iter_mut() {
+                let before_parameters = parameters.clone();
                 let id = processor_ui_id(processors_root_ui_id, document_epoch, *processor_id);
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
@@ -497,6 +500,15 @@ impl ProcessorGraphics {
                             }
                         });
                 });
+
+                if let Some(start_time) = continuous_start_time
+                    && before_parameters.start_time == parameters.start_time
+                    && before_parameters.end_time == parameters.end_time
+                    && before_parameters.invalidates_processing_state(parameters)
+                {
+                    parameters.start_time = Some(start_time);
+                    document_changed = true;
+                }
             }
         });
 
@@ -534,6 +546,7 @@ impl ProcessorGraphics {
         document: &mut Document,
         analysis: &mut Analysis,
         document_epoch: u64,
+        continuous_start_time: Option<f64>,
     ) -> ProcessorOverlayOutput {
         // A drag or selection from a replaced document is discarded:
         // processor ids restart per document.
@@ -602,6 +615,11 @@ impl ProcessorGraphics {
                     selected,
                 ) {
                     changed |= outcome.changed;
+                    if outcome.changed
+                        && let Some(start_time) = continuous_start_time
+                    {
+                        parameters.start_time = Some(start_time);
+                    }
                     band_clicked |= outcome.band_clicked;
                     band_body_responses.push(outcome.body_response);
                 }
@@ -968,6 +986,30 @@ fn clip_association_ui(
                     }
                 }
             });
+        ui.label("Time range:");
+        if ui
+            .add(optional_duration_drag_value(
+                &mut parameters.start_time,
+                0.0..=f64::MAX,
+                None,
+                "Beginning",
+            ))
+            .changed()
+        {
+            changed = true;
+        }
+        ui.label("..");
+        if ui
+            .add(optional_duration_drag_value(
+                &mut parameters.end_time,
+                0.0..=f64::MAX,
+                None,
+                "End",
+            ))
+            .changed()
+        {
+            changed = true;
+        }
     });
 
     match parameters.associated_clip {
@@ -1069,7 +1111,7 @@ mod tests {
         let mut changed = false;
         let mut output = ctx.run_ui(input, |root_ui| {
             egui::CentralPanel::default().show(root_ui, |ui| {
-                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, 0);
+                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, 0, None);
             });
         });
         // This harness never uploads textures; discard the deltas instead of

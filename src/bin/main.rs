@@ -1497,8 +1497,15 @@ impl eframe::App for SdrApp {
                 } = self;
                 let analysis = core.analysis.as_mut().expect("GUI core has analysis");
                 let document_epoch = core.document_epoch;
-                let changed =
-                    processor_graphics.ui(ui, &mut core.document, analysis, dt, document_epoch);
+                let continuous_start_time = core.loop_enabled.then_some(core.playhead);
+                let changed = processor_graphics.ui(
+                    ui,
+                    &mut core.document,
+                    analysis,
+                    dt,
+                    document_epoch,
+                    continuous_start_time,
+                );
                 document_edited |= changed;
             });
 
@@ -1676,10 +1683,10 @@ impl eframe::App for SdrApp {
 
                     if ui
                         .add_sized(button_size, loop_button)
-                        .on_hover_text("Loop")
+                        .on_hover_text("Continuous")
                         .clicked()
                     {
-                        // Toggle loop (only when not playing/recording)
+                        // Toggle continuous mode (only when not playing/recording)
                         self.core.loop_enabled = !self.core.loop_enabled;
                     }
                 });
@@ -1703,6 +1710,7 @@ impl eframe::App for SdrApp {
             } = self;
             let analysis = core.analysis.as_mut().expect("GUI core has analysis");
             let clipboard_has_clips = !core.clipboard.is_empty();
+            let continuous_start_time = core.loop_enabled.then_some(core.playhead);
             let canvas_output = self::ui::canvas::ui(
                 ui,
                 &mut core.viewport,
@@ -1720,6 +1728,7 @@ impl eframe::App for SdrApp {
                 processor_graphics,
                 core.document_epoch,
                 clipboard_has_clips,
+                continuous_start_time,
             );
             core.note_viewport_canvas_size(
                 canvas_output.figure_size.x,
@@ -1764,9 +1773,9 @@ impl eframe::App for SdrApp {
                 });
         }
 
-        // Loop mode confirmation modal
+        // Continuous mode confirmation modal
         if let Some(pending_action) = self.loop_confirmation_pending.clone() {
-            egui::Window::new("Enable Loop Mode")
+            egui::Window::new("Enable Continuous Mode")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1774,13 +1783,13 @@ impl eframe::App for SdrApp {
                     match pending_action {
                         PendingLoopAction::Record => {
                             ui.label(
-                                "Loop recording will clear all clips and processors assigned \
+                                "Continuous recording will clear all clips and processors assigned \
                                  to specific clips. Processors assigned to all matching clips \
                                  are kept.",
                             );
                         }
                         PendingLoopAction::Play => {
-                            ui.label("Loop mode will clear all existing content.");
+                            ui.label("Continuous mode will clear all existing content.");
                         }
                     }
                     ui.label("Do you want to proceed?");

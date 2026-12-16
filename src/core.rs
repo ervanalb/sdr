@@ -883,7 +883,7 @@ impl Core {
 
     /// Clear all clips and the processors bound to specific clips, keeping
     /// processors that apply to all matching clips. Resets the playhead and
-    /// analysis for a fresh loop recording without replacing the document or
+    /// analysis for a fresh continuous recording without replacing the document or
     /// restarting IDs.
     pub fn clear_clips_for_loop_recording(&mut self) {
         self.document.clear_clips_and_specific_processors();
@@ -2038,6 +2038,10 @@ impl Core {
             // an explicit JSON `null` deserializes to `Some(None)` (clear it).
             #[serde(deserialize_with = "deserialize_optional_clip")]
             associated_clip: Option<Option<ClipId>>,
+            #[serde(deserialize_with = "deserialize_optional_f64")]
+            start_time: Option<Option<f64>>,
+            #[serde(deserialize_with = "deserialize_optional_f64")]
+            end_time: Option<Option<f64>>,
             processor_type: Option<String>,
         }
         impl Default for ProcessorPatch {
@@ -2046,6 +2050,8 @@ impl Core {
                     name: None,
                     enabled: None,
                     associated_clip: None,
+                    start_time: None,
+                    end_time: None,
                     processor_type: None,
                 }
             }
@@ -2063,8 +2069,21 @@ impl Core {
                 return Err(CoreError::not_found("clip", clip_id));
             }
         }
+        for (field, value) in [
+            ("start_time", patch.start_time),
+            ("end_time", patch.end_time),
+        ] {
+            if let Some(Some(value)) = value
+                && !value.is_finite()
+            {
+                return Err(CoreError::invalid(format!(
+                    "{field} must be a finite number"
+                )));
+            }
+        }
 
         let before = self.document.document.clone();
+        let continuous_start_time = self.loop_enabled.then_some(self.playhead);
         let mut created = false;
         let processor_id = match processor_id {
             Some(id) => {
@@ -2088,7 +2107,18 @@ impl Core {
                         CoreError::invalid(format!("unknown processor type {requested:?}"))
                     })?;
                 created = true;
-                self.document.add_processor(create())
+                let start_time = match patch.start_time {
+                    Some(value) => value,
+                    None => self.loop_enabled.then_some(self.playhead),
+                };
+                let processor_id = self.document.add_processor_at(create(), start_time);
+                if let Some(end_time) = patch.end_time
+                    && let Some(parameters) =
+                        self.document.document.processors.get_mut(&processor_id)
+                {
+                    parameters.end_time = end_time;
+                }
+                processor_id
             }
         };
 
@@ -2100,6 +2130,7 @@ impl Core {
                 .processors
                 .get_mut(&processor_id)
                 .expect("processor existence checked above");
+            let before_parameters = parameters.clone();
             if let Some(name) = patch.name {
                 if parameters.name != name {
                     changed = true;
@@ -2117,6 +2148,28 @@ impl Core {
                     changed = true;
                 }
                 parameters.associated_clip = associated;
+            }
+            if let Some(start_time) = patch.start_time {
+                if parameters.start_time != start_time {
+                    changed = true;
+                }
+                parameters.start_time = start_time;
+            }
+            if let Some(end_time) = patch.end_time {
+                if parameters.end_time != end_time {
+                    changed = true;
+                }
+                parameters.end_time = end_time;
+            }
+            if !created
+                && patch.start_time.is_none()
+                && before_parameters.start_time == parameters.start_time
+                && before_parameters.end_time == parameters.end_time
+                && before_parameters.invalidates_processing_state(parameters)
+                && let Some(start_time) = continuous_start_time
+            {
+                parameters.start_time = Some(start_time);
+                changed = true;
             }
             processor_json(processor_id, parameters)
         };
@@ -2311,7 +2364,10 @@ fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -
         "name": parameters.name,
         "enabled": parameters.enabled,
         "type": parameters.specific_parameters.type_name(),
+        "scope": parameters.specific_parameters.scope().as_str(),
         "associated_clip": parameters.associated_clip,
+        "start_time": parameters.start_time,
+        "end_time": parameters.end_time,
     })
 }
 
@@ -2341,6 +2397,13 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<ClipId>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_optional_f64<'de, D>(deserializer: D) -> Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -3758,5 +3821,145 @@ mod tests {
             core.execute(CoreCommand::DocumentUndo),
             Err(CoreError::Busy { .. })
         ));
+    }
+    #[test]
+    fn processor_start_time_defaults_to_playhead_in_continuous_mode() {
+        let mut core = Core::without_gpu(None);
+        core.loop_enabled = true;
+        core.playhead = 42.5;
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "AM Demodulator" }),
+                generation: None,
+            })
+            .unwrap();
+        let processor_id = added["processor_id"].as_u64().unwrap();
+        assert_eq!(added["processor"]["start_time"], 42.5);
+        assert_eq!(added["processor"]["scope"], "per-clip");
+        assert_eq!(
+            core.document.document.processors[&(processor_id as usize)].start_time,
+            Some(42.5)
+        );
+
+        // An explicit time range overrides the continuous-mode default.
+        let explicit = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "FM Demodulator", "start_time": 7.0, "end_time": 9.0 }),
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(explicit["processor"]["start_time"], 7.0);
+        assert_eq!(explicit["processor"]["end_time"], 9.0);
+
+        // Updating and clearing the field through a patch.
+        let updated = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: Some(processor_id as usize),
+                patch: json!({ "start_time": 3.25 }),
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(updated["processor"]["start_time"], 3.25);
+        let cleared = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: Some(processor_id as usize),
+                patch: json!({ "start_time": null, "end_time": null }),
+                generation: None,
+            })
+            .unwrap();
+        assert!(cleared["processor"]["start_time"].is_null());
+        assert!(cleared["processor"]["end_time"].is_null());
+    }
+    #[test]
+    fn continuous_mode_invalidating_edits_advance_start_time() {
+        let mut core = Core::without_gpu(None);
+        core.loop_enabled = true;
+        core.playhead = 10.0;
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "AM Demodulator" }),
+                generation: None,
+            })
+            .unwrap();
+        let processor_id = added["processor_id"].as_u64().unwrap() as usize;
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(10.0)
+        );
+
+        // Renaming does not invalidate processing, so start time is kept.
+        core.playhead = 20.0;
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "name": "Renamed" }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(10.0)
+        );
+
+        // An invalidating edit advances start time to the playhead.
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": false }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(20.0)
+        );
+
+        // An explicit range in the same patch is preserved.
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": true, "start_time": 5.0, "end_time": 30.0 }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(5.0)
+        );
+        assert_eq!(
+            core.document.document.processors[&processor_id].end_time,
+            Some(30.0)
+        );
+
+        // Invalidating edits advance only the start bound, keeping the end.
+        core.playhead = 35.0;
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": false }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(35.0)
+        );
+        assert_eq!(
+            core.document.document.processors[&processor_id].end_time,
+            Some(30.0)
+        );
+
+        // Outside continuous mode, invalidating edits keep the existing time.
+        core.loop_enabled = false;
+        core.playhead = 50.0;
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": true }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(35.0)
+        );
     }
 }
