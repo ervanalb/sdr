@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::fft::{FftPlan, FftStage};
 use crate::kernels::{
     CMUL_WGSL, IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32,
-    SRC_TYPE_I8, StageOptions, StateUpdateOptions, render_plain_stage, render_stage,
+    SRC_TYPE_I8, SRC_TYPE_I16, StageOptions, StateUpdateOptions, render_plain_stage, render_stage,
     render_state_update,
 };
 use crate::slice::TypedElement;
@@ -25,6 +25,15 @@ pub(crate) const COMPLEX_F32_BYTES: u64 = <Complex<f32> as TypedElement>::BYTE_S
 /// Default compute workgroup size.
 pub(crate) const WORKGROUP_SIZE: u32 = 64;
 
+/// How the generated reader widens and normalizes input samples to
+/// complex `f32`.
+#[derive(Debug, Clone, Copy)]
+enum InputFormat {
+    F32,
+    I8,
+    I16 { full_scale: f32 },
+}
+
 /// WGSL and layout details for one input sample format.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InputKind {
@@ -32,10 +41,21 @@ pub(crate) struct InputKind {
     pub(crate) sample_bytes: u64,
     /// WGSL type of the read-only source binding.
     pub(crate) src_wgsl_type: &'static str,
-    /// WGSL functions that read a complex sample.
-    pub(crate) reader_wgsl: &'static str,
     /// WGSL expression for the number of complex samples in the binding.
     pub(crate) total_samples_wgsl: &'static str,
+    /// Sample conversion performed by the reader.
+    format: InputFormat,
+}
+
+impl InputKind {
+    /// WGSL functions defining `read_input_sample(sample: u32) -> vec2<f32>`.
+    pub(crate) fn reader_wgsl(self) -> String {
+        match self.format {
+            InputFormat::F32 => F32_READER_WGSL.to_owned(),
+            InputFormat::I8 => I8_READER_WGSL.to_owned(),
+            InputFormat::I16 { full_scale } => i16_reader_wgsl(full_scale),
+        }
+    }
 }
 
 const F32_READER_WGSL: &str = r#"
@@ -63,17 +83,61 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
 pub(crate) const F32_INPUT: InputKind = InputKind {
     sample_bytes: <Complex<f32> as TypedElement>::BYTE_SIZE,
     src_wgsl_type: SRC_TYPE_F32,
-    reader_wgsl: F32_READER_WGSL,
     total_samples_wgsl: "arrayLength(&src) / 2u",
+    format: InputFormat::F32,
 };
 
 /// Complex `i8` input.
 pub(crate) const I8_INPUT: InputKind = InputKind {
     sample_bytes: <Complex<i8> as TypedElement>::BYTE_SIZE,
     src_wgsl_type: SRC_TYPE_I8,
-    reader_wgsl: I8_READER_WGSL,
     total_samples_wgsl: "arrayLength(&src) * 2u",
+    format: InputFormat::I8,
 };
+
+/// WGSL reader for complex `i16` input divided by `full_scale`.
+///
+/// Each complex sample is one little-endian 32-bit word holding the real
+/// component in the low 16 bits and the imaginary component in the high 16
+/// bits. Sign extension uses a 16-bit left shift followed by an arithmetic
+/// right shift.
+fn i16_reader_wgsl(full_scale: f32) -> String {
+    format!(
+        r#"
+const FULL_SCALE: f32 = {full_scale:.9e};
+
+fn read_input_component(component: u32) -> f32 {{
+    let signed = bitcast<i32>(component << 16u) >> 16u;
+    return f32(signed) / FULL_SCALE;
+}}
+
+fn read_input_sample(sample: u32) -> vec2<f32> {{
+    let word = src[sample];
+    return vec2<f32>(
+        read_input_component(word & 0xffffu),
+        read_input_component(word >> 16u),
+    );
+}}
+"#
+    )
+}
+
+/// Validate a complex `i16` full-scale normalization and describe its input
+/// reader.
+pub(crate) fn i16_input(full_scale: f32) -> Result<InputKind> {
+    if !full_scale.is_finite() || full_scale <= 0.0 {
+        return Err(Error::InvalidParameter {
+            name: "full_scale",
+            reason: "must be finite and greater than zero",
+        });
+    }
+    Ok(InputKind {
+        sample_bytes: <Complex<i16> as TypedElement>::BYTE_SIZE,
+        src_wgsl_type: SRC_TYPE_I16,
+        total_samples_wgsl: "arrayLength(&src)",
+        format: InputFormat::I16 { full_scale },
+    })
+}
 
 /// WGSL fragment that assembles one windowed sample of an output frame.
 ///
@@ -547,7 +611,8 @@ pub(crate) fn stage_shader(
 
     let mut definitions = String::new();
     let (load_fn, src_type) = if first {
-        definitions.push_str(input.reader_wgsl);
+        let reader = input.reader_wgsl();
+        definitions.push_str(&reader);
         definitions.push('\n');
         definitions.push_str(FRAME_LOAD_DEFINITION);
         ("load_frame", input.src_wgsl_type)
@@ -737,11 +802,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
 /// Render the kernel that copies the second half-chunk for the complex STFT.
 pub(crate) fn state_shader(chunk_size: u32, workgroup_size: u32, input: InputKind) -> String {
+    let reader = input.reader_wgsl();
     render_state_update(&StateUpdateOptions {
         chunk_size,
         workgroup_size,
         src_type: input.src_wgsl_type,
-        read_definition: input.reader_wgsl,
+        read_definition: &reader,
         read_fn: "read_input_sample",
         total_samples_expression: input.total_samples_wgsl,
         prologue: "",
@@ -752,6 +818,32 @@ pub(crate) fn state_shader(chunk_size: u32, workgroup_size: u32, input: InputKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i16_input_validates_full_scale_and_renders_reader() {
+        for scale in [32768.0f32, 2048.0, 3.3, 1.0e-6, 1.0e20] {
+            let input = i16_input(scale).expect("valid full scale");
+            assert_eq!(input.sample_bytes, 4);
+            assert_eq!(input.src_wgsl_type, SRC_TYPE_I16);
+            assert_eq!(input.total_samples_wgsl, "arrayLength(&src)");
+            let reader = input.reader_wgsl();
+            assert!(reader.contains("FULL_SCALE"));
+            assert!(reader.contains("read_input_sample"));
+        }
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = i16_input(bad).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::InvalidParameter {
+                        name: "full_scale",
+                        ..
+                    }
+                ),
+                "unexpected error for {bad}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn accepts_dispatches_that_fit_both_limits() {

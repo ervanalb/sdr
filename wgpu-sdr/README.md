@@ -15,9 +15,9 @@ wgpu = "30"
 
 | Processor | Turns | Into |
 |-----------|-------|------|
-| `Stft<T>` | complex `i8` or `f32` samples | overlapping, windowed, DC-centered spectra |
-| `Spectrogram<T>` | complex `i8` or `f32` samples | windowed power spectra |
-| `ReassignedSpectrogram<T>` | complex `i8` or `f32` samples | reassigned `[x, y, power, confidence]` points |
+| `Stft<T>` | complex `i8`, `i16`, or `f32` samples | overlapping, windowed, DC-centered spectra |
+| `Spectrogram<T>` | complex `i8`, `i16`, or `f32` samples | windowed power spectra |
+| `ReassignedSpectrogram<T>` | complex `i8`, `i16`, or `f32` samples | reassigned `[x, y, power, confidence]` points |
 | `Istft` | DC-centered spectra | complex time samples at a new rate |
 | `RealStft` | real `f32` samples | one-sided complex spectra |
 | `RealIstft` | one-sided spectra | real `f32` samples |
@@ -25,10 +25,14 @@ wgpu = "30"
 | `RowPowerSum` | a block of complex `f32` | one real power value per row |
 | `SpectrumAverager` | real `f32` rows | group-averaged real `f32` rows |
 | `RowQuantiles` | real `f32` power rows | low/high dB levels per row |
-| `IqPowerPeak<T>` | complex `i8` or `f32` samples | k-th largest dB power per fixed-size row |
+| `IqPowerPeak<T>` | complex `i8`, `i16`, or `f32` samples | k-th largest dB power per fixed-size row |
 | `FmDemodulator` | complex `f32` baseband | real frequency-deviation samples |
 | `AmDemodulator` | complex `f32` baseband | real magnitude samples |
 | `RealGain` | real `f32` samples | automatic gain control and DC-removed real `f32` |
+
+Complex input processors take `f32`, `i8` (two bytes per sample, divided by
+128), or `i16` (four bytes per sample, divided by a caller-supplied
+`full_scale` at construction).
 
 Each processor's module documentation contains an overview, a complete example,
 and its exact buffer contract. Run `cargo doc --open` to read it.

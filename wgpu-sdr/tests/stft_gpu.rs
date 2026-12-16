@@ -46,6 +46,48 @@ fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usi
     );
 }
 
+fn i16_case(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    chunk: usize,
+    chunks: usize,
+    full_scale: f32,
+) {
+    let samples = i16_samples(chunks * chunk * 2);
+    let normalized = normalized_f32(&samples, full_scale);
+
+    let mut i16_stft = Stft::<i16>::new(device, chunk, full_scale).expect("Stft::new");
+    let actual = stft_output(
+        device,
+        queue,
+        &mut i16_stft,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&samples),
+    );
+
+    let mut f32_stft = Stft::<f32>::new(device, chunk).expect("Stft::new");
+    let expected = stft_output(
+        device,
+        queue,
+        &mut f32_stft,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&normalized),
+    );
+
+    assert_eq!(actual.len(), expected.len());
+    let worst = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        worst < 1e-5,
+        "chunk {chunk}, {chunks} chunks, full_scale {full_scale}: max error {worst:e}"
+    );
+}
+
 #[test]
 fn stft_complex_f32_all_chunk_sizes() {
     let Some((device, queue)) = setup() else {
@@ -67,6 +109,20 @@ fn stft_complex_i8_all_chunk_sizes() {
     for chunk in [2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
         for chunks in [1usize, 3] {
             i8_case(&device, &queue, chunk, chunks);
+        }
+    }
+}
+
+#[test]
+fn stft_complex_i16_matches_f32_for_full_scale_and_custom_scale() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    for full_scale in [32768.0f32, 2048.0] {
+        for chunk in [2usize, 4, 16, 64, 256, 1024] {
+            for chunks in [1usize, 3] {
+                i16_case(&device, &queue, chunk, chunks, full_scale);
+            }
         }
     }
 }
@@ -101,6 +157,18 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
         &mut i8_stft,
         bytemuck::cast_slice(&i8_samples).to_vec(),
         &i8_stream,
+        (chunk, chunks, split),
+    );
+
+    let i16_samples = i16_samples(chunks * chunk * 2);
+    let i16_stream = stream_i16(&i16_samples, 2048.0);
+    let mut i16_stft = Stft::<i16>::new(&device, chunk, 2048.0).unwrap();
+    state_continuation(
+        &device,
+        &queue,
+        &mut i16_stft,
+        bytemuck::cast_slice(&i16_samples).to_vec(),
+        &i16_stream,
         (chunk, chunks, split),
     );
 }
@@ -396,6 +464,19 @@ fn stft_validates_slices() {
         return;
     };
     let mut stft = Stft::<f32>::new(&device, 64).unwrap();
+    for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+        let error = Stft::<i16>::new(&device, 64, bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidParameter {
+                    name: "full_scale",
+                    ..
+                }
+            ),
+            "unexpected error for full_scale {bad}: {error}"
+        );
+    }
     let chunk_bytes = stft.chunk_bytes();
     let output_size = stft.output_size(1);
     let scratch_size = stft.scratch_size(1);

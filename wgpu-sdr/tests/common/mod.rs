@@ -553,17 +553,16 @@ pub fn assert_points_close(
     }
 }
 
-/// Run a spectrogram end-to-end in one call and compare it against the host
-/// reference.
-pub fn check_spectrogram<T>(
+/// Run a spectrogram end-to-end in one call and return its real power output.
+pub fn spectrogram_output<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     processor: &mut Spectrogram<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
-    stream: &[(f64, f64)],
-) where
+) -> Vec<f32>
+where
     Complex<T>: TypedElement,
 {
     let chunk_bytes = processor.chunk_bytes();
@@ -601,10 +600,26 @@ pub fn check_spectrogram<T>(
     submit(device, queue, encoder);
 
     let bytes = read(device, queue, &output);
-    let actual: Vec<f32> = bytes
+    bytes
         .chunks_exact(4)
         .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-        .collect();
+        .collect()
+}
+
+/// Run a spectrogram end-to-end in one call and compare it against the host
+/// reference.
+pub fn check_spectrogram<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    processor: &mut Spectrogram<T>,
+    chunk: usize,
+    chunks: usize,
+    samples: &[u8],
+    stream: &[(f64, f64)],
+) where
+    Complex<T>: TypedElement,
+{
+    let actual = spectrogram_output(device, queue, processor, chunk, chunks, samples);
     let reference = reference_spectrogram(stream, chunk);
     assert_eq!(actual.len(), reference.len());
     for (index, (&a, &r)) in actual.iter().zip(&reference).enumerate() {
@@ -716,31 +731,14 @@ pub fn stft_f32_output(
     samples: &[f32],
 ) -> Vec<f32> {
     let mut stft = Stft::<f32>::new(device, chunk).expect("Stft::new");
-    let input_bytes = bytemuck::cast_slice::<f32, u8>(samples).len() as u64;
-    let input = storage_buffer(device, input_bytes, "stft input");
-    queue.write_buffer(&input, 0, bytemuck::cast_slice(samples));
-    let output = storage_buffer(device, stft.output_size(chunks as u64), "stft output");
-    let scratch = storage_buffer(
+    stft_output(
         device,
-        stft.scratch_size(chunks as u64).max(4),
-        "stft scratch",
-    );
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("stft helper"),
-    });
-    stft.encode(
-        device,
-        TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
-            .expect("input shape"),
-        TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
-            .expect("output shape"),
-        scratch.slice(..),
-        &mut encoder,
+        queue,
+        &mut stft,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(samples),
     )
-    .expect("encode");
-    submit(device, queue, encoder);
-    bytemuck::cast_slice(&read(device, queue, &output)).to_vec()
 }
 
 /// Convert complex interleaved `f32` samples to the reference stream.
@@ -774,6 +772,38 @@ pub fn i8_samples(count: usize) -> Vec<i8> {
         .collect()
 }
 
+/// Convert complex interleaved `i16` samples normalized by `full_scale` to the
+/// reference stream.
+pub fn stream_i16(input: &[i16], full_scale: f32) -> Vec<(f64, f64)> {
+    let scale = f64::from(full_scale);
+    input
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| (f64::from(pair[0]) / scale, f64::from(pair[1]) / scale))
+        .collect()
+}
+
+/// Convert complex interleaved `i16` samples to the equivalent `f32` samples
+/// divided by `full_scale`.
+pub fn normalized_f32(input: &[i16], full_scale: f32) -> Vec<f32> {
+    input
+        .iter()
+        .map(|&value| value as f32 / full_scale)
+        .collect()
+}
+
+/// Deterministic pseudo-random complex `i16` samples covering the full range.
+pub fn i16_samples(count: usize) -> Vec<i16> {
+    let mut state = 0x51ed_270bu32;
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as u16 as i16
+        })
+        .collect()
+}
+
 /// Deterministic pseudo-random complex `f32` samples in `[-1, 1)`.
 pub fn f32_samples(count: usize) -> Vec<f32> {
     let mut state = 0x9e37_79b9u32;
@@ -785,19 +815,17 @@ pub fn f32_samples(count: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Run an STFT end-to-end in one call and compare against the reference.
-///
-/// `samples` are the raw input bytes and `stream` is the same data converted
-/// to the host reference representation.
-pub fn check_stft<T>(
+/// Run an STFT end-to-end in one call and return its interleaved complex
+/// `f32` output.
+pub fn stft_output<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     stft: &mut Stft<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
-    stream: &[(f64, f64)],
-) where
+) -> Vec<f32>
+where
     Complex<T>: TypedElement,
 {
     let chunk_bytes = stft.chunk_bytes();
@@ -825,7 +853,25 @@ pub fn check_stft<T>(
     .expect("encode");
     submit(device, queue, encoder);
 
-    let actual: Vec<f32> = bytemuck::cast_slice(&read(device, queue, &output)).to_vec();
+    bytemuck::cast_slice(&read(device, queue, &output)).to_vec()
+}
+
+/// Run an STFT end-to-end in one call and compare against the reference.
+///
+/// `samples` are the raw input bytes and `stream` is the same data converted
+/// to the host reference representation.
+pub fn check_stft<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    stft: &mut Stft<T>,
+    chunk: usize,
+    chunks: usize,
+    samples: &[u8],
+    stream: &[(f64, f64)],
+) where
+    Complex<T>: TypedElement,
+{
+    let actual = stft_output(device, queue, stft, chunk, chunks, samples);
     let reference = reference_stft(stream, chunk);
     assert_close(&actual, &reference, chunk, chunks);
 }

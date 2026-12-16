@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use wgpu_sdr::{Complex, Error, IqPowerPeak, TypedBufferSlice};
+use wgpu_sdr::{Complex, Error, IqPowerPeak, TypedBufferSlice, TypedElement};
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();
@@ -26,18 +26,19 @@ fn reference_peak(stream: &[(f64, f64)], row: usize, set_size: usize, rank: usiz
     10.0 * selected.log10()
 }
 
-fn run_f32(
+fn run<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    processor: &mut IqPowerPeak<T>,
     rows: usize,
     set_size: usize,
-    rank: usize,
-    samples: &[f32],
-) -> Vec<f32> {
-    assert_eq!(samples.len(), rows * set_size * 2);
-    let mut processor = IqPowerPeak::<f32>::new(device, set_size, rank).expect("processor");
-    let input = storage_buffer(device, (rows * set_size * 8) as u64, "input");
-    queue.write_buffer(&input, 0, bytemuck::cast_slice(samples));
+    samples: &[u8],
+) -> Vec<f32>
+where
+    Complex<T>: TypedElement,
+{
+    let input = storage_buffer(device, samples.len() as u64, "input");
+    queue.write_buffer(&input, 0, samples);
     let output = storage_buffer(device, processor.output_size(rows as u64), "output");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("iq power peak"),
@@ -53,6 +54,26 @@ fn run_f32(
         .expect("encode");
     submit(device, queue, encoder);
     bytemuck::cast_slice(&read(device, queue, &output)).to_vec()
+}
+
+fn run_f32(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    rows: usize,
+    set_size: usize,
+    rank: usize,
+    samples: &[f32],
+) -> Vec<f32> {
+    assert_eq!(samples.len(), rows * set_size * 2);
+    let mut processor = IqPowerPeak::<f32>::new(device, set_size, rank).expect("processor");
+    run(
+        device,
+        queue,
+        &mut processor,
+        rows,
+        set_size,
+        bytemuck::cast_slice(samples),
+    )
 }
 
 #[test]
@@ -121,6 +142,65 @@ fn iq_power_peak_matches_reference_for_i8() {
 }
 
 #[test]
+fn iq_power_peak_matches_f32_for_i16_full_scale() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    for full_scale in [32768.0f32, 2048.0] {
+        for (rows, set_size, rank) in [
+            (1usize, 1024usize, 2usize),
+            (2, 64, 1),
+            (3, 7, 5),
+            (2, 33, 3),
+        ] {
+            let samples = i16_samples(rows * set_size * 2);
+            let normalized = normalized_f32(&samples, full_scale);
+
+            let mut i16_processor =
+                IqPowerPeak::<i16>::new(&device, set_size, rank, full_scale).expect("processor");
+            let actual = run(
+                &device,
+                &queue,
+                &mut i16_processor,
+                rows,
+                set_size,
+                bytemuck::cast_slice(&samples),
+            );
+
+            let mut f32_processor =
+                IqPowerPeak::<f32>::new(&device, set_size, rank).expect("processor");
+            let expected = run(
+                &device,
+                &queue,
+                &mut f32_processor,
+                rows,
+                set_size,
+                bytemuck::cast_slice(&normalized),
+            );
+
+            assert_eq!(actual.len(), rows);
+            assert_eq!(expected.len(), rows);
+            let stream = stream_i16(&samples, full_scale);
+            for row in 0..rows {
+                assert!(
+                    (actual[row] - expected[row]).abs() <= 1e-4,
+                    "full_scale {full_scale}, rows {rows}, set_size {set_size}, rank {rank}, \
+                     row {row}: {} vs f32 {}",
+                    actual[row],
+                    expected[row]
+                );
+                let reference = reference_peak(&stream, row, set_size, rank);
+                let got = f64::from(actual[row]);
+                assert!(
+                    (got - reference).abs() < 1e-4,
+                    "full_scale {full_scale}, row {row}: {got} != {reference}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn iq_power_peak_validates_parameters_and_shapes() {
     let Some((device, _queue)) = setup() else {
         return;
@@ -129,6 +209,20 @@ fn iq_power_peak_validates_parameters_and_shapes() {
     assert!(IqPowerPeak::<f32>::new(&device, 1024, 0).is_err());
     assert!(IqPowerPeak::<f32>::new(&device, 1024, 9).is_err());
     assert!(IqPowerPeak::<f32>::new(&device, 3, 4).is_err());
+    for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+        let error = IqPowerPeak::<i16>::new(&device, 1024, 2, bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidParameter {
+                    name: "full_scale",
+                    ..
+                }
+            ),
+            "unexpected error for full_scale {bad}: {error}"
+        );
+    }
+    assert!(IqPowerPeak::<i16>::new(&device, 1024, 2, 32768.0).is_ok());
 
     let mut processor = IqPowerPeak::<f32>::new(&device, 16, 2).unwrap();
     assert_eq!(processor.set_size(), 16);
