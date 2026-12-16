@@ -304,6 +304,12 @@ pub trait ProcessorUi {
         id: egui::Id,
         dt: f64,
     );
+
+    /// Called when the processor instance backing this UI is replaced, for
+    /// example after a parameter edit recreates its DSP pipelines and history.
+    /// Implementations can keep view state while dropping history-specific
+    /// references.
+    fn on_processor_replaced(&mut self) {}
 }
 
 #[cfg(test)]

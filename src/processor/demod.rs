@@ -1741,6 +1741,9 @@ pub struct DemodUi {
     /// The IQ payload is immutable once pushed, so the peak is scanned once
     /// per inspected chunk rather than once per frame.
     iq_extent_cache: Option<(TransmissionId, isize, f32)>,
+    /// True after the processor instance was replaced. The next transmission
+    /// from the new history is selected (and played when armed).
+    awaiting_new_history: bool,
 }
 
 impl DemodUi {
@@ -1750,6 +1753,7 @@ impl DemodUi {
             inspector_state: None,
             player: None,
             iq_extent_cache: None,
+            awaiting_new_history: false,
         }
     }
 
@@ -1910,6 +1914,12 @@ impl ProcessorUi for DemodUi {
         }
     }
 
+    fn on_processor_replaced(&mut self) {
+        self.player = None;
+        self.iq_extent_cache = None;
+        self.awaiting_new_history = self.inspector_state.is_some();
+    }
+
     fn draw(
         &mut self,
         history: &mut Box<dyn ProcessorHistory>,
@@ -1924,11 +1934,30 @@ impl ProcessorUi for DemodUi {
 
         let mut close_inspector = false;
 
+        // Transmissions are ordered by start time in the list and in playback
+        // navigation, regardless of the order in which they were produced.
+        let ordered_transmissions = fm_history.chronological_transmissions();
+        let chronological_next = |transmission_id: TransmissionId| {
+            let index = ordered_transmissions
+                .iter()
+                .position(|&(id, _)| id == transmission_id)?;
+            ordered_transmissions.get(index + 1).copied()
+        };
+        let chronological_previous = |transmission_id: TransmissionId| {
+            let index = ordered_transmissions
+                .iter()
+                .position(|&(id, _)| id == transmission_id)?;
+            index
+                .checked_sub(1)
+                .and_then(|index| ordered_transmissions.get(index))
+                .copied()
+        };
+
         // Show list of available transmissions
         egui::ScrollArea::vertical()
             .max_height(400.0)
             .show(ui, |ui| {
-                for (transmission_id, transmission) in fm_history.transmissions.iter() {
+                for &(transmission_id, transmission) in &ordered_transmissions {
                     if transmission.chunks.is_empty() {
                         continue;
                     }
@@ -1939,7 +1968,7 @@ impl ProcessorUi for DemodUi {
                     let is_current = self
                         .inspector_state
                         .as_ref()
-                        .map_or(false, |s| s.transmission_id == *transmission_id);
+                        .map_or(false, |s| s.transmission_id == transmission_id);
 
                     let label = format!(
                         "{} | {:.2}s - {:.2}s ({:.2}s)",
@@ -1957,7 +1986,7 @@ impl ProcessorUi for DemodUi {
                         Self::inspect_and_play(
                             &mut self.inspector_state,
                             &mut self.player,
-                            *transmission_id,
+                            transmission_id,
                             start_time,
                         );
                     }
@@ -1968,9 +1997,7 @@ impl ProcessorUi for DemodUi {
         // because it may be set to false if the end of a transmission has been reached
         let mut playing = false;
 
-        if let Some(inspector) = &mut self.inspector_state
-            && let Some(transmission) = fm_history.transmissions.get(&inspector.transmission_id)
-        {
+        if let Some(inspector) = &mut self.inspector_state {
             // Handle mouse release--stop temp play
             if let PlayState::PlayTemp { seek_on_release } = inspector.play_state
                 && !ui.ctx().input(|i| i.pointer.primary_down())
@@ -1978,44 +2005,76 @@ impl ProcessorUi for DemodUi {
                 Self::stop_temp_play(inspector, &mut self.player, seek_on_release);
             }
 
-            // Advance the inspector playhead
-            if !matches!(inspector.play_state, PlayState::Paused) {
-                inspector.time += dt;
-                playing = true;
+            if self.awaiting_new_history {
+                // Recreated processors restart transmission ids, so ignore the
+                // old id and attach to the first transmission of the new
+                // history. Playback resumes automatically when it was armed.
+                self.player = None;
+                if let Some(&(transmission_id, transmission)) = ordered_transmissions
+                    .iter()
+                    .find(|(_, transmission)| !transmission.chunks.is_empty())
+                {
+                    inspector.transmission_id = transmission_id;
+                    inspector.time = transmission.start_time();
+                    self.awaiting_new_history = false;
+                }
             }
 
-            // Clamp inspector time to the bounds of the transmission being inspected
-            let start_time = transmission.start_time();
-            let end_time = transmission.end_time();
-            if inspector.time > end_time {
-                if inspector.play_state == PlayState::Play {
-                    // Advance to next clip if there is one.
-                    // Otherwise, stop playing.
-                    let next_transmission_id = inspector.transmission_id + 1;
-                    if let Some(next_transmission) =
-                        fm_history.transmissions.get(&next_transmission_id)
-                    {
-                        let next_start_time = next_transmission.start_time();
-                        inspector.transmission_id = next_transmission_id;
-                        inspector.time = next_start_time;
-                        self.player = None; // Invalidate the player due to seek
+            if !self.awaiting_new_history
+                && let Some(transmission) = fm_history.transmissions.get(&inspector.transmission_id)
+            {
+                // Advance the inspector playhead
+                if !matches!(inspector.play_state, PlayState::Paused) {
+                    inspector.time += dt;
+                    playing = true;
+                }
+
+                // Clamp inspector time to the bounds of the transmission being inspected
+                let start_time = transmission.start_time();
+                let end_time = transmission.end_time();
+                if inspector.time > end_time {
+                    if inspector.play_state == PlayState::Play {
+                        // Advance to the next transmission if there is one.
+                        // Otherwise, stay armed at the end and wait for one.
+                        if let Some((next_transmission_id, next_transmission)) =
+                            chronological_next(inspector.transmission_id)
+                        {
+                            let next_start_time = next_transmission.start_time();
+                            inspector.transmission_id = next_transmission_id;
+                            inspector.time = next_start_time;
+                            self.player = None; // Invalidate the player due to seek
+                        } else {
+                            inspector.time = end_time;
+                            playing = false;
+                        }
                     } else {
+                        // Clamp to the end of the transmission
                         inspector.time = end_time;
-                        playing = false;
                     }
                 } else {
-                    // Clamp to the end of the transmission
-                    inspector.time = end_time;
+                    // Clamp inspector playhead to start of clip
+                    if inspector.time < start_time {
+                        inspector.time = start_time;
+                    }
                 }
-            } else {
-                // Clamp inspector playhead to start of clip
-                if inspector.time < start_time {
-                    inspector.time = start_time;
+            } else if !self.awaiting_new_history {
+                // The inspected transmission vanished (for example, all clips
+                // were removed from the processor). Keep the inspector and its
+                // player widget alive; armed playback waits for the next
+                // transmission and starts it immediately.
+                self.player = None;
+                let next_transmission = ordered_transmissions
+                    .iter()
+                    .find(|(id, _)| *id > inspector.transmission_id)
+                    .copied();
+                if inspector.play_state == PlayState::Play
+                    && let Some((next_transmission_id, next_transmission)) = next_transmission
+                {
+                    inspector.transmission_id = next_transmission_id;
+                    inspector.time = next_transmission.start_time();
+                    playing = true;
                 }
             }
-        } else {
-            self.inspector_state = None;
-            self.player = None;
         }
 
         if let Some(inspector) = &mut self.inspector_state {
@@ -2036,16 +2095,13 @@ impl ProcessorUi for DemodUi {
                     .on_hover_text("Previous");
                 if prev_button.double_clicked() {
                     // Double-click: go to previous transmission if it exists
-                    if inspector.transmission_id > 0 {
-                        let prev_transmission_id = inspector.transmission_id - 1;
-                        if let Some(prev_transmission) =
-                            fm_history.transmissions.get(&prev_transmission_id)
-                        {
-                            let prev_start_time = prev_transmission.start_time();
-                            inspector.transmission_id = prev_transmission_id;
-                            inspector.time = prev_start_time;
-                            self.player = None; // Invalidate the player due to seek
-                        }
+                    if let Some((prev_transmission_id, prev_transmission)) =
+                        chronological_previous(inspector.transmission_id)
+                    {
+                        let prev_start_time = prev_transmission.start_time();
+                        inspector.transmission_id = prev_transmission_id;
+                        inspector.time = prev_start_time;
+                        self.player = None; // Invalidate the player due to seek
                     }
                 } else if prev_button.clicked() {
                     // Single click: go to start of current transmission
@@ -2085,9 +2141,8 @@ impl ProcessorUi for DemodUi {
                         let end_time = transmission.end_time();
 
                         // Try to advance to next transmission
-                        let next_transmission_id = inspector.transmission_id + 1;
-                        if let Some(next_transmission) =
-                            fm_history.transmissions.get(&next_transmission_id)
+                        if let Some((next_transmission_id, next_transmission)) =
+                            chronological_next(inspector.transmission_id)
                         {
                             let next_start_time = next_transmission.start_time();
                             inspector.transmission_id = next_transmission_id;
@@ -2340,9 +2395,6 @@ impl ProcessorUi for DemodUi {
                     time,
                 )
             }
-        } else {
-            self.inspector_state = None;
-            self.player = None;
         }
 
         if close_inspector {
@@ -2374,6 +2426,22 @@ impl DemodHistory {
             receiver,
             transmissions: BTreeMap::new(),
         }
+    }
+
+    /// Transmissions sorted by start time, with the transmission id breaking
+    /// ties.
+    fn chronological_transmissions(&self) -> Vec<(TransmissionId, &DemodTransmission)> {
+        let mut ordered: Vec<_> = self
+            .transmissions
+            .iter()
+            .map(|(&id, transmission)| (id, transmission))
+            .collect();
+        ordered.sort_by(|(a_id, a), (b_id, b)| {
+            a.start_time()
+                .total_cmp(&b.start_time())
+                .then_with(|| a_id.cmp(b_id))
+        });
+        ordered
     }
 }
 

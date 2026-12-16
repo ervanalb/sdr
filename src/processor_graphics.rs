@@ -233,8 +233,13 @@ fn processor_ui_id(root: egui::Id, document_epoch: u64, processor_id: ProcessorI
     root.with(("processor", document_epoch, processor_id))
 }
 
+struct ProcessorUiEntry {
+    instance_id: ProcessorInstanceId,
+    ui: Box<dyn ProcessorUi>,
+}
+
 pub struct ProcessorGraphics {
-    uis: BTreeMap<ProcessorInstanceId, Box<dyn ProcessorUi>>,
+    uis: BTreeMap<ProcessorId, ProcessorUiEntry>,
     filter_enabled: bool,
     /// In-progress canvas band edit, if any.
     band_drag: Option<ProcessorBandDrag>,
@@ -353,7 +358,7 @@ impl ProcessorGraphics {
         let clips = &document_data.clips;
         let processors = &mut document_data.processors;
 
-        let mut active_instance_ids = BTreeSet::new();
+        let mut active_processor_ids = BTreeSet::new();
         let mut remove_processor = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -488,15 +493,29 @@ impl ProcessorGraphics {
                                 && let Some((instance_id, history)) =
                                     analysis.get_processor_instance_and_history_mut(*processor_id)
                             {
-                                // Get or create UI for this instance
-                                let processor_ui = self
-                                    .uis
-                                    .entry(instance_id)
-                                    .or_insert_with(|| history.new_ui());
-                                active_instance_ids.insert(instance_id);
+                                // Keep the UI across instance replacements so
+                                // view/playback state survives parameter edits.
+                                if !self.uis.contains_key(processor_id) {
+                                    self.uis.insert(
+                                        *processor_id,
+                                        ProcessorUiEntry {
+                                            instance_id,
+                                            ui: history.new_ui(),
+                                        },
+                                    );
+                                }
+                                let entry =
+                                    self.uis.get_mut(processor_id).expect("UI inserted above");
+                                if entry.instance_id != instance_id {
+                                    entry.instance_id = instance_id;
+                                    entry.ui.on_processor_replaced();
+                                }
+                                active_processor_ids.insert(*processor_id);
 
                                 // Draw the processor UI
-                                processor_ui.draw(history, ui, egui::Id::unique(processor_id), dt);
+                                entry
+                                    .ui
+                                    .draw(history, ui, egui::Id::unique(processor_id), dt);
                             }
                         });
                 });
@@ -520,7 +539,7 @@ impl ProcessorGraphics {
 
         // Clean up UIs for processors that are no longer active
         self.uis
-            .retain(|instance_id, _| active_instance_ids.contains(instance_id));
+            .retain(|processor_id, _| active_processor_ids.contains(processor_id));
 
         document_changed
     }
@@ -626,9 +645,10 @@ impl ProcessorGraphics {
 
                 if let Some((instance_id, history)) =
                     analysis.get_processor_instance_and_history_mut(*processor_id)
-                    && let Some(processor_ui) = uis.get_mut(&instance_id)
+                    && let Some(entry) = uis.get_mut(processor_id)
+                    && entry.instance_id == instance_id
                 {
-                    processor_ui.draw_clip(
+                    entry.ui.draw_clip(
                         history,
                         ui,
                         figure_painter,
