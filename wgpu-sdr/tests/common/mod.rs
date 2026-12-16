@@ -656,6 +656,8 @@ pub fn reference_istft(
         rows.is_multiple_of(2),
         "inverse STFT input rows must be even"
     );
+    let dc_input_bin = start_bin as i128 + half as i128 - left_pad as i128;
+    let flip_odd_rows = (dc_input_bin - (input_width / 2) as i128).rem_euclid(2) == 1;
 
     let mut planner = FftPlanner::<f64>::new();
     let inverse = planner.plan_fft_inverse(k);
@@ -666,6 +668,11 @@ pub fn reference_istft(
         }
         let mut time: Vec<Complex<f64>> = (0..k).map(|index| padded[(index + half) % k]).collect();
         inverse.process(&mut time);
+        if flip_odd_rows && row % 2 == 1 {
+            for sample in &mut time {
+                *sample = -*sample;
+            }
+        }
         time
     };
 

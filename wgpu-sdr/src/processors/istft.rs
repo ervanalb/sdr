@@ -82,6 +82,14 @@
 //! the new band contiguously, so their relative frequencies are preserved at
 //! the new rate.
 //!
+//! The input bin mapped to output DC is `start_bin + K / 2 - left_pad`. When
+//! that bin lies an odd number of bins from the input's DC bin (`C / 2`),
+//! consecutive input frames carry opposite phases after the band is shifted
+//! to baseband: the frame hop is `C / 2` samples, so an odd-bin down shift
+//! advances the phase by an odd multiple of `pi` per frame. The inverse
+//! transform negates odd input rows before overlap-add so the stream stays
+//! coherent across frames.
+//!
 //! # Frequency shift
 //!
 //! `omega` (radians per output sample) multiplies the stream by
@@ -154,6 +162,11 @@ use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
 pub struct Istft {
     /// First bin after the selected range (`start_bin + n_bins`).
     end_bin: u32,
+    /// Input bin mapped to output DC (`start_bin + K / 2 - left_pad`).
+    ///
+    /// The input bin's offset from its DC bin `input_width / 2` sets whether
+    /// odd rows need a `-1` phasor for coherent overlap-add.
+    dc_input_bin: i64,
     /// Synthesis transform length `L + N + R`.
     length: u32,
     output_chunk: u32,
@@ -174,6 +187,7 @@ pub struct Istft {
     prepare_pipeline: wgpu::ComputePipeline,
     multiply_pipeline: wgpu::ComputePipeline,
     postprocess_pipeline: wgpu::ComputePipeline,
+    postprocess_flipped_pipeline: wgpu::ComputePipeline,
     overlap_pipeline: wgpu::ComputePipeline,
     fft_stages: Vec<shared::StagePipeline>,
 
@@ -233,6 +247,15 @@ fn shift_phase(omega: f32) -> ShiftPhase {
     let step = (floor as u64 & 0xffff_ffff) as u32;
     let residual = ((scaled - floor) / SCALE) as f32;
     ShiftPhase { step, residual }
+}
+
+/// Whether odd input rows need a `-1` phasor for coherent overlap-add.
+///
+/// The output DC bin maps to input bin `dc_input_bin`, whose distance from the
+/// input's DC bin `input_width / 2` determines the carrier phase advance per
+/// input frame. An odd distance flips the sign of alternate rows.
+fn flips_odd_rows(dc_input_bin: i64, input_width: u64) -> bool {
+    (i128::from(dc_input_bin) - i128::from(input_width / 2)).rem_euclid(2) == 1
 }
 
 impl Istft {
@@ -306,6 +329,7 @@ impl Istft {
         let plan = BluesteinPlan::new(length_usize, FftDirection::Inverse)?;
         let length = plan.n();
         let padded_fft_length = plan.m();
+        let dc_input_bin = i64::from(start_bin_u32) + i64::from(length / 2) - i64::from(left_u32);
 
         let limits = shared::device_limits(device, plan.fft_plan(), padded_fft_length)?;
         let widest = padded_fft_length.div_ceil(WORKGROUP_SIZE);
@@ -441,8 +465,14 @@ impl Istft {
         let postprocess_pipeline = shared::create_pipeline(
             device,
             &postprocess_pl,
-            &postprocess_shader(length, padded_fft_length),
+            &postprocess_shader(length, padded_fft_length, false),
             "wgpu-sdr istft postprocess",
+        );
+        let postprocess_flipped_pipeline = shared::create_pipeline(
+            device,
+            &postprocess_pl,
+            &postprocess_shader(length, padded_fft_length, true),
+            "wgpu-sdr istft postprocess (flipped rows)",
         );
         let overlap_pipeline = shared::create_pipeline(
             device,
@@ -488,6 +518,7 @@ impl Istft {
 
         Ok(Self {
             end_bin,
+            dc_input_bin,
             length,
             output_chunk,
             padded_fft_length,
@@ -503,6 +534,7 @@ impl Istft {
             prepare_pipeline,
             multiply_pipeline,
             postprocess_pipeline,
+            postprocess_flipped_pipeline,
             overlap_pipeline,
             fft_stages,
             overlap,
@@ -742,6 +774,7 @@ impl Istft {
         let rows_u32 = rows as u32;
         let pairs_u32 = pairs as u32;
         let widest = self.padded_fft_length.div_ceil(WORKGROUP_SIZE);
+        let flip_odd_rows = flips_odd_rows(self.dc_input_bin, width);
         // An alternating chain of `s` stages starting in buffer `r` ends in
         // `r ^ (s % 2)`. The prepare pass writes buffer 0; the multiply writes
         // the other buffer; the second chain therefore always ends in buffer 1.
@@ -830,7 +863,11 @@ impl Istft {
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                 ],
             );
-            pass.set_pipeline(&self.postprocess_pipeline);
+            if flip_odd_rows {
+                pass.set_pipeline(&self.postprocess_flipped_pipeline);
+            } else {
+                pass.set_pipeline(&self.postprocess_pipeline);
+            }
             pass.set_bind_group(0, &postprocess, &[]);
             pass.dispatch_workgroups(self.length.div_ceil(WORKGROUP_SIZE), rows_u32, 1);
 
@@ -975,7 +1012,11 @@ fn main(
 }
 
 /// WGSL for the post-chirp and extraction of the `K` time samples.
-fn postprocess_shader(k: u32, padded: u32) -> String {
+///
+/// When `flip_odd_rows` is set, odd input rows are negated so bands centered
+/// an odd number of bins from input DC add coherently across the `K / 2`-sample
+/// row hop.
+fn postprocess_shader(k: u32, padded: u32, flip_odd_rows: bool) -> String {
     format!(
         r#"
 @group(0) @binding(0) var<storage, read> spectrum: array<vec2<f32>>;
@@ -984,6 +1025,7 @@ fn postprocess_shader(k: u32, padded: u32) -> String {
 
 const K: u32 = {k}u;
 const PADDED: u32 = {padded}u;
+const FLIP_ODD_ROWS: bool = {flip};
 
 {cmul}
 
@@ -996,11 +1038,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let value = spectrum[row * PADDED + index];
     // conj(value) * post_chirp
     let conjugated = vec2<f32>(value.x, -value.y);
-    output[row * K + index] = cmul(conjugated, post_chirp[index]);
+    var sample = cmul(conjugated, post_chirp[index]);
+    if (FLIP_ODD_ROWS && (row & 1u) == 1u) {{
+        sample = -sample;
+    }}
+    output[row * K + index] = sample;
 }}
 "#,
         k = k,
         padded = padded,
+        flip = flip_odd_rows,
         cmul = CMUL_WGSL,
         workgroup_size = WORKGROUP_SIZE,
     )
@@ -1182,6 +1229,21 @@ mod tests {
     }
 
     #[test]
+    fn odd_row_flip_follows_dc_bin_parity() {
+        // Full band: output DC maps to input DC.
+        assert!(!flips_odd_rows(512, 1024));
+        assert!(!flips_odd_rows(1, 2));
+        // Narrowband, even center bin: no flip.
+        assert!(!flips_odd_rows(514, 1024));
+        // Narrowband, odd center bin: alternate rows invert.
+        assert!(flips_odd_rows(513, 1024));
+        assert!(flips_odd_rows(511, 1024));
+        // Out-of-range band centers work modulo two as well.
+        assert!(flips_odd_rows(-1, 1024));
+        assert!(!flips_odd_rows(-2, 1024));
+    }
+
+    #[test]
     fn generated_shaders_validate() {
         for k in [2usize, 3, 4, 10, 34, 100, 201, 512, 1000] {
             let plan = BluesteinPlan::new(k, FftDirection::Inverse).unwrap();
@@ -1191,7 +1253,8 @@ mod tests {
             let n_bins = 1;
             validate(&prepare_shader(k as u32, padded, left, n_bins, 3));
             validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
-            validate(&postprocess_shader(k as u32, padded));
+            validate(&postprocess_shader(k as u32, padded, false));
+            validate(&postprocess_shader(k as u32, padded, true));
             validate(&overlap_shader(k as u32));
             validate(&overlap_shader_shifted(
                 k as u32,

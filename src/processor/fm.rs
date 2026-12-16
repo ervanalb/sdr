@@ -581,12 +581,13 @@ impl ChannelState {
         // the audio band and decimates it to roughly 48 kHz; the cubic
         // resampler removes the remaining rate error.
         let demod_chunk = DEMOD_CHUNK;
-        let audio_s_minus_one =
-            (24000.0 * demod_chunk as f64 / output_sample_rate).round() as usize;
+        // Round the synthesis lattice up so neither the output rate nor the
+        // selected audio band can fall short at low channel rates.
+        let audio_s_minus_one = (24000.0 * demod_chunk as f64 / output_sample_rate).ceil() as usize;
         let audio_s_minus_one = audio_s_minus_one.max(2);
         let audio_synthesis_len = audio_s_minus_one + 1;
         let max_audio_input_bins = demod_chunk / 2 + 1;
-        let audio_bins = ((AUDIO_CUTOFF_FREQ * demod_chunk as f64 / output_sample_rate).round()
+        let audio_bins = ((AUDIO_CUTOFF_FREQ * demod_chunk as f64 / output_sample_rate).ceil()
             as usize)
             .clamp(1, audio_synthesis_len.min(max_audio_input_bins));
         let audio_chunk = 2 * audio_s_minus_one;
