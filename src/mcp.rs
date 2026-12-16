@@ -1362,6 +1362,19 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             clip_ids: required_usize_array(arguments, "clip_ids")?,
             generation: optional_u64(arguments, "generation")?,
         },
+        "document_copy_clips" => CoreCommand::DocumentCopyClips {
+            clip_ids: required_usize_array(arguments, "clip_ids")?,
+        },
+        "document_cut_clips" => CoreCommand::DocumentCutClips {
+            clip_ids: required_usize_array(arguments, "clip_ids")?,
+            generation: optional_u64(arguments, "generation")?,
+        },
+        "document_paste_clips" => CoreCommand::DocumentPasteClips {
+            time: optional_f64(arguments, "time")?,
+            generation: optional_u64(arguments, "generation")?,
+        },
+        "document_undo" => CoreCommand::DocumentUndo,
+        "document_redo" => CoreCommand::DocumentRedo,
         "document_set_clip_name" => CoreCommand::DocumentSetClipName {
             clip_id: required_usize(arguments, "clip_id")?,
             name: required_str(arguments, "name")?.to_string(),
@@ -1855,6 +1868,59 @@ pub fn tools() -> Value {
             ),
         },
         {
+            "name": "document_copy_clips",
+            "description": "Copy clips into the session clipboard without modifying the document. Returns the copied clip IDs and clipboard count.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_ids": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "description": "Clip IDs to copy.",
+                    },
+                }),
+                json!(["clip_ids"]),
+            ),
+        },
+        {
+            "name": "document_cut_clips",
+            "description": "Copy clips into the session clipboard and delete them from the document. Rejects active recording clips and stale generations.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_ids": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "description": "Clip IDs to cut.",
+                    },
+                    "generation": u64_property("Generation the client read; omitted means current."),
+                }),
+                json!(["clip_ids"]),
+            ),
+        },
+        {
+            "name": "document_paste_clips",
+            "description": "Paste the session clipboard's clips with the earliest copied clip starting at time (default: playhead). Returns the new clip IDs and descriptors.",
+            "inputSchema": schema_object(
+                json!({
+                    "time": {
+                        "type": "number",
+                        "description": "Document time in seconds for the earliest pasted clip's retained start; defaults to the playhead.",
+                    },
+                    "generation": u64_property("Generation the client read; omitted means current."),
+                }),
+                json!([]),
+            ),
+        },
+        {
+            "name": "document_undo",
+            "description": "Undo the most recent document edit. Returns whether anything was undone with the new generation and undo/redo availability.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "document_redo",
+            "description": "Redo the most recently undone document edit. Returns whether anything was redone with the new generation and undo/redo availability.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
             "name": "document_set_clip_name",
             "description": "Rename a clip. Rejects stale generation with a stale_document error.",
             "inputSchema": schema_object(
@@ -1994,6 +2060,11 @@ mod tests {
             "document_list_clips",
             "document_get_clip",
             "document_delete_clips",
+            "document_copy_clips",
+            "document_cut_clips",
+            "document_paste_clips",
+            "document_undo",
+            "document_redo",
             "document_set_clip_name",
             "document_get_processors",
             "document_set_processor",
@@ -2073,6 +2144,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prefs["processing_batch_target_ms"], 5.0);
+    }
+
+    #[test]
+    fn clipboard_and_history_tools_drive_the_core() {
+        let mut core = crate::core::Core::without_gpu(None);
+        let clip_id = core
+            .document
+            .insert_clip(std::sync::Arc::new(crate::document::Clip {
+                descriptor: crate::document::ClipDescriptor {
+                    name: "Original".to_string(),
+                    frequency: 100e6,
+                    sample_rate: 2.4e6,
+                    reference_time: 0.0,
+                    chunk_size: 128,
+                    fft_size: 8192,
+                    averaging_count: 8,
+                },
+                chunks: crate::chunked_deque::ChunkedDeque::new(),
+            }));
+
+        let copied = execute_tool(
+            &mut core,
+            "document_copy_clips",
+            &json!({ "clip_ids": [clip_id] }),
+        )
+        .unwrap();
+        assert_eq!(copied["copied"], json!([clip_id]));
+
+        let pasted =
+            execute_tool(&mut core, "document_paste_clips", &json!({ "time": 5.0 })).unwrap();
+        let pasted_id = pasted["pasted"][0].as_u64().unwrap() as usize;
+        assert_eq!(
+            execute_tool(
+                &mut core,
+                "document_get_clip",
+                &json!({ "clip_id": pasted_id })
+            )
+            .unwrap()["reference_time"],
+            5.0
+        );
+
+        let undone = execute_tool(&mut core, "document_undo", &json!({})).unwrap();
+        assert_eq!(undone["undone"], true);
+        let missing = execute_tool(
+            &mut core,
+            "document_get_clip",
+            &json!({ "clip_id": pasted_id }),
+        )
+        .unwrap_err();
+        assert!(matches!(missing, CoreError::NotFound { .. }));
+
+        let redone = execute_tool(&mut core, "document_redo", &json!({})).unwrap();
+        assert_eq!(redone["redone"], true);
+
+        let cut = execute_tool(
+            &mut core,
+            "document_cut_clips",
+            &json!({ "clip_ids": [clip_id] }),
+        )
+        .unwrap();
+        assert_eq!(cut["cut"], json!([clip_id]));
     }
 
     #[test]

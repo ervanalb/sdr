@@ -83,10 +83,15 @@ The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
 | `document_new` | none | New document state. |
 | `document_open` | `path` | Loaded document state. |
 | `document_save` | `path` | `{ saved, generation }`. |
-| `document_get_state` | none | `generation`, clips, processors, spectrogram targets, playback. |
+| `document_get_state` | none | `generation`, clips, processors, spectrogram targets, playback, `can_undo`, `can_redo`, `clipboard_clip_count`. |
 | `document_list_clips` | none | `generation`, `clips`. |
 | `document_get_clip` | `clip_id` | One clip descriptor and chunk/time range. |
 | `document_delete_clips` | `clip_ids`, `generation?` | `{ deleted, generation }`. Active recording clips are refused. |
+| `document_copy_clips` | `clip_ids` | `{ copied, clipboard_count, generation }`. Copies into the session clipboard without changing the document. |
+| `document_cut_clips` | `clip_ids`, `generation?` | `{ cut, clipboard_count, generation }`. Active recording clips and stale generations are refused. |
+| `document_paste_clips` | `time?`, `generation?` | `{ pasted, clips, generation }`. Pastes the clipboard with the earliest copied clip's retained start at `time` (default: playhead), preserving relative timing. |
+| `document_undo` | none | `{ undone, generation, can_undo, can_redo }`. Reverts the previous whole-document snapshot. |
+| `document_redo` | none | `{ redone, generation, can_undo, can_redo }`. |
 | `document_set_clip_name` | `clip_id`, `name`, `generation?` | `{ clip_id, name, generation }`. |
 | `document_get_processors` | none | `generation`, `processors`. |
 | `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` defaults to FM Demodulator. |
@@ -140,6 +145,9 @@ picker).
 | File > Open... | `src/bin/main.rs` | `document_open` (explicit path instead of a picker) | Covered |
 | File > Save As... | `src/bin/main.rs` | `document_save` (explicit path) | Covered |
 | File > Exit | `src/bin/main.rs` | `app_shutdown` | Covered |
+| Edit > Undo / Redo | `src/bin/main.rs` | `document_undo`, `document_redo` | Covered for document state; undo/redo inside a focused text field is text-widget editing. |
+| Edit > Cut / Copy / Paste (clips) | `src/bin/main.rs` | `document_cut_clips`, `document_copy_clips`, `document_paste_clips` | Covered; MCP takes explicit clip IDs where the GUI uses the canvas selection. |
+| Edit > Cut / Copy / Paste (focused text field) | text fields | none (system clipboard) | Covered by the focused text widget's native text editing; text is not document state, so there is no MCP equivalent. |
 | Edit > Preferences... | `src/bin/main.rs` preferences window | `preferences_get`, `preferences_set` | Covered |
 | Target bin width input | preferences window | `preferences_set.target_bin_width_hz` | Covered |
 | Averaging window selector | preferences window | `preferences_set.averaging_count` | Covered |
@@ -174,6 +182,9 @@ picker).
 | Clip body/head drag (time shift) | canvas | none | Gap: no clip move/reschedule tool. |
 | Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
 | Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |
+| Ctrl+X / Ctrl+C / Ctrl+V on selected clips | canvas and app shortcuts | `document_cut_clips`, `document_copy_clips`, `document_paste_clips` | Covered; pasted clips start at the playhead. |
+| Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z (document) | app shortcuts | `document_undo`, `document_redo` | Covered; skipped while a text field has focus, where widgets handle their own undo. |
+| Clip/canvas context menu Cut/Copy/Paste | canvas | `document_cut_clips`, `document_copy_clips`, `document_paste_clips` | Covered. |
 | Pan: wheel scroll, middle-drag, two-finger | canvas | `viewport_set` (center and span) | Covered as a final view, not a continuous gesture. |
 | Zoom: ctrl-wheel, right-drag, pinch | canvas | `viewport_set` (center and span) | Covered as a final view, not a continuous gesture. |
 | Background click clears selection | canvas | none | Intentional gap: view state. |

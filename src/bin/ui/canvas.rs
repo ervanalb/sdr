@@ -49,6 +49,15 @@ const LEFT_MARGIN: f32 = 210.;
 /// Pointer distance from an edge, in pixels, that counts as grabbing it.
 const RX_STREAM_HANDLE_TOLERANCE: f32 = 5.;
 
+/// A clipboard command requested by a canvas context menu. Keyboard shortcuts
+/// and the Edit menu are handled by the host with the same helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardAction {
+    Cut,
+    Copy,
+    Paste,
+}
+
 /// Side effects the canvas asks its host to apply after the frame. Keeping
 /// them in one value lets the canvas add more without widening its argument
 /// list.
@@ -58,6 +67,8 @@ pub struct CanvasOutput {
     pub document_changed: bool,
     /// The user asked to open the clip spectrogram settings overlay.
     pub open_clip_settings: bool,
+    /// A context menu asked the host to cut, copy, or paste clips.
+    pub clipboard_action: Option<ClipboardAction>,
     /// Figure size in pixels, used by the core to resolve viewport center and
     /// span in document units.
     pub figure_size: egui::Vec2,
@@ -720,7 +731,25 @@ fn clip_context_menu(
     document: &mut ActiveDocument,
     processor_graphics: &mut ProcessorGraphics,
     open_clip_settings: &mut bool,
+    clipboard_has_clips: bool,
+    clipboard_action: &mut Option<ClipboardAction>,
 ) -> bool {
+    if ui.button("Cut").clicked() {
+        *clipboard_action = Some(ClipboardAction::Cut);
+        ui.close();
+    }
+    if ui.button("Copy").clicked() {
+        *clipboard_action = Some(ClipboardAction::Copy);
+        ui.close();
+    }
+    if ui
+        .add_enabled(clipboard_has_clips, egui::Button::new("Paste"))
+        .clicked()
+    {
+        *clipboard_action = Some(ClipboardAction::Paste);
+        ui.close();
+    }
+    ui.separator();
     if ui.button("Spectrogram settings...").clicked() {
         *open_clip_settings = true;
         ui.close();
@@ -882,9 +911,11 @@ pub fn ui(
     scroll_to_playhead: bool,
     processor_graphics: &mut ProcessorGraphics,
     document_epoch: u64,
+    clipboard_has_clips: bool,
 ) -> CanvasOutput {
     let mut document_changed = false;
     let mut open_clip_settings = false;
+    let mut clipboard_action = None;
     let highest_freq = bands_info.highest_freq;
 
     let ui_size = ui.available_size();
@@ -1678,6 +1709,8 @@ pub fn ui(
                         document,
                         processor_graphics,
                         &mut open_clip_settings,
+                        clipboard_has_clips,
+                        &mut clipboard_action,
                     ) {
                         document_changed = true;
                     }
@@ -1776,6 +1809,8 @@ pub fn ui(
                     document,
                     processor_graphics,
                     &mut open_clip_settings,
+                    clipboard_has_clips,
+                    &mut clipboard_action,
                 ) {
                     document_changed = true;
                 }
@@ -1792,6 +1827,8 @@ pub fn ui(
                         document,
                         processor_graphics,
                         &mut open_clip_settings,
+                        clipboard_has_clips,
+                        &mut clipboard_action,
                     ) {
                         document_changed = true;
                     }
@@ -1958,6 +1995,14 @@ pub fn ui(
         }
     }
     figure_response.context_menu(|ui| {
+        if ui
+            .add_enabled(clipboard_has_clips, egui::Button::new("Paste"))
+            .clicked()
+        {
+            clipboard_action = Some(ClipboardAction::Paste);
+            ui.close();
+        }
+        ui.separator();
         let frequency = ui
             .ctx()
             .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
@@ -2042,6 +2087,7 @@ pub fn ui(
     CanvasOutput {
         document_changed,
         open_clip_settings,
+        clipboard_action,
         figure_size,
     }
 }

@@ -21,6 +21,8 @@ use std::sync::mpsc::Receiver;
 
 mod ui;
 
+use ui::canvas::ClipboardAction;
+
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
@@ -634,6 +636,7 @@ fn apply_clip_settings_edits(
     requested_averaging: Option<usize>,
     max_storage_buffer_binding_size: u64,
 ) -> (bool, Option<String>) {
+    let before = core.document.document.clone();
     let mut changed_any = false;
     let mut error = None;
 
@@ -670,20 +673,251 @@ fn apply_clip_settings_edits(
     }
 
     if changed_any {
-        core.bump_generation();
+        core.record_document_change(before);
     }
 
     (changed_any, error)
 }
 
-/// Bump the document generation once for a GUI structural change.
+/// Commit a GUI document edit: record the pre-edit snapshot for undo and bump
+/// the document generation once.
 ///
-/// The processor sidebar and the canvas report whether they changed the
-/// document; main owns the revision, so the bump lives here rather than in
-/// either widget. An MCP write carrying the previous generation is rejected.
-fn apply_gui_document_change(core: &mut Core, changed: bool) {
+/// The processor sidebar, canvas, and clipboard actions report whether they
+/// changed the document; main owns the revision, so the commit lives here
+/// rather than in either widget. An MCP write carrying the previous generation
+/// is rejected.
+fn apply_gui_document_change(core: &mut Core, before: sdr::document::Document, changed: bool) {
     if changed {
-        core.bump_generation();
+        core.record_document_change(before);
+    }
+}
+
+/// `Edit` menu entries. Text-field focus decides whether Undo/Redo/Cut/Copy/
+/// Paste acts on text or on the document's clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditMenuAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+}
+
+/// Apply a clip clipboard action to the current document and selection.
+/// Returns whether the document changed. Copy is the only action that does not
+/// mutate the document; it writes the clipboard's text form to the system
+/// clipboard for pasting into text fields.
+fn apply_clipboard_action(
+    core: &mut Core,
+    document_graphics: &mut DocumentGraphics,
+    ctx: &egui::Context,
+    action: ClipboardAction,
+) -> bool {
+    match action {
+        ClipboardAction::Copy => {
+            let copied = core.copy_selected_clips(&document_graphics.selected);
+            if !copied.is_empty()
+                && let Some(text) = core.clipboard.text()
+            {
+                ctx.copy_text(text.to_string());
+            }
+            false
+        }
+        ClipboardAction::Cut => {
+            let changed = core.cut_selected_clips(&mut document_graphics.selected);
+            if changed && let Some(text) = core.clipboard.text() {
+                ctx.copy_text(text.to_string());
+            }
+            changed
+        }
+        ClipboardAction::Paste => {
+            let pasted = core.paste_clips_at(core.playhead);
+            if pasted.is_empty() {
+                false
+            } else {
+                document_graphics.selected = pasted.iter().copied().collect();
+                for clip_id in pasted {
+                    document_graphics.bring_to_top(clip_id);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Drop selection/hover entries and processor selection that name objects no
+/// longer present after an undo or redo snapshot swap.
+fn prune_document_ui_state(
+    core: &Core,
+    document_graphics: &mut DocumentGraphics,
+    processor_graphics: &mut ProcessorGraphics,
+) {
+    let clips = &core.document.document.clips;
+    document_graphics
+        .selected
+        .retain(|clip_id| clips.contains_key(clip_id));
+    document_graphics
+        .hovered
+        .retain(|clip_id| clips.contains_key(clip_id));
+    document_graphics
+        .draw_order
+        .retain(|clip_id| clips.contains_key(clip_id));
+    processor_graphics.clear_selection();
+}
+
+/// Read text from the system clipboard for Edit > Paste while a text field has
+/// focus. Keyboard paste is handled by egui-winit directly.
+fn system_clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// Handle document-level keyboard shortcuts for undo/redo and clip
+/// copy/cut/paste. Text fields keep their own editing shortcuts: when a text
+/// edit has focus this function does nothing, so egui delivers clipboard events
+/// and undo keys to the field.
+fn handle_document_shortcuts(
+    core: &mut Core,
+    document_graphics: &mut DocumentGraphics,
+    processor_graphics: &mut ProcessorGraphics,
+    ctx: &egui::Context,
+    text_focus: bool,
+) {
+    if text_focus {
+        return;
+    }
+
+    let mut undo = false;
+    let mut redo = false;
+    let mut copy = false;
+    let mut cut = false;
+    let mut pasted_texts = Vec::new();
+    ctx.input_mut(|input| {
+        if input.consume_key(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::Z,
+        ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+        {
+            redo = true;
+        } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
+            undo = true;
+        }
+        if undo || redo {
+            return;
+        }
+        input.events.retain(|event| match event {
+            egui::Event::Copy => {
+                copy = true;
+                false
+            }
+            egui::Event::Cut => {
+                cut = true;
+                false
+            }
+            egui::Event::Paste(text) => {
+                pasted_texts.push(text.clone());
+                false
+            }
+            _ => true,
+        });
+    });
+
+    if redo {
+        if matches!(core.redo_document(), Ok(true)) {
+            prune_document_ui_state(core, document_graphics, processor_graphics);
+        }
+        return;
+    }
+    if undo {
+        if matches!(core.undo_document(), Ok(true)) {
+            prune_document_ui_state(core, document_graphics, processor_graphics);
+        }
+        return;
+    }
+
+    if copy {
+        apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Copy);
+    }
+    if cut {
+        let before = core.document.document.clone();
+        if apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Cut) {
+            core.record_document_change(before);
+        }
+    }
+    for text in pasted_texts {
+        if core.clipboard.matches_text(&text) {
+            let before = core.document.document.clone();
+            if apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Paste) {
+                core.record_document_change(before);
+            }
+        } else if !core.clipboard.is_empty() {
+            // The system clipboard now holds unrelated text; the clip payload
+            // is stale and must not be pasted over it.
+            core.clipboard.clear();
+        }
+    }
+}
+
+/// Apply an Edit-menu action aimed at a focused text field by injecting the
+/// event egui's TextEdit handles, after restoring focus to that field because
+/// clicking the menu may have moved it.
+fn apply_text_edit_menu_action(
+    ctx: &egui::Context,
+    focused_id: Option<egui::Id>,
+    action: EditMenuAction,
+) {
+    let event = match action {
+        EditMenuAction::Undo => egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        EditMenuAction::Redo => egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        },
+        EditMenuAction::Cut => egui::Event::Cut,
+        EditMenuAction::Copy => egui::Event::Copy,
+        EditMenuAction::Paste => {
+            let Some(text) = system_clipboard_text() else {
+                return;
+            };
+            egui::Event::Paste(text)
+        }
+    };
+    if let Some(id) = focused_id {
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+    ctx.input_mut(|input| input.events.push(event));
+}
+
+/// Clear the clip clipboard when a text widget copied text onto the system
+/// clipboard during this frame. Our own clip copy writes the clipboard's text
+/// form, which matches and keeps the clip payload valid.
+fn reconcile_clipboard_output(ctx: &egui::Context, core: &mut Core) {
+    if core.clipboard.is_empty() {
+        return;
+    }
+    let own_text = core.clipboard.text().map(str::to_owned);
+    let copied_texts = ctx.output(|output| {
+        output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    if copied_texts
+        .iter()
+        .any(|text| Some(text.as_str()) != own_text.as_deref())
+    {
+        core.clipboard.clear();
     }
 }
 
@@ -855,28 +1089,21 @@ impl eframe::App for SdrApp {
             return;
         }
 
-        let wgpu_render_state = frame.wgpu_render_state().unwrap();
-
-        // The GUI frontend is the only place that computes spectrogram tiles.
-        // The core tick does not, so headless idling does no spectrogram work.
-        //
-        // A loop tick may have expired the document. Forward that to the
-        // graphics tracking before `process` so the advanced start index is
-        // not mistaken for a discontinuity and the retained tiles are not
-        // rebuilt. Document switches either ran before the tick (MCP commands)
-        // or replace `DocumentGraphics` below; the core clears the pending
-        // expiry when it replaces the document.
-        if let Some(retain_time) = self.core.take_pending_expiry() {
-            self.document_graphics
-                .process_expiry(&self.core.document.document, retain_time);
-        }
-        self.document_graphics.process(
-            &wgpu_render_state.device,
-            &wgpu_render_state.queue,
-            &self.core.document.document,
-            &self.core.document.active_clips,
+        // Text fields own their clipboard and undo keys; only when no text edit
+        // is focused do shortcuts target clips and the document.
+        let text_focus_at_start = ctx.text_edit_focused();
+        let focused_text_id = ctx.memory(|memory| memory.focused());
+        handle_document_shortcuts(
+            &mut self.core,
+            &mut self.document_graphics,
+            &mut self.processor_graphics,
+            &ctx,
+            text_focus_at_start,
         );
 
+        let wgpu_render_state = frame.wgpu_render_state().unwrap();
+
+        let mut menu_action: Option<EditMenuAction> = None;
         egui::Panel::top("menu_bar").show(root_ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -927,6 +1154,49 @@ impl eframe::App for SdrApp {
                     }
                 });
                 ui.menu_button("Edit", |ui| {
+                    let has_selection = self
+                        .document_graphics
+                        .selected
+                        .iter()
+                        .any(|clip_id| self.core.document.document.clips.contains_key(clip_id));
+                    let has_cuttable = self.document_graphics.selected.iter().any(|clip_id| {
+                        self.core.document.document.clips.contains_key(clip_id)
+                            && !self.core.document.active_clips.contains(clip_id)
+                    });
+                    let has_clipboard = !self.core.clipboard.is_empty();
+                    let (undo_enabled, redo_enabled, cut_enabled, copy_enabled, paste_enabled) =
+                        if text_focus_at_start {
+                            (true, true, true, true, true)
+                        } else {
+                            (
+                                self.core.can_undo(),
+                                self.core.can_redo(),
+                                has_cuttable,
+                                has_selection,
+                                has_clipboard,
+                            )
+                        };
+                    for (label, enabled, action) in [
+                        ("Undo", undo_enabled, EditMenuAction::Undo),
+                        ("Redo", redo_enabled, EditMenuAction::Redo),
+                    ] {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            menu_action = Some(action);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    for (label, enabled, action) in [
+                        ("Cut", cut_enabled, EditMenuAction::Cut),
+                        ("Copy", copy_enabled, EditMenuAction::Copy),
+                        ("Paste", paste_enabled, EditMenuAction::Paste),
+                    ] {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            menu_action = Some(action);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     if ui.button("Preferences...").clicked() {
                         self.open_preferences_window();
                         ui.close();
@@ -946,6 +1216,81 @@ impl eframe::App for SdrApp {
                 );
             }
         });
+
+        if let Some(action) = menu_action {
+            if text_focus_at_start {
+                apply_text_edit_menu_action(&ctx, focused_text_id, action);
+            } else {
+                match action {
+                    EditMenuAction::Undo => {
+                        if matches!(self.core.undo_document(), Ok(true)) {
+                            prune_document_ui_state(
+                                &self.core,
+                                &mut self.document_graphics,
+                                &mut self.processor_graphics,
+                            );
+                        }
+                    }
+                    EditMenuAction::Redo => {
+                        if matches!(self.core.redo_document(), Ok(true)) {
+                            prune_document_ui_state(
+                                &self.core,
+                                &mut self.document_graphics,
+                                &mut self.processor_graphics,
+                            );
+                        }
+                    }
+                    EditMenuAction::Cut | EditMenuAction::Copy | EditMenuAction::Paste => {
+                        let clipboard_action = match action {
+                            EditMenuAction::Cut => ClipboardAction::Cut,
+                            EditMenuAction::Copy => ClipboardAction::Copy,
+                            EditMenuAction::Paste => ClipboardAction::Paste,
+                            EditMenuAction::Undo | EditMenuAction::Redo => unreachable!(),
+                        };
+                        if clipboard_action == ClipboardAction::Copy {
+                            apply_clipboard_action(
+                                &mut self.core,
+                                &mut self.document_graphics,
+                                &ctx,
+                                clipboard_action,
+                            );
+                        } else {
+                            let before = self.core.document.document.clone();
+                            if apply_clipboard_action(
+                                &mut self.core,
+                                &mut self.document_graphics,
+                                &ctx,
+                                clipboard_action,
+                            ) {
+                                self.core.record_document_change(before);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The GUI frontend is the only place that computes spectrogram tiles.
+        // The core tick does not, so headless idling does no spectrogram work.
+        // Menu undo/redo and clipboard actions have run by now, so graphics
+        // sees the document that this frame will draw.
+        //
+        // A loop tick may have expired the document. Forward that to the
+        // graphics tracking before `process` so the advanced start index is
+        // not mistaken for a discontinuity and the retained tiles are not
+        // rebuilt. Document switches either ran before the tick (MCP commands)
+        // or replace `DocumentGraphics` in the menu above; the core clears the
+        // pending expiry when it replaces the document.
+        if let Some(retain_time) = self.core.take_pending_expiry() {
+            self.document_graphics
+                .process_expiry(&self.core.document.document, retain_time);
+        }
+        self.document_graphics.process(
+            &wgpu_render_state.device,
+            &wgpu_render_state.queue,
+            &self.core.document.document,
+            &self.core.document.active_clips,
+        );
 
         self.preferences_window(&ctx);
 
@@ -1136,6 +1481,9 @@ impl eframe::App for SdrApp {
                 });
             });
 
+        let edit_before = self.core.document.document.clone();
+        let mut document_edited = false;
+
         egui::Panel::right("right_sidebar")
             .default_size(450.0)
             .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
@@ -1149,7 +1497,7 @@ impl eframe::App for SdrApp {
                 let document_epoch = core.document_epoch;
                 let changed =
                     processor_graphics.ui(ui, &mut core.document, analysis, dt, document_epoch);
-                apply_gui_document_change(core, changed);
+                document_edited |= changed;
             });
 
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
@@ -1352,6 +1700,7 @@ impl eframe::App for SdrApp {
                 ..
             } = self;
             let analysis = core.analysis.as_mut().expect("GUI core has analysis");
+            let clipboard_has_clips = !core.clipboard.is_empty();
             let canvas_output = self::ui::canvas::ui(
                 ui,
                 &mut core.viewport,
@@ -1368,16 +1717,24 @@ impl eframe::App for SdrApp {
                 scroll_to_playhead,
                 processor_graphics,
                 core.document_epoch,
+                clipboard_has_clips,
             );
             core.note_viewport_canvas_size(
                 canvas_output.figure_size.x,
                 canvas_output.figure_size.y,
             );
-            apply_gui_document_change(core, canvas_output.document_changed);
+            document_edited |= canvas_output.document_changed;
+            if let Some(action) = canvas_output.clipboard_action {
+                document_edited |= apply_clipboard_action(core, document_graphics, &ctx, action);
+            }
             if canvas_output.open_clip_settings {
                 *clip_settings_window_open = true;
             }
         });
+
+        if document_edited {
+            apply_gui_document_change(&mut self.core, edit_before, document_edited);
+        }
 
         // The clip settings overlay belongs to the canvas; show it after the
         // panel so it floats above the clip content.
@@ -1465,6 +1822,8 @@ impl eframe::App for SdrApp {
                     });
                 });
         }
+
+        reconcile_clipboard_output(&ctx, &mut self.core);
     }
 }
 
@@ -1838,13 +2197,16 @@ mod tests {
         let generation = core.generation;
 
         // A no-op GUI frame must not invalidate MCP clients.
-        apply_gui_document_change(&mut core, false);
+        let before = core.document.document.clone();
+        apply_gui_document_change(&mut core, before, false);
         assert_eq!(core.generation, generation);
 
         // The real widgets report a structural edit as `true`; main owns the
-        // bump and must advance exactly once.
-        apply_gui_document_change(&mut core, true);
+        // snapshot, bump, and must advance exactly once.
+        let before = core.document.document.clone();
+        apply_gui_document_change(&mut core, before, true);
         assert_eq!(core.generation, generation + 1);
+        assert!(core.can_undo());
 
         let stale = core.execute(CoreCommand::DocumentDeleteClips {
             clip_ids: vec![0],

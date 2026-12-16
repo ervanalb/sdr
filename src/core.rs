@@ -20,8 +20,10 @@
 //! making the core `Send` (the playback state uses `Rc`).
 
 use crate::analysis::{Analysis, AnalysisError};
-use crate::document::{ActiveDocument, ClipId, ProcessorId, RecordingId};
+use crate::clipboard::{self, ClipClipboard};
+use crate::document::{ActiveDocument, ClipId, Document, ProcessorId, RecordingId};
 use crate::hardware::{HardwareParams, SignalSource};
+use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
 use crate::spectrogram_config::retained_row_mb_per_s_per_msps;
@@ -222,6 +224,25 @@ pub enum CoreCommand {
         clip_ids: Vec<ClipId>,
         generation: Option<u64>,
     },
+    /// Copy clips into the session clipboard without changing the document.
+    DocumentCopyClips {
+        clip_ids: Vec<ClipId>,
+    },
+    /// Copy clips into the session clipboard and delete them from the document.
+    DocumentCutClips {
+        clip_ids: Vec<ClipId>,
+        generation: Option<u64>,
+    },
+    /// Paste the clips currently in the session clipboard. `time` defaults to
+    /// the playhead; the earliest copied clip starts at that time.
+    DocumentPasteClips {
+        time: Option<f64>,
+        generation: Option<u64>,
+    },
+    /// Revert the document to the previous undo snapshot.
+    DocumentUndo,
+    /// Reapply the document snapshot most recently undone.
+    DocumentRedo,
     DocumentSetClipName {
         clip_id: ClipId,
         name: String,
@@ -434,6 +455,10 @@ pub struct Core {
     /// Clips from a recording that was stopped outside its owning job, so the
     /// job's late `RecordingStop` can still return the finalized clips.
     last_stopped_recording: Option<(RecordingId, Vec<ClipId>)>,
+    /// Whole-document undo/redo stack.
+    pub history: DocumentHistory,
+    /// Session clipboard shared by the GUI and MCP paths.
+    pub clipboard: ClipClipboard,
 }
 
 impl Core {
@@ -487,6 +512,8 @@ impl Core {
             transport_token: 0,
             agent_transport: false,
             last_stopped_recording: None,
+            history: DocumentHistory::new(),
+            clipboard: ClipClipboard::new(),
         }
     }
 
@@ -510,6 +537,13 @@ impl Core {
     pub fn tick_at(&mut self, now: DateTime<Utc>) -> f64 {
         let dt = now.signed_duration_since(self.prev_time).as_seconds_f64();
         self.prev_time = now;
+
+        // Live capture appends chunks outside user edits; history snapshots
+        // would no longer match the document, so undo is unavailable while
+        // recording and starts fresh afterwards.
+        if self.is_recording() {
+            self.history.clear();
+        }
 
         if let Some(source) = &mut self.source {
             let hardware_results = source.update(&mut self.hardware_params);
@@ -570,7 +604,12 @@ impl Core {
         if let Some(state) = &self.playback_state {
             if state.r#loop {
                 let retain_time = self.playhead - LOOP_LENGTH;
-                self.document.expire(retain_time);
+                if self.document.expire(retain_time) {
+                    // Expiry trims retained clip data, which would make an
+                    // older snapshot resurrect expired chunks or drop recent
+                    // ones; start history fresh from the trimmed document.
+                    self.history.clear();
+                }
                 // Graphics live in the frontend; remember the expiry so it can
                 // update its clip tracking before seeing the new start index.
                 self.pending_expiry = Some(retain_time);
@@ -635,11 +674,98 @@ impl Core {
 
     /// Remove a processor and bump the document revision when one was removed.
     pub fn remove_processor(&mut self, processor_id: ProcessorId) -> Option<ProcessorParameters> {
+        let before = self.document.document.clone();
         let removed = self.document.remove_processor(processor_id);
         if removed.is_some() {
-            self.bump_generation();
+            self.record_document_change(before);
         }
         removed
+    }
+
+    /// Record a completed GUI or command edit: push `before` onto the undo
+    /// stack and advance the document generation exactly once.
+    pub fn record_document_change(&mut self, before: Document) {
+        self.history.record_before(before);
+        self.bump_generation();
+    }
+
+    /// Whether there is a document snapshot to undo right now.
+    pub fn can_undo(&self) -> bool {
+        !self.is_recording() && self.history.can_undo()
+    }
+
+    /// Whether there is an undone document snapshot to redo right now.
+    pub fn can_redo(&self) -> bool {
+        !self.is_recording() && self.history.can_redo()
+    }
+
+    /// Undo the most recent document edit. Returns whether anything was
+    /// undone. Undo is refused while recording because capture mutates the
+    /// document outside edit snapshots.
+    pub fn undo_document(&mut self) -> Result<bool, CoreError> {
+        if self.is_recording() {
+            return Err(CoreError::Busy {
+                message: "cannot undo while recording".to_string(),
+            });
+        }
+        let Some(previous) = self.history.undo(&self.document.document) else {
+            return Ok(false);
+        };
+        self.install_document_snapshot(previous);
+        Ok(true)
+    }
+
+    /// Redo the most recently undone document edit. Returns whether anything
+    /// was redone.
+    pub fn redo_document(&mut self) -> Result<bool, CoreError> {
+        if self.is_recording() {
+            return Err(CoreError::Busy {
+                message: "cannot redo while recording".to_string(),
+            });
+        }
+        let Some(next) = self.history.redo(&self.document.document) else {
+            return Ok(false);
+        };
+        self.install_document_snapshot(next);
+        Ok(true)
+    }
+
+    /// Replace the live document with a history snapshot, refreshing runtime
+    /// state and invalidating both graphics and analysis.
+    fn install_document_snapshot(&mut self, snapshot: Document) {
+        self.document.document = snapshot;
+        self.document.update();
+        self.last_clip_count = self.document.document.clips.len();
+        self.analysis_wait = None;
+        self.pending_expiry = None;
+        if let Some(analysis) = &mut self.analysis {
+            analysis.invalidate("document undo/redo");
+        }
+        self.bump_generation();
+    }
+
+    /// Copy the selected clips into the session clipboard. Returns the IDs
+    /// actually copied (missing IDs are ignored).
+    pub fn copy_selected_clips(
+        &mut self,
+        selection: &std::collections::BTreeSet<ClipId>,
+    ) -> Vec<ClipId> {
+        self.clipboard.copy(&self.document.document, selection)
+    }
+
+    /// Cut inactive selected clips into the session clipboard and remove them
+    /// from the document. Active clips stay selected and are not copied.
+    pub fn cut_selected_clips(
+        &mut self,
+        selection: &mut std::collections::BTreeSet<ClipId>,
+    ) -> bool {
+        clipboard::cut_selection(&mut self.document, &mut self.clipboard, selection)
+    }
+
+    /// Paste the session clipboard's clips with their earliest retained data
+    /// start at `at_time`. Returns the new clip IDs.
+    pub fn paste_clips_at(&mut self, at_time: f64) -> Vec<ClipId> {
+        self.clipboard.paste(&mut self.document, at_time)
     }
 
     /// Mark processor analysis as unavailable when GPU initialization failed.
@@ -724,6 +850,7 @@ impl Core {
 
     fn replace_document(&mut self, document: ActiveDocument) {
         self.document = document;
+        self.history.clear();
         self.apply_preferences_to_document();
         if let Some(analysis) = &mut self.analysis {
             analysis.reset();
@@ -760,6 +887,7 @@ impl Core {
     /// restarting IDs.
     pub fn clear_clips_for_loop_recording(&mut self) {
         self.document.clear_clips_and_specific_processors();
+        self.history.clear();
         if let Some(analysis) = &mut self.analysis {
             analysis.reset();
         }
@@ -804,6 +932,7 @@ impl Core {
     /// Start recording from the current playhead. Returns the recording ID;
     /// callers keep it alive in `playback_state`.
     pub fn start_recording(&mut self) -> Rc<RecordingId> {
+        self.history.clear();
         let recording_id = self.document.record(Utc::now(), self.playhead);
         self.bump_generation();
         recording_id
@@ -813,13 +942,21 @@ impl Core {
         // Preserve a recording's clip ids before dropping its last strong
         // reference, so a job whose recording was stopped externally can still
         // return the finalized clips.
-        if let Some(PlaybackState {
+        let was_recording = if let Some(PlaybackState {
             action: PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id),
             ..
         }) = &self.playback_state
         {
             let clip_ids = self.document.recording_clip_ids(**id);
             self.last_stopped_recording = Some((**id, clip_ids));
+            true
+        } else {
+            false
+        };
+        if was_recording {
+            // Finalize capture before any new edit can be undone; snapshots
+            // recorded during capture may predate appended chunks.
+            self.history.clear();
         }
         self.loop_enabled = false;
         self.playback_state = None;
@@ -960,14 +1097,123 @@ impl Core {
                     }
                     deleted.push(clip_id);
                 }
+                let before = self.document.document.clone();
                 for clip_id in &deleted {
                     self.document.document.clips.remove(clip_id);
                 }
-                self.document.document.remove_processors_for_missing_clips();
+                let removed_processors =
+                    self.document.document.remove_processors_for_missing_clips();
+                if !deleted.is_empty() || removed_processors {
+                    self.history.record_before(before);
+                }
                 self.bump_generation();
                 Ok(json!({
                     "deleted": deleted,
                     "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentCopyClips { clip_ids } => {
+                let mut ids = Vec::with_capacity(clip_ids.len());
+                for clip_id in clip_ids {
+                    if !self.document.document.clips.contains_key(&clip_id) {
+                        return Err(CoreError::not_found("clip", clip_id));
+                    }
+                    ids.push(clip_id);
+                }
+                let selection: std::collections::BTreeSet<ClipId> = ids.into_iter().collect();
+                let copied = self.copy_selected_clips(&selection);
+                Ok(json!({
+                    "copied": copied,
+                    "clipboard_count": self.clipboard.clip_count(),
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentCutClips {
+                clip_ids,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                let mut ids = Vec::with_capacity(clip_ids.len());
+                for clip_id in clip_ids {
+                    if !self.document.document.clips.contains_key(&clip_id) {
+                        return Err(CoreError::not_found("clip", clip_id));
+                    }
+                    if self.document.active_clips.contains(&clip_id) {
+                        return Err(CoreError::invalid(format!(
+                            "clip {clip_id} is still recording"
+                        )));
+                    }
+                    ids.push(clip_id);
+                }
+                let before = self.document.document.clone();
+                let selection_set: std::collections::BTreeSet<ClipId> =
+                    ids.iter().copied().collect();
+                let requested: Vec<ClipId> = selection_set.iter().copied().collect();
+                let mut selection = selection_set;
+                let changed = self.cut_selected_clips(&mut selection);
+                let cut = if changed { requested } else { Vec::new() };
+                if changed {
+                    self.record_document_change(before);
+                }
+                Ok(json!({
+                    "cut": cut,
+                    "clipboard_count": self.clipboard.clip_count(),
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentPasteClips { time, generation } => {
+                self.check_generation(generation)?;
+                let at_time = match time {
+                    Some(time) if time.is_finite() => time,
+                    Some(_) => {
+                        return Err(CoreError::invalid("time must be a finite number"));
+                    }
+                    None => self.playhead,
+                };
+                if self.clipboard.is_empty() {
+                    return Ok(json!({
+                        "pasted": [],
+                        "clips": [],
+                        "generation": self.generation,
+                    }));
+                }
+                let before = self.document.document.clone();
+                let pasted = self.paste_clips_at(at_time);
+                if !pasted.is_empty() {
+                    self.record_document_change(before);
+                }
+                let clips: Vec<Value> = pasted
+                    .iter()
+                    .filter_map(|clip_id| {
+                        self.document
+                            .document
+                            .clips
+                            .get(clip_id)
+                            .map(|clip| clip_json(*clip_id, clip, false))
+                    })
+                    .collect();
+                Ok(json!({
+                    "pasted": pasted,
+                    "clips": clips,
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentUndo => {
+                let undone = self.undo_document()?;
+                Ok(json!({
+                    "undone": undone,
+                    "generation": self.generation,
+                    "can_undo": self.can_undo(),
+                    "can_redo": self.can_redo(),
+                }))
+            }
+            CoreCommand::DocumentRedo => {
+                let redone = self.redo_document()?;
+                Ok(json!({
+                    "redone": redone,
+                    "generation": self.generation,
+                    "can_undo": self.can_undo(),
+                    "can_redo": self.can_redo(),
                 }))
             }
             CoreCommand::DocumentSetClipName {
@@ -976,14 +1222,24 @@ impl Core {
                 generation,
             } => {
                 self.check_generation(generation)?;
-                let clip = self
-                    .document
-                    .document
-                    .clips
-                    .get_mut(&clip_id)
-                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
-                std::sync::Arc::make_mut(clip).descriptor.name = name.clone();
-                self.bump_generation();
+                let before = self.document.document.clone();
+                let changed = {
+                    let clip = self
+                        .document
+                        .document
+                        .clips
+                        .get_mut(&clip_id)
+                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                    let clip = std::sync::Arc::make_mut(clip);
+                    let changed = clip.descriptor.name != name;
+                    clip.descriptor.name = name.clone();
+                    changed
+                };
+                if changed {
+                    self.record_document_change(before);
+                } else {
+                    self.bump_generation();
+                }
                 Ok(json!({
                     "clip_id": clip_id,
                     "name": name,
@@ -1180,6 +1436,10 @@ impl Core {
                 | CoreCommand::DocumentNew
                 | CoreCommand::DocumentOpen { .. }
                 | CoreCommand::DocumentDeleteClips { .. }
+                | CoreCommand::DocumentCutClips { .. }
+                | CoreCommand::DocumentPasteClips { .. }
+                | CoreCommand::DocumentUndo
+                | CoreCommand::DocumentRedo
                 | CoreCommand::DocumentSetClipName { .. }
                 | CoreCommand::DocumentSetProcessor { .. }
                 | CoreCommand::PreferencesSet { .. }
@@ -1804,6 +2064,8 @@ impl Core {
             }
         }
 
+        let before = self.document.document.clone();
+        let mut created = false;
         let processor_id = match processor_id {
             Some(id) => {
                 if !self.document.document.processors.contains_key(&id) {
@@ -1824,10 +2086,12 @@ impl Core {
                     .ok_or_else(|| {
                         CoreError::invalid(format!("unknown processor type {requested:?}"))
                     })?;
+                created = true;
                 self.document.add_processor(create())
             }
         };
 
+        let mut changed = created;
         let processor = {
             let parameters = self
                 .document
@@ -1836,18 +2100,31 @@ impl Core {
                 .get_mut(&processor_id)
                 .expect("processor existence checked above");
             if let Some(name) = patch.name {
+                if parameters.name != name {
+                    changed = true;
+                }
                 parameters.name = name;
             }
             if let Some(enabled) = patch.enabled {
+                if parameters.enabled != enabled {
+                    changed = true;
+                }
                 parameters.enabled = enabled;
             }
             if let Some(associated) = patch.associated_clip {
+                if parameters.associated_clip != associated {
+                    changed = true;
+                }
                 parameters.associated_clip = associated;
             }
             processor_json(processor_id, parameters)
         };
 
-        self.bump_generation();
+        if changed {
+            self.record_document_change(before);
+        } else {
+            self.bump_generation();
+        }
         Ok(json!({
             "processor_id": processor_id,
             "generation": self.generation,
@@ -1985,6 +2262,9 @@ impl Core {
                 "averaging_count": self.document.spectrogram_targets.averaging_count,
             },
             "playback": self.playback_json(),
+            "can_undo": self.can_undo(),
+            "can_redo": self.can_redo(),
+            "clipboard_clip_count": self.clipboard.clip_count(),
         })
     }
 
@@ -3264,5 +3544,193 @@ mod tests {
         // Checking without a begin is an invalid argument, not a panic.
         let error = core.execute(CoreCommand::AnalysisWaitCheck).unwrap_err();
         assert!(matches!(error, CoreError::InvalidArgument { .. }));
+    }
+
+    fn insert_test_clip(core: &mut Core, name: &str, reference_time: f64) -> ClipId {
+        core.document.insert_clip(Arc::new(crate::document::Clip {
+            descriptor: crate::document::ClipDescriptor {
+                name: name.to_string(),
+                frequency: 100e6,
+                sample_rate: 2.4e6,
+                reference_time,
+                chunk_size: 128,
+                fft_size: 8192,
+                averaging_count: 8,
+            },
+            chunks: crate::chunked_deque::ChunkedDeque::new(),
+        }))
+    }
+
+    #[test]
+    fn undo_and_redo_restore_whole_document_edits() {
+        let mut core = Core::without_gpu(None);
+        let clip_id = insert_test_clip(&mut core, "Original", 0.0);
+        let generation = core.generation;
+
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Renamed".into(),
+            generation: Some(generation),
+        })
+        .unwrap();
+        let after_rename = core.generation;
+        assert!(after_rename > generation);
+        assert!(core.can_undo());
+
+        let undone = core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert_eq!(undone["undone"], true);
+        assert_eq!(
+            core.document.document.clips[&clip_id].descriptor.name,
+            "Original"
+        );
+        assert!(core.generation > after_rename);
+        assert!(core.can_redo());
+
+        let redone = core.execute(CoreCommand::DocumentRedo).unwrap();
+        assert_eq!(redone["redone"], true);
+        assert_eq!(
+            core.document.document.clips[&clip_id].descriptor.name,
+            "Renamed"
+        );
+
+        // Deleting the clip is one whole-document step and undo restores both
+        // the clip and its processor association.
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({}),
+                generation: None,
+            })
+            .unwrap();
+        let processor_id = added["processor_id"].as_u64().unwrap() as ProcessorId;
+        core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![clip_id],
+            generation: None,
+        })
+        .unwrap();
+        assert!(core.document.document.clips.is_empty());
+        core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert_eq!(core.document.document.clips.len(), 1);
+        assert!(
+            core.document
+                .document
+                .processors
+                .contains_key(&processor_id)
+        );
+
+        // A new edit clears the redo branch.
+        core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert!(core.can_redo());
+        let clip_id = *core.document.document.clips.keys().next().unwrap();
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Branch".into(),
+            generation: None,
+        })
+        .unwrap();
+        assert!(!core.can_redo());
+    }
+
+    #[test]
+    fn clipboard_commands_copy_cut_and_paste_relative_to_time() {
+        let mut core = Core::without_gpu(None);
+        let first = insert_test_clip(&mut core, "First", 1.0);
+        let second = insert_test_clip(&mut core, "Second", 3.0);
+        let generation = core.generation;
+
+        let copied = core
+            .execute(CoreCommand::DocumentCopyClips {
+                clip_ids: vec![first, second],
+            })
+            .unwrap();
+        assert_eq!(copied["copied"], json!([first, second]));
+        assert_eq!(copied["generation"], generation);
+        assert_eq!(core.clipboard.clip_count(), 2);
+
+        let pasted = core
+            .execute(CoreCommand::DocumentPasteClips {
+                time: Some(10.0),
+                generation: Some(generation),
+            })
+            .unwrap();
+        let pasted_ids = pasted["pasted"].as_array().unwrap();
+        assert_eq!(pasted_ids.len(), 2);
+        let pasted_first = pasted_ids[0].as_u64().unwrap() as ClipId;
+        let pasted_second = pasted_ids[1].as_u64().unwrap() as ClipId;
+        assert_eq!(
+            core.document.document.clips[&pasted_first]
+                .descriptor
+                .reference_time,
+            10.0
+        );
+        assert_eq!(
+            core.document.document.clips[&pasted_second]
+                .descriptor
+                .reference_time,
+            12.0
+        );
+        let after_paste = core.generation;
+        assert!(after_paste > generation);
+
+        let cut = core
+            .execute(CoreCommand::DocumentCutClips {
+                clip_ids: vec![first],
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(cut["cut"], json!([first]));
+        assert!(!core.document.document.clips.contains_key(&first));
+        assert_eq!(core.clipboard.clip_count(), 1);
+
+        // Cut is undoable as one document edit.
+        core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert!(core.document.document.clips.contains_key(&first));
+
+        // Copy rejects missing IDs and is a no-op without clips.
+        let error = core
+            .execute(CoreCommand::DocumentCopyClips {
+                clip_ids: vec![999],
+            })
+            .unwrap_err();
+        assert!(matches!(error, CoreError::NotFound { .. }));
+    }
+
+    #[test]
+    fn history_is_cleared_when_the_document_or_capture_changes_it() {
+        let mut core = Core::without_gpu(None);
+        let clip_id = insert_test_clip(&mut core, "Original", 0.0);
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Renamed".into(),
+            generation: None,
+        })
+        .unwrap();
+        assert!(core.can_undo());
+
+        // Replacing the document discards history.
+        core.execute(CoreCommand::DocumentNew).unwrap();
+        assert!(!core.can_undo());
+        assert!(!core.can_redo());
+
+        // Starting a recording also starts history fresh, and undo is refused
+        // while capture is active.
+        let clip_id = insert_test_clip(&mut core, "Original", 0.0);
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Renamed".into(),
+            generation: None,
+        })
+        .unwrap();
+        assert!(core.can_undo());
+        let recording_id = core.start_recording();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording_id),
+        });
+        assert!(!core.can_undo());
+        assert!(matches!(
+            core.execute(CoreCommand::DocumentUndo),
+            Err(CoreError::Busy { .. })
+        ));
     }
 }

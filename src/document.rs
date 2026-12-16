@@ -869,6 +869,15 @@ impl ActiveDocument {
         self.document.processors.remove(&processor_id)
     }
 
+    /// Insert a clip that already owns its descriptor and chunk data, assigning
+    /// the next document-scoped clip ID. Used by paste to duplicate clips
+    /// without re-recording their chunks.
+    pub fn insert_clip(&mut self, clip: Arc<Clip>) -> ClipId {
+        let clip_id = self.clip_id_factory.create();
+        self.document.clips.insert(clip_id, clip);
+        clip_id
+    }
+
     /// A unique default name for a new processor of the given type.
     pub fn unique_processor_name(&self, type_name: &str) -> String {
         let mut number = 1;
@@ -1342,8 +1351,13 @@ impl ActiveDocument {
         )
     }
 
-    pub fn expire(&mut self, retain_time: f64) {
+    /// Drop data older than `retain_time`. Returns whether any clip,
+    /// processor, or retained chunk actually changed; callers use this to
+    /// invalidate edit history only when the document really moved.
+    pub fn expire(&mut self, retain_time: f64) -> bool {
+        let mut changed = false;
         // Remove chunks that are older than retain_time
+        let before_clips = self.document.clips.len();
         self.document.clips.retain(|clip_id, clip| {
             // Calculate elapsed time from clip start to retain_time
             if retain_time > clip.descriptor.reference_time {
@@ -1356,7 +1370,10 @@ impl ActiveDocument {
                     clip.chunks.end_index() as f64,
                 );
                 let retain_index = retain_index as isize;
-                Arc::make_mut(clip).chunks.remove_front(retain_index);
+                if retain_index > clip.chunks.start_index() {
+                    changed = true;
+                    Arc::make_mut(clip).chunks.remove_front(retain_index);
+                }
 
                 // Retain empty clips that are part of an active recording
                 !clip.chunks.is_empty() || self.active_clips.contains(clip_id)
@@ -1364,7 +1381,13 @@ impl ActiveDocument {
                 true
             }
         });
-        self.document.remove_processors_for_missing_clips();
+        if self.document.clips.len() != before_clips {
+            changed = true;
+        }
+        if self.document.remove_processors_for_missing_clips() {
+            changed = true;
+        }
+        changed
     }
 
     /// Remove every clip and every processor bound to a specific clip, keeping
