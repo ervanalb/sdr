@@ -30,18 +30,21 @@ pub fn frequency_drag_value<'a>(
     range: std::ops::RangeInclusive<f64>,
     sig_figs: Option<u8>,
 ) -> egui::DragValue<'a> {
-    let speed = match sig_figs {
-        Some(sig_figs) => significant_figure_step(*value, sig_figs) * FREQUENCY_DRAG_UNIT_FRACTION,
-        None => frequency_drag_speed(*value),
-    };
     build_value_drag(
         value,
         range,
         sig_figs,
-        speed,
+        frequency_drag_step(*value, sig_figs),
         format_frequency_drag_value,
         parse_frequency,
     )
+}
+
+fn frequency_drag_step(value: f64, sig_figs: Option<u8>) -> f64 {
+    match sig_figs {
+        Some(sig_figs) => significant_figure_step(value, sig_figs) * FREQUENCY_DRAG_UNIT_FRACTION,
+        None => frequency_drag_speed(value),
+    }
 }
 
 fn format_frequency_drag_value(value: f64, sig_figs: Option<u8>) -> String {
@@ -95,24 +98,34 @@ pub fn duration_drag_value<'a>(
     range: std::ops::RangeInclusive<f64>,
     sig_figs: Option<u8>,
 ) -> egui::DragValue<'a> {
-    let speed = match sig_figs {
-        Some(sig_figs) => significant_figure_step(*value, sig_figs) * DURATION_DRAG_UNIT_FRACTION,
-        None => duration_drag_speed(*value),
-    };
     build_value_drag(
         value,
         range,
         sig_figs,
-        speed,
+        duration_drag_step(*value, sig_figs),
         format_duration_drag_value,
         parse_positive_duration,
     )
+}
+
+fn duration_drag_step(value: f64, sig_figs: Option<u8>) -> f64 {
+    match sig_figs {
+        Some(sig_figs) => significant_figure_step(value, sig_figs) * DURATION_DRAG_UNIT_FRACTION,
+        None => duration_drag_speed(value),
+    }
 }
 
 fn format_duration_drag_value(value: f64, sig_figs: Option<u8>) -> String {
     match sig_figs {
         Some(sig_figs) => format_duration_significant(value, sig_figs),
         None => format_duration_compact(value),
+    }
+}
+
+fn round_for_sig_figs(value: f64, sig_figs: Option<u8>) -> f64 {
+    match sig_figs {
+        Some(sig_figs) => round_to_significant_figures(value, sig_figs),
+        None => value,
     }
 }
 
@@ -127,11 +140,8 @@ fn build_value_drag<'a>(
     let min = *range.start();
     let max = *range.end();
     egui::DragValue::from_get_set(move |new_value| {
-        if let Some(mut new_value) = new_value {
-            if let Some(sig_figs) = sig_figs {
-                new_value = round_to_significant_figures(new_value, sig_figs);
-            }
-            *value = new_value.clamp(min, max);
+        if let Some(new_value) = new_value {
+            *value = round_for_sig_figs(new_value, sig_figs).clamp(min, max);
         }
         *value
     })
@@ -139,13 +149,7 @@ fn build_value_drag<'a>(
     .speed(speed)
     .max_decimals(3)
     .custom_formatter(move |value, _| format(value, sig_figs))
-    .custom_parser(move |text| {
-        let parsed = parse(text)?;
-        Some(match sig_figs {
-            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
-            None => parsed,
-        })
-    })
+    .custom_parser(move |text| Some(round_for_sig_figs(parse(text)?, sig_figs)))
 }
 
 fn parse_positive_duration(input: &str) -> Option<f64> {
@@ -155,6 +159,17 @@ fn parse_positive_duration(input: &str) -> Option<f64> {
 /// Drag speed in seconds per logical pixel for a positive duration.
 pub fn duration_drag_speed(duration: f64) -> f64 {
     duration_unit_scale(duration.abs()) * DURATION_DRAG_UNIT_FRACTION
+}
+
+/// Internal `None` sentinel for optional numeric widgets.
+///
+/// Negative zero lies at the non-negative range start while remaining
+/// distinguishable from a typed or dragged zero, and `DragValue` clamping
+/// preserves its sign.
+const OPTIONAL_NONE_SENTINEL: f64 = -0.0;
+
+fn is_optional_none(value: f64) -> bool {
+    value == 0.0 && value.is_sign_negative()
 }
 
 /// A unit-aware optional duration entry widget for a value stored in seconds.
@@ -171,71 +186,19 @@ pub fn optional_duration_drag_value<'a>(
     sig_figs: Option<u8>,
     none_text: &'a str,
 ) -> impl egui::Widget + 'a {
-    // Negative zero is reserved as the internal None sentinel. It lies at the
-    // non-negative range start, so DragValue clamping preserves it.
-    const NONE_SENTINEL: f64 = -0.0;
     let min = *range.start();
     let max = *range.end();
-    let none = |value: f64| value == 0.0 && value.is_sign_negative();
-    let speed = duration_drag_speed(value.unwrap_or(0.0));
-    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
-    let changed_ref = std::rc::Rc::clone(&changed);
-    let drag = egui::DragValue::from_get_set(move |new_value| {
-        if let Some(mut new_value) = new_value {
-            let new_option = if none(new_value) {
-                None
-            } else {
-                if let Some(sig_figs) = sig_figs {
-                    new_value = round_to_significant_figures(new_value, sig_figs);
-                }
-                Some(new_value.clamp(min, max))
-            };
-            if *value != new_option {
-                *value = new_option;
-                changed_ref.set(true);
-            }
-        }
-        match *value {
-            Some(value) => value,
-            None => NONE_SENTINEL,
-        }
-    })
-    .range(NONE_SENTINEL..=max)
-    .speed(speed)
-    .max_decimals(3)
-    .custom_formatter(move |value, _| {
-        if none(value) {
-            none_text.to_string()
-        } else {
-            format_duration_drag_value(value, sig_figs)
-        }
-    })
-    .custom_parser(move |text| {
-        if text.trim().is_empty() {
-            return Some(NONE_SENTINEL);
-        }
-        let parsed = parse_positive_duration(text)?;
-        Some(match sig_figs {
-            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
-            None => parsed,
-        })
-    });
-    OptionalDurationWidget { drag, changed }
-}
-
-struct OptionalDurationWidget<'a> {
-    drag: egui::DragValue<'a>,
-    changed: std::rc::Rc<std::cell::Cell<bool>>,
-}
-
-impl egui::Widget for OptionalDurationWidget<'_> {
-    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
-        let mut response = ui.add(self.drag);
-        if self.changed.get() {
-            response.mark_changed();
-        }
-        response
-    }
+    let speed = duration_drag_step(value.unwrap_or(0.0), sig_figs);
+    build_optional_value_drag(
+        value,
+        OPTIONAL_NONE_SENTINEL..=max,
+        min..=max,
+        sig_figs,
+        speed,
+        none_text,
+        format_duration_drag_value,
+        parse_positive_duration,
+    )
 }
 
 /// A signed, unit-aware optional time entry widget for a value stored in
@@ -248,88 +211,70 @@ pub fn optional_time_drag_value<'a>(
     sig_figs: Option<u8>,
     none_text: &'a str,
 ) -> impl egui::Widget + 'a {
-    const NONE_SENTINEL: f64 = -0.0;
     let min = *range.start();
     let max = *range.end();
-    let none = |value: f64| value == 0.0 && value.is_sign_negative();
-    let speed = duration_drag_speed(value.unwrap_or(0.0));
-    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
-    let changed_ref = std::rc::Rc::clone(&changed);
-    let drag = egui::DragValue::from_get_set(move |new_value| {
-        if let Some(mut new_value) = new_value {
-            let new_option = if none(new_value) {
-                None
-            } else {
-                if let Some(sig_figs) = sig_figs {
-                    new_value = round_to_significant_figures(new_value, sig_figs);
-                }
-                Some(new_value.clamp(min, max))
-            };
-            if *value != new_option {
-                *value = new_option;
-                changed_ref.set(true);
-            }
-        }
-        match *value {
-            Some(value) => value,
-            None => NONE_SENTINEL,
-        }
-    })
-    .range(min..=max)
-    .speed(speed)
-    .max_decimals(3)
-    .custom_formatter(move |value, _| {
-        if none(value) {
-            none_text.to_string()
-        } else {
-            format_duration_drag_value(value, sig_figs)
-        }
-    })
-    .custom_parser(move |text| {
-        if text.trim().is_empty() {
-            return Some(NONE_SENTINEL);
-        }
-        let parsed = parse_duration(text)?;
-        Some(match sig_figs {
-            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
-            None => parsed,
-        })
-    });
-    OptionalDurationWidget { drag, changed }
+    let speed = duration_drag_step(value.unwrap_or(0.0), sig_figs);
+    build_optional_value_drag(
+        value,
+        min..=max,
+        min..=max,
+        sig_figs,
+        speed,
+        none_text,
+        format_duration_drag_value,
+        parse_duration,
+    )
 }
 
 /// A unit-aware optional frequency entry widget for a value stored in Hz.
 ///
 /// `None` displays `none_text`, and deleting all text in the entry sets the
 /// value back to `None`. Typed input otherwise accepts the same unit suffixes
-/// as [`frequency_drag_value`]. The drag step tracks the displayed unit.
+/// as [`frequency_drag_value`]. The drag step tracks the displayed unit; when
+/// `sig_figs` is set, display, typed input, committed values, and drag steps
+/// are rounded to that many significant figures.
 pub fn optional_frequency_drag_value<'a>(
     value: &'a mut Option<f64>,
     range: std::ops::RangeInclusive<f64>,
     sig_figs: Option<u8>,
     none_text: &'a str,
 ) -> impl egui::Widget + 'a {
-    const NONE_SENTINEL: f64 = -0.0;
     let min = *range.start();
     let max = *range.end();
-    let none = |value: f64| value == 0.0 && value.is_sign_negative();
-    let speed = match sig_figs {
-        Some(sig_figs) => {
-            significant_figure_step(value.unwrap_or(0.0), sig_figs) * FREQUENCY_DRAG_UNIT_FRACTION
-        }
-        None => frequency_drag_speed(value.unwrap_or(0.0)),
-    };
+    let speed = frequency_drag_step(value.unwrap_or(0.0), sig_figs);
+    build_optional_value_drag(
+        value,
+        OPTIONAL_NONE_SENTINEL..=max,
+        min.max(0.0)..=max,
+        sig_figs,
+        speed,
+        none_text,
+        format_frequency_drag_value,
+        parse_frequency,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_optional_value_drag<'a>(
+    value: &'a mut Option<f64>,
+    drag_range: std::ops::RangeInclusive<f64>,
+    clamp_range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    speed: f64,
+    none_text: &'a str,
+    format: fn(f64, Option<u8>) -> String,
+    parse: fn(&str) -> Option<f64>,
+) -> impl egui::Widget + 'a {
+    let clamp_min = *clamp_range.start();
+    let clamp_max = *clamp_range.end();
     let changed = std::rc::Rc::new(std::cell::Cell::new(false));
     let changed_ref = std::rc::Rc::clone(&changed);
     let drag = egui::DragValue::from_get_set(move |new_value| {
-        if let Some(mut new_value) = new_value {
-            let new_option = if none(new_value) {
+        if let Some(new_value) = new_value {
+            let new_option = if is_optional_none(new_value) {
                 None
             } else {
-                if let Some(sig_figs) = sig_figs {
-                    new_value = round_to_significant_figures(new_value, sig_figs);
-                }
-                Some(new_value.clamp(min.max(0.0), max))
+                Some(round_for_sig_figs(new_value, sig_figs).clamp(clamp_min, clamp_max))
             };
             if *value != new_option {
                 *value = new_option;
@@ -338,30 +283,41 @@ pub fn optional_frequency_drag_value<'a>(
         }
         match *value {
             Some(value) => value,
-            None => NONE_SENTINEL,
+            None => OPTIONAL_NONE_SENTINEL,
         }
     })
-    .range(NONE_SENTINEL..=max)
+    .range(drag_range)
     .speed(speed)
     .max_decimals(3)
     .custom_formatter(move |value, _| {
-        if none(value) {
+        if is_optional_none(value) {
             none_text.to_string()
         } else {
-            format_frequency_drag_value(value, sig_figs)
+            format(value, sig_figs)
         }
     })
     .custom_parser(move |text| {
         if text.trim().is_empty() {
-            return Some(NONE_SENTINEL);
+            return Some(OPTIONAL_NONE_SENTINEL);
         }
-        let parsed = parse_frequency(text)?;
-        Some(match sig_figs {
-            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
-            None => parsed,
-        })
+        Some(round_for_sig_figs(parse(text)?, sig_figs))
     });
-    OptionalDurationWidget { drag, changed }
+    OptionalValueWidget { drag, changed }
+}
+
+struct OptionalValueWidget<'a> {
+    drag: egui::DragValue<'a>,
+    changed: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl egui::Widget for OptionalValueWidget<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let mut response = ui.add(self.drag);
+        if self.changed.get() {
+            response.mark_changed();
+        }
+        response
+    }
 }
 
 /// A signed, unit-aware duration delta widget for a value stored in seconds.
