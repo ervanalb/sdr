@@ -686,13 +686,14 @@ fn is_read_only_tool(name: &str) -> bool {
             | "hardware_list"
             | "hardware_get_state"
             | "viewport_get"
+            | "selection_get"
+            | "canvas_clip_box_bounds"
+            | "convert_dialog_get_state"
             | "document_get_state"
             | "document_list_clips"
             | "document_get_clip"
             | "document_get_processors"
             | "preferences_get"
-            | "job_status"
-            | "job_cancel"
     )
 }
 
@@ -711,9 +712,9 @@ fn is_shutdown_request(method: &str, params: &Value) -> bool {
 }
 
 pub fn handle_request(
-    handle: &CoreHandle,
+    _handle: &CoreHandle,
     method: &str,
-    params: &Value,
+    _params: &Value,
 ) -> Result<Value, RpcError> {
     match method {
         "initialize" => Ok(json!({
@@ -723,34 +724,6 @@ pub fn handle_request(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => {
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::invalid_params("tools/call requires a string name"))?;
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if name == "ping" {
-                return Ok(tool_result(json!({ "pong": true })));
-            }
-            if name == "record_for" {
-                let (seconds, clip_name, output) =
-                    parse_record_for(&arguments).map_err(|error| {
-                        RpcError::invalid_params(format!("invalid arguments for {name}: {error:?}"))
-                    })?;
-                // Blocks this MCP thread, not the core: the runner keeps
-                // draining commands and ticking while we sleep.
-                let reply = record_for_blocking(handle, seconds, clip_name, output);
-                return Ok(tool_reply(name, reply));
-            }
-            let command = command_for_tool(name, &arguments).map_err(|error| {
-                RpcError::invalid_params(format!("invalid arguments for {name}: {error:?}"))
-            })?;
-            let reply = handle.call(command);
-            Ok(tool_reply(name, reply))
-        }
         "shutdown" => Ok(Value::Null),
         other => Err(RpcError::method_not_found(other)),
     }
@@ -802,24 +775,6 @@ fn recording_id_from(value: &Value) -> Option<usize> {
         .and_then(|id| usize::try_from(id).ok())
 }
 
-/// Start recording, sleep for the requested wall-clock duration, then stop
-/// and (optionally) save. The core continues ticking on its owner thread.
-fn record_for_blocking(
-    handle: &CoreHandle,
-    seconds: f64,
-    name: Option<String>,
-    output: Option<PathBuf>,
-) -> Result<Value, CoreError> {
-    let duration = job_duration("seconds", seconds)?;
-    let start = handle.call(CoreCommand::RecordingStart)?;
-    std::thread::sleep(duration);
-    handle.call(CoreCommand::RecordingStop {
-        name,
-        path: output,
-        recording_id: recording_id_from(&start),
-    })
-}
-
 fn parse_record_for(
     arguments: &Value,
 ) -> Result<(f64, Option<String>, Option<PathBuf>), CoreError> {
@@ -861,20 +816,20 @@ const MAX_JOB_SECONDS: f64 = 1_000_000.0;
 /// Validate a positive wall-clock value and convert it to a `Duration`.
 ///
 /// The conversion is checked so extreme or non-finite input can never panic
-/// the MCP serve thread or a job thread.
-fn job_duration(field: &str, value: f64) -> Result<Duration, CoreError> {
+/// the MCP serve thread, a job thread, or the headless recording loop.
+pub fn checked_job_duration(field: &str, value: f64) -> Result<Duration, String> {
     if !value.is_finite() || value <= 0.0 {
-        return Err(CoreError::invalid(format!(
-            "{field} must be a positive number"
-        )));
+        return Err(format!("{field} must be a positive number"));
     }
     if value > MAX_JOB_SECONDS {
-        return Err(CoreError::invalid(format!(
-            "{field} must be at most {MAX_JOB_SECONDS} seconds"
-        )));
+        return Err(format!("{field} must be at most {MAX_JOB_SECONDS} seconds"));
     }
     Duration::try_from_secs_f64(value)
-        .map_err(|_| CoreError::invalid(format!("{field} is outside the supported duration range")))
+        .map_err(|_| format!("{field} is outside the supported duration range"))
+}
+
+fn job_duration(field: &str, value: f64) -> Result<Duration, CoreError> {
+    checked_job_duration(field, value).map_err(CoreError::invalid)
 }
 
 /// Default overall timeout for a job bounded by `seconds`.
@@ -1747,7 +1702,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "hardware_configure",
-            "description": "Tune a receive stream (frequency, sample rate, bandwidth, gains) and optionally activate it. Returns the updated hardware state; invalid or out-of-range values leave it unchanged.",
+            "description": "Tune a receive stream (frequency, sample rate, bandwidth, gains, sample format and full scale) and optionally activate it. Returns the updated hardware state; invalid or out-of-range values leave it unchanged.",
             "inputSchema": schema_object(
                 json!({
                     "device_id": {
@@ -1762,6 +1717,16 @@ pub fn tools() -> Value {
                         "type": "object",
                         "additionalProperties": { "type": "number" },
                         "description": "Map of gain element name to dB value.",
+                    },
+                    "sample_format": {
+                        "type": "string",
+                        "enum": ["i8", "i16", "f32"],
+                        "description": "Receive sample format; must be one of the stream's available_sample_formats when that list is non-empty.",
+                    },
+                    "full_scale": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Positive normalization full scale for i16 samples (for example 32768 for 16-bit, 2048 for 12-bit, 512 for 10-bit data).",
                     },
                     "active": {
                         "type": "boolean",
@@ -2245,7 +2210,7 @@ pub fn tools() -> Value {
                 json!({
                     "target_bin_width_hz": { "type": "number", "description": "Target spectrogram bin width in Hz." },
                     "averaging_count": { "type": "integer", "minimum": 1, "description": "Number of STFT frames averaged into each display row." },
-                    "processing_batch_target_ms": { "type": "number", "description": "Approximate IQ span per batch for the independent processor and spectrogram streams, in milliseconds (5-200), quantized to each stream's FFT. Scheduling only; never changes DSP output." },
+                    "processing_batch_target_ms": { "type": "number", "description": "Approximate IQ span per batch for the independent processor and spectrogram streams, in milliseconds (clamped to 5-200), quantized to each stream's FFT. Scheduling only; never changes DSP output." },
                 }),
                 json!([]),
             ),
@@ -2369,6 +2334,74 @@ mod tests {
         let result = handle_request(&handle, "initialize", &Value::Null).unwrap();
         assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
         assert!(result["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn advertised_tools_match_the_documented_surface() {
+        let tools = tools();
+        let listed: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        for required in [
+            "hardware_configure",
+            "selection_get",
+            "canvas_clip_box_bounds",
+            "canvas_clip_box_select",
+            "convert_dialog_get_state",
+        ] {
+            assert!(listed.contains(&required), "missing tool {required}");
+        }
+
+        let configure = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "hardware_configure")
+            .unwrap();
+        let properties = &configure["inputSchema"]["properties"];
+        assert_eq!(properties["sample_format"]["type"], "string");
+        assert_eq!(
+            properties["sample_format"]["enum"],
+            json!(["i8", "i16", "f32"])
+        );
+        assert_eq!(properties["full_scale"]["type"], "number");
+        assert_eq!(properties["full_scale"]["exclusiveMinimum"], 0);
+    }
+
+    #[test]
+    fn read_only_tool_set_covers_documented_reads() {
+        for name in [
+            "ping",
+            "app_status",
+            "hardware_list",
+            "hardware_get_state",
+            "viewport_get",
+            "selection_get",
+            "canvas_clip_box_bounds",
+            "convert_dialog_get_state",
+            "document_get_state",
+            "document_list_clips",
+            "document_get_clip",
+            "document_get_processors",
+            "preferences_get",
+        ] {
+            assert!(is_read_only_tool(name), "{name} must stay available");
+        }
+        for name in [
+            "document_new",
+            "selection_set",
+            "canvas_clip_box_select",
+            "job_status",
+            "job_cancel",
+        ] {
+            assert!(
+                !is_read_only_tool(name),
+                "{name} is not handled by the read-only fast path"
+            );
+        }
     }
 
     #[test]
@@ -2651,25 +2684,24 @@ mod tests {
         });
 
         let handle = handle_receiver.recv().unwrap();
-        let response = handle_request(
-            &handle,
-            "tools/call",
-            &json!({
-                "name": "record_for",
-                "arguments": {
-                    "seconds": 0.5,
-                    "name": "Mcp Capture",
-                    "output": path.to_string_lossy(),
-                },
+        let mut harness = ServeHarness::start(handle);
+        harness.send(tool_call(
+            1,
+            "record_for",
+            json!({
+                "seconds": 0.5,
+                "name": "Mcp Capture",
+                "output": path.to_string_lossy(),
             }),
-        )
-        .unwrap();
+        ));
+        let response = harness.wait_for_id(1, Duration::from_secs(10));
+        harness.finish();
+        stop_core(stop, join);
 
-        stop.store(true, Ordering::SeqCst);
-        join.join().unwrap();
-
-        assert_eq!(response["isError"], false);
-        let content = &response["structuredContent"];
+        assert_eq!(response["result"]["isError"], false);
+        let job = &response["result"]["structuredContent"]["job"];
+        assert_eq!(job["state"], "completed");
+        let content = &job["result"];
         let clips = content["clips"].as_array().unwrap();
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0]["name"], "Mcp Capture");
@@ -2688,14 +2720,18 @@ mod tests {
 
     #[test]
     fn record_for_requires_a_positive_seconds_argument() {
-        let (sender, _receiver) = std::sync::mpsc::channel();
-        let handle = CoreHandle::new(sender);
-        let result = handle_request(
-            &handle,
-            "tools/call",
-            &json!({ "name": "record_for", "arguments": {} }),
+        let (handle, stop, core_join) = spawn_synthetic_core();
+        let mut harness = ServeHarness::start(handle);
+        harness.send(tool_call(1, "record_for", json!({})));
+        let response = harness.wait_for_id(1, Duration::from_secs(5));
+        harness.finish();
+        stop_core(stop, core_join);
+
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["structuredContent"]["error"]["code"],
+            "invalid_argument"
         );
-        assert!(matches!(result, Err(RpcError { code: -32602, .. })));
     }
 
     #[test]

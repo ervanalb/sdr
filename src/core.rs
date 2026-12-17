@@ -1728,14 +1728,16 @@ impl Core {
         Ok(value)
     }
 
-    fn canvas_clip_box_bounds(
-        &mut self,
+    /// Resolve a within-clip box drag in document-space corners into the
+    /// optional time and frequency bounds of a conversion request.
+    fn clip_box_bounds(
+        &self,
         clip_id: ClipId,
         start_time: f64,
         start_frequency: f64,
         end_time: f64,
         end_frequency: f64,
-    ) -> CoreReply {
+    ) -> Result<(Option<(f64, f64)>, Option<(f64, f64)>), CoreError> {
         if self.mode != AppMode::Gui {
             return Err(CoreError::Unavailable {
                 message: "clip box selection is only available in the GUI".to_string(),
@@ -1750,24 +1752,36 @@ impl Core {
         let descriptor = &clip.descriptor;
         let clip_time_start = descriptor.time(clip.chunks.start_index() as f64);
         let clip_time_end = descriptor.time(clip.chunks.end_index() as f64);
-        let Some((time_range, frequency_range)) =
-            crate::box_select::clip_box_bounds_from_document_corners(
-                clip_time_start,
-                clip_time_end,
-                descriptor.freq_min(),
-                descriptor.freq_max(),
-                start_time,
-                start_frequency,
-                end_time,
-                end_frequency,
-                self.viewport.scale_x.abs(),
-                self.viewport.scale_y.abs(),
-            )
-        else {
-            return Err(CoreError::invalid(
-                "clip box selection is smaller than the axis threshold",
-            ));
-        };
+        crate::box_select::clip_box_bounds_from_document_corners(
+            clip_time_start,
+            clip_time_end,
+            descriptor.freq_min(),
+            descriptor.freq_max(),
+            start_time,
+            start_frequency,
+            end_time,
+            end_frequency,
+            self.viewport.scale_x.abs(),
+            self.viewport.scale_y.abs(),
+        )
+        .ok_or_else(|| CoreError::invalid("clip box selection is smaller than the axis threshold"))
+    }
+
+    fn canvas_clip_box_bounds(
+        &mut self,
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    ) -> CoreReply {
+        let (time_range, frequency_range) = self.clip_box_bounds(
+            clip_id,
+            start_time,
+            start_frequency,
+            end_time,
+            end_frequency,
+        )?;
         Ok(json!({
             "clip_id": clip_id,
             "time_range": optional_range_json(time_range),
@@ -1783,33 +1797,13 @@ impl Core {
         end_time: f64,
         end_frequency: f64,
     ) -> CoreReply {
-        let clip = self
-            .document
-            .document
-            .clips
-            .get(&clip_id)
-            .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
-        let descriptor = &clip.descriptor;
-        let clip_time_start = descriptor.time(clip.chunks.start_index() as f64);
-        let clip_time_end = descriptor.time(clip.chunks.end_index() as f64);
-        let Some((time_range, frequency_range)) =
-            crate::box_select::clip_box_bounds_from_document_corners(
-                clip_time_start,
-                clip_time_end,
-                descriptor.freq_min(),
-                descriptor.freq_max(),
-                start_time,
-                start_frequency,
-                end_time,
-                end_frequency,
-                self.viewport.scale_x.abs(),
-                self.viewport.scale_y.abs(),
-            )
-        else {
-            return Err(CoreError::invalid(
-                "clip box selection is smaller than the axis threshold",
-            ));
-        };
+        let (time_range, frequency_range) = self.clip_box_bounds(
+            clip_id,
+            start_time,
+            start_frequency,
+            end_time,
+            end_frequency,
+        )?;
         let prefill = crate::clip_convert::ConvertPrefill {
             clip_id,
             time_start: time_range.map(|range| range.0),
@@ -4046,6 +4040,31 @@ mod tests {
             .execute(CoreCommand::PlaybackStart { start_time: None })
             .unwrap();
         assert!(headless.execute(CoreCommand::DocumentNew).is_ok());
+    }
+
+    #[test]
+    fn headless_refuses_gui_only_clip_box_tools() {
+        let mut core = Core::without_gpu(None);
+        for command in [
+            CoreCommand::CanvasClipBoxBounds {
+                clip_id: 0,
+                start_time: 0.0,
+                start_frequency: 0.0,
+                end_time: 1.0,
+                end_frequency: 1.0,
+            },
+            CoreCommand::CanvasClipBoxSelect {
+                clip_id: 0,
+                start_time: 0.0,
+                start_frequency: 0.0,
+                end_time: 1.0,
+                end_frequency: 1.0,
+            },
+        ] {
+            let error = core.execute(command).unwrap_err();
+            assert!(matches!(error, CoreError::Unavailable { .. }));
+        }
+        assert!(core.take_pending_convert_dialog().is_none());
     }
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {

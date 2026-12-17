@@ -197,9 +197,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Options, St
             "--record-seconds" => {
                 let value = next_value(&mut args, "--record-seconds")?;
                 let seconds = parse_f64(&value, "--record-seconds")?;
-                if seconds <= 0.0 {
-                    return Err("--record-seconds must be positive".to_string());
-                }
+                sdr::mcp::checked_job_duration("--record-seconds", seconds)?;
                 options.record_seconds = Some(seconds);
             }
             "--save" => {
@@ -370,9 +368,11 @@ fn record_for_duration(
     name: Option<String>,
     save: Option<PathBuf>,
 ) -> Result<serde_json::Value, String> {
+    let duration = sdr::mcp::checked_job_duration("seconds", seconds)
+        .map_err(|message| format!("invalid recording duration: {message}"))?;
     core.execute(CoreCommand::RecordingStart)
         .map_err(|error| format!("could not start recording: {error:?}"))?;
-    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let deadline = Instant::now() + duration;
     loop {
         tick(core);
         let now = Instant::now();
@@ -669,6 +669,7 @@ mod tests {
         assert!(parse(&["--save", "out.sdr"]).is_err());
         assert!(parse(&["--name", "Capture"]).is_err());
         assert!(parse(&["--record-seconds", "0"]).is_err());
+        assert!(parse(&["--record-seconds", "1e300"]).is_err());
         assert!(parse(&["--gain", "LNA"]).is_err());
     }
 

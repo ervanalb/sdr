@@ -59,7 +59,7 @@ explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns hardware state. |
+| `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns `{ "enumerate_requested": true }`. |
 | `hardware_list` | none | Hardware state (alias of `hardware_get_state`). |
 | `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. |
 | `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `active?` | Validated hardware state. All values are checked before any field changes. RX stream state includes the selected `sample_format`, `full_scale`, `native_sample_format`, `native_full_scale`, and `available_sample_formats`; the native format is marked so clients can label it as "(native)". |
@@ -79,8 +79,10 @@ The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
 ### Selection
 
 Canvas selection is GUI view state. `selection_get` returns the current sorted
-clip IDs and a selection revision (empty in headless). The mutating tools are
-GUI-only and fail with `unavailable` in headless.
+clip IDs and a selection revision (empty in headless). The mutating selection
+tools are GUI-only and fail with `unavailable` in headless; the GUI-only
+`canvas_clip_box_bounds` and `canvas_clip_box_select` tools fail the same way,
+while `convert_dialog_get_state` is read-only and remains available.
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -145,7 +147,7 @@ not implemented; the optional `mode` field from ticket 0017 is not accepted.
 | Tool | Arguments | Result |
 |---|---|---|
 | `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, and the effective bounded processing cadence target shared by the independent processor and spectrogram streams. |
-| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processing_batch_target_ms?` | Updated preferences. |
+| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processing_batch_target_ms?` | Updated preferences. `processing_batch_target_ms` is clamped to 5-200 ms. |
 
 ## GUI-to-tool coverage matrix
 
@@ -201,6 +203,7 @@ picker).
 | Within-clip box-select drag opens prefilled conversion dialog | canvas | `canvas_clip_box_bounds`, `canvas_clip_box_select`, `convert_dialog_get_state` | Covered for both the computed bounds (axis-only rules included) and opening/inspecting the prefilled dialog; `document_convert_clip` performs the conversion. |
 | Right-click clip > Convert... | canvas | `document_convert_clip` | Covered with explicit bounds/format/full_scale/keep-original arguments. |
 | Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
+| Right-click canvas or clip > channel preset entry (creates a processor) | `src/bin/ui/canvas.rs` | none | Gap: channel plans create an FM/AM processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. |
 | Clip head drag (move together with selection) | canvas | `document_move_clips` | Covered as a document edit; GUI drag uses the same time/frequency deltas and keeps relative offsets across the selection. |
 | Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
 | Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |
