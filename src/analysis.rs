@@ -582,6 +582,30 @@ fn parameters_require_recreation(
         || current.end_time != last.end_time
 }
 
+/// Descriptor fields that change how retained samples map to the timeline and
+/// therefore invalidate per-clip processor state.
+fn processor_descriptor_changed(
+    prev: &crate::document::ClipDescriptor,
+    current: &crate::document::ClipDescriptor,
+) -> bool {
+    prev.frequency != current.frequency
+        || prev.sample_rate != current.sample_rate
+        || prev.reference_time != current.reference_time
+        || prev.chunk_size != current.chunk_size
+}
+
+/// Descriptor fields that change the spectrogram transform or its time mapping.
+/// A move or rename leaves these unchanged.
+fn spectrogram_descriptor_changed(
+    prev: &crate::document::ClipDescriptor,
+    current: &crate::document::ClipDescriptor,
+) -> bool {
+    prev.sample_rate != current.sample_rate
+        || prev.chunk_size != current.chunk_size
+        || prev.fft_size != current.fft_size
+        || prev.averaging_count != current.averaging_count
+}
+
 fn document_invalidates_processing(prev: &Document, current: &Document) -> bool {
     if processors_invalidate_processing(&prev.processors, &current.processors) {
         return true;
@@ -591,26 +615,8 @@ fn document_invalidates_processing(prev: &Document, current: &Document) -> bool 
     }
     prev.modified_clips(current)
         .any(|(_clip_id, prev_clip, current_clip)| {
-            let prev = &prev_clip.descriptor;
-            let current = &current_clip.descriptor;
-            if prev.frequency != current.frequency
-                || prev.sample_rate != current.sample_rate
-                || prev.reference_time != current.reference_time
-                || prev.chunk_size != current.chunk_size
-            {
-                return true;
-            }
-            let prev_chunks = &prev_clip.chunks;
-            let current_chunks = &current_clip.chunks;
-            if current_chunks.start_index() != prev_chunks.start_index()
-                || current_chunks.end_index() < prev_chunks.end_index()
-            {
-                return true;
-            }
-            if current_chunks.end_index() == prev_chunks.end_index() {
-                return !current_chunks.is_continuation_of(prev_chunks);
-            }
-            false
+            processor_descriptor_changed(&prev_clip.descriptor, &current_clip.descriptor)
+                || clip_chunks_discontinuous(prev_clip, current_clip)
         })
 }
 
@@ -641,9 +647,17 @@ fn clip_chunks_discontinuous(
         .eq(current_chunks.range(overlap_start..overlap_end))
 }
 
-/// Clips whose per-clip processor streams must restart. Unchanged clips and
-/// clips that only gained newly captured chunks keep their state.
-fn clips_requiring_processor_reset(prev: &Document, current: &Document) -> BTreeSet<ClipId> {
+/// Clips whose derived state (processor streams or spectrogram) must restart.
+/// Unchanged clips and clips that only gained newly captured chunks keep their
+/// state; removed clips are ignored because their state is dropped separately.
+fn clips_requiring_reset(
+    prev: &Document,
+    current: &Document,
+    descriptor_changed: impl Fn(
+        &crate::document::ClipDescriptor,
+        &crate::document::ClipDescriptor,
+    ) -> bool,
+) -> BTreeSet<ClipId> {
     let mut changed = BTreeSet::new();
     for (clip_id, prev_clip) in &prev.clips {
         let Some(current_clip) = current.clips.get(clip_id) else {
@@ -652,41 +666,24 @@ fn clips_requiring_processor_reset(prev: &Document, current: &Document) -> BTree
         if Arc::ptr_eq(prev_clip, current_clip) {
             continue;
         }
-        let prev_descriptor = &prev_clip.descriptor;
-        let current_descriptor = &current_clip.descriptor;
-        let descriptor_changed = prev_descriptor.frequency != current_descriptor.frequency
-            || prev_descriptor.sample_rate != current_descriptor.sample_rate
-            || prev_descriptor.reference_time != current_descriptor.reference_time
-            || prev_descriptor.chunk_size != current_descriptor.chunk_size;
-        if descriptor_changed || clip_chunks_discontinuous(prev_clip, current_clip) {
+        if descriptor_changed(&prev_clip.descriptor, &current_clip.descriptor)
+            || clip_chunks_discontinuous(prev_clip, current_clip)
+        {
             changed.insert(*clip_id);
         }
     }
     changed
 }
 
+/// Clips whose per-clip processor streams must restart.
+fn clips_requiring_processor_reset(prev: &Document, current: &Document) -> BTreeSet<ClipId> {
+    clips_requiring_reset(prev, current, processor_descriptor_changed)
+}
+
 /// Clips whose spectrogram must rebuild from retained chunks. Moving or
 /// renaming a clip does not change its samples, so it is excluded.
 fn clips_requiring_spectrogram_rebuild(prev: &Document, current: &Document) -> BTreeSet<ClipId> {
-    let mut changed = BTreeSet::new();
-    for (clip_id, prev_clip) in &prev.clips {
-        let Some(current_clip) = current.clips.get(clip_id) else {
-            continue;
-        };
-        if Arc::ptr_eq(prev_clip, current_clip) {
-            continue;
-        }
-        let prev_descriptor = &prev_clip.descriptor;
-        let current_descriptor = &current_clip.descriptor;
-        let descriptor_changed = prev_descriptor.sample_rate != current_descriptor.sample_rate
-            || prev_descriptor.chunk_size != current_descriptor.chunk_size
-            || prev_descriptor.fft_size != current_descriptor.fft_size
-            || prev_descriptor.averaging_count != current_descriptor.averaging_count;
-        if descriptor_changed || clip_chunks_discontinuous(prev_clip, current_clip) {
-            changed.insert(*clip_id);
-        }
-    }
-    changed
+    clips_requiring_reset(prev, current, spectrogram_descriptor_changed)
 }
 
 fn processors_invalidate_processing(
@@ -1203,5 +1200,52 @@ mod tests {
             clips_requiring_spectrogram_rebuild(&prev, &fft_changed),
             BTreeSet::from([1])
         );
+    }
+
+    #[test]
+    fn expiry_trim_does_not_invalidate_processing() {
+        let prev = test_document();
+        let mut expired = prev.clone();
+        std::sync::Arc::make_mut(expired.clips.get_mut(&1).unwrap())
+            .chunks
+            .remove_front(1);
+        assert!(
+            !document_invalidates_processing(&prev, &expired),
+            "an expiry trim with matching overlap keeps processing state"
+        );
+    }
+
+    #[test]
+    fn discontinuous_chunk_changes_invalidate_processing() {
+        let prev = test_document();
+
+        let changed_chunk = Chunk::new(RawIqSamples::CF32(
+            vec![Complex::new(1.0, 1.0); 256].into_boxed_slice(),
+        ));
+        let mut chunks = ChunkedDeque::starting_at(1);
+        chunks.push_back(changed_chunk);
+        for index in 2..4 {
+            chunks.push_back(prev.clips[&1].chunks.get(index).unwrap().clone());
+        }
+        let mut rewritten = prev.clone();
+        std::sync::Arc::make_mut(rewritten.clips.get_mut(&1).unwrap()).chunks = chunks;
+        assert!(document_invalidates_processing(&prev, &rewritten));
+
+        let mut chunks = ChunkedDeque::starting_at(-1);
+        chunks.push_back(prev.clips[&1].chunks.get(0).unwrap().clone());
+        for index in 0..4 {
+            chunks.push_back(prev.clips[&1].chunks.get(index).unwrap().clone());
+        }
+        let mut extended_back = prev.clone();
+        std::sync::Arc::make_mut(extended_back.clips.get_mut(&1).unwrap()).chunks = chunks;
+        assert!(document_invalidates_processing(&prev, &extended_back));
+
+        let mut chunks = ChunkedDeque::starting_at(0);
+        for index in 0..2 {
+            chunks.push_back(prev.clips[&1].chunks.get(index).unwrap().clone());
+        }
+        let mut truncated = prev.clone();
+        std::sync::Arc::make_mut(truncated.clips.get_mut(&1).unwrap()).chunks = chunks;
+        assert!(document_invalidates_processing(&prev, &truncated));
     }
 }
