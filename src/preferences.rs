@@ -433,6 +433,7 @@ impl PreferencesStore {
 
         let mut normalized = preferences.clone();
         normalized.version = CURRENT_VERSION;
+        normalized.processing_batch_target_ms = normalized.effective_processing_batch_target_ms();
 
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
@@ -694,6 +695,26 @@ mod tests {
             "temporary file must be renamed away"
         );
         assert_eq!(store.load().preferences, updated);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_clamps_out_of_range_processing_targets() {
+        let dir = temp_dir("save-clamp");
+        let store = store_in(&dir);
+        for (requested, expected) in [
+            (1.0, MIN_PROCESSING_BATCH_TARGET_MS),
+            (5000.0, MAX_PROCESSING_BATCH_TARGET_MS),
+        ] {
+            let preferences = Preferences {
+                processing_batch_target_ms: requested,
+                ..Preferences::default()
+            };
+            store.save(&preferences).unwrap();
+            let raw: Preferences =
+                serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+            assert_eq!(raw.processing_batch_target_ms, expected);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
