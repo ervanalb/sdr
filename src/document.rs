@@ -771,6 +771,25 @@ fn next_loaded_id(kind: &'static str, max_id: usize) -> Result<usize, LoadError>
     max_id.checked_add(1).ok_or(LoadError::IdOverflow { kind })
 }
 
+/// Why [`ActiveDocument::update_recording`] rejected a hardware result batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingUpdateError {
+    /// The recording is no longer present in this document, for example
+    /// because playback state outlived a document replacement.
+    UnknownRecording(RecordingId),
+    /// A newly seen stream could not be given a clip.
+    ClipCreationFailed(String),
+}
+
+/// Allocate the next default clip name from `counter`, advancing it on
+/// success. Returns `None` when the counter cannot advance.
+fn next_clip_name(counter: &mut usize) -> Option<String> {
+    let next = counter.checked_add(1)?;
+    let name = format!("Clip {}", *counter);
+    *counter = next;
+    Some(name)
+}
+
 /// The active document with runtime state
 #[derive(Debug)]
 pub struct ActiveDocument {
@@ -962,10 +981,7 @@ impl ActiveDocument {
     /// Allocate the next default clip name (`Clip N`). Returns `None` when the
     /// name counter has overflowed.
     pub fn allocate_clip_name(&mut self) -> Option<String> {
-        let next = self.clip_name_counter.checked_add(1)?;
-        let name = format!("Clip {}", self.clip_name_counter);
-        self.clip_name_counter = next;
-        Some(name)
+        next_clip_name(&mut self.clip_name_counter)
     }
 
     /// A unique default name for a new processor of the given type.
@@ -1238,25 +1254,28 @@ impl ActiveDocument {
             .unwrap_or_default()
     }
 
-    /// Feed hardware results to an active recording. Unknown recording ids are
-    /// a non-fatal error: the caller may be holding playback state that no
-    /// longer matches this document.
+    /// Feed hardware results to an active recording.
+    ///
+    /// An unknown recording id returns [`RecordingUpdateError::UnknownRecording`];
+    /// the caller may be holding playback state that no longer matches this
+    /// document.
     ///
     /// A new clip resolves the spectrogram targets at its stream's sample rate
     /// and clamps them to `max_storage_buffer_binding_size` before the clip is
-    /// inserted. If even the minimum FFT tile cannot fit the device, the clip
-    /// is not created and the recording id is returned as an error.
+    /// inserted. If even the minimum FFT tile cannot fit the device, or the
+    /// clip name counter is exhausted, the clip is not created and
+    /// [`RecordingUpdateError::ClipCreationFailed`] describes why.
     pub fn update_recording(
         &mut self,
         recording_id: &Rc<RecordingId>,
         result: HardwareResult,
         max_storage_buffer_binding_size: u64,
-    ) -> Result<(), RecordingId> {
+    ) -> Result<(), RecordingUpdateError> {
         let Some(recording) = self.recordings.get_mut(&**recording_id) else {
             log::warn!(
                 "dropping hardware results for unknown recording {recording_id} (document changed?)"
             );
-            return Err(**recording_id);
+            return Err(RecordingUpdateError::UnknownRecording(**recording_id));
         };
 
         // Remove streams from stream_to_clip mapping that are no longer active
@@ -1289,11 +1308,10 @@ impl ActiveDocument {
                     ) {
                         Ok(settings) => settings,
                         Err(error) => {
-                            log::error!(
+                            return Err(RecordingUpdateError::ClipCreationFailed(format!(
                                 "cannot create a clip for a {} Hz stream: {error}",
                                 descriptor.sample_rate
-                            );
-                            return Err(**recording_id);
+                            )));
                         }
                     };
 
@@ -1310,15 +1328,15 @@ impl ActiveDocument {
                     // clip when the counter cannot advance instead of
                     // panicking in debug or wrapping to duplicate names in
                     // release.
-                    let Some(next_clip_name_counter) = self.clip_name_counter.checked_add(1) else {
-                        log::error!(
-                            "clip name counter is {}; cannot allocate another clip name",
-                            self.clip_name_counter
-                        );
-                        return Err(**recording_id);
+                    let clip_name = match next_clip_name(&mut self.clip_name_counter) {
+                        Some(name) => name,
+                        None => {
+                            return Err(RecordingUpdateError::ClipCreationFailed(format!(
+                                "clip name counter is {}; cannot allocate another clip name",
+                                self.clip_name_counter
+                            )));
+                        }
                     };
-                    let clip_name = format!("Clip {}", self.clip_name_counter);
-                    self.clip_name_counter = next_clip_name_counter;
                     self.document.clips.insert(
                         clip_id,
                         Arc::new(Clip {
@@ -1547,7 +1565,7 @@ mod tests {
         document: &mut ActiveDocument,
         sample_rate: f64,
         max_storage_buffer_binding_size: u64,
-    ) -> Result<(), RecordingId> {
+    ) -> Result<(), RecordingUpdateError> {
         let now = Utc::now();
         let recording = document.record(now, 0.0);
         document.update_recording(
@@ -1620,7 +1638,15 @@ mod tests {
             .update_recording(&recording, hardware_result(1, 2.4e6, now), 1023)
             .unwrap_err();
 
-        assert_eq!(error, *recording);
+        match error {
+            RecordingUpdateError::ClipCreationFailed(message) => {
+                assert!(
+                    message.contains("cannot create a clip"),
+                    "unexpected failure reason: {message}"
+                );
+            }
+            other => panic!("expected ClipCreationFailed, got {other:?}"),
+        }
         assert!(document.document.clips.is_empty());
     }
 
@@ -1809,7 +1835,15 @@ mod tests {
             hardware_result(1, 2.4e6, now),
             128 * 1024 * 1024,
         );
-        assert_eq!(result, Err(*recording));
+        match result {
+            Err(RecordingUpdateError::ClipCreationFailed(message)) => {
+                assert!(
+                    message.contains("clip name counter"),
+                    "unexpected failure reason: {message}"
+                );
+            }
+            other => panic!("expected ClipCreationFailed, got {other:?}"),
+        }
         // No clip was created and the existing name is untouched, so no
         // duplicate can appear.
         assert_eq!(document.document.clips.len(), 1);

@@ -21,7 +21,9 @@
 
 use crate::analysis::{Analysis, AnalysisError};
 use crate::clipboard::{self, ClipClipboard};
-use crate::document::{ActiveDocument, ClipId, Document, ProcessorId, RecordingId};
+use crate::document::{
+    ActiveDocument, ClipId, Document, ProcessorId, RecordingId, RecordingUpdateError,
+};
 use crate::hardware::{
     HardwareParams, IqSampleFormat, SignalSource, StreamId, effective_full_scale,
 };
@@ -653,22 +655,25 @@ impl Core {
                     PlaybackAction::Play => None,
                 };
                 if let Some(id) = recording_id {
-                    if self
-                        .document
-                        .update_recording(
-                            &id,
-                            hardware_results,
-                            self.max_storage_buffer_binding_size,
-                        )
-                        .is_err()
-                    {
-                        // The document no longer knows this recording (for
-                        // example, an older build replaced it mid-capture).
-                        // Drop the stale state instead of panicking.
-                        log::warn!(
-                            "recording {id} is missing from the document; stopping playback"
-                        );
-                        self.stop();
+                    match self.document.update_recording(
+                        &id,
+                        hardware_results,
+                        self.max_storage_buffer_binding_size,
+                    ) {
+                        Ok(()) => {}
+                        Err(RecordingUpdateError::UnknownRecording(_)) => {
+                            // The document no longer knows this recording (for
+                            // example, an older build replaced it mid-capture).
+                            // Drop the stale state instead of panicking.
+                            log::warn!(
+                                "recording {id} is missing from the document; stopping playback"
+                            );
+                            self.stop();
+                        }
+                        Err(RecordingUpdateError::ClipCreationFailed(message)) => {
+                            log::error!("recording {id} stopped: {message}");
+                            self.stop();
+                        }
                     }
                 }
                 // Advance the playhead during any playback state.
@@ -1270,9 +1275,8 @@ impl Core {
                 let removed_processors =
                     self.document.document.remove_processors_for_missing_clips();
                 if !deleted.is_empty() || removed_processors {
-                    self.history.record_before(before);
+                    self.record_document_change(before);
                 }
-                self.bump_generation();
                 Ok(json!({
                     "deleted": deleted,
                     "generation": self.generation,
@@ -1403,8 +1407,6 @@ impl Core {
                 };
                 if changed {
                     self.record_document_change(before);
-                } else {
-                    self.bump_generation();
                 }
                 Ok(json!({
                     "clip_id": clip_id,
@@ -3783,6 +3785,63 @@ mod tests {
             error,
             CoreError::NotFound { ref kind, .. } if kind == "clip"
         ));
+    }
+
+    #[test]
+    fn no_op_clip_rename_and_empty_delete_leave_generation_and_history_unchanged() {
+        let mut core = Core::without_gpu(None);
+        let clip_id = insert_test_clip(&mut core, "Original", 0.0);
+        let generation = core.generation;
+        assert_eq!(core.history.undo_len(), 0);
+
+        let renamed = core
+            .execute(CoreCommand::DocumentSetClipName {
+                clip_id,
+                name: "Original".into(),
+                generation: Some(generation),
+            })
+            .unwrap();
+        assert_eq!(renamed["name"], "Original");
+        assert_eq!(renamed["generation"], generation);
+        assert_eq!(core.generation, generation);
+        assert_eq!(core.history.undo_len(), 0);
+
+        let deleted_empty = core
+            .execute(CoreCommand::DocumentDeleteClips {
+                clip_ids: vec![],
+                generation: Some(generation),
+            })
+            .unwrap();
+        assert_eq!(deleted_empty["deleted"], json!([]));
+        assert_eq!(deleted_empty["generation"], generation);
+        assert_eq!(core.generation, generation);
+        assert_eq!(core.history.undo_len(), 0);
+
+        // A real rename still records one undo step and advances once.
+        let renamed = core
+            .execute(CoreCommand::DocumentSetClipName {
+                clip_id,
+                name: "Renamed".into(),
+                generation: Some(generation),
+            })
+            .unwrap();
+        assert_eq!(renamed["generation"], generation + 1);
+        assert_eq!(core.generation, generation + 1);
+        assert_eq!(core.history.undo_len(), 1);
+        assert!(core.can_undo());
+
+        // A real delete advances once and records one undo step.
+        let generation = core.generation;
+        let deleted = core
+            .execute(CoreCommand::DocumentDeleteClips {
+                clip_ids: vec![clip_id],
+                generation: Some(generation),
+            })
+            .unwrap();
+        assert_eq!(deleted["deleted"], json!([clip_id]));
+        assert_eq!(deleted["generation"], generation + 1);
+        assert_eq!(core.generation, generation + 1);
+        assert_eq!(core.history.undo_len(), 2);
     }
 
     fn start_recording(core: &mut Core) {
