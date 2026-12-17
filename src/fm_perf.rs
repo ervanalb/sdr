@@ -13,7 +13,7 @@
 
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// A timed region of the FM chain.
@@ -276,24 +276,4 @@ pub fn field_name(field: Field) -> &'static str {
 /// Human-readable name for a counter.
 pub fn counter_name(counter: Counter) -> &'static str {
     COUNTER_NAMES[counter as usize]
-}
-
-/// Number of timed fields.
-pub const fn field_count() -> usize {
-    FIELD_COUNT
-}
-
-/// Number of counters.
-pub const fn counter_count() -> usize {
-    COUNTER_COUNT
-}
-
-/// Convenience wrapper for call sites that only have a `Duration`.
-pub fn add_duration(field: Field, duration: Duration) {
-    if enabled() {
-        NANOS[field as usize].fetch_add(
-            duration.as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-    }
 }

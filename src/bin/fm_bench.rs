@@ -33,59 +33,25 @@
 //! Measurements are reported for steady state and for clip start separately.
 
 use std::{
-    future::Future,
     io::Write,
     path::{Path, PathBuf},
-    pin::pin,
     sync::Arc,
-    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
 use num_complex::Complex;
+use pollster::block_on;
 use sdr::{
     batch::{BatchCadence, IqFormat, processor_quantum_samples},
     document::{ActiveDocument, Clip, ClipDescriptor},
     fm_perf::{self, Counter},
-    hardware::RawIqSamples,
+    hardware::{RawIqSamples, STREAM_CHUNK_PERIOD},
     processor::{
         BatchInput, Processor, ProcessorGroup, ProcessorHistory, fm::FmProcessorParameters,
         new_processor_group,
     },
 };
 use wgpu_sdr::{Stft, TypedBufferSlice};
-
-/// Hardware chunk period, mirrored from `src/hardware.rs`.
-const STREAM_CHUNK_PERIOD: f64 = 0.005;
-
-// ---------------------------------------------------------------------------
-// Minimal executor: `pollster` is only a dev-dependency, so the bench carries
-// its own blocking executor for the wgpu setup futures.
-// ---------------------------------------------------------------------------
-
-struct ThreadWaker(std::thread::Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::park(),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Input sources

@@ -115,17 +115,6 @@ impl SpectrogramLevelsPipeline {
 }
 
 impl SpectrogramLevels {
-    /// Build the smoothing pass for a clip.
-    ///
-    /// `alpha` is the per-row EMA coefficient and the dB bounds define the
-    /// clamp range.
-    pub fn new(device: &Device, alpha: f32, db_floor: f32, db_ceiling: f32) -> SpectrogramLevels {
-        Self::with_pipeline(
-            device,
-            &SpectrogramLevelsPipeline::new(device, alpha, db_floor, db_ceiling),
-        )
-    }
-
     /// Build a per-clip levels buffer around a shared device pipeline.
     pub fn with_pipeline(
         device: &Device,

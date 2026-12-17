@@ -12,7 +12,8 @@ use std::{mem, thread};
 const STREAM_MESSAGE_CAPACITY: usize = 1024;
 const CONTROL_MESSAGE_CAPACITY: usize = 64;
 const STREAM_READ_TIMEOUT: f64 = 1.;
-const STREAM_CHUNK_PERIOD: f64 = 0.005; // 200 per second
+/// Period of one hardware capture chunk in seconds (200 chunks per second).
+pub const STREAM_CHUNK_PERIOD: f64 = 0.005;
 const SHUTDOWN_POLLING_PERIOD: f64 = 0.01;
 
 /// Shared slot for the most recent hardware failure.
@@ -242,12 +243,6 @@ impl RxStream {
     }
 }
 
-#[derive(Debug)]
-pub struct RawStreamChunk {
-    pub time: DateTime<Utc>,
-    pub iq_data: RawIqSamples,
-}
-
 // PARAMS //
 
 #[derive(Clone, Debug)]
@@ -430,7 +425,7 @@ impl Hardware {
                     }
                     for enumerated_args in enumerated_devices {
                         let enumerated_id = format!("{}", enumerated_args);
-                        if self.devices.iter().any(|(id, _)| id == &enumerated_id) {
+                        if self.devices.contains_key(&enumerated_id) {
                             continue;
                         }
                         self.devices.insert(
@@ -466,7 +461,6 @@ impl Hardware {
                 e.insert(Default::default());
             }
         }
-        params.devices.retain(|id, _| self.devices.contains_key(id));
 
         // Call update on each device
         for (id, device_params) in params.devices.iter_mut() {

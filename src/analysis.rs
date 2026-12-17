@@ -536,15 +536,6 @@ impl Analysis {
         Ok(())
     }
 
-    pub fn get_processor_history_mut(
-        &mut self,
-        processor_id: ProcessorId,
-    ) -> Option<&mut Box<dyn ProcessorHistory>> {
-        self.processors
-            .get_mut(&processor_id)
-            .map(|p| &mut p.history)
-    }
-
     pub fn get_processor_instance_and_history_mut(
         &mut self,
         processor_id: ProcessorId,
