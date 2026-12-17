@@ -1,6 +1,6 @@
 //! Reproducible benchmark for the FM GPU chain (ticket 0003).
 //!
-//! Drives the production `FmProcessor` / `ClipProcessor` path the way the
+//! Drives the production FM demodulator / `ClipProcessor` path the way the
 //! analysis worker does: incoming IQ chunks are accumulated at the configured
 //! processing cadence, uploaded once to a shared batch buffer, and delivered
 //! to every attached processor in lockstep. All processors share one clip

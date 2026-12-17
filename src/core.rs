@@ -2665,15 +2665,7 @@ impl Core {
             }
             None => {
                 let requested = patch.processor_type.as_deref().unwrap_or("FM Demodulator");
-                let create = SpecificProcessorParameters::available_types()
-                    .into_iter()
-                    .find(|(name, _)| {
-                        let requested_lower = requested.to_ascii_lowercase();
-                        name.eq_ignore_ascii_case(requested)
-                            || (name.starts_with("FM") && requested_lower.contains("fm"))
-                            || (name.starts_with("AM") && requested_lower.contains("am"))
-                    })
-                    .map(|(_, create)| create)
+                let parameters = SpecificProcessorParameters::from_name_or_key(requested)
                     .ok_or_else(|| {
                         CoreError::invalid(format!("unknown processor type {requested:?}"))
                     })?;
@@ -2682,7 +2674,7 @@ impl Core {
                     Some(value) => value,
                     None => self.loop_enabled.then_some(self.playhead),
                 };
-                let processor_id = self.document.add_processor_at(create(), start_time);
+                let processor_id = self.document.add_processor_at(parameters, start_time);
                 if let Some(end_time) = patch.end_time
                     && let Some(parameters) =
                         self.document.document.processors.get_mut(&processor_id)
@@ -2747,8 +2739,6 @@ impl Core {
 
         if changed {
             self.record_document_change(before);
-        } else {
-            self.bump_generation();
         }
         Ok(json!({
             "processor_id": processor_id,
@@ -3709,6 +3699,21 @@ mod tests {
         assert_eq!(parameters.name, "Renamed");
         assert!(!parameters.enabled);
 
+        // Repeating the identical patch is a no-op: it advances neither the
+        // generation nor undo history.
+        let generation = core.generation;
+        let undo_steps = core.history.undo_len();
+        let unchanged = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: Some(processor_id as usize),
+                patch: json!({ "name": "Renamed", "enabled": false }),
+                generation: Some(generation),
+            })
+            .unwrap();
+        assert_eq!(unchanged["generation"], generation);
+        assert_eq!(core.generation, generation);
+        assert_eq!(core.history.undo_len(), undo_steps);
+
         // AM processors are selectable by display name or shorthand key.
         let am = core
             .execute(CoreCommand::DocumentSetProcessor {
@@ -3733,6 +3738,52 @@ mod tests {
             "both AM requests create processors"
         );
         assert_ne!(am_id, processor_id);
+    }
+
+    #[test]
+    fn processor_type_lookup_rejects_partial_substrings() {
+        let mut core = Core::without_gpu(None);
+        let generation = core.generation;
+        for requested in [
+            "program",
+            "gamma",
+            "FM Demodulator Extra",
+            "amx",
+            "fm-radio",
+        ] {
+            let error = core
+                .execute(CoreCommand::DocumentSetProcessor {
+                    processor_id: None,
+                    patch: json!({ "processor_type": requested }),
+                    generation: None,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(error, CoreError::InvalidArgument { .. }),
+                "expected invalid argument for {requested:?}, got {error:?}"
+            );
+        }
+        assert!(core.document.document.processors.is_empty());
+        assert_eq!(core.generation, generation);
+
+        for (requested, expected) in [
+            ("fm", "FM Demodulator"),
+            ("FM", "FM Demodulator"),
+            ("fm demodulator", "FM Demodulator"),
+            ("am", "AM Demodulator"),
+            ("AM", "AM Demodulator"),
+            ("AM Demodulator", "AM Demodulator"),
+        ] {
+            let added = core
+                .execute(CoreCommand::DocumentSetProcessor {
+                    processor_id: None,
+                    patch: json!({ "processor_type": requested }),
+                    generation: None,
+                })
+                .unwrap();
+            assert_eq!(added["processor"]["type"], expected);
+        }
+        assert_eq!(core.document.document.processors.len(), 6);
     }
 
     #[test]

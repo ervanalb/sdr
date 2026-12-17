@@ -1451,7 +1451,7 @@ mod tests {
         hardware::RawIqSamples,
         processor::{
             Processor,
-            fm::{FmMessage, FmProcessor, FmProcessorParameters},
+            fm::{FmMessage, FmProcessorParameters},
         },
     };
     use num_complex::Complex;
@@ -1884,8 +1884,7 @@ mod tests {
 
         // Solo reference from the start.
         let (solo_sender, solo_receiver) = channel();
-        let solo_processor = FmProcessor::new(
-            &parameters,
+        let solo_processor = parameters.create_demod_processor(
             solo_sender,
             &device,
             &queue,
@@ -1893,7 +1892,7 @@ mod tests {
         );
         let mut solo_engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         solo_engine.set_target_ms(15.0);
-        solo_engine.add_processor(1, None, None, None, Box::new(solo_processor));
+        solo_engine.add_processor(1, None, None, None, solo_processor);
         solo_engine.sync_document(&document, &BTreeSet::new());
         assert!(!solo_engine.advance(&document, &active, &|| false));
         let solo_output = collect_fm_output(&solo_receiver);
@@ -1901,17 +1900,18 @@ mod tests {
         // Engine with the first processor, then a late-joining second one.
         let group = crate::processor::new_processor_group();
         let (first_sender, first_receiver) = channel();
-        let first_processor = FmProcessor::new(&parameters, first_sender, &device, &queue, group);
+        let first_processor =
+            parameters.create_demod_processor(first_sender, &device, &queue, group);
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
-        engine.add_processor(1, None, None, None, Box::new(first_processor));
+        engine.add_processor(1, None, None, None, first_processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
         let first_output = collect_fm_output(&first_receiver);
 
         let (late_sender, late_receiver) = channel();
-        let late_processor = FmProcessor::new(&parameters, late_sender, &device, &queue, group);
-        engine.add_processor(2, None, None, None, Box::new(late_processor));
+        let late_processor = parameters.create_demod_processor(late_sender, &device, &queue, group);
+        engine.add_processor(2, None, None, None, late_processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 

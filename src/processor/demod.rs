@@ -45,30 +45,7 @@ pub const DEFAULT_SQUELCH_DB: f64 = -100.0;
 /// Default squelch hysteresis, in dB.
 pub const DEFAULT_SQUELCH_HYSTERESIS_DB: f64 = 3.0;
 
-/// Which demodulation a channel performs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DemodKind {
-    Fm,
-    Am,
-}
-
-impl DemodKind {
-    /// Display name used for processor types and history entries.
-    pub fn type_name(self) -> &'static str {
-        match self {
-            DemodKind::Fm => "FM Demodulator",
-            DemodKind::Am => "AM Demodulator",
-        }
-    }
-
-    /// Filename prefix for exported audio and IQ data.
-    pub fn file_prefix(self) -> &'static str {
-        match self {
-            DemodKind::Fm => "fm",
-            DemodKind::Am => "am",
-        }
-    }
-}
+use super::ProcessorKind as DemodKind;
 
 /// Demodulator-specific configuration applied to each channel's baseband.
 #[derive(Clone, Copy, Debug)]
@@ -2479,10 +2456,6 @@ impl ProcessorHistory for DemodHistory {
 
     fn name(&self) -> &str {
         self.kind.type_name()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {

@@ -1,26 +1,20 @@
 //! AM demodulator processor parameters and entry points.
 
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::channel;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     audio,
-    document::{ClipDescriptor, ClipId},
     processor::{
-        BatchInput, Processor, ProcessorHistory,
+        Processor, ProcessorHistory, ProcessorKind as DemodKind,
         demod::{
             DEFAULT_SQUELCH_DB, DEFAULT_SQUELCH_HYSTERESIS_DB, DemodChannelParameters,
-            DemodHistory, DemodKind, DemodProcessor, DemodulatorSpec, GainParameters,
+            DemodHistory, DemodProcessor, DemodulatorSpec, GainParameters,
         },
     },
     ui::{duration_drag_value, frequency_drag_value},
     ui_glyphs,
-};
-
-pub use super::demod::{
-    DemodHistory as AmHistory, DemodMessage as AmMessage, DemodTransmission as AmTransmission,
-    DemodTransmissionChunk as AmTransmissionChunk, DemodUi as AmUi,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -58,9 +52,15 @@ impl AmProcessorParameters {
         group: crate::processor::ProcessorGroup,
     ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
         let (sender, receiver) = channel();
-        let processor = AmProcessor::new(self, sender, device, queue, group);
+        let processor = Box::new(DemodProcessor::new(
+            &self.channel_parameters(),
+            sender,
+            device,
+            queue,
+            group,
+        ));
         let history = DemodHistory::new(DemodKind::Am, self.frequency, self.bandwidth, receiver);
-        (Box::new(processor), Box::new(history))
+        (processor, Box::new(history))
     }
 
     pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
@@ -215,56 +215,5 @@ impl Default for AmChannelPresetSettings {
             dc_time_constant: defaults.dc_time_constant,
             target_max_amplitude: defaults.target_max_amplitude,
         }
-    }
-}
-
-/// AM processor driving the shared demodulation engine.
-pub struct AmProcessor {
-    inner: DemodProcessor,
-}
-
-impl AmProcessor {
-    pub fn new(
-        parameters: &AmProcessorParameters,
-        sender: Sender<AmMessage>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        group: crate::processor::ProcessorGroup,
-    ) -> AmProcessor {
-        AmProcessor {
-            inner: DemodProcessor::new(
-                &parameters.channel_parameters(),
-                sender,
-                device,
-                queue,
-                group,
-            ),
-        }
-    }
-}
-
-impl Processor for AmProcessor {
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-
-    fn reset_clip(&mut self, clip_id: ClipId) {
-        self.inner.reset_clip(clip_id);
-    }
-
-    fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
-        self.inner.start_clip(clip_id, descriptor);
-    }
-
-    fn begin_batch(&mut self, clip_id: ClipId, batch: &BatchInput<'_>) {
-        self.inner.begin_batch(clip_id, batch);
-    }
-
-    fn flush_clip(&mut self, clip_id: ClipId) {
-        self.inner.flush_clip(clip_id);
-    }
-
-    fn end_clip(&mut self, clip_id: ClipId) {
-        self.inner.end_clip(clip_id);
     }
 }

@@ -30,10 +30,101 @@ pub fn new_processor_group() -> ProcessorGroup {
     NEXT_PROCESSOR_GROUP.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum SpecificProcessorParameters {
-    Fm(FmProcessorParameters),
-    Am(AmProcessorParameters),
+macro_rules! define_processor_types {
+    ($(
+        $variant:ident($parameters:ty) => ($name:literal, $key:literal),
+    )+) => {
+        /// Identifies one processor type for shared metadata and history.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum ProcessorKind {
+            $( $variant, )+
+        }
+
+        impl ProcessorKind {
+            const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            fn metadata(self) -> (&'static str, &'static str) {
+                match self {
+                    $( Self::$variant => ($name, $key), )+
+                }
+            }
+
+            fn construct(self) -> fn() -> SpecificProcessorParameters {
+                match self {
+                    $( Self::$variant => {
+                        || SpecificProcessorParameters::$variant(<$parameters>::default())
+                    } )+
+                }
+            }
+
+            pub(crate) fn type_name(self) -> &'static str {
+                self.metadata().0
+            }
+
+            /// Stable channel-plan key and export filename prefix.
+            pub(crate) fn file_prefix(self) -> &'static str {
+                self.metadata().1
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum SpecificProcessorParameters {
+            $( $variant($parameters), )+
+        }
+
+        impl SpecificProcessorParameters {
+            fn kind(&self) -> ProcessorKind {
+                match self {
+                    $( Self::$variant(_) => ProcessorKind::$variant, )+
+                }
+            }
+
+            /// Get a list of available processor types
+            pub fn available_types() -> Vec<(&'static str, fn() -> Self)> {
+                ProcessorKind::ALL
+                    .iter()
+                    .map(|&kind| (kind.type_name(), kind.construct()))
+                    .collect()
+            }
+
+            /// Get the display name for this processor type
+            pub fn type_name(&self) -> &'static str {
+                self.kind().type_name()
+            }
+
+            /// Stable shorthand used by the system-wide channel plan file.
+            pub fn type_key(&self) -> &'static str {
+                self.kind().metadata().1
+            }
+
+            /// Construct default parameters for a stable channel-plan type key.
+            pub fn from_type_key(key: &str) -> Option<Self> {
+                ProcessorKind::ALL
+                    .iter()
+                    .copied()
+                    .find(|kind| kind.metadata().1 == key)
+                    .map(|kind| (kind.construct())())
+            }
+
+            /// Construct default parameters from a display name or stable type
+            /// key, matching ASCII case-insensitively.
+            pub fn from_name_or_key(value: &str) -> Option<Self> {
+                ProcessorKind::ALL
+                    .iter()
+                    .copied()
+                    .find(|kind| {
+                        let (name, key) = kind.metadata();
+                        name.eq_ignore_ascii_case(value) || key.eq_ignore_ascii_case(value)
+                    })
+                    .map(|kind| (kind.construct())())
+            }
+        }
+    };
+}
+
+define_processor_types! {
+    Fm(FmProcessorParameters) => ("FM Demodulator", "fm"),
+    Am(AmProcessorParameters) => ("AM Demodulator", "am"),
 }
 
 impl SpecificProcessorParameters {
@@ -54,47 +145,6 @@ impl SpecificProcessorParameters {
         match self {
             SpecificProcessorParameters::Fm(p) => p.draw_setup(ui),
             SpecificProcessorParameters::Am(p) => p.draw_setup(ui),
-        }
-    }
-
-    /// Get a list of available processor types
-    pub fn available_types() -> Vec<(&'static str, fn() -> Self)> {
-        vec![
-            ("FM Demodulator", || {
-                SpecificProcessorParameters::Fm(FmProcessorParameters::default())
-            }),
-            ("AM Demodulator", || {
-                SpecificProcessorParameters::Am(AmProcessorParameters::default())
-            }),
-        ]
-    }
-
-    /// Get the display name for this processor type
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            SpecificProcessorParameters::Fm(_) => "FM Demodulator",
-            SpecificProcessorParameters::Am(_) => "AM Demodulator",
-        }
-    }
-
-    /// Stable shorthand used by the system-wide channel plan file.
-    pub fn type_key(&self) -> &'static str {
-        match self {
-            SpecificProcessorParameters::Fm(_) => "fm",
-            SpecificProcessorParameters::Am(_) => "am",
-        }
-    }
-
-    /// Construct default parameters for a stable channel-plan type key.
-    pub fn from_type_key(key: &str) -> Option<Self> {
-        match key {
-            "fm" => Some(SpecificProcessorParameters::Fm(
-                FmProcessorParameters::default(),
-            )),
-            "am" => Some(SpecificProcessorParameters::Am(
-                AmProcessorParameters::default(),
-            )),
-            _ => None,
         }
     }
 
@@ -247,7 +297,6 @@ pub trait ProcessorHistory {
     fn name(&self) -> &str;
 
     /// Downcast this trait object to Any for type-specific operations
-    fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
@@ -326,6 +375,42 @@ mod tests {
         let am = SpecificProcessorParameters::Am(AmProcessorParameters::default());
         assert_eq!(fm.type_key(), "fm");
         assert_eq!(am.type_key(), "am");
+        assert_eq!(fm.type_name(), "FM Demodulator");
+        assert_eq!(am.type_name(), "AM Demodulator");
+        assert_eq!(
+            SpecificProcessorParameters::available_types()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["FM Demodulator", "AM Demodulator"]
+        );
+        assert_eq!(
+            SpecificProcessorParameters::from_type_key("fm"),
+            Some(fm.clone())
+        );
+        assert_eq!(SpecificProcessorParameters::from_type_key("FM"), None);
+        assert_eq!(SpecificProcessorParameters::from_type_key("program"), None);
+        for (requested, expected) in [
+            ("fm", &fm),
+            ("FM", &fm),
+            ("fm demodulator", &fm),
+            ("am", &am),
+            ("AM", &am),
+            ("AM Demodulator", &am),
+        ] {
+            assert_eq!(
+                SpecificProcessorParameters::from_name_or_key(requested).as_ref(),
+                Some(expected),
+                "lookup for {requested:?}"
+            );
+        }
+        for requested in ["program", "gamma", "fm-radio", "amx"] {
+            assert_eq!(
+                SpecificProcessorParameters::from_name_or_key(requested),
+                None,
+                "lookup for {requested:?}"
+            );
+        }
     }
     #[test]
     fn processing_invalidation_ignores_name_and_start_time() {
