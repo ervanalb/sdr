@@ -2957,7 +2957,6 @@ fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -
         "name": parameters.name,
         "enabled": parameters.enabled,
         "type": parameters.specific_parameters.type_name(),
-        "scope": parameters.specific_parameters.scope().as_str(),
         "associated_clip": parameters.associated_clip,
         "start_time": parameters.start_time,
         "end_time": parameters.end_time,
@@ -4472,7 +4471,6 @@ mod tests {
             .unwrap();
         let processor_id = added["processor_id"].as_u64().unwrap();
         assert_eq!(added["processor"]["start_time"], 42.5);
-        assert_eq!(added["processor"]["scope"], "per-clip");
         assert_eq!(
             core.document.document.processors[&(processor_id as usize)].start_time,
             Some(42.5)

@@ -714,118 +714,10 @@ impl ProcessorPipelineEngine {
         }
     }
 
-    pub fn sync_document(&mut self, document: &Document, reset: bool) {
-        let ProcessorPipelineEngine {
-            device,
-            processors,
-            clips,
-            target_ms,
-            ..
-        } = self;
-        if reset {
-            for entry in processors.values_mut() {
-                entry.processor.reset();
-            }
-            clips.clear();
-            for (clip_id, clip) in &document.clips {
-                let needed = processors.values().any(|p| p.processes(*clip_id));
-                if !needed {
-                    continue;
-                }
-                let start_sample = Self::first_start_sample(processors, clip, *clip_id);
-                let end_sample = Self::stream_end(processors, clip, *clip_id);
-                let mut pipeline = ProcessorClipPipeline::new(
-                    device,
-                    *clip_id,
-                    clip,
-                    *target_ms,
-                    start_sample,
-                    end_sample,
-                );
-                let ids: Vec<_> = processors.keys().copied().collect();
-                for processor_id in ids {
-                    pipeline.attach_processor(processor_id, processors, clip);
-                }
-                clips.insert(*clip_id, pipeline);
-            }
-        } else {
-            let missing: Vec<ClipId> = clips
-                .keys()
-                .filter(|clip_id| !document.clips.contains_key(clip_id))
-                .copied()
-                .collect();
-            for clip_id in missing {
-                if let Some(mut pipeline) = clips.remove(&clip_id) {
-                    for processor_id in pipeline.fm_processors.drain(..) {
-                        if let Some(entry) = processors.get_mut(&processor_id) {
-                            entry.processor.end_clip(clip_id);
-                        }
-                    }
-                    pipeline.replay_pending.clear();
-                }
-            }
-            for (clip_id, clip) in &document.clips {
-                if let Some(pipeline) = clips.get_mut(clip_id) {
-                    pipeline.sync_descriptor(&clip.descriptor);
-                    let ids: Vec<_> = processors.keys().copied().collect();
-                    for processor_id in ids {
-                        pipeline.attach_processor(processor_id, processors, clip);
-                    }
-                } else {
-                    let needed = processors.values().any(|p| p.processes(*clip_id));
-                    if !needed {
-                        continue;
-                    }
-                    let start_sample = Self::first_start_sample(processors, clip, *clip_id);
-                    let end_sample = Self::stream_end(processors, clip, *clip_id);
-                    let mut pipeline = ProcessorClipPipeline::new(
-                        device,
-                        *clip_id,
-                        clip,
-                        *target_ms,
-                        start_sample,
-                        end_sample,
-                    );
-                    let ids: Vec<_> = processors.keys().copied().collect();
-                    for processor_id in ids {
-                        pipeline.attach_processor(processor_id, processors, clip);
-                    }
-                    clips.insert(*clip_id, pipeline);
-                }
-            }
-            for pipeline in clips.values_mut() {
-                let live: Vec<_> = pipeline
-                    .fm_processors
-                    .iter()
-                    .copied()
-                    .filter(|processor_id| processors.contains_key(processor_id))
-                    .collect();
-                pipeline.fm_processors = live;
-                pipeline
-                    .replay_pending
-                    .retain(|processor_id| processors.contains_key(processor_id));
-                pipeline
-                    .ended_processors
-                    .retain(|processor_id| processors.contains_key(processor_id));
-            }
-        }
-
-        for pipeline in clips.values_mut() {
-            pipeline.stream.set_target_ms(*target_ms, device);
-            if let Some(clip) = document.clips.get(&pipeline.clip_id) {
-                pipeline.update_stream_end(processors, clip);
-            }
-        }
-    }
-
-    /// Synchronize one engine of per-clip processors. Only clips in
+    /// Synchronize the per-clip processor streams. Only clips in
     /// `changed_clips` (plus clips added or removed by the document) are
     /// restarted; unchanged clips keep their streams, channels, and outputs.
-    pub fn sync_per_clip_document(
-        &mut self,
-        document: &Document,
-        changed_clips: &BTreeSet<ClipId>,
-    ) {
+    pub fn sync_document(&mut self, document: &Document, changed_clips: &BTreeSet<ClipId>) {
         let ProcessorPipelineEngine {
             device,
             processors,
@@ -1703,7 +1595,7 @@ mod tests {
         let (calls, processor) = mock();
         engine.add_processor(1, None, None, None, processor);
         let document = document_with_samples(descriptor("Clip"), 4, 0.1);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         spectrogram_engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         assert!(!spectrogram_engine.advance(&document, &BTreeSet::new(), &|| false));
@@ -1771,7 +1663,7 @@ mod tests {
         engine.set_target_ms(15.0);
         let (first_calls, first) = mock();
         engine.add_processor(1, None, None, None, first);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
         let first_initial = first_calls.lock().unwrap().clone();
@@ -1784,7 +1676,7 @@ mod tests {
 
         let (second_calls, second) = mock();
         engine.add_processor(2, None, None, None, second);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
         let first_after_replay = first_calls.lock().unwrap().clone();
@@ -1876,7 +1768,7 @@ mod tests {
             }),
         );
         let document = document_with_samples(descriptor("Clip"), 4, 0.1);
-        processor_engine.sync_document(&document, false);
+        processor_engine.sync_document(&document, &BTreeSet::new());
         spectrogram_engine.set_target_ms(15.0);
         spectrogram_engine.sync_document(&document, &BTreeSet::new());
 
@@ -2002,7 +1894,7 @@ mod tests {
         let mut solo_engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         solo_engine.set_target_ms(15.0);
         solo_engine.add_processor(1, None, None, None, Box::new(solo_processor));
-        solo_engine.sync_document(&document, false);
+        solo_engine.sync_document(&document, &BTreeSet::new());
         assert!(!solo_engine.advance(&document, &active, &|| false));
         let solo_output = collect_fm_output(&solo_receiver);
 
@@ -2013,14 +1905,14 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, None, None, Box::new(first_processor));
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
         let first_output = collect_fm_output(&first_receiver);
 
         let (late_sender, late_receiver) = channel();
         let late_processor = FmProcessor::new(&parameters, late_sender, &device, &queue, group);
         engine.add_processor(2, None, None, None, Box::new(late_processor));
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
         let late_output = collect_fm_output(&late_receiver);
@@ -2043,7 +1935,7 @@ mod tests {
         engine.set_target_ms(15.0);
         let start_time = 0.0256; // sample 512 of 1024 at 20 kHz
         engine.add_processor(1, None, Some(start_time), None, processor);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
 
         let calls = calls.lock().unwrap().clone();
@@ -2085,14 +1977,14 @@ mod tests {
         engine.set_target_ms(15.0);
         let (first_calls, first) = mock();
         engine.add_processor(1, None, None, None, first);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
         let first_initial = first_calls.lock().unwrap().clone();
 
         let (second_calls, second) = mock();
         let start_time = 0.0256; // sample 512; processed tail ends at 896
         engine.add_processor(2, None, Some(start_time), None, second);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
         assert_eq!(
@@ -2145,7 +2037,7 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device, queue);
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, None, None, processor);
-        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
         assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
@@ -2153,7 +2045,7 @@ mod tests {
         // Delete clip 1: only clip 1 is removed and reset.
         calls.lock().unwrap().clear();
         document.clips.remove(&1);
-        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.clips.contains_key(&1));
         assert_eq!(engine.clips[&2].stream.processed_samples, 1024);
         {
@@ -2170,7 +2062,7 @@ mod tests {
         Arc::make_mut(document.clips.get_mut(&2).unwrap())
             .descriptor
             .reference_time = 20.0;
-        engine.sync_per_clip_document(&document, &BTreeSet::from([2]));
+        engine.sync_document(&document, &BTreeSet::from([2]));
         {
             let calls = calls.lock().unwrap();
             assert!(calls.contains(&MockCall::ResetClip(2)));
@@ -2258,12 +2150,12 @@ mod tests {
         engine.set_target_ms(15.0);
         let (_first_calls, first) = mock();
         engine.add_processor(1, None, None, None, first);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
 
         let (second_calls, second) = mock();
         engine.add_processor(2, None, None, None, second);
-        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         let after_replay = second_calls.lock().unwrap().clone();
         assert!(
@@ -2279,7 +2171,7 @@ mod tests {
 
         // A later sync must not attach and replay the completed processor
         // again on the finished clip.
-        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         assert_eq!(*second_calls.lock().unwrap(), after_replay);
     }
@@ -2300,7 +2192,7 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device, queue);
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, None, None, processor);
-        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
 
@@ -2308,7 +2200,7 @@ mod tests {
         Arc::make_mut(document.clips.get_mut(&1).unwrap())
             .chunks
             .remove_front(1);
-        engine.sync_per_clip_document(&document, &BTreeSet::new());
+        engine.sync_document(&document, &BTreeSet::new());
         {
             let calls = calls.lock().unwrap();
             assert!(
@@ -2332,7 +2224,7 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, None, Some(0.0256), processor);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         let calls = calls.lock().unwrap().clone();
         let begins: Vec<(u64, f64)> = calls
@@ -2354,7 +2246,7 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device, queue);
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, Some(0.0256), Some(0.0384), processor);
-        engine.sync_document(&document, false);
+        engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         let calls = calls.lock().unwrap().clone();
         let begins: Vec<(u64, f64)> = calls
