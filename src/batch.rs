@@ -16,12 +16,30 @@
 use crate::{
     document::ClipDescriptor,
     hardware::{IqSampleFormat, RawIqSamples},
-    preferences::normalize_processing_batch_target_ms,
+    preferences::{DEFAULT_PROCESSING_BATCH_TARGET_MS, normalize_processing_batch_target_ms},
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Demodulator processing uses a fixed target FFT bin width independent of the
 /// spectrogram settings.
 pub const FM_TARGET_BIN_SIZE: f64 = 2.5e3;
+
+/// Process-wide batch target, stored as `f64` bits so analysis workers can read
+/// it without locking.
+static BATCH_TARGET_MS_BITS: AtomicU64 =
+    AtomicU64::new(DEFAULT_PROCESSING_BATCH_TARGET_MS.to_bits());
+
+/// The configured batch target in milliseconds.
+pub fn processing_batch_target_ms() -> f64 {
+    f64::from_bits(BATCH_TARGET_MS_BITS.load(Ordering::Relaxed))
+}
+
+/// Apply a new batch target to this process. The unified pipeline reads the
+/// value for subsequent batches without resetting processor state.
+pub fn set_processing_batch_target_ms(target_ms: f64) {
+    let target_ms = normalize_processing_batch_target_ms(target_ms);
+    BATCH_TARGET_MS_BITS.store(target_ms.to_bits(), Ordering::Relaxed);
+}
 
 /// Wire/GPU sample format of a clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

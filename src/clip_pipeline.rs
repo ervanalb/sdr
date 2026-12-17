@@ -649,7 +649,7 @@ impl ProcessorPipelineEngine {
             queue,
             processors: BTreeMap::new(),
             clips: BTreeMap::new(),
-            target_ms: crate::processor::fm::processing_batch_target_ms(),
+            target_ms: crate::batch::processing_batch_target_ms(),
         }
     }
 
@@ -965,7 +965,7 @@ impl SpectrogramEngine {
             pipelines: Arc::new(PipelineCache::new()),
             store,
             clips: BTreeMap::new(),
-            target_ms: crate::processor::fm::processing_batch_target_ms(),
+            target_ms: crate::batch::processing_batch_target_ms(),
         }
     }
 

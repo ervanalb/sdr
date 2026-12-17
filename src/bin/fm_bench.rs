@@ -431,7 +431,7 @@ fn station_frequency(descriptor: &ClipDescriptor, index: usize) -> f64 {
 fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) -> String {
     fm_perf::set_enabled(config.perf);
     fm_perf::reset();
-    sdr::processor::fm::set_processing_batch_target_ms(config.batch_target_ms);
+    sdr::batch::set_processing_batch_target_ms(config.batch_target_ms);
 
     let descriptor = &input.descriptor;
     let chunk_seconds = descriptor.chunk_size as f64 / descriptor.sample_rate;

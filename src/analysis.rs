@@ -360,7 +360,7 @@ impl Analysis {
             return Err(error);
         }
 
-        let target_ms = crate::processor::fm::processing_batch_target_ms();
+        let target_ms = crate::batch::processing_batch_target_ms();
         if self.forwarded_generation == Some(generation)
             && self.forwarded_epoch == self.epoch.current()
             && self.forwarded_target_ms == Some(target_ms)
@@ -492,7 +492,7 @@ impl Analysis {
         if let AnalysisStatus::Failed(error) = self.worker_status() {
             return Err(error);
         }
-        let target_ms = crate::processor::fm::processing_batch_target_ms();
+        let target_ms = crate::batch::processing_batch_target_ms();
         let unchanged = self.forwarded_generation == Some(generation)
             && self.forwarded_epoch == self.epoch.current()
             && self.forwarded_target_ms == Some(target_ms)

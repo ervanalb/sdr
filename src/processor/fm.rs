@@ -19,7 +19,7 @@ use crate::{
 pub use super::demod::{
     CHANNEL_MARGIN, DemodHistory as FmHistory, DemodMessage as FmMessage,
     DemodTransmission as FmTransmission, DemodTransmissionChunk as FmTransmissionChunk,
-    DemodUi as FmUi, processing_batch_target_ms, set_processing_batch_target_ms,
+    DemodUi as FmUi,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

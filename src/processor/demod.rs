@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, HashMap, btree_map::Entry},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
         mpsc::{Receiver, Sender},
     },
 };
@@ -40,23 +39,6 @@ const AUDIO_CUTOFF_FREQ: f64 = 22e3;
 /// not change the channel's sample rate. It must be a power of two for
 /// [`RealStft`].
 const DEMOD_CHUNK: usize = 1024;
-
-/// System-wide processing cadence target, in microseconds. Sources of truth
-/// for the default and bounds live in [`crate::preferences`]; the unified
-/// clip pipeline reads this value when forming 15 ms input batches.
-static BATCH_TARGET_MICROS: AtomicU64 = AtomicU64::new(15_000);
-
-/// The configured batch target in milliseconds.
-pub fn processing_batch_target_ms() -> f64 {
-    BATCH_TARGET_MICROS.load(Ordering::Relaxed) as f64 / 1_000.0
-}
-
-/// Apply a new batch target to this process. The unified pipeline picks the
-/// value up for subsequent batches without resetting processor state.
-pub fn set_processing_batch_target_ms(target_ms: f64) {
-    let target_ms = crate::preferences::normalize_processing_batch_target_ms(target_ms);
-    BATCH_TARGET_MICROS.store((target_ms * 1_000.0).round() as u64, Ordering::Relaxed);
-}
 
 /// Default energy squelch threshold, in dB.
 pub const DEFAULT_SQUELCH_DB: f64 = -100.0;
