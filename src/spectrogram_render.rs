@@ -20,7 +20,11 @@
 
 use crate::document::{Clip, ClipId};
 use crate::hardware::RawIqSamples;
-use crate::spectrogram_config::{F32_BYTES, batch_grouping};
+use crate::spectrogram_config::{
+    ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE, ADAPTIVE_LOW_QUANTILE,
+    ADAPTIVE_QUANTILE_BINS, F32_BYTES, MIN_FFT_SIZE, batch_grouping,
+};
+use crate::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB};
 use num_complex::Complex;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -37,13 +41,6 @@ const MIN_DIMENSION: u32 = 96;
 const MAX_COMPUTED_CELLS: u64 = 1 << 29;
 /// Upper bound on samples kept per time-decimated display row set.
 const MAX_STORED_ROWS: usize = 4096;
-
-/// Matches `DocumentGraphics`' adaptive display range.
-const DB_FLOOR: f32 = -140.0;
-const DB_CEILING: f32 = 0.0;
-const LOW_QUANTILE: f32 = 0.1;
-const HIGH_QUANTILE: f32 = 0.999;
-const QUANTILE_BINS: usize = 64;
 
 /// A request to render one clip to a PNG.
 #[derive(Clone, Debug)]
@@ -129,9 +126,9 @@ pub fn render_clip_png(
     }
     let fft_size = descriptor.fft_size;
     let averaging_count = descriptor.averaging_count.max(1);
-    if fft_size < 4 || !fft_size.is_power_of_two() {
+    if fft_size < MIN_FFT_SIZE || !fft_size.is_power_of_two() {
         return Err(RenderError::InvalidSettings(format!(
-            "FFT size {fft_size} must be a power of two and at least 4"
+            "FFT size {fft_size} must be a power of two and at least {MIN_FFT_SIZE}"
         )));
     }
 
@@ -758,29 +755,29 @@ fn resample_row(raw: &[f32], map: &[BinSample], out: &mut [f32]) {
     }
 }
 
-/// Adaptive dB levels using the same 64-bin histogram quantiles as the
-/// classic path's `RowQuantiles` configuration.
+/// Adaptive dB levels using the same histogram quantiles as the live path's
+/// `RowQuantiles` configuration.
 fn adaptive_db_range(stored: &[Vec<f32>]) -> (f32, f32) {
-    let mut histogram = [0u64; QUANTILE_BINS];
-    let span = DB_CEILING - DB_FLOOR;
+    let mut histogram = [0u64; ADAPTIVE_QUANTILE_BINS];
+    let span = ADAPTIVE_DB_CEILING - ADAPTIVE_DB_FLOOR;
     let mut total = 0u64;
     for row in stored {
         for &power in row {
             let db = 10.0 * power.max(1e-30).log10();
-            let normalized = ((db - DB_FLOOR) / span).clamp(0.0, 0.999_999_94);
-            let bin = (normalized * QUANTILE_BINS as f32) as usize;
-            histogram[bin.min(QUANTILE_BINS - 1)] += 1;
+            let normalized = ((db - ADAPTIVE_DB_FLOOR) / span).clamp(0.0, 0.999_999_94);
+            let bin = (normalized * ADAPTIVE_QUANTILE_BINS as f32) as usize;
+            histogram[bin.min(ADAPTIVE_QUANTILE_BINS - 1)] += 1;
             total += 1;
         }
     }
 
     if total == 0 {
-        return (-100.0, -20.0);
+        return (DEFAULT_MIN_DB, DEFAULT_MAX_DB);
     }
-    let low_target = ((LOW_QUANTILE * total as f32).ceil() as u64).max(1);
-    let high_target = ((HIGH_QUANTILE * total as f32).ceil() as u64).max(1);
-    let mut low_bin = QUANTILE_BINS - 1;
-    let mut high_bin = QUANTILE_BINS - 1;
+    let low_target = ((ADAPTIVE_LOW_QUANTILE * total as f32).ceil() as u64).max(1);
+    let high_target = ((ADAPTIVE_HIGH_QUANTILE * total as f32).ceil() as u64).max(1);
+    let mut low_bin = ADAPTIVE_QUANTILE_BINS - 1;
+    let mut high_bin = ADAPTIVE_QUANTILE_BINS - 1;
     let mut cumulative = 0u64;
     let mut found_low = false;
     for (bin, &count) in histogram.iter().enumerate() {
@@ -794,9 +791,11 @@ fn adaptive_db_range(stored: &[Vec<f32>]) -> (f32, f32) {
             break;
         }
     }
-    let bin_width = span / QUANTILE_BINS as f32;
-    let min_db = (DB_FLOOR + (low_bin as f32 + 0.5) * bin_width).clamp(DB_FLOOR, DB_CEILING);
-    let max_db = (DB_FLOOR + (high_bin as f32 + 0.5) * bin_width).clamp(DB_FLOOR, DB_CEILING);
+    let bin_width = span / ADAPTIVE_QUANTILE_BINS as f32;
+    let min_db = (ADAPTIVE_DB_FLOOR + (low_bin as f32 + 0.5) * bin_width)
+        .clamp(ADAPTIVE_DB_FLOOR, ADAPTIVE_DB_CEILING);
+    let max_db = (ADAPTIVE_DB_FLOOR + (high_bin as f32 + 0.5) * bin_width)
+        .clamp(ADAPTIVE_DB_FLOOR, ADAPTIVE_DB_CEILING);
     if max_db - min_db < 1.0 {
         (min_db, min_db + 1.0)
     } else {
@@ -1382,7 +1381,7 @@ mod tests {
     fn adaptive_range_uses_quantiles() {
         let stored = vec![vec![1e-10, 1e-6, 1e-3, 1.0]];
         let (min, max) = adaptive_db_range(&stored);
-        assert!(min >= DB_FLOOR && max <= DB_CEILING);
+        assert!(min >= ADAPTIVE_DB_FLOOR && max <= ADAPTIVE_DB_CEILING);
         assert!(max > min);
     }
 

@@ -21,7 +21,9 @@ use crate::{
     batch::IqFormat,
     document::{ClipDescriptor, ClipId},
     spectrogram_config::{
-        ClipMemory, F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT, TILE_POWER_BYTES,
+        ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE,
+        ADAPTIVE_LEVEL_SMOOTHING_TIME_CONSTANT_SECONDS, ADAPTIVE_LOW_QUANTILE, ClipMemory,
+        F32_BYTES, LEVEL_BUFFER_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT, TILE_POWER_BYTES,
         steady_bytes_per_second, tile_bytes,
     },
     spectrogram_levels::{SpectrogramLevels, SpectrogramLevelsPipeline},
@@ -35,12 +37,6 @@ use wgpu::{Buffer, BufferUsages, Device, Queue};
 use wgpu_sdr::{
     RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, TypedBufferSlice,
 };
-
-const MIN_QUANTILE: f32 = 0.1;
-const MAX_QUANTILE: f32 = 0.999;
-const MIN_MAX_TIME_CONSTANT: f64 = 1.;
-const DB_FLOOR: f32 = -140.0;
-const DB_CEILING: f32 = 0.0;
 
 /// Display-row index corresponding to `start_index`, so a rebuilt clip keeps
 /// its original time range even after older chunks have expired.
@@ -182,7 +178,7 @@ impl SpectrogramStore {
 pub(crate) struct PipelineCache {
     averagers: RefCell<HashMap<usize, SpectrumAverager>>,
     quantiles: RefCell<Option<RowQuantiles>>,
-    levels: RefCell<HashMap<u32, Arc<SpectrogramLevelsPipeline>>>,
+    levels: RefCell<HashMap<(u32, u32, u32), Arc<SpectrogramLevelsPipeline>>>,
     spectrograms_i8: RefCell<HashMap<usize, Arc<SpectrogramPipelines<i8>>>>,
     spectrograms_f32: RefCell<HashMap<usize, Arc<SpectrogramPipelines<f32>>>>,
     spectrograms_i16: RefCell<HashMap<(usize, u32), Arc<SpectrogramPipelines<i16>>>>,
@@ -216,14 +212,26 @@ impl PipelineCache {
         }
         #[cfg(test)]
         self.built.set(self.built.get() + 1);
-        let created = RowQuantiles::new(device, MIN_QUANTILE, MAX_QUANTILE, DB_FLOOR, DB_CEILING)
-            .expect("Could not create row quantiles processor");
+        let created = RowQuantiles::new(
+            device,
+            ADAPTIVE_LOW_QUANTILE,
+            ADAPTIVE_HIGH_QUANTILE,
+            ADAPTIVE_DB_FLOOR,
+            ADAPTIVE_DB_CEILING,
+        )
+        .expect("Could not create row quantiles processor");
         *quantiles = Some(created.clone());
         created
     }
 
-    fn levels(&self, device: &Device, alpha: f32) -> Arc<SpectrogramLevelsPipeline> {
-        let key = alpha.to_bits();
+    fn levels(
+        &self,
+        device: &Device,
+        alpha: f32,
+        db_floor: f32,
+        db_ceiling: f32,
+    ) -> Arc<SpectrogramLevelsPipeline> {
+        let key = (alpha.to_bits(), db_floor.to_bits(), db_ceiling.to_bits());
         let mut levels = self.levels.borrow_mut();
         if let Some(pipeline) = levels.get(&key) {
             return Arc::clone(pipeline);
@@ -231,7 +239,7 @@ impl PipelineCache {
         #[cfg(test)]
         self.built.set(self.built.get() + 1);
         let pipeline = Arc::new(SpectrogramLevelsPipeline::new(
-            device, alpha, DB_FLOOR, DB_CEILING,
+            device, alpha, db_floor, db_ceiling,
         ));
         levels.insert(key, Arc::clone(&pipeline));
         pipeline
@@ -459,12 +467,20 @@ impl SpectrogramPipeline {
         let frames_per_row = descriptor.averaging_count.max(1);
         let row_period = frames_per_row as f64 * hop / descriptor.sample_rate;
         let next_row = initial_row(&descriptor, start_index);
-        let min_max_alpha = (row_period / (MIN_MAX_TIME_CONSTANT + row_period)) as f32;
+        let min_max_alpha =
+            (row_period / (ADAPTIVE_LEVEL_SMOOTHING_TIME_CONSTANT_SECONDS + row_period)) as f32;
 
         let averager = pipelines.averager(device, frames_per_row);
         let quantiles = pipelines.quantiles(device);
-        let levels =
-            SpectrogramLevels::with_pipeline(device, &pipelines.levels(device, min_max_alpha));
+        let levels = SpectrogramLevels::with_pipeline(
+            device,
+            &pipelines.levels(
+                device,
+                min_max_alpha,
+                ADAPTIVE_DB_FLOOR,
+                ADAPTIVE_DB_CEILING,
+            ),
+        );
 
         let mut pipeline = SpectrogramPipeline {
             device: device.clone(),
@@ -923,14 +939,10 @@ impl SpectrogramPipeline {
     }
 }
 
-const LEVEL_BUFFER_BYTES: u64 = 4 * F32_BYTES;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spectrogram_config::{
-        LEVEL_BUFFER_BYTES as CONFIG_LEVEL_BUFFER_BYTES, working_buffer_bytes,
-    };
+    use crate::spectrogram_config::working_buffer_bytes;
 
     fn descriptor() -> ClipDescriptor {
         ClipDescriptor {
@@ -971,7 +983,6 @@ mod tests {
         // Configuration memory helper remains a lower-bound estimate, not a
         // duplicate allocation of the processor stream's input buffer.
         assert!(working_buffer_bytes(8192, 2) > 0);
-        let _ = CONFIG_LEVEL_BUFFER_BYTES;
     }
 
     #[test]

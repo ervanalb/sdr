@@ -17,7 +17,7 @@ use crate::{
     chunked_deque::ChunkedDeque,
     document::{Chunk, Clip, ClipDescriptor},
     hardware::RawIqSamples,
-    spectrogram_config::{SpectrogramTargets, resolve_for_device},
+    spectrogram_config::{MIN_FFT_SIZE, SpectrogramTargets, resolve_for_device},
 };
 use num_complex::Complex;
 use std::fmt;
@@ -125,9 +125,9 @@ pub fn convert_clip(
         )));
     }
     let fft_size = request.fft_size;
-    if fft_size < 4 || !fft_size.is_power_of_two() {
+    if fft_size < MIN_FFT_SIZE || !fft_size.is_power_of_two() {
         return Err(ConvertError::InvalidSettings(format!(
-            "STFT size {fft_size} must be a power of two at least 4"
+            "STFT size {fft_size} must be a power of two at least {MIN_FFT_SIZE}"
         )));
     }
 

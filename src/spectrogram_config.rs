@@ -32,6 +32,21 @@ pub const QUANTILE_VALUES_PER_GROUP: u64 = 2;
 /// min/max values. See [`crate::spectrogram_levels`].
 pub const LEVEL_BUFFER_BYTES: u64 = 4 * F32_BYTES;
 
+/// Lowest dB value in the adaptive display-level histogram.
+pub const ADAPTIVE_DB_FLOOR: f32 = -140.0;
+/// Highest dB value in the adaptive display-level histogram.
+pub const ADAPTIVE_DB_CEILING: f32 = 0.0;
+/// Low quantile reported by the adaptive display-level estimate.
+pub const ADAPTIVE_LOW_QUANTILE: f32 = 0.1;
+/// High quantile reported by the adaptive display-level estimate.
+pub const ADAPTIVE_HIGH_QUANTILE: f32 = 0.999;
+/// Histogram bins in the adaptive dB quantile estimate; matches the
+/// `RowQuantiles` workgroup histogram width.
+pub const ADAPTIVE_QUANTILE_BINS: usize = 64;
+/// Time constant in seconds used to derive the display-level smoothing
+/// coefficient from a row period.
+pub const ADAPTIVE_LEVEL_SMOOTHING_TIME_CONSTANT_SECONDS: f64 = 1.0;
+
 /// Errors from validating explicit per-clip spectrogram settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpectrogramSettingError {

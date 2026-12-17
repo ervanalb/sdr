@@ -3,7 +3,7 @@ use crate::{
     document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
     format::format_freq_compact,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
-    ui::{Viewport, optional_duration_drag_value, paint_elided_text},
+    ui::{CLIP_NAME_BAR_HEIGHT, Viewport, optional_duration_drag_value, paint_elided_text},
     ui_glyphs,
 };
 use std::{
@@ -15,7 +15,7 @@ type ProcessorInstanceId = usize;
 
 /// Height of the processor band's header bar, in screen pixels. The bar is the
 /// band's only drag target and matches the clip name bar's height.
-const BAND_HEADER_HEIGHT: f32 = 20.0;
+const BAND_HEADER_HEIGHT: f32 = CLIP_NAME_BAR_HEIGHT;
 /// Width of each explicit bandwidth-resize grip at the header's ends. Grips are
 /// capped to a third of the header width so a short header still has a retune
 /// region between them.
