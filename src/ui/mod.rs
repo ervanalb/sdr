@@ -1,3 +1,5 @@
+pub mod canvas;
+
 use crate::format::{
     duration_unit_scale, format_duration_compact, format_duration_significant, format_freq_compact,
     format_freq_significant, format_frequency_delta, frequency_unit_scale, parse_duration,

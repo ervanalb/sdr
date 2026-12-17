@@ -1,25 +1,25 @@
-use egui::epaint::MarginF32;
-use egui::vec2;
-use sdr::analysis::Analysis;
-use sdr::band_info::BandsInfo;
-use sdr::box_select::{
+use crate::analysis::Analysis;
+use crate::band_info::BandsInfo;
+use crate::box_select::{
     box_selection_from_document_corners, clip_box_bounds_from_document_corners,
     clips_in_box_selection,
 };
-use sdr::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
-use sdr::clip_convert::ConvertPrefill;
-use sdr::document::{ActiveDocument, ClipDescriptor, ClipId};
-use sdr::document_graphics::DocumentGraphics;
-use sdr::format::{
+use crate::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
+use crate::clip_convert::ConvertPrefill;
+use crate::document::{ActiveDocument, ClipDescriptor, ClipId};
+use crate::document_graphics::DocumentGraphics;
+use crate::format::{
     format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
     parse_duration, parse_frequency_delta,
 };
-use sdr::hardware::HardwareParams;
-use sdr::processor_graphics::ProcessorGraphics;
-use sdr::ui::{Viewport, paint_elided_text};
+use crate::hardware::HardwareParams;
+use crate::processor_graphics::ProcessorGraphics;
+use crate::ui::{Viewport, paint_elided_text};
+use egui::epaint::MarginF32;
+use egui::vec2;
 use std::sync::Arc;
 
-use sdr::core::LOOP_LENGTH;
+use crate::core::LOOP_LENGTH;
 
 const SCROLL_SPEED: f32 = 1.0;
 const WHEEL_ZOOM_SPEED: f32 = 1.0;
@@ -468,7 +468,7 @@ fn box_overlay_for_drag(
     bounds: egui::Rect,
     clip_to: egui::Rect,
 ) -> Option<BoxOverlay> {
-    let eps = sdr::box_select::BOX_SELECT_AXIS_EPSILON_PX;
+    let eps = crate::box_select::BOX_SELECT_AXIS_EPSILON_PX;
     let width = (current.x - start.x).abs();
     let height = (current.y - start.y).abs();
     let height_only = width < eps;
@@ -535,7 +535,7 @@ fn box_selection_from_drag(
     end: egui::Pos2,
     viewport: &Viewport,
     figure_rect: egui::Rect,
-) -> Option<sdr::box_select::BoxSelection> {
+) -> Option<crate::box_select::BoxSelection> {
     let start_time = viewport.canvas_x(start.x - figure_rect.left());
     let end_time = viewport.canvas_x(end.x - figure_rect.left());
     let start_frequency = viewport.canvas_y(start.y - figure_rect.top());
@@ -2172,7 +2172,7 @@ pub fn ui(
             let head_bar_hovered = head_bar_response
                 .as_ref()
                 .is_some_and(|response| response.hovered());
-            if sdr::document_graphics::clip_keeps_hover(
+            if crate::document_graphics::clip_keeps_hover(
                 focus_response.hovered() || overlay.band_hovered,
                 head_bar_hovered,
                 is_being_dragged,
@@ -2830,9 +2830,9 @@ mod tests {
     fn insert_clip(document: &mut ActiveDocument, clip_id: usize) {
         document.document.clips.insert(
             clip_id,
-            Arc::new(sdr::document::Clip {
+            Arc::new(crate::document::Clip {
                 descriptor: drag_original(),
-                chunks: sdr::chunked_deque::ChunkedDeque::new(),
+                chunks: crate::chunked_deque::ChunkedDeque::new(),
             }),
         );
     }
@@ -3069,7 +3069,7 @@ mod tests {
 
         // The unit-aware parser output feeds the same delta field: -250 kHz
         // entered as text is the same commit value.
-        let parsed = sdr::format::parse_frequency_delta("-250 kHz").expect("parses");
+        let parsed = crate::format::parse_frequency_delta("-250 kHz").expect("parses");
         let frequency_from_text = drag_commit_value(&drag_state(Some(DragAxis::Frequency), parsed))
             .expect("parsed delta commits");
         assert_eq!(frequency_from_text, frequency);
