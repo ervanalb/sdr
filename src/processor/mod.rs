@@ -30,29 +30,6 @@ pub fn new_processor_group() -> ProcessorGroup {
     NEXT_PROCESSOR_GROUP.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Whether a processor's output is scoped to each clip or spans the timeline.
-///
-/// This is an immutable property of the processor type, not a user-editable
-/// document field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessorScope {
-    /// Output is produced independently per clip. Unrelated clip changes do
-    /// not invalidate this processor's output for other clips.
-    PerClip,
-    /// Output spans the timeline. Any timeline edit re-runs the processor over
-    /// all data from the oldest edit onward.
-    Global,
-}
-
-impl ProcessorScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ProcessorScope::PerClip => "per-clip",
-            ProcessorScope::Global => "global",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SpecificProcessorParameters {
     Fm(FmProcessorParameters),
@@ -60,14 +37,6 @@ pub enum SpecificProcessorParameters {
 }
 
 impl SpecificProcessorParameters {
-    /// Scope of this processor type. Immutable per processor type.
-    pub fn scope(&self) -> ProcessorScope {
-        match self {
-            SpecificProcessorParameters::Fm(_) => ProcessorScope::PerClip,
-            SpecificProcessorParameters::Am(_) => ProcessorScope::PerClip,
-        }
-    }
-
     pub fn create_instance(
         &self,
         device: &wgpu::Device,
@@ -352,11 +321,9 @@ mod tests {
         );
     }
     #[test]
-    fn processor_scopes_are_per_clip_and_immutable() {
+    fn processor_type_keys_are_stable() {
         let fm = SpecificProcessorParameters::Fm(FmProcessorParameters::default());
         let am = SpecificProcessorParameters::Am(AmProcessorParameters::default());
-        assert_eq!(fm.scope(), ProcessorScope::PerClip);
-        assert_eq!(am.scope(), ProcessorScope::PerClip);
         assert_eq!(fm.type_key(), "fm");
         assert_eq!(am.type_key(), "am");
     }
