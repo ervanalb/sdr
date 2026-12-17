@@ -5,22 +5,17 @@ use std::sync::mpsc::{Sender, channel};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    document::{ClipDescriptor, ClipId},
     processor::{
-        BatchInput, Processor, ProcessorHistory,
+        Processor, ProcessorHistory, ProcessorKind as DemodKind,
         demod::{
             DEFAULT_SQUELCH_DB, DEFAULT_SQUELCH_HYSTERESIS_DB, DemodChannelParameters,
-            DemodHistory, DemodKind, DemodProcessor, DemodulatorSpec,
+            DemodHistory, DemodMessage, DemodProcessor, DemodulatorSpec,
         },
     },
     ui::frequency_drag_value,
 };
 
-pub use super::demod::{
-    CHANNEL_MARGIN, DemodHistory as FmHistory, DemodMessage as FmMessage,
-    DemodTransmission as FmTransmission, DemodTransmissionChunk as FmTransmissionChunk,
-    DemodUi as FmUi,
-};
+pub use super::demod::DemodMessage as FmMessage;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FmProcessorParameters {
@@ -49,9 +44,27 @@ impl FmProcessorParameters {
         group: crate::processor::ProcessorGroup,
     ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
         let (sender, receiver) = channel();
-        let processor = FmProcessor::new(self, sender, device, queue, group);
+        let processor = self.create_demod_processor(sender, device, queue, group);
         let history = DemodHistory::new(DemodKind::Fm, self.frequency, self.bandwidth, receiver);
-        (Box::new(processor), Box::new(history))
+        (processor, Box::new(history))
+    }
+
+    /// Build the shared demodulation engine for these FM parameters with the
+    /// given transmission sender.
+    pub(crate) fn create_demod_processor(
+        &self,
+        sender: Sender<DemodMessage>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        group: crate::processor::ProcessorGroup,
+    ) -> Box<dyn Processor> {
+        Box::new(DemodProcessor::new(
+            &self.channel_parameters(),
+            sender,
+            device,
+            queue,
+            group,
+        ))
     }
 
     pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
@@ -152,56 +165,5 @@ impl Default for FmChannelPresetSettings {
             squelch_db: defaults.squelch_db,
             squelch_hysteresis_db: defaults.squelch_hysteresis_db,
         }
-    }
-}
-
-/// FM processor driving the shared demodulation engine.
-pub struct FmProcessor {
-    inner: DemodProcessor,
-}
-
-impl FmProcessor {
-    pub fn new(
-        parameters: &FmProcessorParameters,
-        sender: Sender<FmMessage>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        group: crate::processor::ProcessorGroup,
-    ) -> FmProcessor {
-        FmProcessor {
-            inner: DemodProcessor::new(
-                &parameters.channel_parameters(),
-                sender,
-                device,
-                queue,
-                group,
-            ),
-        }
-    }
-}
-
-impl Processor for FmProcessor {
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-
-    fn reset_clip(&mut self, clip_id: ClipId) {
-        self.inner.reset_clip(clip_id);
-    }
-
-    fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
-        self.inner.start_clip(clip_id, descriptor);
-    }
-
-    fn begin_batch(&mut self, clip_id: ClipId, batch: &BatchInput<'_>) {
-        self.inner.begin_batch(clip_id, batch);
-    }
-
-    fn flush_clip(&mut self, clip_id: ClipId) {
-        self.inner.flush_clip(clip_id);
-    }
-
-    fn end_clip(&mut self, clip_id: ClipId) {
-        self.inner.end_clip(clip_id);
     }
 }
