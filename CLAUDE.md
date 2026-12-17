@@ -32,7 +32,7 @@ the checked-in source of truth for the MCP tool surface.
   compile or encode superseded behavior, but do not add new coverage for
   layout, drawing, or interaction changes.
 - Whenever implementing a UI element to pick a time or frequency, use the
-  custom unit-aware widgets in `src/ui.rs` (`frequency_drag_value` /
+  custom unit-aware widgets in `src/ui/mod.rs` (`frequency_drag_value` /
   `frequency_delta_drag_value` and `duration_drag_value` /
   `duration_delta_drag_value`) instead of raw sliders or numeric fields.
 - Every automated GUI interaction must be self-contained: use
@@ -83,49 +83,62 @@ headless. `[profile.dev] opt-level = 3` makes debug builds comparatively heavy.
 
 ### Core drive model
 
-`Core` (`src/core.rs:365`) is the frontend-agnostic owner of the hardware
-source, `ActiveDocument`, `Analysis`, preferences, playhead/playback state, the
-GUI viewport, and revision counters. It is synchronous and single-threaded (not
-`Send`). Every frontend drives it through `tick_at` (`src/core.rs:489`), which
+`Core` (`src/core.rs`) is the frontend-agnostic owner of the hardware source,
+`ActiveDocument`, `Analysis`, preferences, playhead/playback state, the GUI
+viewport, and revision counters. It is synchronous and single-threaded (not
+`Send`). Every frontend drives it through `tick_at` (`Core::tick_at`), which
 runs in this order: hardware poll → recording/document feed → playhead advance
 → document update → generation bump if the clip count changed → analysis
 processing → loop expiry.
 
 - GUI: eframe calls one `core.tick()` per frame (`src/bin/main.rs`).
 - Headless: a loop of `drain_commands` + tick + sleep (`src/bin/headless.rs`).
-  Tick cadence is 5 ms while recording and 20 ms idle (`src/core.rs:43`).
+  Tick cadence is 5 ms while recording and 20 ms idle (`RECORDING_TICK` and
+  `IDLE_TICK` in `src/core.rs`).
 - MCP runs on a separate thread and never touches `Core`. It sends
   `CoreCommand` values through `CoreHandle::call`; the owner executes them in
-  `drain_commands` (`src/core.rs:346`). A timed-out/cancelled command is not
+  `drain_commands` (`src/core.rs`). A timed-out/cancelled command is not
   applied late; the caller is told the outcome is unknown and must re-query.
+  `drain_commands` routes queued commands through `Core::execute_queued`,
+  which applies the GUI/MCP concurrency policy; direct `Core::execute` calls
+  from the owning frontend are human actions and bypass that guard.
+- System preferences are validated, normalized, applied, and persisted through
+  `Core::set_preferences`; both the GUI and MCP use that path.
 
-`Analysis` (`src/analysis.rs:389`) owns the GPU worker thread, a
-`ProcessingEpoch`, and cursors. The owner bumps the epoch when a change
-invalidates history; the worker checks it at chunk boundaries and before
-flushes, abandons stale work without submitting, then restarts from the newest
-snapshot. Cursors are per-clip (`Before`/`Index`/`After`) plus a shared
-preprocessor cursor and private per-processor cursors. Deleted/expired clips,
-descriptor changes, non-continuation edits, and late-added processors force
-restarts (a new processor owes a catch-up pass from the document start).
+`Analysis` (`src/analysis.rs`) owns a processing worker, an optional
+independent spectrogram worker, a shared `ProcessingEpoch`, and worker
+progress. The processing worker runs `ProcessorPipelineEngine`
+(`src/clip_pipeline.rs`) over per-clip processor streams; the spectrogram
+worker runs `SpectrogramEngine` and publishes `ClipGraphics` views into the
+shared `SpectrogramStore` that the GUI reads. The owner bumps the epoch when a
+change invalidates history; workers check it between batches and abandon stale
+snapshots or work without submitting, then continue from the newest snapshot.
+Document changes are classified once in `analysis.rs`: unchanged clips and
+forward expiry trims with matching overlap keep stream state, while descriptor
+or content discontinuities, removed clips, and late-added processors restart or
+catch up. Late-joining channels replay the retained span rather than re-running
+the whole clip.
 
 ### Documents and IDs
 
-`ActiveDocument` (`src/document.rs:710`) wraps `Document` (BTreeMaps of
-`Arc<Clip>` and processor parameters) plus runtime state: active clips,
-spectrogram targets, id factories, recording bookkeeping. Clips are
-copy-on-write via `Arc::make_mut`, so document snapshots cloned to the analysis
-worker share unchanged clips.
+`ActiveDocument` (`src/document.rs`) wraps `Document` (BTreeMaps of `Arc<Clip>`
+and processor parameters) plus runtime state: active clips, spectrogram
+targets, id factories, recording bookkeeping. Clips are copy-on-write via
+`Arc::make_mut`, so document snapshots cloned to the analysis worker share
+unchanged clips.
 
 - Chunks live in `ChunkedDeque<Chunk>` (`src/chunked_deque.rs`): fixed 256-slot
   arrays addressed by logical `isize` indices. `ClipDescriptor.chunk_size`
   (hardware samples per chunk) is unrelated to that internal 256.
-- Clip/processor/recording/stream IDs are document-scoped monotonic `u64`s;
-  the loader rejects IDs above 2^24. A recording is live based on an `Rc`
-  canary, not on map membership.
+- Clip, processor, and recording IDs are document-scoped monotonic `usize` IDs;
+  the document loader rejects IDs above 2^24. Hardware receive-stream IDs
+  (`StreamId`) come from the hardware source. A recording is live based on an
+  `Rc` canary, not on map membership.
 - `generation` is the structural revision authority: every structural edit
-  bumps it exactly once. MCP writes carry it; a mismatch returns
-  `stale_document`. `document_epoch` bumps only when the document is replaced
-  (IDs restart), and frontends reset per-document UI state on it.
+  bumps it exactly once, and no-op edits do not advance it. MCP writes carry
+  it; a mismatch returns `stale_document`. `document_epoch` bumps only when the
+  document is replaced (IDs restart), and frontends reset per-document UI state
+  on it.
 - Document format v2 is a 16-byte header (`"SDR\0"`, version 2, flags/length)
   followed by a postcard payload, written atomically via temp file + fsync +
   rename. v1 is legacy bincode with three probed layouts. Preferences and
@@ -133,42 +146,51 @@ worker share unchanged clips.
 
 ### Processors and GPU work
 
-The `Processor` trait (`src/processor/mod.rs:161`) owns parameter
-recombination and per-processor history. Instances are recreated when
-type-specific parameters or the associated clip change; name/enabled changes
-keep state. A disabled processor has no instance and never reports idle.
+The `Processor` trait (`src/processor/mod.rs`) owns the per-clip GPU lifecycle
+(`start_clip`, `begin_batch`, `flush_clip`, `reset`, `reset_clip`,
+`end_clip`); `ProcessorHistory` and `ProcessorUi` supply per-type history and
+UI. Processor type metadata (display name, stable key, and default
+constructor) comes from one macro table in `src/processor/mod.rs`. Instances
+are recreated when `specific_parameters`, `associated_clip`, `start_time`, or
+`end_time` change; name and enabled changes keep state. A disabled processor
+has no instance and never reports idle.
 
-The FM chain (`src/processor/fm.rs`) is STFT → per-channel work → ISTFT /
-resample. All channels attached to a processor group and clip share one
-front-end STFT through a `ClipChain` registry; batches are whole FFT frames
-sized by `processing_batch_target_ms` (default 15 ms, clamped 5–200), with one
-queue submission per batch. Late-joining channels replay a bounded retained
-span rather than re-running the whole clip.
+The demodulation chain (`src/processor/demod.rs`, configured by parameter
+types in `fm.rs` and `am.rs`) is STFT → per-channel work → ISTFT / resample.
+All channels attached to a processor group and clip share one front-end STFT
+through a `ClipChain` registry; batches are whole FFT frames sized by
+`processing_batch_target_ms` (state owned by `src/batch.rs`; default 15 ms,
+clamped 5–200), with one queue submission per batch. Late-joining channels
+replay the retained span rather than re-running the whole clip.
 
 ### Spectrogram and GUI rendering
 
-`Viewport` (`src/ui.rs:246`) is the single source of truth for time/frequency
+`Viewport` (`src/ui/mod.rs`) is the single source of truth for time/frequency
 geometry (X = time, Y = negated frequency); all canvas, overlay, and tile
 geometry is in figure-local pixels.
 
-- Each GUI frame calls `DocumentGraphics::process` (`src/document_graphics.rs:331`),
-  the only per-frame spectrogram compute. Rebuilds are resumable with a 15 ms
-  per-frame budget, at most four 15 ms units per frame, and old tiles are
+- Each GUI frame calls `DocumentGraphics::process` (`src/document_graphics.rs`)
+  to sync the GUI's view from the worker-published `SpectrogramStore`; it
+  performs no GPU compute. Spectrogram compute runs on the analysis worker's
+  independent spectrogram engine at the configured batch target. Rebuilds
+  resume across worker batches and report progress per clip; old tiles are
   released before replacements are allocated so memory accounting sees one
   tile set.
-- Live clip pipeline (in `document_graphics.rs`): `wgpu_sdr::Spectrogram` →
+- Live clip pipeline (`src/spectrogram_pipeline.rs`, driven by
+  `SpectrogramEngine` in `src/clip_pipeline.rs`): `wgpu_sdr::Spectrogram` →
   `SpectrumAverager` → `RowQuantiles` → app-specific `SpectrogramLevels`, then
-  rows are copied into a 4096-row segment buffer. Tiles hold 256 rows and must
-  fit `max_storage_buffer_binding_size`; a new tile's first row duplicates the
-  previous tile's last row so segments stay continuous.
+  averaged rows are copied into per-clip tile segment buffers. Tiles hold 256
+  rows and must fit `max_storage_buffer_binding_size`; a new tile's first row
+  duplicates the previous tile's last row so segments stay continuous.
 - Drawing uses an `egui_wgpu` paint callback into `WaterfallRenderer`
   (`src/waterfall_renderer/`), whose shader converts f32 power to dB with
   per-clip adaptive levels and applies the jet colormap. Per-device pipelines
   are cached in `PipelineCache` and shared across clips; per-canvas renderer
   resources are evicted after one unused frame.
-- Headless does no spectrogram work while idle. PNG export
-  (`spectrogram_render::render_clip_png`, `src/spectrogram_render.rs:114`)
-  renders on demand and uses a CPU colormap that must match the shader jet.
+- Headless has no spectrogram store or worker and does no spectrogram work
+  while idle. PNG export (`spectrogram_render::render_clip_png`,
+  `src/spectrogram_render.rs`) renders on demand and uses a CPU colormap that
+  must match the shader jet.
 - Spectrogram FFT size/averaging are baked per clip at creation from preference
   targets and clamped by the device limit; later preference changes only affect
   new clips. Per-clip settings edits apply all-or-nothing across a selection.
@@ -186,10 +208,12 @@ assertion in `tests/headless_mcp_stdio.rs`) whenever the surface changes.
 
 Key conventions: long calls (`record_for`, `play_for`,
 `processor_wait_until_idle`) are jobs; mutating tools return `busy` while a job
-or human transport action is active while read-only tools stay available;
-errors are `isError: true` with a stable `structuredContent.error.code`;
-`generation` guards stale writes. `viewport_set` is GUI-only and returns
-`unavailable` in headless. Headless creates its own wgpu device with no
+runs or, in the GUI, while a human transport action is active (the policy
+applies to queued MCP commands, not direct GUI edits); read-only tools stay
+available; errors are `isError: true` with a stable
+`structuredContent.error.code`; `generation` guards stale writes. GUI-only
+tools such as `viewport_set`, `selection_set`, and `canvas_clip_box_select`
+return `unavailable` in headless. Headless creates its own wgpu device with no
 window/eframe; under `--mcp stdio`, human-readable output goes to stderr.
 
 ## Testing and fixtures
@@ -219,12 +243,12 @@ A self-contained, unsafe-free GPU DSP crate (`#![forbid(unsafe_code)]`,
 DSP dependency. It has two layers:
 
 - **Kernels** (`wgpu-sdr/src/kernels.rs`): WGSL source assembled with
-  `format!`. `IoFusion` (`kernels.rs:145`) splices custom input/output
-  fragments into a stage; `StageOptions` (`kernels.rs:180`) bakes chunk size,
-  workgroup size, and stage parameter into the shader as constants, so stages
-  need no uniforms. Bindings are fixed at group 0: src, dst, twiddles, window,
-  state. `fft.rs` plans Stockham radix-4/2 transforms (one radix-2 stage when
-  log2 is odd) and Bluestein for arbitrary lengths.
+  `format!`. `IoFusion` splices custom input/output fragments into a stage;
+  `StageOptions` bakes chunk size, workgroup size, and stage parameter into the
+  shader as constants, so stages need no uniforms. Bindings are fixed at group
+  0: src, dst, twiddles, window, state. `fft.rs` plans Stockham radix-4/2
+  transforms (one radix-2 stage when log2 is odd) and Bluestein for arbitrary
+  lengths.
 - **Processors** (`wgpu-sdr/src/processors/`): the primary API. Each owns its
   pipelines, bind-group layouts, windows, twiddle tables, scratch
   requirements, and streaming state, and records work through `encode` into a
@@ -234,7 +258,7 @@ The crate boundary: `wgpu-sdr` never creates a device, submits, or reads back;
 the `sdr` app owns devices/queues, buffer allocation, batching, and every
 submission. This is why the same code path works on native and wasm/WebGPU.
 
-Processor API contract (also in `processors/mod.rs:34`):
+Processor API contract (also in `wgpu-sdr/src/processors/mod.rs`):
 
 - Constructors take `&Device` (and `&Queue` only for initial uploads), build
   everything input-independent, and return `Result`. Parameters are baked into
@@ -244,11 +268,12 @@ Processor API contract (also in `processors/mod.rs:34`):
   processors. Scratch is uninitialized, dead after the call, and shareable
   across processors; distinct scratch arguments to one call must be distinct
   buffers. Run-to-run state is processor-owned, not an `encode` argument.
-- `TypedBufferSlice` (`slice.rs:62`) carries the element type and a 3-D
+- `TypedBufferSlice` (`slice.rs`) carries the element type and a 3-D
   `[rows, columns, channels]` shape. Validation checks shape/size, `STORAGE`
   usage, `min_storage_buffer_offset_alignment`, and
   `max_storage_buffer_binding_size`, and rejects 32-bit addressing overflow.
-  Route new checks through `processors::shared::check_bindable`/`bind_slice`.
+  Route new checks through `processors::shared::BindLimits::check` and
+  `processors::shared::bind_slice`.
 - One processor instance is one stream: interleaved calls continue its overlap
   state; `reset_state(&mut self, encoder)` records a clear without submitting.
   `SpectrogramPipelines` shares compiled pipelines across independent streams,
