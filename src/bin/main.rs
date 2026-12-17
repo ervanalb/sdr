@@ -1630,23 +1630,7 @@ impl eframe::App for SdrApp {
         // The core tick does not, so headless idling does no spectrogram work.
         // Menu undo/redo and clipboard actions have run by now, so graphics
         // sees the document that this frame will draw.
-        //
-        // A loop tick may have expired the document. Forward that to the
-        // graphics tracking before `process` so the advanced start index is
-        // not mistaken for a discontinuity and the retained tiles are not
-        // rebuilt. Document switches either ran before the tick (MCP commands)
-        // or replace `DocumentGraphics` in the menu above; the core clears the
-        // pending expiry when it replaces the document.
-        if let Some(retain_time) = self.core.take_pending_expiry() {
-            self.document_graphics
-                .process_expiry(&self.core.document.document, retain_time);
-        }
-        self.document_graphics.process(
-            &wgpu_render_state.device,
-            &wgpu_render_state.queue,
-            &self.core.document.document,
-            &self.core.document.active_clips,
-        );
+        self.document_graphics.process(&self.core.document.document);
 
         self.preferences_window(&ctx);
 
@@ -1944,6 +1928,10 @@ impl eframe::App for SdrApp {
                 });
             });
 
+        // Snapshot the document after the menu actions and before the panels
+        // that can edit it, so a combined panel/clipboard edit records its
+        // exact pre-edit state for undo.
+        let before_panel_edits = self.core.document.document.clone();
         let mut document_edited = false;
 
         egui::Panel::right("right_sidebar")
@@ -2212,11 +2200,7 @@ impl eframe::App for SdrApp {
         }
 
         if document_edited {
-            // `process` refreshed `prev_document` after the menu shortcuts and
-            // before these panel edits, so it holds the exact pre-edit state.
-            // Reusing it avoids cloning the whole document on every idle frame.
-            let before = self.document_graphics.prev_document.clone();
-            apply_gui_document_change(&mut self.core, before, true);
+            apply_gui_document_change(&mut self.core, before_panel_edits, true);
         }
 
         // The clip settings overlay belongs to the canvas; show it after the

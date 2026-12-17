@@ -506,10 +506,6 @@ pub struct Core {
     /// Clip count at the end of the previous tick. A live recording adds
     /// clips without a command, so a change bumps the generation.
     last_clip_count: usize,
-    /// Retain time from the most recent loop expiry during a tick. The core
-    /// never touches graphics; a spectrogram-rendering frontend takes this and
-    /// passes it to `DocumentGraphics::process_expiry` before `process`.
-    pending_expiry: Option<f64>,
     /// Device storage-buffer binding limit applied when a recording creates a
     /// clip. GPU-less cores use wgpu's conservative default.
     pub max_storage_buffer_binding_size: u64,
@@ -594,7 +590,6 @@ impl Core {
             last_active_streams: Vec::new(),
             receive_meter,
             last_clip_count: 0,
-            pending_expiry: None,
             max_storage_buffer_binding_size,
             analysis_wait: None,
             transport_token: 0,
@@ -705,9 +700,6 @@ impl Core {
                     // ones; start history fresh from the trimmed document.
                     self.history.clear();
                 }
-                // Graphics live in the frontend; remember the expiry so it can
-                // update its clip tracking before seeing the new start index.
-                self.pending_expiry = Some(retain_time);
                 if let Some(analysis) = &mut self.analysis {
                     let result = analysis.process_expiry(
                         &self.document.document,
@@ -722,15 +714,6 @@ impl Core {
         }
 
         dt
-    }
-
-    /// Take the retain time of the most recent loop expiry, if the last tick
-    /// expired the document. Frontends that render spectrograms call this once
-    /// per frame and hand the result to `DocumentGraphics::process_expiry`
-    /// before `DocumentGraphics::process`. Consuming the value avoids applying
-    /// an expiry that belongs to a document that has since been replaced.
-    pub fn take_pending_expiry(&mut self) -> Option<f64> {
-        self.pending_expiry.take()
     }
 
     pub fn tick_interval(&self) -> Duration {
@@ -832,7 +815,6 @@ impl Core {
         self.document.update();
         self.last_clip_count = self.document.document.clips.len();
         self.analysis_wait = None;
-        self.pending_expiry = None;
         if let Some(analysis) = &mut self.analysis {
             analysis.invalidate("document undo/redo");
         }
@@ -956,7 +938,6 @@ impl Core {
         self.loop_enabled = false;
         self.playhead = 0.0;
         self.last_clip_count = 0;
-        self.pending_expiry = None;
         self.analysis_wait = None;
         self.last_active_streams.clear();
         // Transport ownership and any externally finalized recording belong to
@@ -989,7 +970,6 @@ impl Core {
         self.playback_state = None;
         self.playhead = 0.0;
         self.last_clip_count = 0;
-        self.pending_expiry = None;
         self.analysis_wait = None;
         self.last_active_streams.clear();
         self.agent_transport = false;
@@ -1055,7 +1035,6 @@ impl Core {
         }
         self.loop_enabled = false;
         self.playback_state = None;
-        self.pending_expiry = None;
         self.agent_transport = false;
         self.transport_token = self.transport_token.wrapping_add(1);
         self.bump_generation();
@@ -3370,7 +3349,7 @@ mod tests {
     }
 
     #[test]
-    fn loop_expiry_is_exposed_without_touching_graphics() {
+    fn loop_expiry_trims_without_touching_graphics() {
         use crate::chunked_deque::ChunkedDeque;
         use crate::document::{Chunk, Clip, ClipDescriptor};
         use crate::hardware::RawIqSamples;
@@ -3408,8 +3387,6 @@ mod tests {
         let calls_after =
             crate::document_graphics::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
 
-        assert_eq!(core.take_pending_expiry(), Some(122.5 - LOOP_LENGTH));
-        assert_eq!(core.take_pending_expiry(), None, "expiry is consumed once");
         assert_eq!(
             core.document.document.clips[&0].chunks.start_index(),
             2,
@@ -3419,14 +3396,6 @@ mod tests {
             calls_before, calls_after,
             "the core tick must not touch graphics"
         );
-
-        // A document replacement drops an expiry that belonged to the old
-        // document, so the GUI cannot apply it to the new tracking.
-        core.tick_at(start + chrono::Duration::milliseconds(2));
-        assert!(core.take_pending_expiry().is_some());
-        core.tick_at(start + chrono::Duration::milliseconds(3));
-        core.new_document().unwrap();
-        assert_eq!(core.take_pending_expiry(), None);
     }
 
     #[test]
