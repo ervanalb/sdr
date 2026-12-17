@@ -2,7 +2,7 @@ use crate::{
     document::{ClipId, Document},
     spectrogram_config::ClipMemory,
     spectrogram_pipeline::{ClipGraphics, SpectrogramStore},
-    ui::Viewport,
+    ui::{CLIP_NAME_BAR_HEIGHT, Viewport},
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
 use egui::Rect;
@@ -251,7 +251,7 @@ impl ClipGraphics {
         );
 
         // Extend interaction area to include name bar above the clip
-        let bar_height = 20.0;
+        let bar_height = CLIP_NAME_BAR_HEIGHT;
         let name_bar_rect = Rect::from_min_max(
             egui::pos2(clip_rect.min.x, clip_rect.min.y - bar_height),
             egui::pos2(clip_rect.max.x, clip_rect.min.y),

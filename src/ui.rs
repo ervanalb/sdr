@@ -4,6 +4,10 @@ use crate::format::{
     parse_frequency, parse_frequency_delta, round_to_significant_figures, significant_figure_step,
 };
 
+/// Height of a clip's name bar in screen pixels. Matches the processor band
+/// header so their drag targets stack without overlapping.
+pub const CLIP_NAME_BAR_HEIGHT: f32 = 20.0;
+
 /// Fraction of the currently displayed frequency unit moved per logical pixel
 /// of drag. At 0.1, roughly 10 px moves one displayed unit, and the step
 /// scales by 1000x as the displayed prefix changes.
