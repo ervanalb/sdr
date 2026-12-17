@@ -21,9 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
-mod ui;
-
-use ui::canvas::ClipboardAction;
+use sdr::ui::canvas::ClipboardAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConvertDatatype {
@@ -2162,7 +2160,7 @@ impl eframe::App for SdrApp {
             let analysis = core.analysis.as_mut().expect("GUI core has analysis");
             let clipboard_has_clips = !core.clipboard.is_empty();
             let continuous_start_time = core.loop_enabled.then_some(core.playhead);
-            let canvas_output = self::ui::canvas::ui(
+            let canvas_output = sdr::ui::canvas::ui(
                 ui,
                 &mut core.viewport,
                 &mut core.document,

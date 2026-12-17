@@ -186,7 +186,7 @@ picker).
 | Per-gain sliders | hardware sidebar | `hardware_configure.gains` | Covered |
 | RX stream Sample format selector (native marked) | hardware sidebar | `hardware_configure.sample_format`; state reports `native_sample_format` | Covered |
 | RX stream Full scale value (i16, 10/12-bit) | hardware sidebar | `hardware_configure.full_scale` | Covered |
-| RX stream bar drags on canvas (retune, sample rate, bandwidth) | `src/bin/ui/canvas.rs` | `hardware_configure.frequency`, `.sample_rate`, `.bandwidth` | Covered |
+| RX stream bar drags on canvas (retune, sample rate, bandwidth) | `src/ui/canvas.rs` | `hardware_configure.frequency`, `.sample_rate`, `.bandwidth` | Covered |
 
 ### Transport and canvas
 
@@ -203,7 +203,7 @@ picker).
 | Within-clip box-select drag opens prefilled conversion dialog | canvas | `canvas_clip_box_bounds`, `canvas_clip_box_select`, `convert_dialog_get_state` | Covered for both the computed bounds (axis-only rules included) and opening/inspecting the prefilled dialog; `document_convert_clip` performs the conversion. |
 | Right-click clip > Convert... | canvas | `document_convert_clip` | Covered with explicit bounds/format/full_scale/keep-original arguments. |
 | Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
-| Right-click canvas or clip > channel preset entry (creates a processor) | `src/bin/ui/canvas.rs` | none | Gap: channel plans create an FM/AM processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. |
+| Right-click canvas or clip > channel preset entry (creates a processor) | `src/ui/canvas.rs` | none | Gap: channel plans create an FM/AM processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. |
 | Clip head drag (move together with selection) | canvas | `document_move_clips` | Covered as a document edit; GUI drag uses the same time/frequency deltas and keeps relative offsets across the selection. |
 | Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
 | Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |
