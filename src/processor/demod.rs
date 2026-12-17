@@ -123,42 +123,28 @@ pub struct DemodChannelParameters {
     pub gain: Option<GainParameters>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SampleFormat {
-    I8,
-    F32,
-}
-
-impl SampleFormat {
-    fn bytes_per_sample(self) -> usize {
-        match self {
-            SampleFormat::I8 => 2,
-            SampleFormat::F32 => 8,
-        }
-    }
-}
-
 /// A complex STFT selected by the input sample format.
 enum StftKind {
     I8(Stft<i8>),
+    I16(Stft<i16>),
     F32(Stft<f32>),
 }
 
 impl StftKind {
-    fn new(
-        device: &wgpu::Device,
-        chunk_size: usize,
-        format: SampleFormat,
-    ) -> wgpu_sdr::Result<Self> {
+    fn new(device: &wgpu::Device, chunk_size: usize, format: IqFormat) -> wgpu_sdr::Result<Self> {
         Ok(match format {
-            SampleFormat::I8 => StftKind::I8(Stft::<i8>::new(device, chunk_size)?),
-            SampleFormat::F32 => StftKind::F32(Stft::<f32>::new(device, chunk_size)?),
+            IqFormat::Cs8 => StftKind::I8(Stft::<i8>::new(device, chunk_size)?),
+            IqFormat::Cs16 { .. } => {
+                StftKind::I16(Stft::<i16>::new(device, chunk_size, format.full_scale())?)
+            }
+            IqFormat::F32 => StftKind::F32(Stft::<f32>::new(device, chunk_size)?),
         })
     }
 
     fn scratch_size(&self, chunks: u64) -> u64 {
         match self {
             StftKind::I8(processor) => processor.scratch_size(chunks),
+            StftKind::I16(processor) => processor.scratch_size(chunks),
             StftKind::F32(processor) => processor.scratch_size(chunks),
         }
     }
@@ -166,6 +152,7 @@ impl StftKind {
     fn reset_state(&mut self, encoder: &mut wgpu::CommandEncoder) {
         match self {
             StftKind::I8(processor) => processor.reset_state(encoder),
+            StftKind::I16(processor) => processor.reset_state(encoder),
             StftKind::F32(processor) => processor.reset_state(encoder),
         }
     }
@@ -185,6 +172,16 @@ impl StftKind {
         let output_bytes = frames * chunk_size * 8;
         match self {
             StftKind::I8(processor) => processor.encode(
+                device,
+                TypedBufferSlice::new(
+                    input.slice(input_offset..input_offset + chunks * processor.chunk_bytes()),
+                    [chunks, chunk_size, 1],
+                )?,
+                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
+                scratch,
+                encoder,
+            ),
+            StftKind::I16(processor) => processor.encode(
                 device,
                 TypedBufferSlice::new(
                     input.slice(input_offset..input_offset + chunks * processor.chunk_bytes()),
@@ -994,7 +991,7 @@ enum ChannelOutcome {
 /// front-end STFT and the participating channels.
 struct PendingBatch {
     input: wgpu::Buffer,
-    format: SampleFormat,
+    format: IqFormat,
     chunks: usize,
     start_time: f64,
     reset_front_end: bool,
@@ -1012,7 +1009,7 @@ struct ClipChain {
     device: wgpu::Device,
     queue: wgpu::Queue,
     fft_size: usize,
-    format: Option<SampleFormat>,
+    format: Option<IqFormat>,
     stft: Option<StftKind>,
     stft_output: wgpu::Buffer,
     stft_scratch: wgpu::Buffer,
@@ -1065,19 +1062,12 @@ impl ClipChain {
         self.channels.is_empty()
     }
 
-    fn native_format(format: IqFormat) -> SampleFormat {
-        match format {
-            IqFormat::Cs8 => SampleFormat::I8,
-            IqFormat::F32 => SampleFormat::F32,
-        }
-    }
-
     /// Register `channel_id` as a participant in the shared batch.
     fn begin_batch(&mut self, channel_id: ChannelId, batch: &BatchInput<'_>) {
         if !self.channels.contains_key(&channel_id) {
             return;
         }
-        let format = Self::native_format(batch.format);
+        let format = batch.format;
         match self.format {
             Some(existing) if existing != format => {
                 log::error!("demod chain received a different IQ sample format");

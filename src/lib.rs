@@ -1,9 +1,13 @@
+#![recursion_limit = "256"]
+
 pub mod analysis;
 pub mod audio;
 pub mod band_info;
 pub mod batch;
+pub mod box_select;
 pub mod channel_plan;
 pub mod chunked_deque;
+pub mod clip_convert;
 pub mod clip_pipeline;
 pub mod clipboard;
 pub mod core;

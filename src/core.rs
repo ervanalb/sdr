@@ -22,7 +22,7 @@
 use crate::analysis::{Analysis, AnalysisError};
 use crate::clipboard::{self, ClipClipboard};
 use crate::document::{ActiveDocument, ClipId, Document, ProcessorId, RecordingId};
-use crate::hardware::{HardwareParams, SignalSource};
+use crate::hardware::{HardwareParams, IqSampleFormat, SignalSource, effective_full_scale};
 use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
@@ -31,7 +31,7 @@ use crate::ui::Viewport;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -153,6 +153,8 @@ pub enum CoreCommand {
         sample_rate: Option<f64>,
         bandwidth: Option<f64>,
         gains: Option<BTreeMap<String, f64>>,
+        sample_format: Option<IqSampleFormat>,
+        full_scale: Option<f64>,
         active: Option<bool>,
     },
     /// Activate or deactivate a device, or one of its receive streams.
@@ -172,6 +174,41 @@ pub enum CoreCommand {
         center_time: Option<f64>,
         time_span: Option<f64>,
     },
+    /// Return the GUI clip selection.
+    SelectionGet,
+    /// Replace the GUI clip selection.
+    SelectionSet {
+        clip_ids: Vec<ClipId>,
+        generation: Option<u64>,
+    },
+    /// Apply a canvas box selection rectangle given by document-space corners.
+    CanvasBoxSelect {
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+        additive: bool,
+    },
+    /// Compute the conversion-dialog bounds produced by a within-clip box
+    /// drag in document-space corners.
+    CanvasClipBoxBounds {
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    },
+    /// Apply a within-clip box drag and request that the GUI open the
+    /// conversion dialog prefilled with its bounds.
+    CanvasClipBoxSelect {
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    },
+    /// Report the GUI conversion dialog state.
+    ConvertDialogGetState,
     /// Start playback from the playhead (or `start_time`). Refused while a
     /// transport action is already active.
     PlaybackStart {
@@ -246,6 +283,27 @@ pub enum CoreCommand {
     DocumentSetClipName {
         clip_id: ClipId,
         name: String,
+        generation: Option<u64>,
+    },
+    /// Move one or more clips by the same time and/or frequency delta.
+    DocumentMoveClips {
+        clip_ids: Vec<ClipId>,
+        time_delta: Option<f64>,
+        frequency_delta: Option<f64>,
+        generation: Option<u64>,
+    },
+    /// Convert a clip through an STFT with selected time/frequency bounds,
+    /// creating a new clip and optionally deleting the original.
+    DocumentConvertClip {
+        clip_id: ClipId,
+        time_start: Option<f64>,
+        time_end: Option<f64>,
+        frequency_low: Option<f64>,
+        frequency_high: Option<f64>,
+        stft_size: Option<usize>,
+        output_format: Option<crate::clip_convert::ConvertOutputFormat>,
+        full_scale: Option<f64>,
+        keep_original: bool,
         generation: Option<u64>,
     },
     DocumentGetProcessors,
@@ -420,6 +478,15 @@ pub struct Core {
     /// writes pass the generation they read; a mismatch is `stale_document`.
     /// This is the single revision authority for both the GUI and MCP paths.
     pub generation: u64,
+    /// GUI clip selection mirrored here so MCP can inspect and set it.
+    pub selected_clips: BTreeSet<ClipId>,
+    /// Bumped whenever an MCP command changes `selected_clips`; the GUI
+    /// applies the selection when it sees a new revision.
+    pub selection_revision: u64,
+    /// GUI conversion dialog request set by MCP and consumed by the GUI.
+    pending_convert_dialog: Option<crate::clip_convert::ConvertPrefill>,
+    /// GUI conversion dialog snapshot mirrored here for MCP inspection.
+    pub convert_dialog_state: Value,
     /// Monotonic counter bumped only when the document is replaced (new or
     /// open). Clip and processor ids restart at 0/1 per document, so frontends
     /// use this to detect a replacement and reset per-document UI state.
@@ -516,6 +583,10 @@ impl Core {
             preferences_store,
             prev_time: Utc::now(),
             generation: 0,
+            selected_clips: BTreeSet::new(),
+            selection_revision: 0,
+            pending_convert_dialog: None,
+            convert_dialog_state: json!({ "open": false }),
             document_epoch: 0,
             shutdown_requested: false,
             last_hardware_error: None,
@@ -1043,6 +1114,8 @@ impl Core {
                 sample_rate,
                 bandwidth,
                 gains,
+                sample_format,
+                full_scale,
                 active,
             } => self.configure_hardware(
                 device_id,
@@ -1051,6 +1124,8 @@ impl Core {
                 sample_rate,
                 bandwidth,
                 gains,
+                sample_format,
+                full_scale,
                 active,
             ),
             CoreCommand::HardwareSetActive {
@@ -1065,6 +1140,51 @@ impl Core {
                 center_time,
                 time_span,
             } => self.set_viewport(center_frequency, frequency_span, center_time, time_span),
+            CoreCommand::SelectionGet => Ok(self.selection_json()),
+            CoreCommand::SelectionSet {
+                clip_ids,
+                generation,
+            } => self.set_selection(clip_ids, generation),
+            CoreCommand::CanvasBoxSelect {
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                additive,
+            } => self.canvas_box_select(
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                additive,
+            ),
+            CoreCommand::CanvasClipBoxBounds {
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            } => self.canvas_clip_box_bounds(
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            ),
+            CoreCommand::CanvasClipBoxSelect {
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            } => self.canvas_clip_box_select(
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            ),
+            CoreCommand::ConvertDialogGetState => self.convert_dialog_get_state(),
             CoreCommand::RecordingStart => self.start_recording_command(),
             CoreCommand::RecordingStop {
                 name,
@@ -1270,6 +1390,197 @@ impl Core {
                     "generation": self.generation,
                 }))
             }
+            CoreCommand::DocumentMoveClips {
+                clip_ids,
+                time_delta,
+                frequency_delta,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                for (field, value) in [
+                    ("time_delta", time_delta),
+                    ("frequency_delta", frequency_delta),
+                ] {
+                    if let Some(value) = value
+                        && !value.is_finite()
+                    {
+                        return Err(CoreError::invalid(format!("{field} must be finite")));
+                    }
+                }
+                let time_delta = time_delta.unwrap_or(0.0);
+                let frequency_delta = frequency_delta.unwrap_or(0.0);
+                if time_delta == 0.0 && frequency_delta == 0.0 {
+                    return Err(CoreError::invalid(
+                        "at least one non-zero move delta is required",
+                    ));
+                }
+                let mut ids = Vec::new();
+                for clip_id in clip_ids {
+                    if !ids.contains(&clip_id) {
+                        ids.push(clip_id);
+                    }
+                }
+                if ids.is_empty() {
+                    return Err(CoreError::invalid("no clip IDs were provided"));
+                }
+                for &clip_id in &ids {
+                    let clip = self
+                        .document
+                        .document
+                        .clips
+                        .get(&clip_id)
+                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                    if self.document.active_clips.contains(&clip_id) {
+                        return Err(CoreError::invalid(format!(
+                            "clip {clip_id} is still recording"
+                        )));
+                    }
+                    let reference_time = clip.descriptor.reference_time + time_delta;
+                    let frequency = clip.descriptor.frequency + frequency_delta;
+                    if !reference_time.is_finite() || !frequency.is_finite() {
+                        return Err(CoreError::invalid(format!(
+                            "moving clip {clip_id} would produce a non-finite position"
+                        )));
+                    }
+                }
+                let before = self.document.document.clone();
+                for &clip_id in &ids {
+                    let clip = self
+                        .document
+                        .document
+                        .clips
+                        .get_mut(&clip_id)
+                        .expect("clip validated above");
+                    let descriptor = &mut Arc::make_mut(clip).descriptor;
+                    descriptor.reference_time += time_delta;
+                    descriptor.frequency += frequency_delta;
+                }
+                self.record_document_change(before);
+                let clips: Vec<Value> = ids
+                    .iter()
+                    .filter_map(|clip_id| {
+                        self.document
+                            .document
+                            .clips
+                            .get(clip_id)
+                            .map(|clip| clip_json(*clip_id, clip, false))
+                    })
+                    .collect();
+                Ok(json!({
+                    "moved": ids,
+                    "clips": clips,
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentConvertClip {
+                clip_id,
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
+                stft_size,
+                output_format,
+                full_scale,
+                keep_original,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                let clip = self
+                    .document
+                    .document
+                    .clips
+                    .get(&clip_id)
+                    .cloned()
+                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                if !keep_original && self.document.active_clips.contains(&clip_id) {
+                    return Err(CoreError::invalid(format!(
+                        "clip {clip_id} is still recording"
+                    )));
+                }
+                let analysis = self
+                    .analysis
+                    .as_ref()
+                    .ok_or_else(|| CoreError::Unavailable {
+                        message: "clip conversion requires a GPU device".to_string(),
+                    })?;
+                let output_format =
+                    match output_format.unwrap_or(crate::clip_convert::ConvertOutputFormat::F32) {
+                        crate::clip_convert::ConvertOutputFormat::I16 { .. } => {
+                            let scale = full_scale.unwrap_or(32768.0);
+                            if !scale.is_finite() || scale <= 0.0 || scale > f32::MAX as f64 {
+                                return Err(CoreError::invalid(
+                                    "full_scale must be a finite positive number",
+                                ));
+                            }
+                            crate::clip_convert::ConvertOutputFormat::I16 {
+                                full_scale: scale as f32,
+                            }
+                        }
+                        format => {
+                            if full_scale.is_some() {
+                                return Err(CoreError::invalid(
+                                    "full_scale is only supported for i16 output",
+                                ));
+                            }
+                            format
+                        }
+                    };
+                let request = crate::clip_convert::ConvertRequest {
+                    time_start,
+                    time_end,
+                    frequency_low,
+                    frequency_high,
+                    fft_size: stft_size.unwrap_or(clip.descriptor.fft_size),
+                    output_format,
+                };
+                let (mut converted, metadata) = crate::clip_convert::convert_clip(
+                    analysis.device(),
+                    analysis.queue(),
+                    &clip,
+                    String::new(),
+                    &request,
+                    self.document.spectrogram_targets,
+                    self.max_storage_buffer_binding_size,
+                )
+                .map_err(|error| match error {
+                    crate::clip_convert::ConvertError::Gpu(_) => {
+                        CoreError::invalid(error.to_string())
+                    }
+                    other => CoreError::invalid(other.to_string()),
+                })?;
+                let name = self.document.allocate_clip_name().ok_or_else(|| {
+                    CoreError::invalid("clip name counter overflow; cannot create converted clip")
+                })?;
+                converted.descriptor.name = name;
+                let before = self.document.document.clone();
+                let new_clip_id = self
+                    .document
+                    .insert_clip(std::sync::Arc::new(converted.clone()));
+                let mut deleted_original = false;
+                if !keep_original {
+                    self.document.document.clips.remove(&clip_id);
+                    self.document.document.remove_processors_for_missing_clips();
+                    deleted_original = true;
+                }
+                self.record_document_change(before);
+                let clip_value = clip_json(
+                    new_clip_id,
+                    self.document
+                        .document
+                        .clips
+                        .get(&new_clip_id)
+                        .expect("converted clip inserted"),
+                    false,
+                );
+                Ok(json!({
+                    "clip_id": new_clip_id,
+                    "clip": clip_value,
+                    "generation": self.generation,
+                    "keep_original": keep_original,
+                    "deleted_original": deleted_original,
+                    "conversion": metadata,
+                }))
+            }
             CoreCommand::DocumentGetProcessors => Ok(json!({
                 "generation": self.generation,
                 "processors": self.processors_json(),
@@ -1342,6 +1653,191 @@ impl Core {
         if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
             self.viewport_canvas_size = Some((width, height));
         }
+    }
+
+    fn selection_json(&self) -> Value {
+        let clip_ids: Vec<ClipId> = self
+            .selected_clips
+            .iter()
+            .copied()
+            .filter(|clip_id| self.document.document.clips.contains_key(clip_id))
+            .collect();
+        json!({
+            "clip_ids": clip_ids,
+            "selection_revision": self.selection_revision,
+        })
+    }
+
+    fn set_selection(&mut self, clip_ids: Vec<ClipId>, generation: Option<u64>) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "clip selection is only available in the GUI".to_string(),
+            });
+        }
+        self.check_generation(generation)?;
+        let mut selection = BTreeSet::new();
+        for clip_id in clip_ids {
+            if !self.document.document.clips.contains_key(&clip_id) {
+                return Err(CoreError::not_found("clip", clip_id));
+            }
+            selection.insert(clip_id);
+        }
+        self.selected_clips = selection;
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        Ok(self.selection_json())
+    }
+
+    fn canvas_box_select(
+        &mut self,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+        additive: bool,
+    ) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "box selection is only available in the GUI".to_string(),
+            });
+        }
+        let Some(selection) = crate::box_select::box_selection_from_document_corners(
+            start_time,
+            start_frequency,
+            end_time,
+            end_frequency,
+            self.viewport.scale_x.abs(),
+            self.viewport.scale_y.abs(),
+        ) else {
+            return Err(CoreError::invalid(
+                "box selection is smaller than the axis threshold",
+            ));
+        };
+        let hits = crate::box_select::clips_in_box_selection(&self.document.document, selection);
+        if additive {
+            self.selected_clips.extend(hits);
+        } else {
+            self.selected_clips = hits;
+        }
+        self.selected_clips
+            .retain(|clip_id| self.document.document.clips.contains_key(clip_id));
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        let mut value = self.selection_json();
+        value["time_range"] = optional_range_json(selection.time_range);
+        value["frequency_range"] = optional_range_json(selection.frequency_range);
+        value["fully_inside"] = json!(selection.fully_inside);
+        Ok(value)
+    }
+
+    fn canvas_clip_box_bounds(
+        &mut self,
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    ) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "clip box selection is only available in the GUI".to_string(),
+            });
+        }
+        let clip = self
+            .document
+            .document
+            .clips
+            .get(&clip_id)
+            .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+        let descriptor = &clip.descriptor;
+        let clip_time_start = descriptor.time(clip.chunks.start_index() as f64);
+        let clip_time_end = descriptor.time(clip.chunks.end_index() as f64);
+        let Some((time_range, frequency_range)) =
+            crate::box_select::clip_box_bounds_from_document_corners(
+                clip_time_start,
+                clip_time_end,
+                descriptor.freq_min(),
+                descriptor.freq_max(),
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                self.viewport.scale_x.abs(),
+                self.viewport.scale_y.abs(),
+            )
+        else {
+            return Err(CoreError::invalid(
+                "clip box selection is smaller than the axis threshold",
+            ));
+        };
+        Ok(json!({
+            "clip_id": clip_id,
+            "time_range": optional_range_json(time_range),
+            "frequency_range": optional_range_json(frequency_range),
+        }))
+    }
+
+    fn canvas_clip_box_select(
+        &mut self,
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    ) -> CoreReply {
+        let clip = self
+            .document
+            .document
+            .clips
+            .get(&clip_id)
+            .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+        let descriptor = &clip.descriptor;
+        let clip_time_start = descriptor.time(clip.chunks.start_index() as f64);
+        let clip_time_end = descriptor.time(clip.chunks.end_index() as f64);
+        let Some((time_range, frequency_range)) =
+            crate::box_select::clip_box_bounds_from_document_corners(
+                clip_time_start,
+                clip_time_end,
+                descriptor.freq_min(),
+                descriptor.freq_max(),
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                self.viewport.scale_x.abs(),
+                self.viewport.scale_y.abs(),
+            )
+        else {
+            return Err(CoreError::invalid(
+                "clip box selection is smaller than the axis threshold",
+            ));
+        };
+        let prefill = crate::clip_convert::ConvertPrefill {
+            clip_id,
+            time_start: time_range.map(|range| range.0),
+            time_end: time_range.map(|range| range.1),
+            frequency_low: frequency_range.map(|range| range.0),
+            frequency_high: frequency_range.map(|range| range.1),
+        };
+        self.pending_convert_dialog = Some(prefill);
+        Ok(json!({
+            "clip_id": clip_id,
+            "time_range": optional_range_json(time_range),
+            "frequency_range": optional_range_json(frequency_range),
+            "dialog_open_requested": true,
+        }))
+    }
+
+    /// Take a pending conversion-dialog request set by MCP.
+    pub fn take_pending_convert_dialog(&mut self) -> Option<crate::clip_convert::ConvertPrefill> {
+        self.pending_convert_dialog.take()
+    }
+
+    fn convert_dialog_get_state(&self) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "the conversion dialog is only available in the GUI".to_string(),
+            });
+        }
+        Ok(self.convert_dialog_state.clone())
     }
 
     fn viewport_json(&self) -> Value {
@@ -1465,6 +1961,8 @@ impl Core {
                 | CoreCommand::DocumentUndo
                 | CoreCommand::DocumentRedo
                 | CoreCommand::DocumentSetClipName { .. }
+                | CoreCommand::DocumentMoveClips { .. }
+                | CoreCommand::DocumentConvertClip { .. }
                 | CoreCommand::DocumentSetProcessor { .. }
                 | CoreCommand::PreferencesSet { .. }
                 | CoreCommand::SpectrogramRenderPng { .. }
@@ -1773,11 +2271,17 @@ impl Core {
         sample_rate: Option<f64>,
         bandwidth: Option<f64>,
         gains: Option<BTreeMap<String, f64>>,
+        sample_format: Option<IqSampleFormat>,
+        full_scale: Option<f64>,
         active: Option<bool>,
     ) -> CoreReply {
         let device_id = self.resolve_hardware_device(device_id.as_deref())?;
-        let has_stream_fields =
-            frequency.is_some() || sample_rate.is_some() || bandwidth.is_some() || gains.is_some();
+        let has_stream_fields = frequency.is_some()
+            || sample_rate.is_some()
+            || bandwidth.is_some()
+            || gains.is_some()
+            || sample_format.is_some()
+            || full_scale.is_some();
         if !has_stream_fields && active.is_none() {
             return Err(CoreError::invalid(
                 "no hardware fields were provided to configure",
@@ -1841,6 +2345,23 @@ impl Core {
                         validated_gains.push((name.clone(), *value));
                     }
                 }
+                if let Some(format) = sample_format
+                    && !stream.available_sample_formats.is_empty()
+                    && !stream.available_sample_formats.contains(&format)
+                {
+                    return Err(CoreError::invalid(format!(
+                        "sample format {} is not available on device {device_id:?} \
+                         stream {index}",
+                        format.as_str()
+                    )));
+                }
+                if let Some(value) = full_scale
+                    && (!value.is_finite() || value <= 0.0)
+                {
+                    return Err(CoreError::invalid(
+                        "full_scale must be a finite positive number",
+                    ));
+                }
             }
         }
 
@@ -1862,6 +2383,21 @@ impl Core {
             }
             if let Some(value) = bandwidth {
                 stream.bandwidth = Some(value);
+            }
+            if let Some(format) = sample_format {
+                let format_changed = stream.sample_format != Some(format);
+                stream.sample_format = Some(format);
+                if format_changed && full_scale.is_none() {
+                    stream.full_scale = Some(effective_full_scale(
+                        format,
+                        None,
+                        stream.native_sample_format,
+                        stream.native_full_scale,
+                    ));
+                }
+            }
+            if let Some(value) = full_scale {
+                stream.full_scale = Some(value);
             }
             for (name, value) in validated_gains {
                 if let Some(gain) = stream.gains.get_mut(&name) {
@@ -2270,6 +2806,15 @@ impl Core {
                                 )
                             })
                             .collect();
+                        let selected_format = stream.sample_format;
+                        let full_scale = selected_format.map(|format| {
+                            effective_full_scale(
+                                format,
+                                stream.full_scale,
+                                stream.native_sample_format,
+                                stream.native_full_scale,
+                            )
+                        });
                         json!({
                             "index": index,
                             "active": stream.active,
@@ -2277,6 +2822,17 @@ impl Core {
                             "frequency": stream.frequency,
                             "bandwidth": stream.bandwidth,
                             "gains": gains,
+                            "sample_format": selected_format.map(IqSampleFormat::as_str),
+                            "full_scale": full_scale,
+                            "native_sample_format": stream
+                                .native_sample_format
+                                .map(IqSampleFormat::as_str),
+                            "native_full_scale": stream.native_full_scale,
+                            "available_sample_formats": stream
+                                .available_sample_formats
+                                .iter()
+                                .map(|format| format.as_str())
+                                .collect::<Vec<_>>(),
                         })
                     })
                     .collect();
@@ -2366,6 +2922,16 @@ impl Core {
 
 fn clip_json(clip_id: ClipId, clip: &std::sync::Arc<crate::document::Clip>, active: bool) -> Value {
     let descriptor = &clip.descriptor;
+    let (sample_format, full_scale) = match clip.chunks.front() {
+        Some(chunk) => {
+            let samples = chunk.as_ref();
+            (
+                Some(samples.sample_format().as_str()),
+                Some(samples.full_scale()),
+            )
+        }
+        None => (None, None),
+    };
     json!({
         "clip_id": clip_id,
         "name": descriptor.name,
@@ -2379,7 +2945,16 @@ fn clip_json(clip_id: ClipId, clip: &std::sync::Arc<crate::document::Clip>, acti
         "start_time": descriptor.time(clip.chunks.start_index() as f64),
         "end_time": descriptor.time(clip.chunks.end_index() as f64),
         "active": active,
+        "sample_format": sample_format,
+        "full_scale": full_scale,
     })
+}
+
+fn optional_range_json(range: Option<(f64, f64)>) -> Value {
+    match range {
+        Some((low, high)) => json!([low, high]),
+        None => Value::Null,
+    }
 }
 
 fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -> Value {
@@ -2578,6 +3153,8 @@ mod tests {
                 sample_rate: Some(20_000_000.0),
                 bandwidth: Some(20_000_000.0),
                 gains: Some(gain_map(&[("LNA", 24.0), ("VGA", 30.0), ("AMP", 10.0)])),
+                sample_format: None,
+                full_scale: None,
                 active: Some(true),
             })
             .unwrap();
@@ -2608,6 +3185,8 @@ mod tests {
             sample_rate: Some(20_000_000.0),
             bandwidth: Some(20_000_000.0),
             gains: Some(gain_map(&[("LNA", 24.0)])),
+            sample_format: None,
+            full_scale: None,
             active: Some(true),
         })
         .unwrap();
@@ -2621,6 +3200,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2630,6 +3211,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2639,6 +3222,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: Some(gain_map(&[("NOT_A_GAIN", 1.0)])),
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2648,6 +3233,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2657,6 +3244,8 @@ mod tests {
                 sample_rate: Some(0.0),
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2666,6 +3255,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: Some(gain_map(&[("LNA", 100.0)])),
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2675,6 +3266,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
         ];

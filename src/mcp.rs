@@ -1332,6 +1332,17 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             sample_rate: optional_f64(arguments, "sample_rate")?,
             bandwidth: optional_f64(arguments, "bandwidth")?,
             gains: optional_gain_map(arguments, "gains")?,
+            sample_format: match optional_string(arguments, "sample_format")? {
+                Some(text) => Some(crate::hardware::IqSampleFormat::parse(&text).ok_or_else(
+                    || {
+                        CoreError::invalid(format!(
+                            "sample_format must be one of \"i8\", \"i16\", or \"f32\" (got {text:?})"
+                        ))
+                    },
+                )?),
+                None => None,
+            },
+            full_scale: optional_f64(arguments, "full_scale")?,
             active: optional_bool(arguments, "active")?,
         },
         "hardware_set_active" => CoreCommand::HardwareSetActive {
@@ -1346,6 +1357,33 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             center_time: optional_f64(arguments, "center_time")?,
             time_span: optional_f64(arguments, "time_span")?,
         },
+        "selection_get" => CoreCommand::SelectionGet,
+        "selection_set" => CoreCommand::SelectionSet {
+            clip_ids: required_usize_array(arguments, "clip_ids")?,
+            generation: optional_u64(arguments, "generation")?,
+        },
+        "canvas_box_select" => CoreCommand::CanvasBoxSelect {
+            start_time: required_f64(arguments, "start_time")?,
+            start_frequency: required_f64(arguments, "start_frequency")?,
+            end_time: required_f64(arguments, "end_time")?,
+            end_frequency: required_f64(arguments, "end_frequency")?,
+            additive: optional_bool(arguments, "additive")?.unwrap_or(false),
+        },
+        "canvas_clip_box_bounds" => CoreCommand::CanvasClipBoxBounds {
+            clip_id: required_usize(arguments, "clip_id")?,
+            start_time: required_f64(arguments, "start_time")?,
+            start_frequency: required_f64(arguments, "start_frequency")?,
+            end_time: required_f64(arguments, "end_time")?,
+            end_frequency: required_f64(arguments, "end_frequency")?,
+        },
+        "canvas_clip_box_select" => CoreCommand::CanvasClipBoxSelect {
+            clip_id: required_usize(arguments, "clip_id")?,
+            start_time: required_f64(arguments, "start_time")?,
+            start_frequency: required_f64(arguments, "start_frequency")?,
+            end_time: required_f64(arguments, "end_time")?,
+            end_frequency: required_f64(arguments, "end_frequency")?,
+        },
+        "convert_dialog_get_state" => CoreCommand::ConvertDialogGetState,
         "document_new" => CoreCommand::DocumentNew,
         "document_open" => CoreCommand::DocumentOpen {
             path: PathBuf::from(required_str(arguments, "path")?),
@@ -1380,6 +1418,35 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             name: required_str(arguments, "name")?.to_string(),
             generation: optional_u64(arguments, "generation")?,
         },
+        "document_move_clips" => CoreCommand::DocumentMoveClips {
+            clip_ids: required_usize_array(arguments, "clip_ids")?,
+            time_delta: optional_f64(arguments, "time_delta")?,
+            frequency_delta: optional_f64(arguments, "frequency_delta")?,
+            generation: optional_u64(arguments, "generation")?,
+        },
+        "document_convert_clip" => {
+            let (time_start, time_end) = optional_nullable_pair_f64(arguments, "time_range")?;
+            let (frequency_low, frequency_high) =
+                optional_nullable_pair_f64(arguments, "frequency_range")?;
+            let stft_size = optional_usize(arguments, "stft_size")?;
+            let datatype = optional_string(arguments, "datatype")?;
+            let output_format = match datatype.as_deref() {
+                None => None,
+                Some(text) => Some(parse_convert_datatype(text)?),
+            };
+            CoreCommand::DocumentConvertClip {
+                clip_id: required_usize(arguments, "clip_id")?,
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
+                stft_size,
+                output_format,
+                full_scale: optional_f64(arguments, "full_scale")?,
+                keep_original: optional_bool(arguments, "keep_original")?.unwrap_or(true),
+                generation: optional_u64(arguments, "generation")?,
+            }
+        }
         "document_get_processors" => CoreCommand::DocumentGetProcessors,
         "document_set_processor" => {
             let processor_id = optional_usize(arguments, "processor_id")?;
@@ -1507,6 +1574,11 @@ fn optional_u64(arguments: &Value, key: &str) -> Result<Option<u64>, CoreError> 
     }
 }
 
+fn required_f64(arguments: &Value, key: &str) -> Result<f64, CoreError> {
+    optional_f64(arguments, key)?
+        .ok_or_else(|| CoreError::invalid(format!("missing numeric argument {key:?}")))
+}
+
 fn optional_f64(arguments: &Value, key: &str) -> Result<Option<f64>, CoreError> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1554,6 +1626,58 @@ fn optional_pair_f64(arguments: &Value, key: &str) -> Result<Option<(f64, f64)>,
 
 fn optional_pair_f32(arguments: &Value, key: &str) -> Result<Option<(f32, f32)>, CoreError> {
     Ok(optional_pair_f64(arguments, key)?.map(|(first, second)| (first as f32, second as f32)))
+}
+
+/// Parse an optional two-element array whose entries may each be null.
+/// A missing or null range yields `(None, None)`.
+fn optional_nullable_pair_f64(
+    arguments: &Value,
+    key: &str,
+) -> Result<(Option<f64>, Option<f64>), CoreError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok((None, None));
+    };
+    if value.is_null() {
+        return Ok((None, None));
+    }
+    let array = value
+        .as_array()
+        .filter(|array| array.len() == 2)
+        .ok_or_else(|| {
+            CoreError::invalid(format!(
+                "{key:?} must be null or an array of exactly two numbers or nulls"
+            ))
+        })?;
+    let parse = |index: usize| -> Result<Option<f64>, CoreError> {
+        match &array[index] {
+            Value::Null => Ok(None),
+            other => other.as_f64().map(Some).ok_or_else(|| {
+                CoreError::invalid(format!("{key:?}[{index}] must be a number or null"))
+            }),
+        }
+    };
+    Ok((parse(0)?, parse(1)?))
+}
+
+fn parse_convert_datatype(
+    text: &str,
+) -> Result<crate::clip_convert::ConvertOutputFormat, CoreError> {
+    let normalized = text
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', '-', ' '], "");
+    match normalized.as_str() {
+        "i8" | "cs8" | "complexi8" => Ok(crate::clip_convert::ConvertOutputFormat::I8),
+        "i16" | "cs16" | "complexi16" => Ok(crate::clip_convert::ConvertOutputFormat::I16 {
+            full_scale: 32768.0,
+        }),
+        "f32" | "cf32" | "complexiq32" | "complexf32" => {
+            Ok(crate::clip_convert::ConvertOutputFormat::F32)
+        }
+        _ => Err(CoreError::invalid(format!(
+            "datatype must be one of \"i8\", \"i16\", or \"f32\" (got {text:?})"
+        ))),
+    }
 }
 
 fn required_usize_array(arguments: &Value, key: &str) -> Result<Vec<usize>, CoreError> {
@@ -1693,6 +1817,85 @@ pub fn tools() -> Value {
                 }),
                 json!([]),
             ),
+        },
+        {
+            "name": "selection_get",
+            "description": "Return the GUI canvas clip selection. Headless has no selection.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "selection_set",
+            "description": "Replace the GUI canvas clip selection. GUI only.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_ids": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "description": "Clip IDs to select.",
+                    },
+                    "generation": u64_property("Generation the client read; omitted means current."),
+                }),
+                json!(["clip_ids"]),
+            ),
+        },
+        {
+            "name": "canvas_box_select",
+            "description": "Apply a canvas box-selection drag given by document-space corners (start and end time/frequency). A vertical-only or horizontal-only drag drops the other axis; down-and-right selects fully enclosed clips and other directions select touching clips. Updates the GUI selection. GUI only.",
+            "inputSchema": schema_object(
+                json!({
+                    "start_time": { "type": "number", "description": "Drag start time in seconds." },
+                    "start_frequency": { "type": "number", "description": "Drag start frequency in Hz." },
+                    "end_time": { "type": "number", "description": "Drag end time in seconds." },
+                    "end_frequency": { "type": "number", "description": "Drag end frequency in Hz." },
+                    "additive": { "type": "boolean", "description": "Add matches to the current selection (default false)." },
+                }),
+                json!(["start_time", "start_frequency", "end_time", "end_frequency"]),
+            ),
+        },
+        {
+            "name": "canvas_clip_box_bounds",
+            "description": "Compute the conversion-dialog bounds for a within-clip box-selection drag given by document-space corners. A vertical-only drag leaves time unset and a horizontal-only drag leaves frequency unset. GUI only.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_id": u64_property("Clip to select within."),
+                    "start_time": { "type": "number", "description": "Drag start time in seconds." },
+                    "start_frequency": { "type": "number", "description": "Drag start frequency in Hz." },
+                    "end_time": { "type": "number", "description": "Drag end time in seconds." },
+                    "end_frequency": { "type": "number", "description": "Drag end frequency in Hz." },
+                }),
+                json!([
+                    "clip_id",
+                    "start_time",
+                    "start_frequency",
+                    "end_time",
+                    "end_frequency",
+                ]),
+            ),
+        },
+        {
+            "name": "canvas_clip_box_select",
+            "description": "Apply a within-clip box-selection drag and open the GUI conversion dialog prefilled with its bounds. GUI only.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_id": u64_property("Clip to select within."),
+                    "start_time": { "type": "number", "description": "Drag start time in seconds." },
+                    "start_frequency": { "type": "number", "description": "Drag start frequency in Hz." },
+                    "end_time": { "type": "number", "description": "Drag end time in seconds." },
+                    "end_frequency": { "type": "number", "description": "Drag end frequency in Hz." },
+                }),
+                json!([
+                    "clip_id",
+                    "start_time",
+                    "start_frequency",
+                    "end_time",
+                    "end_frequency",
+                ]),
+            ),
+        },
+        {
+            "name": "convert_dialog_get_state",
+            "description": "Return the GUI conversion dialog state, including open flag, clip, prefilled bounds, STFT size, datatype, full scale, and keep-original choice. GUI only.",
+            "inputSchema": schema_object(json!({}), json!([])),
         },
         {
             "name": "record_for",
@@ -1939,6 +2142,67 @@ pub fn tools() -> Value {
             ),
         },
         {
+            "name": "document_move_clips",
+            "description": "Move one or more clips together by the same time and/or frequency delta. Rejects active recording clips and stale generations.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_ids": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "description": "Clip IDs to move together.",
+                    },
+                    "time_delta": { "type": "number", "description": "Time shift in seconds." },
+                    "frequency_delta": { "type": "number", "description": "Frequency shift in Hz." },
+                    "generation": u64_property("Generation the client read; omitted means current."),
+                }),
+                json!(["clip_ids"]),
+            ),
+        },
+        {
+            "name": "document_convert_clip",
+            "description": "Convert a clip using an STFT and selected time/frequency bounds, creating a new clip placed over the selected time and frequency range. Omit a bound or pass null for an unbounded side. Optionally deletes the original clip.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_id": u64_property("Document-scoped clip ID to convert."),
+                    "time_range": {
+                        "type": ["array", "null"],
+                        "items": { "type": ["number", "null"] },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [start, end] document seconds; either bound or the whole range may be null.",
+                    },
+                    "frequency_range": {
+                        "type": ["array", "null"],
+                        "items": { "type": ["number", "null"] },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [low, high] frequency bounds in Hz; either bound or the whole range may be null.",
+                    },
+                    "stft_size": {
+                        "type": "integer",
+                        "minimum": 4,
+                        "description": "Power-of-two STFT size affecting time and frequency bound resolution; defaults to the clip's FFT size.",
+                    },
+                    "datatype": {
+                        "type": "string",
+                        "enum": ["i8", "i16", "f32"],
+                        "description": "Output storage format (default f32).",
+                    },
+                    "full_scale": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Normalization full-scale for i16 output (default 32768; use 2048 for 12-bit or 512 for 10-bit data).",
+                    },
+                    "keep_original": {
+                        "type": "boolean",
+                        "description": "Keep the source clip (default true); false deletes it after conversion.",
+                    },
+                    "generation": u64_property("Generation the client read; omitted means current."),
+                }),
+                json!(["clip_id"]),
+            ),
+        },
+        {
             "name": "document_get_processors",
             "description": "List document processors with the document generation.",
             "inputSchema": schema_object(json!({}), json!([])),
@@ -2062,6 +2326,12 @@ mod tests {
             "hardware_set_active",
             "viewport_get",
             "viewport_set",
+            "selection_get",
+            "selection_set",
+            "canvas_box_select",
+            "canvas_clip_box_bounds",
+            "canvas_clip_box_select",
+            "convert_dialog_get_state",
             "record_for",
             "play_for",
             "processor_wait_until_idle",
@@ -2080,6 +2350,8 @@ mod tests {
             "document_undo",
             "document_redo",
             "document_set_clip_name",
+            "document_move_clips",
+            "document_convert_clip",
             "document_get_processors",
             "document_set_processor",
             "preferences_get",

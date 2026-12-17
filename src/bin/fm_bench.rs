@@ -150,6 +150,9 @@ fn dump_cs8(input: &Input, path: &Path, total_chunks: usize) -> Result<(), Strin
             RawIqSamples::CS8(samples) => writer
                 .write_all(bytemuck::cast_slice(samples))
                 .map_err(|error| format!("write {path:?}: {error}"))?,
+            RawIqSamples::CS16 { .. } => {
+                return Err("--dump-cs8 currently supports CS8 input only".into());
+            }
             RawIqSamples::CF32(_) => {
                 return Err("--dump-cs8 currently supports CS8 input only".into());
             }

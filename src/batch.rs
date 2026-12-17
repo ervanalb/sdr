@@ -14,7 +14,8 @@
 //! complete the next batch stay in the stream's small remainder buffer.
 
 use crate::{
-    document::ClipDescriptor, hardware::RawIqSamples,
+    document::ClipDescriptor,
+    hardware::{IqSampleFormat, RawIqSamples},
     preferences::normalize_processing_batch_target_ms,
 };
 
@@ -27,12 +28,42 @@ pub const FM_TARGET_BIN_SIZE: f64 = 2.5e3;
 pub enum IqFormat {
     Cs8,
     F32,
+    /// Complex `i16` samples normalized by the stored full-scale value. The
+    /// scale is kept as bits so the format remains `Copy` and `Eq`.
+    Cs16 {
+        full_scale_bits: u32,
+    },
 }
 
 impl IqFormat {
+    /// Build the complex `i16` format for `full_scale`.
+    pub fn cs16(full_scale: f32) -> Self {
+        IqFormat::Cs16 {
+            full_scale_bits: full_scale.to_bits(),
+        }
+    }
+
+    /// Full-scale normalization used to map integer samples to `[-1, 1)`.
+    pub fn full_scale(self) -> f32 {
+        match self {
+            IqFormat::Cs8 => 128.0,
+            IqFormat::F32 => 1.0,
+            IqFormat::Cs16 { full_scale_bits } => f32::from_bits(full_scale_bits),
+        }
+    }
+
+    pub fn sample_format(self) -> IqSampleFormat {
+        match self {
+            IqFormat::Cs8 => IqSampleFormat::I8,
+            IqFormat::F32 => IqSampleFormat::F32,
+            IqFormat::Cs16 { .. } => IqSampleFormat::I16,
+        }
+    }
+
     pub fn bytes_per_sample(self) -> usize {
         match self {
             IqFormat::Cs8 => 2,
+            IqFormat::Cs16 { .. } => 4,
             IqFormat::F32 => 8,
         }
     }
@@ -41,6 +72,7 @@ impl IqFormat {
         match samples {
             RawIqSamples::CS8(_) => IqFormat::Cs8,
             RawIqSamples::CF32(_) => IqFormat::F32,
+            RawIqSamples::CS16 { full_scale, .. } => IqFormat::cs16(*full_scale),
         }
     }
 
@@ -48,6 +80,7 @@ impl IqFormat {
         match samples {
             RawIqSamples::CS8(samples) => bytemuck::cast_slice(samples),
             RawIqSamples::CF32(samples) => bytemuck::cast_slice(samples),
+            RawIqSamples::CS16 { samples, .. } => bytemuck::cast_slice(samples),
         }
     }
 }

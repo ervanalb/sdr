@@ -78,6 +78,21 @@ fn cs8_chunk(length: usize, seed: i8) -> Chunk {
     ))
 }
 
+fn cs16_chunk(length: usize, full_scale: f32) -> Chunk {
+    Chunk::new(RawIqSamples::cs16(
+        (0..length)
+            .map(|index| {
+                Complex::new(
+                    (index as i32 * 37 - 100).clamp(-32768, 32767) as i16,
+                    (index as i32 * -53 + 200).clamp(-32768, 32767) as i16,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+        full_scale,
+    ))
+}
+
 fn cf32_chunk(length: usize) -> Chunk {
     Chunk::new(RawIqSamples::CF32(
         (0..length)
@@ -229,6 +244,19 @@ fn assert_document_eq(expected: &Document, actual: &Document) {
                 (RawIqSamples::CF32(expected), RawIqSamples::CF32(actual)) => {
                     assert_eq!(&expected[..], &actual[..]);
                 }
+                (
+                    RawIqSamples::CS16 {
+                        samples: expected,
+                        full_scale: expected_scale,
+                    },
+                    RawIqSamples::CS16 {
+                        samples: actual,
+                        full_scale: actual_scale,
+                    },
+                ) => {
+                    assert_eq!(expected_scale, actual_scale);
+                    assert_eq!(&expected[..], &actual[..]);
+                }
                 _ => panic!("IQ sample formats differ"),
             }
         }
@@ -269,7 +297,7 @@ fn v1_clip_fixture_restores_legacy_spectrogram_settings() {
             assert_eq!(samples.len(), 16);
             assert_eq!(samples[0], Complex::new(1, -1));
         }
-        RawIqSamples::CF32(_) => panic!("fixture should be CS8"),
+        RawIqSamples::CF32(_) | RawIqSamples::CS16 { .. } => panic!("fixture should be CS8"),
     }
 }
 
@@ -291,7 +319,7 @@ fn v1_baked_layout_loads_and_preserves_baked_settings() {
     assert_eq!(clip.chunks.end_index(), 1);
     match clip.chunks.get(0).unwrap().as_ref() {
         RawIqSamples::CS8(samples) => assert_eq!(samples.len(), 16),
-        RawIqSamples::CF32(_) => panic!("fixture should be CS8"),
+        RawIqSamples::CF32(_) | RawIqSamples::CS16 { .. } => panic!("fixture should be CS8"),
     }
 }
 
@@ -406,6 +434,33 @@ fn v2_multiple_clips_and_both_sample_formats_round_trip() {
         loaded.document.clips.get(&9).unwrap().descriptor.fft_size,
         128
     );
+}
+
+#[test]
+fn v2_cs16_clip_with_custom_full_scale_round_trips() {
+    let mut document = ActiveDocument::new();
+    document.document.clips.insert(
+        4,
+        Arc::new(clip_with_chunks(
+            descriptor("CS16", 2.4e6, 12_000),
+            vec![cs16_chunk(24, 2048.0), cs16_chunk(8, 2048.0)],
+        )),
+    );
+
+    let bytes = save_bytes(&document, "v2-cs16");
+    let loaded = load_bytes(&bytes, "v2-cs16-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    let clip = loaded.document.clips.get(&4).unwrap();
+    match clip.chunks.get(0).unwrap().as_ref() {
+        RawIqSamples::CS16 {
+            samples,
+            full_scale,
+        } => {
+            assert_eq!(samples.len(), 24);
+            assert_eq!(*full_scale, 2048.0);
+        }
+        other => panic!("expected CS16, got {other:?}"),
+    }
 }
 
 #[test]

@@ -68,14 +68,109 @@ pub struct ReceiveStreamChunk {
 
 use serde::{Deserialize, Serialize};
 
+/// Complex IQ sample formats supported by the application and GPU pipelines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IqSampleFormat {
+    I8,
+    I16,
+    F32,
+}
+
+impl IqSampleFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IqSampleFormat::I8 => "i8",
+            IqSampleFormat::I16 => "i16",
+            IqSampleFormat::F32 => "f32",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "i8" | "cs8" | "complex i8" => Some(IqSampleFormat::I8),
+            "i16" | "cs16" | "complex i16" => Some(IqSampleFormat::I16),
+            "f32" | "cf32" | "complex f32" => Some(IqSampleFormat::F32),
+            _ => None,
+        }
+    }
+
+    /// Full-scale magnitude used to normalize integer samples when the source
+    /// does not report a more specific scale.
+    pub fn default_full_scale(self) -> f64 {
+        match self {
+            IqSampleFormat::I8 => 128.0,
+            IqSampleFormat::I16 => 32768.0,
+            IqSampleFormat::F32 => 1.0,
+        }
+    }
+
+    pub fn soapy_format(self) -> soapysdr::Format {
+        match self {
+            IqSampleFormat::I8 => soapysdr::Format::CS8,
+            IqSampleFormat::I16 => soapysdr::Format::CS16,
+            IqSampleFormat::F32 => soapysdr::Format::CF32,
+        }
+    }
+
+    pub fn from_soapy_format(format: soapysdr::Format) -> Option<Self> {
+        match format {
+            soapysdr::Format::CS8 => Some(IqSampleFormat::I8),
+            soapysdr::Format::CS16 => Some(IqSampleFormat::I16),
+            soapysdr::Format::CF32 => Some(IqSampleFormat::F32),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum RawIqSamples {
     CS8(Box<[Complex<i8>]>),
     CF32(Box<[Complex<f32>]>),
+    /// Complex 16-bit integer samples. `full_scale` normalizes each component
+    /// to `[-1, 1)`; custom values support 10-bit and 12-bit data stored in
+    /// i16.
+    CS16 {
+        samples: Box<[Complex<i16>]>,
+        full_scale: f32,
+    },
 }
 
 impl RawIqSamples {
-    pub fn to_cf32(&self) {}
+    pub fn sample_format(&self) -> IqSampleFormat {
+        match self {
+            RawIqSamples::CS8(_) => IqSampleFormat::I8,
+            RawIqSamples::CF32(_) => IqSampleFormat::F32,
+            RawIqSamples::CS16 { .. } => IqSampleFormat::I16,
+        }
+    }
+
+    /// Normalization full-scale for this sample storage.
+    pub fn full_scale(&self) -> f64 {
+        match self {
+            RawIqSamples::CS8(_) => 128.0,
+            RawIqSamples::CF32(_) => 1.0,
+            RawIqSamples::CS16 { full_scale, .. } => f64::from(*full_scale),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            RawIqSamples::CS8(samples) => samples.len(),
+            RawIqSamples::CF32(samples) => samples.len(),
+            RawIqSamples::CS16 { samples, .. } => samples.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn cs16(samples: Box<[Complex<i16>]>, full_scale: f32) -> Self {
+        RawIqSamples::CS16 {
+            samples,
+            full_scale,
+        }
+    }
 }
 
 impl std::fmt::Debug for RawIqSamples {
@@ -83,12 +178,21 @@ impl std::fmt::Debug for RawIqSamples {
         match self {
             Self::CS8(arg0) => write!(f, "[Complex<i8>; {}]", arg0.len()),
             Self::CF32(arg0) => write!(f, "[Complex<f32>; {}]", arg0.len()),
+            Self::CS16 {
+                samples,
+                full_scale,
+            } => write!(
+                f,
+                "[Complex<i16>; {}] (full_scale={full_scale})",
+                samples.len()
+            ),
         }
     }
 }
 
 enum RxStream {
     CS8(soapysdr::RxStream<Complex<i8>>),
+    CS16(soapysdr::RxStream<Complex<i16>>),
     CF32(soapysdr::RxStream<Complex<f32>>),
 }
 
@@ -96,12 +200,14 @@ impl RxStream {
     fn activate(&mut self, time_ns: Option<i64>) -> Result<(), soapysdr::Error> {
         match self {
             RxStream::CS8(stream) => stream.activate(time_ns),
+            RxStream::CS16(stream) => stream.activate(time_ns),
             RxStream::CF32(stream) => stream.activate(time_ns),
         }
     }
     fn deactivate(&mut self, time_ns: Option<i64>) -> Result<(), soapysdr::Error> {
         match self {
             RxStream::CS8(stream) => stream.deactivate(time_ns),
+            RxStream::CS16(stream) => stream.deactivate(time_ns),
             RxStream::CF32(stream) => stream.deactivate(time_ns),
         }
     }
@@ -115,15 +221,22 @@ impl RxStream {
             (RxStream::CS8(stream), RawIqSamples::CS8(buffer)) => {
                 stream.read(&mut [&mut buffer[buffer_start..]], timeout_us)
             }
+            (RxStream::CS16(stream), RawIqSamples::CS16 { samples, .. }) => {
+                stream.read(&mut [&mut samples[buffer_start..]], timeout_us)
+            }
             (RxStream::CF32(stream), RawIqSamples::CF32(buffer)) => {
                 stream.read(&mut [&mut buffer[buffer_start..]], timeout_us)
             }
             _ => panic!("Stream format does not match buffer format"),
         }
     }
-    fn create_buffer(&self, size: usize) -> RawIqSamples {
+    fn create_buffer(&self, size: usize, full_scale: f32) -> RawIqSamples {
         match self {
             RxStream::CS8(_) => RawIqSamples::CS8(vec![Complex::ZERO; size].into_boxed_slice()),
+            RxStream::CS16(_) => RawIqSamples::cs16(
+                vec![Complex::new(0i16, 0i16); size].into_boxed_slice(),
+                full_scale,
+            ),
             RxStream::CF32(_) => RawIqSamples::CF32(vec![Complex::ZERO; size].into_boxed_slice()),
         }
     }
@@ -182,6 +295,19 @@ pub struct HardwareDeviceRxStreamParams {
     pub frequency_max: f64,
     pub bandwidth_min: f64,
     pub bandwidth_max: f64,
+    /// Selected stream sample format. `None` before the device reports its
+    /// native format; after that it names the active choice.
+    pub sample_format: Option<IqSampleFormat>,
+    /// Full-scale normalization for the selected integer format. `None`
+    /// selects the native full-scale (when the native format is selected) or
+    /// the format default.
+    pub full_scale: Option<f64>,
+    /// Native transport format reported by the device.
+    pub native_sample_format: Option<IqSampleFormat>,
+    /// Native full-scale reported by the device.
+    pub native_full_scale: Option<f64>,
+    /// Formats the device reports as available (empty means unknown).
+    pub available_sample_formats: Vec<IqSampleFormat>,
 }
 
 impl Default for HardwareDeviceRxStreamParams {
@@ -198,8 +324,36 @@ impl Default for HardwareDeviceRxStreamParams {
             frequency_max: 0.,
             bandwidth_min: 0.,
             bandwidth_max: 0.,
+            sample_format: None,
+            full_scale: None,
+            native_sample_format: None,
+            native_full_scale: None,
+            available_sample_formats: Vec::new(),
         }
     }
+}
+
+/// Full-scale normalization for a selected receive stream format.
+pub fn effective_full_scale(
+    selected: IqSampleFormat,
+    full_scale: Option<f64>,
+    native_format: Option<IqSampleFormat>,
+    native_full_scale: Option<f64>,
+) -> f64 {
+    if let Some(value) = full_scale
+        && value.is_finite()
+        && value > 0.0
+    {
+        return value;
+    }
+    if native_format == Some(selected)
+        && let Some(value) = native_full_scale
+        && value.is_finite()
+        && value > 0.0
+    {
+        return value;
+    }
+    selected.default_full_scale()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -419,6 +573,8 @@ pub struct SyntheticSource {
     pending_seconds: f64,
     frequency: f64,
     sample_rate: f64,
+    sample_format: IqSampleFormat,
+    full_scale: f64,
 }
 
 impl SyntheticSource {
@@ -464,6 +620,8 @@ impl SyntheticSource {
             pending_seconds: 0.0,
             frequency: Self::FREQUENCY,
             sample_rate: Self::SAMPLE_RATE,
+            sample_format: IqSampleFormat::F32,
+            full_scale: 1.0,
         }
     }
 
@@ -478,6 +636,15 @@ impl SyntheticSource {
                 sample_rate: Some(self.sample_rate),
                 frequency: Some(self.frequency),
                 bandwidth: Some(self.sample_rate),
+                sample_format: Some(IqSampleFormat::F32),
+                full_scale: Some(1.0),
+                native_sample_format: Some(IqSampleFormat::F32),
+                native_full_scale: Some(1.0),
+                available_sample_formats: vec![
+                    IqSampleFormat::I8,
+                    IqSampleFormat::I16,
+                    IqSampleFormat::F32,
+                ],
                 ..Default::default()
             };
             // Wide ranges so agents and tests can retune without a radio.
@@ -518,6 +685,21 @@ impl SyntheticSource {
         if let Some(sample_rate) = stream.sample_rate {
             self.sample_rate = sample_rate.max(1.0);
         }
+        let selected = stream
+            .sample_format
+            .filter(|format| {
+                stream.available_sample_formats.is_empty()
+                    || stream.available_sample_formats.contains(format)
+            })
+            .or(stream.native_sample_format)
+            .unwrap_or(IqSampleFormat::F32);
+        self.sample_format = selected;
+        self.full_scale = effective_full_scale(
+            selected,
+            stream.full_scale,
+            stream.native_sample_format,
+            stream.native_full_scale,
+        );
         self.active = device.active && stream.active;
         if self.realtime {
             self.chunk_size = (self.sample_rate * Self::REALTIME_CHUNK_PERIOD)
@@ -536,18 +718,53 @@ impl SyntheticSource {
 
     fn make_chunk(&mut self, time: DateTime<Utc>) -> ReceiveStreamChunk {
         // Deterministic unit-amplitude complex tone plus a slow ramp, so tests
-        // can reproduce the same samples on every run.
-        let data: Box<[Complex<f32>]> = (0..self.chunk_size)
-            .map(|i| {
-                let phase = (self.sample_index + i) as f32 * 0.01;
-                Complex::new(0.5 * phase.sin(), 0.5 * phase.cos())
-            })
-            .collect();
+        // can reproduce the same samples on every run. Converted into the
+        // selected stream format with the same normalization the GPU uses.
+        let tone = |i: usize| {
+            let phase = (self.sample_index + i) as f32 * 0.01;
+            (0.5 * phase.sin(), 0.5 * phase.cos())
+        };
+        let chunk = match self.sample_format {
+            IqSampleFormat::I8 => {
+                let samples: Box<[Complex<i8>]> = (0..self.chunk_size)
+                    .map(|i| {
+                        let (re, im) = tone(i);
+                        Complex::new(
+                            (re * 128.0).round().clamp(-128.0, 127.0) as i8,
+                            (im * 128.0).round().clamp(-128.0, 127.0) as i8,
+                        )
+                    })
+                    .collect();
+                RawIqSamples::CS8(samples)
+            }
+            IqSampleFormat::I16 => {
+                let scale = self.full_scale;
+                let samples: Box<[Complex<i16>]> = (0..self.chunk_size)
+                    .map(|i| {
+                        let (re, im) = tone(i);
+                        Complex::new(
+                            (f64::from(re) * scale).round().clamp(-32768.0, 32767.0) as i16,
+                            (f64::from(im) * scale).round().clamp(-32768.0, 32767.0) as i16,
+                        )
+                    })
+                    .collect();
+                RawIqSamples::cs16(samples, scale as f32)
+            }
+            IqSampleFormat::F32 => {
+                let samples: Box<[Complex<f32>]> = (0..self.chunk_size)
+                    .map(|i| {
+                        let (re, im) = tone(i);
+                        Complex::new(re, im)
+                    })
+                    .collect();
+                RawIqSamples::CF32(samples)
+            }
+        };
         self.sample_index += self.chunk_size;
         ReceiveStreamChunk {
             stream_id: self.stream_id,
             time,
-            chunk: RawIqSamples::CF32(data),
+            chunk,
         }
     }
 
@@ -807,6 +1024,10 @@ enum HardwareDeviceRxStreamControlMessage {
     SetSampleRate(f64),
     SetFrequency(f64),
     SetBandwidth(f64),
+    SetSampleFormat {
+        format: IqSampleFormat,
+        full_scale: f64,
+    },
     SetGain(String, f64),
     Shutdown,
 }
@@ -835,6 +1056,11 @@ struct HardwareDeviceRxStream {
     sample_rate: f64,
     frequency: f64,
     bandwidth: f64,
+    sample_format: IqSampleFormat,
+    full_scale: f64,
+    native_sample_format: Option<IqSampleFormat>,
+    native_full_scale: Option<f64>,
+    available_sample_formats: Vec<IqSampleFormat>,
     stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     stream_id_factory: Arc<Mutex<IdFactory>>,
     error_sink: ErrorSink,
@@ -902,6 +1128,48 @@ impl HardwareDeviceRxStream {
             .bandwidth(soapysdr::Direction::Rx, stream_index)
             .map_err(|error| format!("bandwidth readback failed: {error}"))?;
 
+        let (native_sample_format, native_full_scale) = match device
+            .native_stream_format(soapysdr::Direction::Rx, stream_index)
+        {
+            Ok((format, full_scale)) => {
+                let mapped = IqSampleFormat::from_soapy_format(format);
+                let full_scale = (full_scale.is_finite() && full_scale > 0.0).then_some(full_scale);
+                (mapped, full_scale)
+            }
+            Err(error) => {
+                warn!(
+                    "RX stream {stream_index} on device {device_id:?}: \
+                         native stream format unavailable: {error}"
+                );
+                (None, None)
+            }
+        };
+        let mut available_sample_formats: Vec<IqSampleFormat> = device
+            .stream_formats(soapysdr::Direction::Rx, stream_index)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(IqSampleFormat::from_soapy_format)
+            .collect();
+        available_sample_formats.sort_by_key(|format| match format {
+            IqSampleFormat::I8 => 0,
+            IqSampleFormat::I16 => 1,
+            IqSampleFormat::F32 => 2,
+        });
+        available_sample_formats.dedup();
+        if available_sample_formats.is_empty() {
+            if let Some(native) = native_sample_format {
+                available_sample_formats.push(native);
+            } else {
+                available_sample_formats =
+                    vec![IqSampleFormat::I8, IqSampleFormat::I16, IqSampleFormat::F32];
+            }
+        }
+        let sample_format = native_sample_format
+            .filter(|format| available_sample_formats.contains(format))
+            .unwrap_or_else(|| available_sample_formats[0]);
+        let full_scale =
+            effective_full_scale(sample_format, None, native_sample_format, native_full_scale);
+
         Ok(Self {
             device_id,
             stream_index,
@@ -919,6 +1187,11 @@ impl HardwareDeviceRxStream {
             sample_rate,
             frequency,
             bandwidth,
+            sample_format,
+            full_scale,
+            native_sample_format,
+            native_full_scale,
+            available_sample_formats,
             gains,
             stream_sender,
             stream_id_factory,
@@ -927,6 +1200,39 @@ impl HardwareDeviceRxStream {
     }
 
     fn update(&mut self, params: &mut HardwareDeviceRxStreamParams) {
+        params.native_sample_format = self.native_sample_format;
+        params.native_full_scale = self.native_full_scale;
+        params.available_sample_formats = self.available_sample_formats.clone();
+        let selected = params
+            .sample_format
+            .filter(|format| {
+                self.available_sample_formats.is_empty()
+                    || self.available_sample_formats.contains(format)
+            })
+            .or(self.native_sample_format)
+            .or_else(|| self.available_sample_formats.first().copied())
+            .unwrap_or(IqSampleFormat::F32);
+        if selected != self.sample_format && params.full_scale == Some(self.full_scale) {
+            params.full_scale = Some(effective_full_scale(
+                selected,
+                None,
+                self.native_sample_format,
+                self.native_full_scale,
+            ));
+        }
+        let effective_scale = effective_full_scale(
+            selected,
+            params.full_scale,
+            self.native_sample_format,
+            self.native_full_scale,
+        );
+        params.sample_format = Some(selected);
+        params.full_scale = Some(effective_scale);
+        let format_changed = selected != self.sample_format || effective_scale != self.full_scale;
+        self.sample_format = selected;
+        self.full_scale = effective_scale;
+        let was_active = matches!(self.active, HardwareState::Active(_));
+
         match &self.active {
             // Handle state transitions
             HardwareState::Inactive => {
@@ -940,6 +1246,8 @@ impl HardwareDeviceRxStream {
                     let sample_rate = self.sample_rate;
                     let frequency = self.frequency;
                     let bandwidth = self.bandwidth;
+                    let sample_format = self.sample_format;
+                    let full_scale = self.full_scale;
                     let gains = self.gains.clone();
                     let stream_sender = self.stream_sender.clone();
                     let stream_id_factory = self.stream_id_factory.clone();
@@ -953,6 +1261,8 @@ impl HardwareDeviceRxStream {
                             sample_rate,
                             frequency,
                             bandwidth,
+                            sample_format,
+                            full_scale,
                             gains,
                             stream_sender,
                             stream_id_factory,
@@ -1124,6 +1434,24 @@ impl HardwareDeviceRxStream {
                 }
             }
         }
+        if format_changed && was_active {
+            if let HardwareState::Active(active) = &self.active {
+                if let Err(error) = active.control_sender.send(
+                    HardwareDeviceRxStreamControlMessage::SetSampleFormat {
+                        format: self.sample_format,
+                        full_scale: self.full_scale,
+                    },
+                ) {
+                    report_error(
+                        &self.error_sink,
+                        format!(
+                            "RX stream {} control channel closed: {error}",
+                            self.stream_index
+                        ),
+                    );
+                }
+            }
+        }
 
         // Retain only gain elements in params that are present in the hardware
         params.gains.retain(|k, _| self.gains.contains_key(k));
@@ -1181,6 +1509,8 @@ impl HardwareDeviceRxStream {
         mut sample_rate: f64,
         mut frequency: f64,
         mut bandwidth: f64,
+        mut sample_format: IqSampleFormat,
+        mut full_scale: f64,
         gains: HashMap<String, HardwareGain>,
         stream_sender: SyncSender<ReceiveStreamOutputMessage>,
         stream_id_factory: Arc<Mutex<IdFactory>>,
@@ -1225,44 +1555,33 @@ impl HardwareDeviceRxStream {
                 break 'outer;
             }
 
-            info!("Opening stream");
-            let (format, full_scale) =
-                match device.native_stream_format(soapysdr::Direction::Rx, stream_index) {
-                    Ok(format) => format,
+            info!(
+                "Opening stream (format={}, full_scale={full_scale}, requested={})",
+                sample_format.as_str(),
+                sample_format.soapy_format()
+            );
+            let mut stream = match sample_format {
+                IqSampleFormat::I8 => match device.rx_stream::<Complex<i8>>(&[stream_index]) {
+                    Ok(stream) => RxStream::CS8(stream),
                     Err(error) => {
-                        report(format!(
-                            "{}: {error}",
-                            describe("query native stream format")
-                        ));
+                        report(format!("{}: {error}", describe("open CS8 stream")));
                         break 'outer;
                     }
-                };
-
-            let mut stream = match (format, full_scale) {
-                (soapysdr::Format::CS8, 128.) => {
-                    match device.rx_stream::<Complex<i8>>(&[stream_index]) {
-                        Ok(stream) => RxStream::CS8(stream),
-                        Err(error) => {
-                            report(format!("{}: {error}", describe("open CS8 stream")));
-                            break 'outer;
-                        }
+                },
+                IqSampleFormat::I16 => match device.rx_stream::<Complex<i16>>(&[stream_index]) {
+                    Ok(stream) => RxStream::CS16(stream),
+                    Err(error) => {
+                        report(format!("{}: {error}", describe("open CS16 stream")));
+                        break 'outer;
                     }
-                }
-                (soapysdr::Format::CF32, 1.) => {
-                    match device.rx_stream::<Complex<f32>>(&[stream_index]) {
-                        Ok(stream) => RxStream::CF32(stream),
-                        Err(error) => {
-                            report(format!("{}: {error}", describe("open CF32 stream")));
-                            break 'outer;
-                        }
+                },
+                IqSampleFormat::F32 => match device.rx_stream::<Complex<f32>>(&[stream_index]) {
+                    Ok(stream) => RxStream::CF32(stream),
+                    Err(error) => {
+                        report(format!("{}: {error}", describe("open CF32 stream")));
+                        break 'outer;
                     }
-                }
-                _ => {
-                    report(describe(&format!(
-                        "open stream (unhandled format {format:?}, full-scale={full_scale})"
-                    )));
-                    break 'outer;
-                }
+                },
             };
             if let Err(error) = stream.activate(None) {
                 report(format!("{}: {error}", describe("activate stream")));
@@ -1303,9 +1622,10 @@ impl HardwareDeviceRxStream {
 
                 let buffer_size = (sample_rate * STREAM_CHUNK_PERIOD).round() as usize;
                 info!(
-                    "Hardware channel parameters: sample_rate={sample_rate:?}, frequency={frequency:?}, bandwidth={bandwidth:?}, buffer_size={buffer_size:?}"
+                    "Hardware channel parameters: sample_rate={sample_rate:?}, frequency={frequency:?}, bandwidth={bandwidth:?}, sample_format={}, full_scale={full_scale}, buffer_size={buffer_size:?}",
+                    sample_format.as_str()
                 );
-                let mut buffer = stream.create_buffer(buffer_size);
+                let mut buffer = stream.create_buffer(buffer_size, full_scale as f32);
                 let mut buffer_ix = 0;
 
                 // Inner loop for data reading
@@ -1344,6 +1664,14 @@ impl HardwareDeviceRxStream {
                                         break 'outer;
                                     }
                                     new_params = true;
+                                }
+                                HardwareDeviceRxStreamControlMessage::SetSampleFormat {
+                                    format,
+                                    full_scale: new_full_scale,
+                                } => {
+                                    sample_format = format;
+                                    full_scale = new_full_scale;
+                                    restart_stream = true;
                                 }
                                 HardwareDeviceRxStreamControlMessage::SetGain(
                                     gain_name,
@@ -1384,8 +1712,10 @@ impl HardwareDeviceRxStream {
                             buffer_ix += len;
                             if buffer_ix >= buffer_size {
                                 // TODO: peak monitoring & offset correction
-                                let chunk =
-                                    mem::replace(&mut buffer, stream.create_buffer(buffer_size));
+                                let chunk = mem::replace(
+                                    &mut buffer,
+                                    stream.create_buffer(buffer_size, full_scale as f32),
+                                );
                                 if stream_sender
                                     .send(ReceiveStreamOutputMessage::Chunk {
                                         chunk: ReceiveStreamChunk {

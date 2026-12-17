@@ -177,21 +177,6 @@ impl SpectrogramStore {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum SampleFormat {
-    I8,
-    F32,
-}
-
-impl SampleFormat {
-    fn of(format: IqFormat) -> Self {
-        match format {
-            IqFormat::Cs8 => SampleFormat::I8,
-            IqFormat::F32 => SampleFormat::F32,
-        }
-    }
-}
-
 /// Device pipelines shared by every clip rendered with the same parameters.
 #[derive(Debug, Default)]
 pub(crate) struct PipelineCache {
@@ -200,6 +185,7 @@ pub(crate) struct PipelineCache {
     levels: RefCell<HashMap<u32, Arc<SpectrogramLevelsPipeline>>>,
     spectrograms_i8: RefCell<HashMap<usize, Arc<SpectrogramPipelines<i8>>>>,
     spectrograms_f32: RefCell<HashMap<usize, Arc<SpectrogramPipelines<f32>>>>,
+    spectrograms_i16: RefCell<HashMap<(usize, u32), Arc<SpectrogramPipelines<i16>>>>,
     /// Number of pipeline objects actually built.
     #[cfg(test)]
     pub(crate) built: Cell<usize>,
@@ -284,10 +270,32 @@ impl PipelineCache {
         pipelines.insert(chunk_size, Arc::clone(&shared));
         shared
     }
+
+    fn spectrogram_i16(
+        &self,
+        device: &Device,
+        chunk_size: usize,
+        full_scale: f32,
+    ) -> Arc<SpectrogramPipelines<i16>> {
+        let mut pipelines = self.spectrograms_i16.borrow_mut();
+        let key = (chunk_size, full_scale.to_bits());
+        if let Some(shared) = pipelines.get(&key) {
+            return Arc::clone(shared);
+        }
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        let shared = Arc::new(
+            Spectrogram::<i16>::pipelines(device, chunk_size, full_scale)
+                .expect("Could not create i16 spectrogram pipelines"),
+        );
+        pipelines.insert(key, Arc::clone(&shared));
+        shared
+    }
 }
 
 enum SpectrogramKind {
     I8(Spectrogram<i8>),
+    I16(Spectrogram<i16>),
     F32(Spectrogram<f32>),
 }
 
@@ -296,18 +304,23 @@ impl SpectrogramKind {
         device: &Device,
         pipelines: &PipelineCache,
         chunk_size: usize,
-        format: SampleFormat,
+        format: IqFormat,
     ) -> wgpu_sdr::Result<SpectrogramKind> {
         Ok(match format {
-            SampleFormat::I8 => SpectrogramKind::I8(Spectrogram::<i8>::with_pipelines(
+            IqFormat::Cs8 => SpectrogramKind::I8(Spectrogram::<i8>::with_pipelines(
                 device,
                 chunk_size,
                 &pipelines.spectrogram_i8(device, chunk_size),
             )?),
-            SampleFormat::F32 => SpectrogramKind::F32(Spectrogram::<f32>::with_pipelines(
+            IqFormat::F32 => SpectrogramKind::F32(Spectrogram::<f32>::with_pipelines(
                 device,
                 chunk_size,
                 &pipelines.spectrogram_f32(device, chunk_size),
+            )?),
+            IqFormat::Cs16 { .. } => SpectrogramKind::I16(Spectrogram::<i16>::with_pipelines(
+                device,
+                chunk_size,
+                &pipelines.spectrogram_i16(device, chunk_size, format.full_scale()),
             )?),
         })
     }
@@ -315,6 +328,7 @@ impl SpectrogramKind {
     fn scratch_size(&self, chunks: u64) -> u64 {
         match self {
             SpectrogramKind::I8(processor) => processor.scratch_size(chunks),
+            SpectrogramKind::I16(processor) => processor.scratch_size(chunks),
             SpectrogramKind::F32(processor) => processor.scratch_size(chunks),
         }
     }
@@ -322,6 +336,7 @@ impl SpectrogramKind {
     fn internal_buffer_bytes(&self) -> u64 {
         match self {
             SpectrogramKind::I8(processor) => processor.internal_buffer_bytes(),
+            SpectrogramKind::I16(processor) => processor.internal_buffer_bytes(),
             SpectrogramKind::F32(processor) => processor.internal_buffer_bytes(),
         }
     }
@@ -340,6 +355,16 @@ impl SpectrogramKind {
         let output_bytes = frames * chunk_size * F32_BYTES;
         match self {
             SpectrogramKind::I8(processor) => processor.encode(
+                device,
+                TypedBufferSlice::new(
+                    input.slice(0..chunks * processor.chunk_bytes()),
+                    [chunks, chunk_size, 1],
+                )?,
+                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
+                scratch,
+                encoder,
+            ),
+            SpectrogramKind::I16(processor) => processor.encode(
                 device,
                 TypedBufferSlice::new(
                     input.slice(0..chunks * processor.chunk_bytes()),
@@ -390,7 +415,7 @@ pub(crate) struct SpectrogramPipeline {
     max_spectra: usize,
     max_groups: usize,
     spectrogram: Option<SpectrogramKind>,
-    format: Option<SampleFormat>,
+    format: Option<IqFormat>,
     spectrum_output: Buffer,
     scratch: [Buffer; 2],
     combined: Buffer,
@@ -675,7 +700,6 @@ impl SpectrogramPipeline {
         if chunks > self.max_spec_chunks {
             self.set_max_batch_samples(chunks as u64 * self.fft_size as u64);
         }
-        let format = SampleFormat::of(format);
         match self.format {
             Some(existing) if existing != format => {
                 let message = "waterfall clip received a different IQ sample format".to_string();

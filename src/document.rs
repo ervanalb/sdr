@@ -959,6 +959,15 @@ impl ActiveDocument {
         clip_id
     }
 
+    /// Allocate the next default clip name (`Clip N`). Returns `None` when the
+    /// name counter has overflowed.
+    pub fn allocate_clip_name(&mut self) -> Option<String> {
+        let next = self.clip_name_counter.checked_add(1)?;
+        let name = format!("Clip {}", self.clip_name_counter);
+        self.clip_name_counter = next;
+        Some(name)
+    }
+
     /// A unique default name for a new processor of the given type.
     pub fn unique_processor_name(&self, type_name: &str) -> String {
         let mut number = 1;

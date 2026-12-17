@@ -62,7 +62,7 @@ explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
 | `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns hardware state. |
 | `hardware_list` | none | Hardware state (alias of `hardware_get_state`). |
 | `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. |
-| `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `active?` | Validated hardware state. All values are checked before any field changes. |
+| `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `active?` | Validated hardware state. All values are checked before any field changes. RX stream state includes the selected `sample_format`, `full_scale`, `native_sample_format`, `native_full_scale`, and `available_sample_formats`; the native format is marked so clients can label it as "(native)". |
 | `hardware_set_active` | `device_id?`, `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
 
 ### Viewport
@@ -75,6 +75,21 @@ The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
 |---|---|---|
 | `viewport_get` | none | `mode`, the raw transform (`translation_x/y`, `scale_x/y`), and `center_time`, `time_span`, `center_frequency`, `frequency_span` once the GUI canvas has drawn. |
 | `viewport_set` | `center_frequency?`, `frequency_span?`, `center_time?`, `time_span?` | Updated viewport. Omitted fields keep their current values, so zooming does not retune and retuning does not zoom. Spans are positive document-unit ranges across the canvas. |
+
+### Selection
+
+Canvas selection is GUI view state. `selection_get` returns the current sorted
+clip IDs and a selection revision (empty in headless). The mutating tools are
+GUI-only and fail with `unavailable` in headless.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `selection_get` | none | `clip_ids`, `selection_revision`. |
+| `selection_set` | `clip_ids`, `generation?` | Replaces the selection; returns `clip_ids` and `selection_revision`. |
+| `canvas_box_select` | `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners), `additive?` | Updates the selection with the same box-selection predicate as the canvas. A vertical-only drag ignores time, a horizontal-only drag ignores frequency; dragging down-and-right selects only fully enclosed clips, other directions select touching clips. Returns `clip_ids`, `time_range`, `frequency_range`, and `fully_inside`. |
+| `canvas_clip_box_bounds` | `clip_id`, `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners) | Computes the conversion-dialog bounds for a within-clip box drag. A vertical-only drag returns `time_range: null`; a horizontal-only drag returns `frequency_range: null`. |
+| `canvas_clip_box_select` | `clip_id`, `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners) | Applies a within-clip box drag and opens the GUI conversion dialog prefilled with the resulting bounds. Returns the same bounds plus `dialog_open_requested`. |
+| `convert_dialog_get_state` | none | `{ open, clip_id?, time_start?, time_end?, frequency_low?, frequency_high?, stft_size?, datatype?, full_scale?, keep_original?, error? }`. |
 
 ### Document
 
@@ -93,6 +108,8 @@ The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
 | `document_undo` | none | `{ undone, generation, can_undo, can_redo }`. Reverts the previous whole-document snapshot. |
 | `document_redo` | none | `{ redone, generation, can_undo, can_redo }`. |
 | `document_set_clip_name` | `clip_id`, `name`, `generation?` | `{ clip_id, name, generation }`. |
+| `document_move_clips` | `clip_ids`, `time_delta?`, `frequency_delta?`, `generation?` | `{ moved, clips, generation }`. Moves every named clip by the same delta; active recording clips are refused. |
+| `document_convert_clip` | `clip_id`, `time_range?` (`[start?, end?]`, each entry or the whole range may be `null`), `frequency_range?` (`[low?, high?]`, same nullable bounds), `stft_size?` (power of two, defaults to the clip FFT size), `datatype?` (`i8`/`i16`/`f32`, default `f32`), `full_scale?` (for `i16`, default 32768; 2048 for 12-bit, 512 for 10-bit), `keep_original?` (default true), `generation?` | Creates a converted clip on top of the selected time/frequency range and returns `{ clip_id, clip, generation, keep_original, deleted_original, conversion }`. Conversion runs an STFT, selects the requested bins and time frames, and inverse-STFTs the selected band; the new clip's center frequency is the selected bin center, its sample rate is the selected bandwidth, and its time bounds snap to the STFT hop. Time/frequency bounds omitted or null extend to the clip edges. `conversion` reports the STFT size, bin count/width, snapped ranges, output center frequency/sample rate, format, and full scale. |
 | `document_get_processors` | none | `generation`, `processors`. |
 | `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator or AM Demodulator and defaults to FM Demodulator. |
 
@@ -165,6 +182,8 @@ picker).
 | Sample rate slider and drag value | hardware sidebar | `hardware_configure.sample_rate` | Covered |
 | Bandwidth slider and drag value | hardware sidebar | `hardware_configure.bandwidth` | Covered |
 | Per-gain sliders | hardware sidebar | `hardware_configure.gains` | Covered |
+| RX stream Sample format selector (native marked) | hardware sidebar | `hardware_configure.sample_format`; state reports `native_sample_format` | Covered |
+| RX stream Full scale value (i16, 10/12-bit) | hardware sidebar | `hardware_configure.full_scale` | Covered |
 | RX stream bar drags on canvas (retune, sample rate, bandwidth) | `src/bin/ui/canvas.rs` | `hardware_configure.frequency`, `.sample_rate`, `.bandwidth` | Covered |
 
 ### Transport and canvas
@@ -177,9 +196,12 @@ picker).
 | Stop | transport bar | `job_cancel` (for a running MCP job) | Partial: the GUI Stop button ends an MCP transport job (the job reports the observed state); no tool stops a human GUI transport action. |
 | Play toggle (start/stop) | transport bar | `play_for` | Covered as a bounded job. |
 | Loop toggle | transport bar | none | Gap: no `playback_set_loop`; bounded jobs do not loop. |
-| Clip click / shift-click / ctrl-click select | canvas | none | Intentional gap: selection is view state with no document effect. |
+| Clip click / shift-click / ctrl-click select | canvas | `selection_get`, `selection_set` | Covered |
+| Canvas box-select drag (time/frequency rectangle, axis-only, enclosure/touch directions) | canvas | `canvas_box_select` | Covered through the same document-space predicate; the GUI gesture itself is view input. |
+| Within-clip box-select drag opens prefilled conversion dialog | canvas | `canvas_clip_box_bounds`, `canvas_clip_box_select`, `convert_dialog_get_state` | Covered for both the computed bounds (axis-only rules included) and opening/inspecting the prefilled dialog; `document_convert_clip` performs the conversion. |
+| Right-click clip > Convert... | canvas | `document_convert_clip` | Covered with explicit bounds/format/full_scale/keep-original arguments. |
 | Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
-| Clip body/head drag (time shift) | canvas | none | Gap: no clip move/reschedule tool. |
+| Clip head drag (move together with selection) | canvas | `document_move_clips` | Covered as a document edit; GUI drag uses the same time/frequency deltas and keeps relative offsets across the selection. |
 | Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
 | Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |
 | Ctrl+X / Ctrl+C / Ctrl+V on selected clips | canvas and app shortcuts | `document_cut_clips`, `document_copy_clips`, `document_paste_clips` | Covered; pasted clips start at the playhead. |
@@ -187,8 +209,8 @@ picker).
 | Clip/canvas context menu Cut/Copy/Paste | canvas | `document_cut_clips`, `document_copy_clips`, `document_paste_clips` | Covered. |
 | Pan: wheel scroll, middle-drag, two-finger | canvas | `viewport_set` (center and span) | Covered as a final view, not a continuous gesture. |
 | Zoom: ctrl-wheel, right-drag, pinch | canvas | `viewport_set` (center and span) | Covered as a final view, not a continuous gesture. |
-| Background click clears selection | canvas | none | Intentional gap: view state. |
-| Drag delta popup Apply/Cancel, Enter/Escape | canvas | none | Intentional gap: UI for the uncovered clip move action. |
+| Background click clears selection | canvas | `selection_set` with `clip_ids: []` | Covered |
+| Drag delta popup Apply/Cancel, Enter/Escape | canvas | `document_move_clips` | Covered as the resulting edit; the popup's unit-aware editing gesture is UI input. |
 | Spectrogram GPU memory status bar | status bar | `app_status` / `document_get_state` expose settings, not live allocation | Gap: allocation counters are GUI diagnostics. |
 
 ### Processors

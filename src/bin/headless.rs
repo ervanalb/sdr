@@ -343,6 +343,8 @@ fn apply_hardware_options(core: &mut Core, options: &Options) -> Result<(), Stri
             sample_rate: options.sample_rate,
             bandwidth: options.bandwidth,
             gains,
+            sample_format: None,
+            full_scale: None,
             active: None,
         })
         .map_err(|error| format!("hardware configuration failed: {error:?}"))?;

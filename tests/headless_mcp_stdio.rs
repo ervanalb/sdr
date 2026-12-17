@@ -31,6 +31,12 @@ const TOOLS: &[&str] = &[
     "hardware_set_active",
     "viewport_get",
     "viewport_set",
+    "selection_get",
+    "selection_set",
+    "canvas_box_select",
+    "canvas_clip_box_bounds",
+    "canvas_clip_box_select",
+    "convert_dialog_get_state",
     "record_for",
     "play_for",
     "processor_wait_until_idle",
@@ -50,6 +56,8 @@ const TOOLS: &[&str] = &[
     "document_undo",
     "document_redo",
     "document_set_clip_name",
+    "document_move_clips",
+    "document_convert_clip",
     "document_get_processors",
     "document_set_processor",
     "preferences_get",
@@ -385,4 +393,265 @@ fn stdio_opens_fixture_renders_records_and_waits_for_processors() {
 
     headless.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
+    let mut headless = Headless::spawn();
+    headless.initialize();
+
+    // Wait for the synthetic source to report its stream after enumeration.
+    let mut stream = Value::Null;
+    for _ in 0..100 {
+        let state = headless.call("hardware_get_state", json!({}), SHORT);
+        if state["isError"] == true {
+            panic!("hardware_get_state failed: {state}");
+        }
+        let candidate = state["structuredContent"]["devices"][0]["rx_streams"][0].clone();
+        if candidate["sample_format"].is_string() {
+            stream = candidate;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        stream["sample_format"].is_string(),
+        "synthetic stream missing: {stream}"
+    );
+    assert_eq!(stream["native_sample_format"], "f32");
+    assert_eq!(stream["sample_format"], "f32");
+    assert_eq!(
+        stream["available_sample_formats"],
+        json!(["i8", "i16", "f32"])
+    );
+
+    // Invalid arguments leave the stream unchanged.
+    let invalid_format = headless.call(
+        "hardware_configure",
+        json!({ "sample_format": "i24" }),
+        SHORT,
+    );
+    assert_eq!(invalid_format["isError"], true);
+    assert_eq!(
+        invalid_format["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
+    let invalid_scale = headless.call(
+        "hardware_configure",
+        json!({ "sample_format": "i16", "full_scale": 0 }),
+        SHORT,
+    );
+    assert_eq!(invalid_scale["isError"], true);
+    assert_eq!(
+        invalid_scale["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
+
+    // Every supported format is selectable; the native marker stays visible.
+    for (format, scale) in [("i8", 128.0), ("f32", 1.0), ("i16", 32768.0)] {
+        let selected = headless.call(
+            "hardware_configure",
+            json!({ "sample_format": format }),
+            SHORT,
+        );
+        assert_eq!(selected["isError"], false, "select {format}: {selected}");
+        let stream = &selected["structuredContent"]["devices"][0]["rx_streams"][0];
+        assert_eq!(stream["sample_format"], format);
+        assert_eq!(stream["full_scale"], scale);
+        assert_eq!(stream["native_sample_format"], "f32");
+    }
+
+    // Select i16 with a 12-bit full scale and record a short clip.
+    let configured = headless.call(
+        "hardware_configure",
+        json!({ "sample_format": "i16", "full_scale": 2048 }),
+        SHORT,
+    );
+    assert_eq!(configured["isError"], false, "configure: {configured}");
+    let stream = &configured["structuredContent"]["devices"][0]["rx_streams"][0];
+    assert_eq!(stream["sample_format"], "i16");
+    assert_eq!(stream["full_scale"], 2048.0);
+    assert_eq!(stream["native_sample_format"], "f32");
+
+    let recorded = headless.call(
+        "record_for",
+        json!({ "seconds": 0.12, "name": "I16 Capture" }),
+        LONG,
+    );
+    let job = &recorded["structuredContent"]["job"];
+    assert_eq!(job["state"], "completed", "record job: {job}");
+    let clips = job["result"]["clips"].as_array().expect("recorded clips");
+    assert!(!clips.is_empty());
+    let clip = &clips[0];
+    assert_eq!(clip["sample_format"], "i16");
+    assert_eq!(clip["full_scale"], 2048.0);
+    let clip_id = clip["clip_id"].as_u64().expect("clip id") as usize;
+
+    // Headless has no canvas selection.
+    let selection = headless.call("selection_get", json!({}), SHORT);
+    assert_eq!(selection["isError"], false);
+    assert_eq!(selection["structuredContent"]["clip_ids"], json!([]));
+    let box_select = headless.call(
+        "canvas_box_select",
+        json!({
+            "start_time": 0.0,
+            "start_frequency": 100e6,
+            "end_time": 1.0,
+            "end_frequency": 99e6,
+        }),
+        SHORT,
+    );
+    assert_eq!(box_select["isError"], true);
+    assert_eq!(
+        box_select["structuredContent"]["error"]["code"],
+        "unavailable"
+    );
+
+    let status = headless.call("app_status", json!({}), SHORT);
+    let gpu = status["structuredContent"]["analysis"]["status"] == "running";
+    let original = headless.call("document_get_clip", json!({ "clip_id": clip_id }), SHORT);
+    let original = original["structuredContent"].clone();
+
+    if gpu {
+        // The i16 clip renders and feeds processor analysis through the
+        // custom full-scale normalization.
+        let dir = unique_dir("i16");
+        let png_path = dir.join("i16.png");
+        let rendered = headless.call(
+            "spectrogram_render_png",
+            json!({
+                "clip_id": clip_id,
+                "output": png_path,
+                "width": 320,
+                "height": 240,
+            }),
+            LONG,
+        );
+        assert_eq!(rendered["isError"], false, "i16 render: {rendered}");
+        assert!(png_signature(&png_path), "i16 render did not write PNG");
+        let added = headless.call(
+            "document_set_processor",
+            json!({ "name": "I16 FM", "associated_clip": clip_id }),
+            SHORT,
+        );
+        assert_eq!(added["isError"], false, "add i16 processor: {added}");
+        let processor_id = added["structuredContent"]["processor_id"].as_u64().unwrap();
+        let revision = added["structuredContent"]["generation"].as_u64().unwrap();
+        let waited = headless.call(
+            "processor_wait_until_idle",
+            json!({
+                "processor_id": processor_id,
+                "target_revision": revision,
+                "timeout_s": 15,
+            }),
+            LONG,
+        );
+        assert_eq!(
+            waited["structuredContent"]["job"]["state"], "completed",
+            "i16 processor wait: {waited}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let converted = headless.call(
+            "document_convert_clip",
+            json!({
+                "clip_id": clip_id,
+                "stft_size": 64,
+                "datatype": "i16",
+                "full_scale": 512,
+                "keep_original": true,
+            }),
+            LONG,
+        );
+        assert_eq!(converted["isError"], false, "convert: {converted}");
+        let result = &converted["structuredContent"];
+        let new_id = result["clip_id"].as_u64().expect("converted clip id");
+        assert_ne!(new_id as usize, clip_id);
+        assert_eq!(result["deleted_original"], false);
+        assert_eq!(result["conversion"]["fft_size"], 64);
+        assert_eq!(result["conversion"]["bin_count"], 64);
+        assert_eq!(result["conversion"]["sample_format"], "i16");
+        assert_eq!(result["conversion"]["full_scale"], 512.0);
+        assert_eq!(result["clip"]["sample_format"], "i16");
+        assert_eq!(result["clip"]["full_scale"], 512.0);
+        assert_eq!(result["clip"]["frequency"], 100_000_000.0);
+        assert_eq!(result["clip"]["sample_rate"], 2_400_000.0);
+
+        // Move the original and converted clips together.
+        let moved = headless.call(
+            "document_move_clips",
+            json!({
+                "clip_ids": [clip_id, new_id],
+                "time_delta": 1.0,
+                "frequency_delta": 1_000_000.0,
+            }),
+            SHORT,
+        );
+        assert_eq!(moved["isError"], false, "move: {moved}");
+        let moved_clips = moved["structuredContent"]["clips"].as_array().unwrap();
+        assert_eq!(moved_clips.len(), 2);
+        for moved_clip in moved_clips {
+            let id = moved_clip["clip_id"].as_u64().unwrap() as usize;
+            let before = if id == clip_id {
+                &original
+            } else {
+                &result["clip"]
+            };
+            let before_time = before["reference_time"].as_f64().unwrap();
+            let before_freq = before["frequency"].as_f64().unwrap();
+            assert!(
+                (moved_clip["reference_time"].as_f64().unwrap() - (before_time + 1.0)).abs() < 1e-9
+            );
+            assert!(
+                (moved_clip["frequency"].as_f64().unwrap() - (before_freq + 1_000_000.0)).abs()
+                    < 1e-6
+            );
+        }
+
+        // Converting with keep_original=false deletes the source clip.
+        let converted_again = headless.call(
+            "document_convert_clip",
+            json!({
+                "clip_id": clip_id,
+                "time_range": [null, null],
+                "frequency_range": [99_990_000.0, 100_010_000.0],
+                "stft_size": 128,
+                "datatype": "f32",
+                "keep_original": false,
+            }),
+            LONG,
+        );
+        assert_eq!(
+            converted_again["isError"], false,
+            "convert with delete: {converted_again}"
+        );
+        assert_eq!(
+            converted_again["structuredContent"]["deleted_original"],
+            true
+        );
+        let remaining = headless.call("document_list_clips", json!({}), SHORT);
+        let ids: Vec<u64> = remaining["structuredContent"]["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|clip| clip["clip_id"].as_u64().unwrap())
+            .collect();
+        assert!(
+            !ids.contains(&(clip_id as u64)),
+            "source clip not deleted: {ids:?}"
+        );
+    } else {
+        let unavailable = headless.call(
+            "document_convert_clip",
+            json!({ "clip_id": clip_id, "stft_size": 64 }),
+            LONG,
+        );
+        assert_eq!(unavailable["isError"], true);
+        assert_eq!(
+            unavailable["structuredContent"]["error"]["code"],
+            "unavailable"
+        );
+    }
+
+    headless.shutdown();
 }

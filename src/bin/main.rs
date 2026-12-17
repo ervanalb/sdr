@@ -3,13 +3,14 @@
 use eframe::egui;
 use sdr::band_info::BandsInfo;
 use sdr::channel_plan::ChannelPlanCatalog;
+use sdr::clip_convert::{ConvertOutputFormat, ConvertPrefill};
 use sdr::core::{
-    AppMode, Core, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction, PlaybackState,
-    drain_commands,
+    AppMode, Core, CoreCommand, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction,
+    PlaybackState, drain_commands,
 };
 use sdr::document::ClipId;
 use sdr::document_graphics::DocumentGraphics;
-use sdr::hardware::Hardware;
+use sdr::hardware::{Hardware, IqSampleFormat, effective_full_scale};
 use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
@@ -23,6 +24,54 @@ use std::sync::mpsc::Receiver;
 mod ui;
 
 use ui::canvas::ClipboardAction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConvertDatatype {
+    I8,
+    I16,
+    F32,
+}
+
+impl ConvertDatatype {
+    fn label(self) -> &'static str {
+        match self {
+            ConvertDatatype::I8 => "Complex i8",
+            ConvertDatatype::I16 => "Complex i16",
+            ConvertDatatype::F32 => "Complex f32",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ConvertDatatype::I8 => "i8",
+            ConvertDatatype::I16 => "i16",
+            ConvertDatatype::F32 => "f32",
+        }
+    }
+
+    fn output_format(self, full_scale: f64) -> ConvertOutputFormat {
+        match self {
+            ConvertDatatype::I8 => ConvertOutputFormat::I8,
+            ConvertDatatype::I16 => ConvertOutputFormat::I16 {
+                full_scale: full_scale as f32,
+            },
+            ConvertDatatype::F32 => ConvertOutputFormat::F32,
+        }
+    }
+}
+
+struct ConvertDialogState {
+    clip_id: ClipId,
+    time_start: Option<f64>,
+    time_end: Option<f64>,
+    frequency_low: Option<f64>,
+    frequency_high: Option<f64>,
+    stft_size: usize,
+    datatype: ConvertDatatype,
+    full_scale: f64,
+    keep_original: bool,
+    error: Option<String>,
+}
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -82,6 +131,9 @@ struct SdrApp {
     /// Whether the canvas overlay for per-clip spectrogram settings is open.
     /// This is GUI-only state; it is never part of the document.
     clip_settings_window_open: bool,
+    convert_dialog: Option<ConvertDialogState>,
+    /// Core selection revision last applied to `document_graphics.selected`.
+    seen_selection_revision: u64,
     document_switch_error: Option<String>,
 }
 
@@ -222,6 +274,8 @@ impl SdrApp {
             preferences_window_open: false,
             clip_settings_error: None,
             clip_settings_window_open: false,
+            convert_dialog: None,
+            seen_selection_revision: 0,
             document_switch_error: None,
         }
     }
@@ -233,12 +287,15 @@ impl SdrApp {
     /// document epoch.
     fn reset_document_ui(&mut self) {
         self.seen_document_epoch = self.core.document_epoch;
+        self.core.selected_clips.clear();
+        self.seen_selection_revision = self.core.selection_revision;
         reset_gui_document_state(
             &mut self.document_graphics,
             &mut self.processor_graphics,
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.clip_settings_window_open,
+            &mut self.convert_dialog,
             &mut self.document_switch_error,
         );
     }
@@ -255,6 +312,7 @@ impl SdrApp {
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.clip_settings_window_open,
+            &mut self.convert_dialog,
             &mut self.document_switch_error,
         )
     }
@@ -267,7 +325,22 @@ impl SdrApp {
         if let Some(receiver) = &self.command_receiver {
             drain_commands(receiver, &mut self.core);
         }
-        self.sync_document_epoch()
+        let reset = self.sync_document_epoch();
+        if reset && self.core.selection_revision == self.seen_selection_revision {
+            self.core.selected_clips.clear();
+        }
+        if self.core.selection_revision != self.seen_selection_revision {
+            let clips = &self.core.document.document.clips;
+            self.document_graphics.selected = self
+                .core
+                .selected_clips
+                .iter()
+                .copied()
+                .filter(|clip_id| clips.contains_key(clip_id))
+                .collect();
+            self.seen_selection_revision = self.core.selection_revision;
+        }
+        reset
     }
 
     fn open_preferences_window(&mut self) {
@@ -700,6 +773,204 @@ impl SdrApp {
                 self.clip_settings_ui(ui, max_storage_buffer_binding_size);
             });
         self.clip_settings_window_open = open;
+    }
+
+    fn open_convert_dialog(&mut self, prefill: ConvertPrefill) {
+        let Some(clip) = self.core.document.document.clips.get(&prefill.clip_id) else {
+            return;
+        };
+        let stft_size = clip.descriptor.fft_size.max(4);
+        self.convert_dialog = Some(ConvertDialogState {
+            clip_id: prefill.clip_id,
+            time_start: prefill.time_start,
+            time_end: prefill.time_end,
+            frequency_low: prefill.frequency_low,
+            frequency_high: prefill.frequency_high,
+            stft_size,
+            datatype: ConvertDatatype::F32,
+            full_scale: 32768.0,
+            keep_original: true,
+            error: None,
+        });
+    }
+
+    fn convert_dialog_window(&mut self, ctx: &egui::Context, max_storage_buffer_binding_size: u64) {
+        let Some(mut dialog) = self.convert_dialog.take() else {
+            return;
+        };
+        let Some((clip_name, sample_rate)) = self
+            .core
+            .document
+            .document
+            .clips
+            .get(&dialog.clip_id)
+            .map(|clip| (clip.descriptor.name.clone(), clip.descriptor.sample_rate))
+        else {
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("Convert clip")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_pos(ctx.content_rect().center() - egui::vec2(190.0, 170.0))
+            .show(ctx, |ui| {
+                ui.label(format!("Convert {clip_name}"));
+                ui.separator();
+                ui.label("Time range (blank = any):");
+                ui.horizontal(|ui| {
+                    ui.label("Start");
+                    ui.add(sdr::ui::optional_time_drag_value(
+                        &mut dialog.time_start,
+                        -1.0e9..=1.0e9,
+                        None,
+                        "none",
+                    ));
+                    ui.label("End");
+                    ui.add(sdr::ui::optional_time_drag_value(
+                        &mut dialog.time_end,
+                        -1.0e9..=1.0e9,
+                        None,
+                        "none",
+                    ));
+                });
+                ui.label("Frequency range (blank = any):");
+                ui.horizontal(|ui| {
+                    ui.label("Low");
+                    ui.add(sdr::ui::optional_frequency_drag_value(
+                        &mut dialog.frequency_low,
+                        0.0..=1.0e12,
+                        None,
+                        "none",
+                    ));
+                    ui.label("High");
+                    ui.add(sdr::ui::optional_frequency_drag_value(
+                        &mut dialog.frequency_high,
+                        0.0..=1.0e12,
+                        None,
+                        "none",
+                    ));
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("STFT size:");
+                    let mut options =
+                        sdr::spectrogram_config::fft_size_options(max_storage_buffer_binding_size);
+                    if !options.contains(&dialog.stft_size) {
+                        options.push(dialog.stft_size);
+                        options.sort_unstable();
+                    }
+                    egui::ComboBox::from_id_salt("convert_stft_size")
+                        .selected_text(format!("{} bins", dialog.stft_size))
+                        .show_ui(ui, |ui| {
+                            for size in options {
+                                ui.selectable_value(
+                                    &mut dialog.stft_size,
+                                    size,
+                                    format!("{size} bins"),
+                                );
+                            }
+                        });
+                });
+                if sample_rate > 0.0 && dialog.stft_size > 0 {
+                    let bin_width = sample_rate / dialog.stft_size as f64;
+                    let time_step = dialog.stft_size as f64 / (2.0 * sample_rate);
+                    ui.small(format!(
+                        "Resolution: {bin_width:.1} Hz, {:.3} ms time step",
+                        time_step * 1e3
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Datatype:");
+                    egui::ComboBox::from_id_salt("convert_datatype")
+                        .selected_text(dialog.datatype.label())
+                        .show_ui(ui, |ui| {
+                            for datatype in [
+                                ConvertDatatype::I8,
+                                ConvertDatatype::I16,
+                                ConvertDatatype::F32,
+                            ] {
+                                ui.selectable_value(
+                                    &mut dialog.datatype,
+                                    datatype,
+                                    datatype.label(),
+                                );
+                            }
+                        });
+                });
+                if dialog.datatype == ConvertDatatype::I16 {
+                    ui.horizontal(|ui| {
+                        ui.label("Full scale:");
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.full_scale)
+                                .speed(1.0)
+                                .range(1.0..=1.0e9),
+                        );
+                    })
+                    .response
+                    .on_hover_text(
+                        "Normalization full scale for i16 samples (32768 for 16-bit, \
+                         2048 for 12-bit, 512 for 10-bit).",
+                    );
+                }
+                ui.checkbox(&mut dialog.keep_original, "Retain original clip");
+                if let Some(error) = &dialog.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Convert").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !submit {
+            self.convert_dialog = Some(dialog);
+            return;
+        }
+        if !dialog.full_scale.is_finite() || dialog.full_scale <= 0.0 {
+            dialog.error = Some("Full scale must be a finite positive number.".to_string());
+            self.convert_dialog = Some(dialog);
+            return;
+        }
+        let output_format = dialog.datatype.output_format(dialog.full_scale);
+        let command = CoreCommand::DocumentConvertClip {
+            clip_id: dialog.clip_id,
+            time_start: dialog.time_start,
+            time_end: dialog.time_end,
+            frequency_low: dialog.frequency_low,
+            frequency_high: dialog.frequency_high,
+            stft_size: Some(dialog.stft_size),
+            output_format: Some(output_format),
+            full_scale: match dialog.datatype {
+                ConvertDatatype::I16 => Some(dialog.full_scale),
+                _ => None,
+            },
+            keep_original: dialog.keep_original,
+            generation: None,
+        };
+        match self.core.execute(command) {
+            Ok(value) => {
+                if let Some(new_id) = value.get("clip_id").and_then(|id| id.as_u64()) {
+                    let new_id = new_id as ClipId;
+                    self.document_graphics.selected.clear();
+                    self.document_graphics.selected.insert(new_id);
+                    self.document_graphics.bring_to_top(new_id);
+                }
+            }
+            Err(error) => {
+                dialog.error = Some(format!("Conversion failed: {error:?}"));
+                self.convert_dialog = Some(dialog);
+            }
+        }
     }
 }
 
@@ -1162,6 +1433,9 @@ impl eframe::App for SdrApp {
         // document; reset GUI state before drawing this frame's new document.
         self.pump_document_commands();
         let dt = self.core.tick();
+        if let Some(prefill) = self.core.take_pending_convert_dialog() {
+            self.open_convert_dialog(prefill);
+        }
 
         if self.core.shutdown_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1437,6 +1711,112 @@ impl eframe::App for SdrApp {
                                                 |ui| {
                                                     ui.checkbox(&mut stream.active, "Active");
 
+                                                    let native_format =
+                                                        stream.native_sample_format;
+                                                    let mut selected_format = stream
+                                                        .sample_format
+                                                        .or(native_format)
+                                                        .unwrap_or(IqSampleFormat::F32);
+                                                    let mut format_choices =
+                                                        if stream.available_sample_formats.is_empty() {
+                                                            vec![
+                                                                IqSampleFormat::I8,
+                                                                IqSampleFormat::I16,
+                                                                IqSampleFormat::F32,
+                                                            ]
+                                                        } else {
+                                                            stream
+                                                                .available_sample_formats
+                                                                .clone()
+                                                        };
+                                                    if !format_choices.contains(&selected_format) {
+                                                        format_choices.push(selected_format);
+                                                    }
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Sample format:");
+                                                        egui::ComboBox::from_id_salt((
+                                                            "rx_sample_format",
+                                                            device_id,
+                                                            stream_index,
+                                                        ))
+                                                        .selected_text(format!(
+                                                            "{}{}",
+                                                            selected_format.as_str(),
+                                                            if Some(selected_format) == native_format {
+                                                                " (native)"
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        ))
+                                                        .show_ui(ui, |ui| {
+                                                            for format in &format_choices {
+                                                                let label = if Some(*format)
+                                                                    == native_format
+                                                                {
+                                                                    format!("{} (native)", format.as_str())
+                                                                } else {
+                                                                    format.as_str().to_string()
+                                                                };
+                                                                ui.selectable_value(
+                                                                    &mut selected_format,
+                                                                    *format,
+                                                                    label,
+                                                                );
+                                                            }
+                                                        });
+                                                    });
+                                                    if stream.sample_format != Some(selected_format)
+                                                    {
+                                                        stream.sample_format =
+                                                            Some(selected_format);
+                                                        stream.full_scale = Some(effective_full_scale(
+                                                            selected_format,
+                                                            None,
+                                                            stream.native_sample_format,
+                                                            stream.native_full_scale,
+                                                        ));
+                                                    }
+                                                    if selected_format == IqSampleFormat::I16 {
+                                                        let mut full_scale = stream
+                                                            .full_scale
+                                                            .unwrap_or_else(|| {
+                                                                effective_full_scale(
+                                                                    selected_format,
+                                                                    None,
+                                                                    stream.native_sample_format,
+                                                                    stream.native_full_scale,
+                                                                )
+                                                            });
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Full scale:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut full_scale,
+                                                                    )
+                                                                    .speed(1.0)
+                                                                    .range(1.0..=1.0e9),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                stream.full_scale =
+                                                                    Some(full_scale);
+                                                            }
+                                                        })
+                                                        .response
+                                                        .on_hover_text(
+                                                            "Normalization full scale for i16 samples \
+                                                             (32768 for 16-bit, 2048 for 12-bit, \
+                                                             512 for 10-bit).",
+                                                        );
+                                                    }
+                                                    if let Some(native) = native_format {
+                                                        ui.small(format!(
+                                                            "Native format: {}",
+                                                            native.as_str()
+                                                        ));
+                                                    }
+
                                                     let frequency_range =
                                                         stream.frequency_min..=stream.frequency_max;
                                                     let sample_rate_range = stream.sample_rate_min
@@ -1593,6 +1973,7 @@ impl eframe::App for SdrApp {
             self.document_memory_status_ui(ui);
         });
 
+        let mut pending_convert = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
             let mut scroll_to_playhead = false;
@@ -1821,7 +2202,14 @@ impl eframe::App for SdrApp {
             if canvas_output.open_clip_settings {
                 *clip_settings_window_open = true;
             }
+            if let Some(prefill) = canvas_output.open_convert {
+                pending_convert = Some(prefill);
+            }
         });
+
+        if let Some(prefill) = pending_convert {
+            self.open_convert_dialog(prefill);
+        }
 
         if document_edited {
             // `process` refreshed `prev_document` after the menu shortcuts and
@@ -1838,6 +2226,7 @@ impl eframe::App for SdrApp {
             .limits()
             .max_storage_buffer_binding_size;
         self.clip_settings_window(&ctx, max_storage_buffer_binding_size);
+        self.convert_dialog_window(&ctx, max_storage_buffer_binding_size);
 
         // Document switch refusal modal
         if let Some(message) = self.document_switch_error.clone() {
@@ -1918,6 +2307,30 @@ impl eframe::App for SdrApp {
                 });
         }
 
+        let clips = &self.core.document.document.clips;
+        self.core.selected_clips = self
+            .document_graphics
+            .selected
+            .iter()
+            .copied()
+            .filter(|clip_id| clips.contains_key(clip_id))
+            .collect();
+        self.core.convert_dialog_state = match &self.convert_dialog {
+            None => serde_json::json!({ "open": false }),
+            Some(dialog) => serde_json::json!({
+                "open": true,
+                "clip_id": dialog.clip_id,
+                "time_start": dialog.time_start,
+                "time_end": dialog.time_end,
+                "frequency_low": dialog.frequency_low,
+                "frequency_high": dialog.frequency_high,
+                "stft_size": dialog.stft_size,
+                "datatype": dialog.datatype.as_str(),
+                "full_scale": dialog.full_scale,
+                "keep_original": dialog.keep_original,
+                "error": dialog.error,
+            }),
+        };
         reconcile_clipboard_output(&ctx, &mut self.core);
     }
 }
@@ -1930,6 +2343,7 @@ fn reset_gui_document_state(
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     clip_settings_window_open: &mut bool,
+    convert_dialog: &mut Option<ConvertDialogState>,
     document_switch_error: &mut Option<String>,
 ) {
     document_graphics.reset_document_state();
@@ -1937,6 +2351,7 @@ fn reset_gui_document_state(
     *loop_confirmation_pending = None;
     *clip_settings_error = None;
     *clip_settings_window_open = false;
+    *convert_dialog = None;
     *document_switch_error = None;
 }
 
@@ -1954,6 +2369,7 @@ fn sync_document_epoch(
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     clip_settings_window_open: &mut bool,
+    convert_dialog: &mut Option<ConvertDialogState>,
     document_switch_error: &mut Option<String>,
 ) -> bool {
     if *seen_document_epoch == document_epoch {
@@ -1966,6 +2382,7 @@ fn sync_document_epoch(
         loop_confirmation_pending,
         clip_settings_error,
         clip_settings_window_open,
+        convert_dialog,
         document_switch_error,
     );
     true
@@ -2015,6 +2432,7 @@ mod tests {
         let mut loop_confirmation = Some(PendingLoopAction::Play);
         let mut clip_settings_error = Some("old error".to_string());
         let mut clip_settings_window_open = true;
+        let mut convert_dialog = None;
         let mut document_switch_error = Some("old switch error".to_string());
 
         let mut seen_document_epoch = seen_epoch;
@@ -2026,6 +2444,7 @@ mod tests {
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut clip_settings_window_open,
+            &mut convert_dialog,
             &mut document_switch_error,
         ));
         assert_eq!(seen_document_epoch, core.document_epoch);
@@ -2047,6 +2466,7 @@ mod tests {
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut clip_settings_window_open,
+            &mut convert_dialog,
             &mut document_switch_error,
         ));
 
@@ -2075,6 +2495,8 @@ mod tests {
             preferences_averaging_count: preferences.spectrogram.averaging_count,
             clip_settings_error: None,
             clip_settings_window_open: false,
+            convert_dialog: None,
+            seen_selection_revision: 0,
             document_switch_error: None,
         }
     }

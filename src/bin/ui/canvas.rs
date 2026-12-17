@@ -2,8 +2,13 @@ use egui::epaint::MarginF32;
 use egui::vec2;
 use sdr::analysis::Analysis;
 use sdr::band_info::BandsInfo;
+use sdr::box_select::{
+    box_selection_from_document_corners, clip_box_bounds_from_document_corners,
+    clips_in_box_selection,
+};
 use sdr::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
-use sdr::document::{ActiveDocument, ClipDescriptor};
+use sdr::clip_convert::ConvertPrefill;
+use sdr::document::{ActiveDocument, ClipDescriptor, ClipId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::format::{
     format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
@@ -107,6 +112,8 @@ pub struct CanvasOutput {
     pub open_clip_settings: bool,
     /// A context menu asked the host to cut, copy, or paste clips.
     pub clipboard_action: Option<ClipboardAction>,
+    /// The user asked to open the clip conversion dialog with these bounds.
+    pub open_convert: Option<ConvertPrefill>,
     /// Figure size in pixels, used by the core to resolve viewport center and
     /// span in document units.
     pub figure_size: egui::Vec2,
@@ -428,6 +435,91 @@ fn paint_rx_stream_response(
 const CLIP_DRAG_DEAD_ZONE_PX: f32 = 4.0;
 /// Screen-pixel distance within which a dragged clip edge snaps to a target.
 const CLIP_DRAG_SNAP_PX: f32 = 8.0;
+#[derive(Clone, Debug)]
+struct CanvasBoxSelectState {
+    document_epoch: u64,
+    start: egui::Pos2,
+    current: egui::Pos2,
+    additive: bool,
+    initial_selection: std::collections::BTreeSet<ClipId>,
+}
+
+#[derive(Clone, Debug)]
+struct ClipBoxSelectState {
+    document_epoch: u64,
+    clip_id: ClipId,
+    start: egui::Pos2,
+    current: egui::Pos2,
+}
+
+/// Interpret a screen-space drag as a document-space box selection.
+fn box_selection_from_drag(
+    start: egui::Pos2,
+    end: egui::Pos2,
+    viewport: &Viewport,
+    figure_rect: egui::Rect,
+) -> Option<sdr::box_select::BoxSelection> {
+    let start_time = viewport.canvas_x(start.x - figure_rect.left());
+    let end_time = viewport.canvas_x(end.x - figure_rect.left());
+    let start_frequency = viewport.canvas_y(start.y - figure_rect.top());
+    let end_frequency = viewport.canvas_y(end.y - figure_rect.top());
+    box_selection_from_document_corners(
+        start_time,
+        start_frequency,
+        end_time,
+        end_frequency,
+        viewport.scale_x.abs(),
+        viewport.scale_y.abs(),
+    )
+}
+
+/// Convert a within-clip box drag into conversion dialog bounds. A drag
+/// narrower than the axis threshold yields a frequency-only or time-only
+/// selection with the other pair of bounds unset.
+fn clip_box_convert_prefill(
+    clip_id: ClipId,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    clip_rect: egui::Rect,
+    viewport: &Viewport,
+    figure_rect: egui::Rect,
+) -> Option<ConvertPrefill> {
+    let clamp = |pos: egui::Pos2| {
+        egui::pos2(
+            pos.x.clamp(clip_rect.left(), clip_rect.right()),
+            pos.y.clamp(clip_rect.top(), clip_rect.bottom()),
+        )
+    };
+    let start = clamp(start);
+    let end = clamp(end);
+    let clip_time_start = viewport.canvas_x(clip_rect.left() - figure_rect.left());
+    let clip_time_end = viewport.canvas_x(clip_rect.right() - figure_rect.left());
+    let clip_freq_min = viewport.canvas_y(clip_rect.bottom() - figure_rect.top());
+    let clip_freq_max = viewport.canvas_y(clip_rect.top() - figure_rect.top());
+    let start_time = viewport.canvas_x(start.x - figure_rect.left());
+    let end_time = viewport.canvas_x(end.x - figure_rect.left());
+    let start_frequency = viewport.canvas_y(start.y - figure_rect.top());
+    let end_frequency = viewport.canvas_y(end.y - figure_rect.top());
+    let (time_range, frequency_range) = clip_box_bounds_from_document_corners(
+        clip_time_start,
+        clip_time_end,
+        clip_freq_min,
+        clip_freq_max,
+        start_time,
+        start_frequency,
+        end_time,
+        end_frequency,
+        viewport.scale_x.abs(),
+        viewport.scale_y.abs(),
+    )?;
+    Some(ConvertPrefill {
+        clip_id,
+        time_start: time_range.map(|range| range.0),
+        time_end: time_range.map(|range| range.1),
+        frequency_low: frequency_range.map(|range| range.0),
+        frequency_high: frequency_range.map(|range| range.1),
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
@@ -461,14 +553,25 @@ enum DragPhase {
 }
 
 #[derive(Clone, Debug)]
+struct ClipDragMember {
+    clip_id: ClipId,
+    original: ClipDescriptor,
+    start_index: isize,
+    end_index: isize,
+}
+
+#[derive(Clone, Debug)]
 struct ClipDragState {
+    /// Anchor clip that owns the drag popup.
     clip_id: usize,
+    /// All selected clips moved together by this drag, including the anchor.
+    members: Vec<ClipDragMember>,
     /// Document epoch the drag started in. A drag from a replaced document is
     /// discarded instead of applying its delta to whichever new clip reuses
     /// the old id.
     document_epoch: u64,
-    /// Descriptor as it was when the drag started. The document is never
-    /// mutated until commit.
+    /// Anchor descriptor as it was when the drag started. The document is
+    /// never mutated until commit.
     original: ClipDescriptor,
     /// Pointer position where the primary press started.
     press_pos: egui::Pos2,
@@ -531,12 +634,12 @@ fn drag_delta_for_axis(axis: DragAxis, total: egui::Vec2, scale_x: f64, scale_y:
     }
 }
 
-/// Time positions a dragged clip can snap to: the start and end of every other
-/// clip, plus `t = 0`.
-fn time_snap_targets(document: &ActiveDocument, dragged_clip_id: usize) -> Vec<f64> {
+/// Time positions a dragged clip can snap to: the start and end of every clip
+/// not being dragged, plus `t = 0`.
+fn time_snap_targets(document: &ActiveDocument, dragged_clip_ids: &[ClipId]) -> Vec<f64> {
     let mut targets = vec![0.0];
     for (clip_id, clip) in &document.document.clips {
-        if *clip_id == dragged_clip_id {
+        if dragged_clip_ids.contains(clip_id) {
             continue;
         }
         let descriptor = &clip.descriptor;
@@ -810,13 +913,16 @@ fn clip_secondary_click(body: bool, name_bar: Option<bool>) -> ClipSecondaryClic
 }
 
 /// Entries shared by the clip body and clip name-bar context menus.
+#[allow(clippy::too_many_arguments)]
 fn clip_context_menu(
     ui: &mut egui::Ui,
+    clip_id: ClipId,
     channels: &ChannelPlanCatalog,
     frequency: Option<f64>,
     document: &mut ActiveDocument,
     processor_graphics: &mut ProcessorGraphics,
     open_clip_settings: &mut bool,
+    open_convert: &mut Option<ConvertPrefill>,
     clipboard_has_clips: bool,
     clipboard_action: &mut Option<ClipboardAction>,
     continuous_start_time: Option<f64>,
@@ -837,6 +943,13 @@ fn clip_context_menu(
         ui.close();
     }
     ui.separator();
+    if ui.button("Convert...").clicked() {
+        *open_convert = Some(ConvertPrefill {
+            clip_id,
+            ..Default::default()
+        });
+        ui.close();
+    }
     if ui.button("Spectrogram settings...").clicked() {
         *open_clip_settings = true;
         ui.close();
@@ -902,26 +1015,43 @@ fn delete_selected_clips(
     document.delete_selection(&mut document_graphics.selected)
 }
 
-/// Apply the drag's proposed descriptor exactly once. Returns whether the
-/// document changed. A zero delta, invalid input, or a vanished clip is a
-/// no-op and must not invalidate analysis.
+/// Apply the drag's proposed delta to every member clip exactly once. Returns
+/// whether the document changed. A zero delta, invalid input, or a vanished
+/// clip is a no-op and must not invalidate analysis.
 fn commit_clip_drag(
     document: &mut ActiveDocument,
     analysis: &mut Analysis,
     state: &ClipDragState,
 ) -> bool {
-    let Some(preview) = drag_commit_value(state) else {
+    let Some(_preview) = drag_commit_value(state) else {
         return false;
     };
     let Some(axis) = state.axis else {
         return false;
     };
-    let Some(clip) = document.document.clips.get_mut(&state.clip_id) else {
+    if state.members.is_empty() {
         return false;
-    };
-    match axis {
-        DragAxis::Time => Arc::make_mut(clip).descriptor.reference_time = preview.reference_time,
-        DragAxis::Frequency => Arc::make_mut(clip).descriptor.frequency = preview.frequency,
+    }
+    if state
+        .members
+        .iter()
+        .any(|member| !document.document.clips.contains_key(&member.clip_id))
+    {
+        return false;
+    }
+    for member in &state.members {
+        let Some(clip) = document.document.clips.get_mut(&member.clip_id) else {
+            continue;
+        };
+        match axis {
+            DragAxis::Time => {
+                Arc::make_mut(clip).descriptor.reference_time =
+                    member.original.reference_time + state.delta;
+            }
+            DragAxis::Frequency => {
+                Arc::make_mut(clip).descriptor.frequency = member.original.frequency + state.delta;
+            }
+        }
     }
     // Stop stale processing now so the worker does not finish old work before
     // the next core tick forwards the changed document. This happens once, on
@@ -1078,6 +1208,8 @@ pub fn ui(
     let mut document_changed = false;
     let mut open_clip_settings = false;
     let mut clipboard_action = None;
+    let mut open_convert: Option<ConvertPrefill> = None;
+    let mut box_overlay: Option<egui::Rect> = None;
     let highest_freq = bands_info.highest_freq;
 
     let ui_size = ui.available_size();
@@ -1100,8 +1232,9 @@ pub fn ui(
         .allocate_rect(timeline_rect, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::Text);
 
-    // Allocate the figure region
-    let figure_response = ui.allocate_rect(figure_rect, egui::Sense::click());
+    // Allocate the figure region. Background primary drags draw a box-selection
+    // rectangle; clips and overlays register later and keep pointer priority.
+    let figure_response = ui.allocate_rect(figure_rect, egui::Sense::click_and_drag());
 
     let figure_size = figure_rect.size();
     let min_scale_y = figure_size.y / highest_freq as f32;
@@ -1139,6 +1272,24 @@ pub fn ui(
     let clip_drag_popup_open = clip_drag_state
         .as_ref()
         .is_some_and(|state| state.axis.is_some());
+
+    let canvas_box_select_id = ui.scope_id().with("canvas_box_select");
+    let mut canvas_box_select: Option<CanvasBoxSelectState> = ui.ctx().memory_mut(|m| {
+        let stored = m
+            .data
+            .get_temp::<Option<CanvasBoxSelectState>>(canvas_box_select_id)
+            .flatten()
+            .clone();
+        match stored {
+            Some(state) if state.document_epoch == document_epoch => Some(state),
+            Some(_) => {
+                m.data
+                    .insert_temp(canvas_box_select_id, None::<CanvasBoxSelectState>);
+                None
+            }
+            None => None,
+        }
+    });
 
     // Sticky viewport tracking for continuous mode
     let sticky_viewport_id = ui.scope_id().with("sticky_viewport_translation");
@@ -1796,8 +1947,11 @@ pub fn ui(
     // is discarded without committing: the document was never modified.
     let drag_cancelled = clip_drag_state.as_ref().is_some_and(|state| {
         playback_enabled
-            || !document.document.clips.contains_key(&state.clip_id)
-            || document.active_clips.contains(&state.clip_id)
+            || state.members.is_empty()
+            || state.members.iter().any(|member| {
+                !document.document.clips.contains_key(&member.clip_id)
+                    || document.active_clips.contains(&member.clip_id)
+            })
     });
     if drag_cancelled {
         clip_drag_state = None;
@@ -1918,11 +2072,13 @@ pub fn ui(
                         .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
                     if clip_context_menu(
                         ui,
+                        clip_id,
                         channels,
                         frequency,
                         document,
                         processor_graphics,
                         &mut open_clip_settings,
+                        &mut open_convert,
                         clipboard_has_clips,
                         &mut clipboard_action,
                         continuous_start_time,
@@ -2019,11 +2175,13 @@ pub fn ui(
                     .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
                 if clip_context_menu(
                     ui,
+                    clip_id,
                     channels,
                     frequency,
                     document,
                     processor_graphics,
                     &mut open_clip_settings,
+                    &mut open_convert,
                     clipboard_has_clips,
                     &mut clipboard_action,
                     continuous_start_time,
@@ -2038,11 +2196,13 @@ pub fn ui(
                         .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
                     if clip_context_menu(
                         ui,
+                        clip_id,
                         channels,
                         frequency,
                         document,
                         processor_graphics,
                         &mut open_clip_settings,
+                        &mut open_convert,
                         clipboard_has_clips,
                         &mut clipboard_action,
                         continuous_start_time,
@@ -2056,6 +2216,80 @@ pub fn ui(
                 let clip = document_graphics.clips.get(&clip_id).unwrap();
                 (clip.start_index, clip.end_index)
             };
+            let clip_rect_for_box = {
+                let clip = document_graphics.clips.get(&clip_id).unwrap();
+                let y_top = viewport.screen_space_y(clip.descriptor.freq_max());
+                let y_bottom = viewport.screen_space_y(clip.descriptor.freq_min());
+                let x_left = viewport.screen_space_x(clip.descriptor.time(clip.start_index as f64));
+                let x_right = viewport.screen_space_x(clip.descriptor.time(clip.end_index as f64));
+                egui::Rect::from_min_max(
+                    figure_rect.min + egui::vec2(x_left, y_top),
+                    figure_rect.min + egui::vec2(x_right, y_bottom),
+                )
+            };
+
+            // Box-select within a clip body opens the conversion dialog with
+            // the dragged time/frequency bounds. Dragging the head bar still
+            // moves clips; head-bar widgets register above the body.
+            let clip_box_state_id = ui.scope_id().with("clip_box_select");
+            let mut clip_box_state: Option<ClipBoxSelectState> = ui.ctx().memory_mut(|m| {
+                let stored = m
+                    .data
+                    .get_temp::<Option<ClipBoxSelectState>>(clip_box_state_id)
+                    .flatten();
+                match stored {
+                    Some(state)
+                        if state.document_epoch == document_epoch && state.clip_id == clip_id =>
+                    {
+                        Some(state)
+                    }
+                    Some(_) => {
+                        m.data
+                            .insert_temp(clip_box_state_id, None::<ClipBoxSelectState>);
+                        None
+                    }
+                    None => None,
+                }
+            });
+            let primary_down_clip = ui.input(|i| i.pointer.primary_down());
+            if !drag_popup_consumed_pointer
+                && !playback_enabled
+                && clip_drag_state.is_none()
+                && response.drag_started_by(egui::PointerButton::Primary)
+            {
+                if let Some(press_pos) = ui.input(|i| i.pointer.press_origin()) {
+                    clip_box_state = Some(ClipBoxSelectState {
+                        document_epoch,
+                        clip_id,
+                        start: press_pos,
+                        current: press_pos,
+                    });
+                }
+            }
+            if let Some(state) = clip_box_state.as_mut() {
+                if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
+                    state.current = pointer;
+                }
+                let box_rect = egui::Rect::from_two_pos(state.start, state.current);
+                box_overlay = Some(box_rect.intersect(figure_rect));
+                if !primary_down_clip {
+                    if let Some(prefill) = clip_box_convert_prefill(
+                        clip_id,
+                        state.start,
+                        state.current,
+                        clip_rect_for_box,
+                        viewport,
+                        figure_rect,
+                    ) {
+                        open_convert = Some(prefill);
+                    }
+                    clip_box_state = None;
+                }
+            }
+            ui.ctx().memory_mut(|m| {
+                m.data
+                    .insert_temp(clip_box_state_id, clip_box_state.clone());
+            });
 
             // Start a drag only from the head bar. The body still senses
             // clicks and drags for selection and processor overlays, but a
@@ -2076,23 +2310,54 @@ pub fn ui(
                 head_bar_drag_started,
             ) {
                 if let Some(press_pos) = ui.input(|i| i.pointer.press_origin()) {
-                    let original = document_graphics
-                        .clips
-                        .get(&clip_id)
-                        .expect("clip was drawn")
-                        .descriptor
-                        .clone();
-
-                    // A drag selects its clip and brings it to the front,
-                    // matching a click.
+                    // Moving a selected clip carries the whole selection;
+                    // dragging an unselected clip selects it first.
                     document_graphics.bring_to_top(clip_id);
                     if !document_graphics.selected.contains(&clip_id) {
                         document_graphics.selected.clear();
                         document_graphics.selected.insert(clip_id);
                     }
+                    let selected_ids: Vec<ClipId> = document_graphics
+                        .selected
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            document.document.clips.contains_key(id)
+                                && !document.active_clips.contains(id)
+                        })
+                        .collect();
+                    let member_ids: Vec<ClipId> = if selected_ids.contains(&clip_id) {
+                        selected_ids
+                    } else {
+                        vec![clip_id]
+                    };
+                    let members: Vec<ClipDragMember> = member_ids
+                        .iter()
+                        .filter_map(|id| {
+                            let clip = document.document.clips.get(id)?;
+                            Some(ClipDragMember {
+                                clip_id: *id,
+                                original: clip.descriptor.clone(),
+                                start_index: clip.chunks.start_index(),
+                                end_index: clip.chunks.end_index(),
+                            })
+                        })
+                        .collect();
+                    let original = members
+                        .iter()
+                        .find(|member| member.clip_id == clip_id)
+                        .map(|member| member.original.clone())
+                        .or_else(|| {
+                            document_graphics
+                                .clips
+                                .get(&clip_id)
+                                .map(|clip| clip.descriptor.clone())
+                        })
+                        .expect("clip was drawn");
 
                     clip_drag_state = Some(ClipDragState {
                         clip_id,
+                        members,
                         document_epoch,
                         original,
                         press_pos,
@@ -2130,12 +2395,24 @@ pub fn ui(
                             );
                             let (delta, snapped) =
                                 if axis == DragAxis::Time && viewport.scale_x > 0.0 {
-                                    let targets = time_snap_targets(document, clip_id);
+                                    let dragged_ids: Vec<ClipId> =
+                                        state.members.iter().map(|member| member.clip_id).collect();
+                                    let targets = time_snap_targets(document, &dragged_ids);
                                     let threshold = CLIP_DRAG_SNAP_PX as f64 / viewport.scale_x;
+                                    let anchor_start = state
+                                        .members
+                                        .iter()
+                                        .find(|member| member.clip_id == clip_id)
+                                        .map_or(start_index, |member| member.start_index);
+                                    let anchor_end = state
+                                        .members
+                                        .iter()
+                                        .find(|member| member.clip_id == clip_id)
+                                        .map_or(end_index, |member| member.end_index);
                                     snap_time_delta(
                                         &state.original,
-                                        start_index,
-                                        end_index,
+                                        anchor_start,
+                                        anchor_end,
                                         raw_delta,
                                         &targets,
                                         threshold,
@@ -2163,26 +2440,30 @@ pub fn ui(
                     }
                 }
 
-                // Draw the original clip plus a ghost at the proposed position
+                // Draw a ghost at the proposed position for every moved clip
                 // once an axis is locked.
                 if let Some(axis) = state.axis {
-                    let preview = preview_descriptor(&state.original, axis, state.delta);
-                    let y_top = viewport.screen_space_y(preview.freq_max());
-                    let y_bottom = viewport.screen_space_y(preview.freq_min());
-                    let x_left = viewport.screen_space_x(preview.time(start_index as f64));
-                    let x_right = viewport.screen_space_x(preview.time(end_index as f64));
+                    for member in &state.members {
+                        let preview = preview_descriptor(&member.original, axis, state.delta);
+                        let y_top = viewport.screen_space_y(preview.freq_max());
+                        let y_bottom = viewport.screen_space_y(preview.freq_min());
+                        let x_left =
+                            viewport.screen_space_x(preview.time(member.start_index as f64));
+                        let x_right =
+                            viewport.screen_space_x(preview.time(member.end_index as f64));
 
-                    let ghost_clip_rect = egui::Rect::from_min_max(
-                        figure_rect.min + egui::vec2(x_left, y_top),
-                        figure_rect.min + egui::vec2(x_right, y_bottom),
-                    );
+                        let ghost_clip_rect = egui::Rect::from_min_max(
+                            figure_rect.min + egui::vec2(x_left, y_top),
+                            figure_rect.min + egui::vec2(x_right, y_bottom),
+                        );
 
-                    figure_painter.rect_stroke(
-                        ghost_clip_rect,
-                        0.0,
-                        egui::Stroke::new(1.5, egui::Color32::WHITE),
-                        egui::StrokeKind::Outside,
-                    );
+                        figure_painter.rect_stroke(
+                            ghost_clip_rect,
+                            0.0,
+                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
                     if state.phase == DragPhase::Dragging {
                         ui.ctx().set_cursor_icon(axis.cursor());
                     }
@@ -2206,6 +2487,80 @@ pub fn ui(
         && commit_clip_drag(document, analysis, &state)
     {
         document_changed = true;
+    }
+
+    // Canvas background box select: primary drag on the figure background.
+    let primary_down_canvas = ui.input(|i| i.pointer.primary_down());
+    if !playback_enabled && !drag_popup_consumed_pointer {
+        if figure_response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(press_pos) = ui.input(|i| i.pointer.press_origin())
+                && figure_rect.contains(press_pos)
+            {
+                let modifiers = ui.input(|i| i.modifiers);
+                let additive = modifiers.shift || modifiers.ctrl || modifiers.command;
+                canvas_box_select = Some(CanvasBoxSelectState {
+                    document_epoch,
+                    start: press_pos,
+                    current: press_pos,
+                    additive,
+                    initial_selection: if additive {
+                        document_graphics.selected.clone()
+                    } else {
+                        std::collections::BTreeSet::new()
+                    },
+                });
+            }
+        }
+        if let Some(state) = canvas_box_select.as_mut() {
+            if state.document_epoch != document_epoch {
+                canvas_box_select = None;
+            } else {
+                if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
+                    state.current = egui::pos2(
+                        pointer.x.clamp(figure_rect.left(), figure_rect.right()),
+                        pointer.y.clamp(figure_rect.top(), figure_rect.bottom()),
+                    );
+                }
+                if let Some(selection) =
+                    box_selection_from_drag(state.start, state.current, viewport, figure_rect)
+                {
+                    let hits = clips_in_box_selection(&document.document, selection);
+                    if state.additive {
+                        document_graphics.selected = state.initial_selection.clone();
+                        document_graphics.selected.extend(hits);
+                    } else {
+                        document_graphics.selected = hits;
+                    }
+                }
+                let rect =
+                    egui::Rect::from_two_pos(state.start, state.current).intersect(figure_rect);
+                box_overlay = Some(rect);
+                if !primary_down_canvas {
+                    canvas_box_select = None;
+                }
+            }
+        }
+    } else {
+        canvas_box_select = None;
+    }
+    ui.ctx().memory_mut(|m| {
+        m.data
+            .insert_temp(canvas_box_select_id, canvas_box_select.clone());
+    });
+
+    if let Some(rect) = box_overlay {
+        let overlay_painter = ui.painter().with_clip_rect(ui_rect);
+        overlay_painter.rect_filled(
+            rect,
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(120, 180, 255, 32),
+        );
+        overlay_painter.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 200, 255)),
+            egui::StrokeKind::Inside,
+        );
     }
 
     // A primary click on the canvas outside every processor band clears the
@@ -2364,6 +2719,7 @@ pub fn ui(
         document_changed,
         open_clip_settings,
         clipboard_action,
+        open_convert,
         figure_size,
     }
 }
@@ -2460,6 +2816,12 @@ mod tests {
     fn drag_state(axis: Option<DragAxis>, delta: f64) -> ClipDragState {
         ClipDragState {
             clip_id: 1,
+            members: vec![ClipDragMember {
+                clip_id: 1,
+                original: drag_original(),
+                start_index: 0,
+                end_index: 1,
+            }],
             document_epoch: 0,
             original: drag_original(),
             press_pos: egui::pos2(10.0, 10.0),

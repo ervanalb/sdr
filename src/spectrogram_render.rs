@@ -211,7 +211,7 @@ pub fn render_clip_png(
         .chunks
         .get(clip.chunks.start_index())
         .ok_or(RenderError::EmptyClip)?;
-    let format = SampleFormat::of(first_chunk.as_ref());
+    let format = crate::batch::IqFormat::of(first_chunk.as_ref());
     let source = ClipSampleSource {
         clip,
         chunk_size: descriptor.chunk_size,
@@ -230,7 +230,7 @@ pub fn render_clip_png(
 
     // GPU working buffers, sized for one batch, matching the classic path.
     let fft = fft_size as u64;
-    let input_bytes_per_batch = batch_chunks_u64 * fft * format.bytes() as u64;
+    let input_bytes_per_batch = batch_chunks_u64 * fft * format.bytes_per_sample() as u64;
     let spectrum_bytes = spectra_per_batch as u64 * fft * F32_BYTES;
     let averaged_bytes = groups_per_batch as u64 * fft * F32_BYTES;
     let scratch_bytes = spectra_per_batch as u64 * fft * 8;
@@ -279,7 +279,7 @@ pub fn render_clip_png(
     // requested global frame rather than the clip's first frame. One chunk of
     // leading samples is enough: the state keeps its last half.
     if first_sample > 0 {
-        let mut bytes = vec![0u8; fft_size * format.bytes()];
+        let mut bytes = vec![0u8; fft_size * format.bytes_per_sample()];
         source.copy_into(first_sample - fft_size as i64, fft_size, &mut bytes)?;
         queue.write_buffer(&input_buffer, 0, &bytes);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -494,33 +494,11 @@ fn scratch_size(chunks: u64, fft_size: usize) -> u64 {
         .saturating_mul(8)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SampleFormat {
-    I8,
-    F32,
-}
-
-impl SampleFormat {
-    fn of(samples: &RawIqSamples) -> SampleFormat {
-        match samples {
-            RawIqSamples::CS8(_) => SampleFormat::I8,
-            RawIqSamples::CF32(_) => SampleFormat::F32,
-        }
-    }
-
-    fn bytes(self) -> usize {
-        match self {
-            SampleFormat::I8 => 2,
-            SampleFormat::F32 => 8,
-        }
-    }
-}
-
 /// Copies retained complex samples from a clip into byte buffers.
 struct ClipSampleSource<'a> {
     clip: &'a Clip,
     chunk_size: usize,
-    format: SampleFormat,
+    format: crate::batch::IqFormat,
 }
 
 impl ClipSampleSource<'_> {
@@ -528,7 +506,7 @@ impl ClipSampleSource<'_> {
     /// retained start) into `out`. Samples outside the retained range are
     /// zeros, which matches the zero overlap state a stream starts with.
     fn copy_into(&self, mut offset: i64, count: usize, out: &mut [u8]) -> Result<(), RenderError> {
-        let bytes_per_sample = self.format.bytes();
+        let bytes_per_sample = self.format.bytes_per_sample();
         let mut written = 0usize;
         if offset < 0 {
             let skipped = (-offset).min(count as i64) as usize;
@@ -559,10 +537,19 @@ impl ClipSampleSource<'_> {
 
             match chunk {
                 Some(chunk) => match (self.format, chunk.as_ref()) {
-                    (SampleFormat::I8, RawIqSamples::CS8(samples)) => {
+                    (crate::batch::IqFormat::Cs8, RawIqSamples::CS8(samples)) => {
                         copy_complex(&samples[..], intra, take, dst);
                     }
-                    (SampleFormat::F32, RawIqSamples::CF32(samples)) => {
+                    (crate::batch::IqFormat::F32, RawIqSamples::CF32(samples)) => {
+                        copy_complex(&samples[..], intra, take, dst);
+                    }
+                    (
+                        crate::batch::IqFormat::Cs16 { full_scale_bits },
+                        RawIqSamples::CS16 {
+                            samples,
+                            full_scale,
+                        },
+                    ) if full_scale.to_bits() == full_scale_bits => {
                         copy_complex(&samples[..], intra, take, dst);
                     }
                     _ => {
@@ -600,6 +587,7 @@ where
 
 enum SpectrogramProcessor {
     I8(Spectrogram<i8>),
+    I16(Spectrogram<i16>),
     F32(Spectrogram<f32>),
 }
 
@@ -607,15 +595,19 @@ impl SpectrogramProcessor {
     fn new(
         device: &wgpu::Device,
         fft_size: usize,
-        format: SampleFormat,
+        format: crate::batch::IqFormat,
     ) -> Result<SpectrogramProcessor, RenderError> {
         Ok(match format {
-            SampleFormat::I8 => SpectrogramProcessor::I8(
+            crate::batch::IqFormat::Cs8 => SpectrogramProcessor::I8(
                 Spectrogram::<i8>::new(device, fft_size)
                     .map_err(|error| RenderError::Gpu(error.to_string()))?,
             ),
-            SampleFormat::F32 => SpectrogramProcessor::F32(
+            crate::batch::IqFormat::F32 => SpectrogramProcessor::F32(
                 Spectrogram::<f32>::new(device, fft_size)
+                    .map_err(|error| RenderError::Gpu(error.to_string()))?,
+            ),
+            crate::batch::IqFormat::Cs16 { .. } => SpectrogramProcessor::I16(
+                Spectrogram::<i16>::new(device, fft_size, format.full_scale())
                     .map_err(|error| RenderError::Gpu(error.to_string()))?,
             ),
         })
@@ -637,6 +629,23 @@ impl SpectrogramProcessor {
         let shape = [chunks, fft, 1];
         match self {
             SpectrogramProcessor::I8(processor) => {
+                let input_bytes = chunks * processor.chunk_bytes();
+                processor
+                    .encode(
+                        device,
+                        TypedBufferSlice::new(input.slice(0..input_bytes), shape)
+                            .map_err(|error| RenderError::Gpu(error.to_string()))?,
+                        TypedBufferSlice::new(
+                            spectrum.slice(0..output_bytes),
+                            [chunks * 2, fft, 1],
+                        )
+                        .map_err(|error| RenderError::Gpu(error.to_string()))?,
+                        scratch,
+                        encoder,
+                    )
+                    .map_err(|error| RenderError::Gpu(error.to_string()))
+            }
+            SpectrogramProcessor::I16(processor) => {
                 let input_bytes = chunks * processor.chunk_bytes();
                 processor
                     .encode(

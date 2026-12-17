@@ -150,6 +150,7 @@ pub struct ReceiveMeter {
     queue: wgpu::Queue,
     cs8: IqPowerPeak<i8>,
     f32: IqPowerPeak<f32>,
+    cs16: HashMap<u32, IqPowerPeak<i16>>,
     streams: HashMap<StreamId, StreamMeter>,
 }
 
@@ -163,6 +164,7 @@ impl ReceiveMeter {
             queue: queue.clone(),
             cs8,
             f32,
+            cs16: HashMap::new(),
             streams: HashMap::new(),
         })
     }
@@ -175,6 +177,10 @@ impl ReceiveMeter {
             let (format, bytes) = match &chunk.chunk {
                 RawIqSamples::CS8(samples) => (IqFormat::Cs8, bytemuck::cast_slice(samples)),
                 RawIqSamples::CF32(samples) => (IqFormat::F32, bytemuck::cast_slice(samples)),
+                RawIqSamples::CS16 {
+                    samples,
+                    full_scale,
+                } => (IqFormat::cs16(*full_scale), bytemuck::cast_slice(samples)),
             };
             if bytes.is_empty() {
                 continue;
@@ -268,6 +274,35 @@ impl ReceiveMeter {
                     (Ok(input), Ok(output)) => {
                         self.f32.encode(&self.device, input, output, &mut encoder)
                     }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+            IqFormat::Cs16 { full_scale_bits } => {
+                if !self.cs16.contains_key(&full_scale_bits) {
+                    match IqPowerPeak::<i16>::new(
+                        &self.device,
+                        METER_SET_SIZE,
+                        METER_RANK,
+                        f32::from_bits(full_scale_bits),
+                    ) {
+                        Ok(processor) => {
+                            self.cs16.insert(full_scale_bits, processor);
+                        }
+                        Err(error) => {
+                            log::warn!("receive meter i16 encode failed: {error}");
+                            stream.free_stagings.push(staging);
+                            return;
+                        }
+                    }
+                }
+                let input = TypedBufferSlice::<Complex<i16>>::new(input_slice, shape);
+                let output = TypedBufferSlice::<f32>::new(output_slice, output_shape);
+                match (input, output) {
+                    (Ok(input), Ok(output)) => self
+                        .cs16
+                        .get_mut(&full_scale_bits)
+                        .expect("processor inserted above")
+                        .encode(&self.device, input, output, &mut encoder),
                     (Err(error), _) | (_, Err(error)) => Err(error),
                 }
             }

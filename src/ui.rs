@@ -232,6 +232,132 @@ impl egui::Widget for OptionalDurationWidget<'_> {
     }
 }
 
+/// A signed, unit-aware optional time entry widget for a value stored in
+/// seconds. `None` displays `none_text`; deleting all text clears the value.
+/// Typed input accepts the same signed durations as
+/// [`duration_delta_drag_value`].
+pub fn optional_time_drag_value<'a>(
+    value: &'a mut Option<f64>,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    none_text: &'a str,
+) -> impl egui::Widget + 'a {
+    const NONE_SENTINEL: f64 = -0.0;
+    let min = *range.start();
+    let max = *range.end();
+    let none = |value: f64| value == 0.0 && value.is_sign_negative();
+    let speed = duration_drag_speed(value.unwrap_or(0.0));
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let changed_ref = std::rc::Rc::clone(&changed);
+    let drag = egui::DragValue::from_get_set(move |new_value| {
+        if let Some(mut new_value) = new_value {
+            let new_option = if none(new_value) {
+                None
+            } else {
+                if let Some(sig_figs) = sig_figs {
+                    new_value = round_to_significant_figures(new_value, sig_figs);
+                }
+                Some(new_value.clamp(min, max))
+            };
+            if *value != new_option {
+                *value = new_option;
+                changed_ref.set(true);
+            }
+        }
+        match *value {
+            Some(value) => value,
+            None => NONE_SENTINEL,
+        }
+    })
+    .range(min..=max)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| {
+        if none(value) {
+            none_text.to_string()
+        } else {
+            format_duration_drag_value(value, sig_figs)
+        }
+    })
+    .custom_parser(move |text| {
+        if text.trim().is_empty() {
+            return Some(NONE_SENTINEL);
+        }
+        let parsed = parse_duration(text)?;
+        Some(match sig_figs {
+            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
+            None => parsed,
+        })
+    });
+    OptionalDurationWidget { drag, changed }
+}
+
+/// A unit-aware optional frequency entry widget for a value stored in Hz.
+///
+/// `None` displays `none_text`, and deleting all text in the entry sets the
+/// value back to `None`. Typed input otherwise accepts the same unit suffixes
+/// as [`frequency_drag_value`]. The drag step tracks the displayed unit.
+pub fn optional_frequency_drag_value<'a>(
+    value: &'a mut Option<f64>,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    none_text: &'a str,
+) -> impl egui::Widget + 'a {
+    const NONE_SENTINEL: f64 = -0.0;
+    let min = *range.start();
+    let max = *range.end();
+    let none = |value: f64| value == 0.0 && value.is_sign_negative();
+    let speed = match sig_figs {
+        Some(sig_figs) => {
+            significant_figure_step(value.unwrap_or(0.0), sig_figs) * FREQUENCY_DRAG_UNIT_FRACTION
+        }
+        None => frequency_drag_speed(value.unwrap_or(0.0)),
+    };
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let changed_ref = std::rc::Rc::clone(&changed);
+    let drag = egui::DragValue::from_get_set(move |new_value| {
+        if let Some(mut new_value) = new_value {
+            let new_option = if none(new_value) {
+                None
+            } else {
+                if let Some(sig_figs) = sig_figs {
+                    new_value = round_to_significant_figures(new_value, sig_figs);
+                }
+                Some(new_value.clamp(min.max(0.0), max))
+            };
+            if *value != new_option {
+                *value = new_option;
+                changed_ref.set(true);
+            }
+        }
+        match *value {
+            Some(value) => value,
+            None => NONE_SENTINEL,
+        }
+    })
+    .range(NONE_SENTINEL..=max)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| {
+        if none(value) {
+            none_text.to_string()
+        } else {
+            format_frequency_drag_value(value, sig_figs)
+        }
+    })
+    .custom_parser(move |text| {
+        if text.trim().is_empty() {
+            return Some(NONE_SENTINEL);
+        }
+        let parsed = parse_frequency(text)?;
+        Some(match sig_figs {
+            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
+            None => parsed,
+        })
+    });
+    OptionalDurationWidget { drag, changed }
+}
+
 /// A signed, unit-aware duration delta widget for a value stored in seconds.
 ///
 /// The displayed unit switches between milliseconds and seconds; typed input
