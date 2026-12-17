@@ -336,6 +336,76 @@ pub enum CoreCommand {
 
 pub type CoreReply = Result<Value, CoreError>;
 
+/// A typed document edit requested by a GUI widget.
+///
+/// Applying one intent records a single undo snapshot, advances the document
+/// generation once, and invalidates processor analysis when the edit changes
+/// processing inputs. A no-op intent changes nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocumentEditIntent {
+    AddProcessor {
+        parameters: SpecificProcessorParameters,
+        start_time: Option<f64>,
+    },
+    UpdateProcessor {
+        processor_id: ProcessorId,
+        parameters: ProcessorParameters,
+    },
+    RemoveProcessor {
+        processor_id: ProcessorId,
+    },
+    MoveClips {
+        clip_ids: Vec<ClipId>,
+        time_delta: Option<f64>,
+        frequency_delta: Option<f64>,
+    },
+}
+
+/// Receive-stream configuration fields for one hardware edit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HardwareStreamPatch {
+    pub frequency: Option<f64>,
+    pub sample_rate: Option<f64>,
+    pub bandwidth: Option<f64>,
+    pub gains: Option<BTreeMap<String, f64>>,
+    pub sample_format: Option<IqSampleFormat>,
+    pub full_scale: Option<f64>,
+    pub active: Option<bool>,
+}
+
+impl HardwareStreamPatch {
+    /// Whether any receive-stream field (as opposed to only `active`) is set.
+    pub fn has_stream_fields(&self) -> bool {
+        self.frequency.is_some()
+            || self.sample_rate.is_some()
+            || self.bandwidth.is_some()
+            || self.gains.is_some()
+            || self.sample_format.is_some()
+            || self.full_scale.is_some()
+    }
+
+    /// Whether the patch requests no change at all.
+    pub fn is_empty(&self) -> bool {
+        !self.has_stream_fields() && self.active.is_none()
+    }
+}
+
+/// A typed hardware edit requested by a GUI widget.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HardwareEditIntent {
+    Configure {
+        device_id: Option<String>,
+        stream_index: Option<usize>,
+        patch: HardwareStreamPatch,
+    },
+    SetActive {
+        device_id: Option<String>,
+        stream_index: Option<usize>,
+        active: bool,
+    },
+    Enumerate,
+}
+
 /// A captured `processor_wait_until_idle` target. The per-clip end indices are
 /// fixed when the wait begins, so continuous live capture adding chunks to an
 /// active clip cannot extend the wait forever.
@@ -768,6 +838,93 @@ impl Core {
         removed
     }
 
+    /// Add an enabled processor as one document revision.
+    pub fn add_processor(
+        &mut self,
+        parameters: SpecificProcessorParameters,
+        start_time: Option<f64>,
+    ) -> ProcessorId {
+        let before = self.document.document.clone();
+        let processor_id = self.document.add_processor_at(parameters, start_time);
+        self.record_document_change(before);
+        processor_id
+    }
+
+    /// Apply an edit to one processor as a single document revision.
+    ///
+    /// In continuous mode, an edit that invalidates processing state also moves
+    /// the processor's start time to the current playhead, matching the
+    /// command path. Returns whether the processor changed.
+    pub fn edit_processor(
+        &mut self,
+        processor_id: ProcessorId,
+        edit: impl FnOnce(&mut ProcessorParameters),
+    ) -> bool {
+        let Some(before_parameters) = self
+            .document
+            .document
+            .processors
+            .get(&processor_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let mut updated = before_parameters.clone();
+        edit(&mut updated);
+        if self.loop_enabled
+            && before_parameters.start_time == updated.start_time
+            && before_parameters.end_time == updated.end_time
+            && before_parameters.invalidates_processing_state(&updated)
+        {
+            updated.start_time = Some(self.playhead);
+        }
+        if updated == before_parameters {
+            return false;
+        }
+        let invalidates = before_parameters.invalidates_processing_state(&updated);
+        let before_document = self.document.document.clone();
+        if let Some(parameters) = self.document.document.processors.get_mut(&processor_id) {
+            *parameters = updated;
+        }
+        self.record_document_change(before_document);
+        if invalidates && let Some(analysis) = &mut self.analysis {
+            analysis.invalidate("processor edit");
+        }
+        true
+    }
+
+    /// Apply one typed GUI document edit through the Core revision and analysis
+    /// commit path. Returns the new processor ID when an add created one.
+    pub fn apply_document_edit(&mut self, edit: DocumentEditIntent) -> Option<ProcessorId> {
+        match edit {
+            DocumentEditIntent::AddProcessor {
+                parameters,
+                start_time,
+            } => Some(self.add_processor(parameters, start_time)),
+            DocumentEditIntent::UpdateProcessor {
+                processor_id,
+                parameters,
+            } => {
+                self.edit_processor(processor_id, |target| *target = parameters);
+                None
+            }
+            DocumentEditIntent::RemoveProcessor { processor_id } => {
+                self.remove_processor(processor_id);
+                None
+            }
+            DocumentEditIntent::MoveClips {
+                clip_ids,
+                time_delta,
+                frequency_delta,
+            } => {
+                if let Err(error) = self.move_clips_by(&clip_ids, time_delta, frequency_delta) {
+                    log::warn!("ignoring clip move edit: {error:?}");
+                }
+                None
+            }
+        }
+    }
+
     /// Record a completed GUI or command edit: push `before` onto the undo
     /// stack and advance the document generation exactly once.
     pub fn record_document_change(&mut self, before: Document) {
@@ -851,6 +1008,113 @@ impl Core {
     /// start at `at_time`. Returns the new clip IDs.
     pub fn paste_clips_at(&mut self, at_time: f64) -> Vec<ClipId> {
         self.clipboard.paste(&mut self.document, at_time)
+    }
+
+    /// Cut the selected inactive clips as one document revision.
+    pub fn cut_selection(&mut self, selection: &mut BTreeSet<ClipId>) -> bool {
+        let before = self.document.document.clone();
+        let changed = self.cut_selected_clips(selection);
+        if changed {
+            self.record_document_change(before);
+        }
+        changed
+    }
+
+    /// Paste the session clipboard as one document revision.
+    pub fn paste_at(&mut self, at_time: f64) -> Vec<ClipId> {
+        let before = self.document.document.clone();
+        let pasted = self.paste_clips_at(at_time);
+        if !pasted.is_empty() {
+            self.record_document_change(before);
+        }
+        pasted
+    }
+
+    /// Delete the selected clips that are not actively recording as one
+    /// document revision. Active clips stay selected and are kept.
+    pub fn delete_selected_clips(&mut self, selection: &mut BTreeSet<ClipId>) -> bool {
+        let before = self.document.document.clone();
+        let changed = self.document.delete_selection(selection);
+        if changed {
+            self.record_document_change(before);
+            if let Some(analysis) = &mut self.analysis {
+                analysis.invalidate("clips deleted");
+            }
+        }
+        changed
+    }
+
+    /// Move one or more clips by the same time and/or frequency delta as one
+    /// document revision. Returns the moved clip IDs in request order.
+    pub fn move_clips_by(
+        &mut self,
+        clip_ids: &[ClipId],
+        time_delta: Option<f64>,
+        frequency_delta: Option<f64>,
+    ) -> Result<Vec<ClipId>, CoreError> {
+        for (field, value) in [
+            ("time_delta", time_delta),
+            ("frequency_delta", frequency_delta),
+        ] {
+            if let Some(value) = value
+                && !value.is_finite()
+            {
+                return Err(CoreError::invalid(format!("{field} must be finite")));
+            }
+        }
+        let time_delta = time_delta.unwrap_or(0.0);
+        let frequency_delta = frequency_delta.unwrap_or(0.0);
+        if time_delta == 0.0 && frequency_delta == 0.0 {
+            return Err(CoreError::invalid(
+                "at least one non-zero move delta is required",
+            ));
+        }
+        let mut ids = Vec::new();
+        for &clip_id in clip_ids {
+            if !ids.contains(&clip_id) {
+                ids.push(clip_id);
+            }
+        }
+        if ids.is_empty() {
+            return Err(CoreError::invalid("no clip IDs were provided"));
+        }
+        for &clip_id in &ids {
+            let clip = self
+                .document
+                .document
+                .clips
+                .get(&clip_id)
+                .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+            if self.document.active_clips.contains(&clip_id) {
+                return Err(CoreError::invalid(format!(
+                    "clip {clip_id} is still recording"
+                )));
+            }
+            let reference_time = clip.descriptor.reference_time + time_delta;
+            let frequency = clip.descriptor.frequency + frequency_delta;
+            if !reference_time.is_finite() || !frequency.is_finite() {
+                return Err(CoreError::invalid(format!(
+                    "moving clip {clip_id} would produce a non-finite position"
+                )));
+            }
+        }
+        let before = self.document.document.clone();
+        for &clip_id in &ids {
+            let clip = self
+                .document
+                .document
+                .clips
+                .get_mut(&clip_id)
+                .expect("clip validated above");
+            let descriptor = &mut Arc::make_mut(clip).descriptor;
+            descriptor.reference_time += time_delta;
+            descriptor.frequency += frequency_delta;
+        }
+        self.record_document_change(before);
+        if let Some(analysis) = &mut self.analysis {
+            analysis.invalidate("clip move");
+        }
+        Ok(ids)
     }
 
     /// Mark processor analysis as unavailable when GPU initialization failed.
@@ -1138,13 +1402,15 @@ impl Core {
             } => self.configure_hardware(
                 device_id,
                 stream_index,
-                frequency,
-                sample_rate,
-                bandwidth,
-                gains,
-                sample_format,
-                full_scale,
-                active,
+                HardwareStreamPatch {
+                    frequency,
+                    sample_rate,
+                    bandwidth,
+                    gains,
+                    sample_format,
+                    full_scale,
+                    active,
+                },
             ),
             CoreCommand::HardwareSetActive {
                 device_id,
@@ -1306,16 +1572,12 @@ impl Core {
                     }
                     ids.push(clip_id);
                 }
-                let before = self.document.document.clone();
                 let selection_set: std::collections::BTreeSet<ClipId> =
                     ids.iter().copied().collect();
                 let requested: Vec<ClipId> = selection_set.iter().copied().collect();
                 let mut selection = selection_set;
-                let changed = self.cut_selected_clips(&mut selection);
+                let changed = self.cut_selection(&mut selection);
                 let cut = if changed { requested } else { Vec::new() };
-                if changed {
-                    self.record_document_change(before);
-                }
                 Ok(json!({
                     "cut": cut,
                     "clipboard_count": self.clipboard.clip_count(),
@@ -1338,11 +1600,7 @@ impl Core {
                         "generation": self.generation,
                     }));
                 }
-                let before = self.document.document.clone();
-                let pasted = self.paste_clips_at(at_time);
-                if !pasted.is_empty() {
-                    self.record_document_change(before);
-                }
+                let pasted = self.paste_at(at_time);
                 let clips: Vec<Value> = pasted
                     .iter()
                     .filter_map(|clip_id| {
@@ -1412,65 +1670,7 @@ impl Core {
                 generation,
             } => {
                 self.check_generation(generation)?;
-                for (field, value) in [
-                    ("time_delta", time_delta),
-                    ("frequency_delta", frequency_delta),
-                ] {
-                    if let Some(value) = value
-                        && !value.is_finite()
-                    {
-                        return Err(CoreError::invalid(format!("{field} must be finite")));
-                    }
-                }
-                let time_delta = time_delta.unwrap_or(0.0);
-                let frequency_delta = frequency_delta.unwrap_or(0.0);
-                if time_delta == 0.0 && frequency_delta == 0.0 {
-                    return Err(CoreError::invalid(
-                        "at least one non-zero move delta is required",
-                    ));
-                }
-                let mut ids = Vec::new();
-                for clip_id in clip_ids {
-                    if !ids.contains(&clip_id) {
-                        ids.push(clip_id);
-                    }
-                }
-                if ids.is_empty() {
-                    return Err(CoreError::invalid("no clip IDs were provided"));
-                }
-                for &clip_id in &ids {
-                    let clip = self
-                        .document
-                        .document
-                        .clips
-                        .get(&clip_id)
-                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
-                    if self.document.active_clips.contains(&clip_id) {
-                        return Err(CoreError::invalid(format!(
-                            "clip {clip_id} is still recording"
-                        )));
-                    }
-                    let reference_time = clip.descriptor.reference_time + time_delta;
-                    let frequency = clip.descriptor.frequency + frequency_delta;
-                    if !reference_time.is_finite() || !frequency.is_finite() {
-                        return Err(CoreError::invalid(format!(
-                            "moving clip {clip_id} would produce a non-finite position"
-                        )));
-                    }
-                }
-                let before = self.document.document.clone();
-                for &clip_id in &ids {
-                    let clip = self
-                        .document
-                        .document
-                        .clips
-                        .get_mut(&clip_id)
-                        .expect("clip validated above");
-                    let descriptor = &mut Arc::make_mut(clip).descriptor;
-                    descriptor.reference_time += time_delta;
-                    descriptor.frequency += frequency_delta;
-                }
-                self.record_document_change(before);
+                let ids = self.move_clips_by(&clip_ids, time_delta, frequency_delta)?;
                 let clips: Vec<Value> = ids
                     .iter()
                     .filter_map(|clip_id| {
@@ -2271,26 +2471,24 @@ impl Core {
         &mut self,
         device_id: Option<String>,
         stream_index: Option<usize>,
-        frequency: Option<f64>,
-        sample_rate: Option<f64>,
-        bandwidth: Option<f64>,
-        gains: Option<BTreeMap<String, f64>>,
-        sample_format: Option<IqSampleFormat>,
-        full_scale: Option<f64>,
-        active: Option<bool>,
+        patch: HardwareStreamPatch,
     ) -> CoreReply {
         let device_id = self.resolve_hardware_device(device_id.as_deref())?;
-        let has_stream_fields = frequency.is_some()
-            || sample_rate.is_some()
-            || bandwidth.is_some()
-            || gains.is_some()
-            || sample_format.is_some()
-            || full_scale.is_some();
-        if !has_stream_fields && active.is_none() {
+        if patch.is_empty() {
             return Err(CoreError::invalid(
                 "no hardware fields were provided to configure",
             ));
         }
+        let has_stream_fields = patch.has_stream_fields();
+        let HardwareStreamPatch {
+            frequency,
+            sample_rate,
+            bandwidth,
+            gains,
+            sample_format,
+            full_scale,
+            active,
+        } = patch;
         let stream_index = if stream_index.is_some() || has_stream_fields {
             Some(self.resolve_hardware_stream(&device_id, stream_index)?)
         } else {
@@ -2456,6 +2654,31 @@ impl Core {
             }
         }
         Ok(self.hardware_state_json())
+    }
+
+    /// Apply one typed GUI hardware edit through the same validation and
+    /// defaulting path as the hardware commands.
+    pub fn apply_hardware_edit(&mut self, edit: HardwareEditIntent) -> Result<(), CoreError> {
+        match edit {
+            HardwareEditIntent::Configure {
+                device_id,
+                stream_index,
+                patch,
+            } => self
+                .configure_hardware(device_id, stream_index, patch)
+                .map(|_| ()),
+            HardwareEditIntent::SetActive {
+                device_id,
+                stream_index,
+                active,
+            } => self
+                .set_hardware_active(device_id, stream_index, active)
+                .map(|_| ()),
+            HardwareEditIntent::Enumerate => {
+                self.hardware_params.enumerate = true;
+                Ok(())
+            }
+        }
     }
 
     fn start_recording_command(&mut self) -> CoreReply {

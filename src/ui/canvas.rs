@@ -17,9 +17,8 @@ use crate::processor_graphics::ProcessorGraphics;
 use crate::ui::{Viewport, paint_elided_text};
 use egui::epaint::MarginF32;
 use egui::vec2;
-use std::sync::Arc;
 
-use crate::core::LOOP_LENGTH;
+use crate::core::{DocumentEditIntent, HardwareEditIntent, HardwareStreamPatch, LOOP_LENGTH};
 
 const SCROLL_SPEED: f32 = 1.0;
 const WHEEL_ZOOM_SPEED: f32 = 1.0;
@@ -104,10 +103,14 @@ pub enum ClipboardAction {
 /// Side effects the canvas asks its host to apply after the frame. Keeping
 /// them in one value lets the canvas add more without widening its argument
 /// list.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CanvasOutput {
-    /// The document changed and the core generation should be bumped.
-    pub document_changed: bool,
+    /// Document edits requested by this frame's interactions.
+    pub document_edits: Vec<DocumentEditIntent>,
+    /// Hardware edits requested by this frame's interactions.
+    pub hardware_edits: Vec<HardwareEditIntent>,
+    /// The host should delete the canvas's selected inactive clips.
+    pub delete_selected_clips: bool,
     /// The user asked to open the clip spectrogram settings overlay.
     pub open_clip_settings: bool,
     /// A context menu asked the host to cut, copy, or paste clips.
@@ -996,14 +999,13 @@ fn clip_context_menu(
     clip_id: ClipId,
     channels: &ChannelPlanCatalog,
     frequency: Option<f64>,
-    document: &mut ActiveDocument,
-    processor_graphics: &mut ProcessorGraphics,
+    document_edits: &mut Vec<DocumentEditIntent>,
     open_clip_settings: &mut bool,
     open_convert: &mut Option<ConvertPrefill>,
     clipboard_has_clips: bool,
     clipboard_action: &mut Option<ClipboardAction>,
     continuous_start_time: Option<f64>,
-) -> bool {
+) {
     if ui.button("Cut").clicked() {
         *clipboard_action = Some(ClipboardAction::Cut);
         ui.close();
@@ -1036,105 +1038,73 @@ fn clip_context_menu(
         ui,
         channels,
         frequency,
-        document,
-        processor_graphics,
+        document_edits,
         continuous_start_time,
-    )
+    );
 }
 
-/// Render the channel-preset entries and create the chosen processor.
+/// Render the channel-preset entries and emit the chosen processor edit.
 ///
 /// Shared by the canvas-background and clip context menus so both offer the
-/// same candidates, create the same processor defaults, and focus it the same
-/// way. Returns whether the document gained a processor.
+/// same candidates and create the same processor defaults.
 fn channel_preset_menu(
     ui: &mut egui::Ui,
     channels: &ChannelPlanCatalog,
     frequency: Option<f64>,
-    document: &mut ActiveDocument,
-    processor_graphics: &mut ProcessorGraphics,
+    document_edits: &mut Vec<DocumentEditIntent>,
     continuous_start_time: Option<f64>,
-) -> bool {
+) {
     match channel_preset_menu_state(channels, frequency) {
         ChannelPresetMenu::NoFrequency => {
             ui.label("No channel presets available.");
-            false
         }
         ChannelPresetMenu::Candidates(candidates) if candidates.is_empty() => {
             ui.label("No channel presets at this frequency.");
-            false
         }
         ChannelPresetMenu::Candidates(candidates) => {
-            let mut changed = false;
             for candidate in candidates {
                 if ui.button(candidate.menu_label()).clicked() {
                     if let Some(parameters) = candidate.specific_parameters() {
-                        let processor_id =
-                            document.add_processor_at(parameters, continuous_start_time);
-                        processor_graphics.request_focus(processor_id);
-                        changed = true;
+                        document_edits.push(DocumentEditIntent::AddProcessor {
+                            parameters,
+                            start_time: continuous_start_time,
+                        });
                     }
                     ui.close();
                 }
             }
-            changed
         }
     }
 }
 
-/// Delete the selected clips that are not actively recording and report
-/// whether anything was removed. `delete_selection` skips active clips and
-/// keeps them selected, so it owns the decision of what may be removed.
-fn delete_selected_clips(
-    document: &mut ActiveDocument,
-    document_graphics: &mut DocumentGraphics,
-) -> bool {
-    document.delete_selection(&mut document_graphics.selected)
-}
-
-/// Apply the drag's proposed delta to every member clip exactly once. Returns
-/// whether the document changed. A zero delta, invalid input, or a vanished
-/// clip is a no-op and must not invalidate analysis.
+/// Return the clip-move edit for a drag's proposed delta, if it commits.
+/// A zero delta, invalid input, or a vanished clip is a no-op.
 fn commit_clip_drag(
-    document: &mut ActiveDocument,
-    analysis: &mut Analysis,
+    document: &ActiveDocument,
     state: &ClipDragState,
-) -> bool {
-    let Some(_preview) = drag_commit_value(state) else {
-        return false;
-    };
-    let Some(axis) = state.axis else {
-        return false;
-    };
+) -> Option<DocumentEditIntent> {
+    drag_commit_value(state)?;
+    let axis = state.axis?;
     if state.members.is_empty() {
-        return false;
+        return None;
     }
     if state
         .members
         .iter()
         .any(|member| !document.document.clips.contains_key(&member.clip_id))
     {
-        return false;
+        return None;
     }
-    for member in &state.members {
-        let Some(clip) = document.document.clips.get_mut(&member.clip_id) else {
-            continue;
-        };
-        match axis {
-            DragAxis::Time => {
-                Arc::make_mut(clip).descriptor.reference_time =
-                    member.original.reference_time + state.delta;
-            }
-            DragAxis::Frequency => {
-                Arc::make_mut(clip).descriptor.frequency = member.original.frequency + state.delta;
-            }
-        }
-    }
-    // Stop stale processing now so the worker does not finish old work before
-    // the next core tick forwards the changed document. This happens once, on
-    // commit, never during the preview.
-    analysis.invalidate("clip drag committed");
-    true
+    let clip_ids: Vec<ClipId> = state.members.iter().map(|member| member.clip_id).collect();
+    let (time_delta, frequency_delta) = match axis {
+        DragAxis::Time => (Some(state.delta), None),
+        DragAxis::Frequency => (None, Some(state.delta)),
+    };
+    Some(DocumentEditIntent::MoveClips {
+        clip_ids,
+        time_delta,
+        frequency_delta,
+    })
 }
 
 /// Whether a secondary-button drag should zoom the canvas.
@@ -1266,12 +1236,12 @@ fn reveal_time_in_viewport(viewport: &mut Viewport, time: f64, width: f64) {
 pub fn ui(
     ui: &mut egui::Ui,
     viewport: &mut Viewport,
-    document: &mut ActiveDocument,
+    document: &ActiveDocument,
     document_graphics: &mut DocumentGraphics,
     analysis: &mut Analysis,
     playhead: &mut f64,
     dt: f64,
-    hardware_params: &mut HardwareParams,
+    hardware_params: &HardwareParams,
     bands_info: &BandsInfo,
     channels: &ChannelPlanCatalog,
     playback_enabled: bool,
@@ -1282,7 +1252,9 @@ pub fn ui(
     clipboard_has_clips: bool,
     continuous_start_time: Option<f64>,
 ) -> CanvasOutput {
-    let mut document_changed = false;
+    let mut document_edits = Vec::new();
+    let mut hardware_edits = Vec::new();
+    let mut delete_selected_clips = false;
     let mut open_clip_settings = false;
     let mut clipboard_action = None;
     let mut open_convert: Option<ConvertPrefill> = None;
@@ -1672,8 +1644,8 @@ pub fn ui(
     }
 
     // RX Streams
-    for (device_id, device_params) in &mut hardware_params.devices {
-        for (channel_idx, rx_channel_params) in device_params.rx_streams.iter_mut().enumerate() {
+    for (device_id, device_params) in &hardware_params.devices {
+        for (channel_idx, rx_channel_params) in device_params.rx_streams.iter().enumerate() {
             let (Some(current_freq), Some(sample_rate)) =
                 (rx_channel_params.frequency, rx_channel_params.sample_rate)
             else {
@@ -1943,21 +1915,32 @@ pub fn ui(
                 }
 
                 if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    // Apply the proposed values. A sample-rate drag leaves the
+                    // Emit the proposed value. A sample-rate drag leaves the
                     // configured filter unchanged.
                     if let Some(ref state) = drag_state {
-                        match state.kind {
-                            RxStreamDragKind::Frequency => {
-                                rx_channel_params.frequency = Some(state.proposed_frequency);
-                            }
-                            RxStreamDragKind::SampleRate { .. } => {
-                                rx_channel_params.sample_rate = Some(state.proposed_sample_rate);
-                            }
-                            RxStreamDragKind::Bandwidth { .. } => {
-                                if let Some(bandwidth) = state.proposed_bandwidth {
-                                    rx_channel_params.bandwidth = Some(bandwidth);
-                                }
-                            }
+                        let patch = match state.kind {
+                            RxStreamDragKind::Frequency => HardwareStreamPatch {
+                                frequency: Some(state.proposed_frequency),
+                                ..Default::default()
+                            },
+                            RxStreamDragKind::SampleRate { .. } => HardwareStreamPatch {
+                                sample_rate: Some(state.proposed_sample_rate),
+                                ..Default::default()
+                            },
+                            RxStreamDragKind::Bandwidth { .. } => state
+                                .proposed_bandwidth
+                                .map(|bandwidth| HardwareStreamPatch {
+                                    bandwidth: Some(bandwidth),
+                                    ..Default::default()
+                                })
+                                .unwrap_or_default(),
+                        };
+                        if !patch.is_empty() {
+                            hardware_edits.push(HardwareEditIntent::Configure {
+                                device_id: Some(device_id.clone()),
+                                stream_index: Some(channel_idx),
+                                patch,
+                            });
                         }
                     }
                     drag_state = None;
@@ -2067,9 +2050,9 @@ pub fn ui(
             // Invalid text is filtered by the popup outcome, so any state here
             // holds a parsed delta. Commit is still a no-op for zero.
             if let Some(state) = clip_drag_state.take()
-                && commit_clip_drag(document, analysis, &state)
+                && let Some(edit) = commit_clip_drag(document, &state)
             {
-                document_changed = true;
+                document_edits.push(edit);
             }
         }
     }
@@ -2117,12 +2100,11 @@ pub fn ui(
                 clip_id,
                 &mut focus_response,
                 Some(clip_name_bar_rect),
-                &mut document.document,
+                &document.document,
                 analysis,
                 document_epoch,
-                continuous_start_time,
             );
-            document_changed |= overlay.changed;
+            document_edits.extend(overlay.edits);
             processor_band_clicked |= overlay.band_clicked;
             for band_body in &overlay.band_body_responses {
                 // The band body senses clicks so it can be selected; keep the
@@ -2147,21 +2129,18 @@ pub fn ui(
                     let frequency = ui
                         .ctx()
                         .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-                    if clip_context_menu(
+                    clip_context_menu(
                         ui,
                         clip_id,
                         channels,
                         frequency,
-                        document,
-                        processor_graphics,
+                        &mut document_edits,
                         &mut open_clip_settings,
                         &mut open_convert,
                         clipboard_has_clips,
                         &mut clipboard_action,
                         continuous_start_time,
-                    ) {
-                        document_changed = true;
-                    }
+                    );
                 });
             }
 
@@ -2250,42 +2229,36 @@ pub fn ui(
                 let frequency = ui
                     .ctx()
                     .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-                if clip_context_menu(
+                clip_context_menu(
                     ui,
                     clip_id,
                     channels,
                     frequency,
-                    document,
-                    processor_graphics,
+                    &mut document_edits,
                     &mut open_clip_settings,
                     &mut open_convert,
                     clipboard_has_clips,
                     &mut clipboard_action,
                     continuous_start_time,
-                ) {
-                    document_changed = true;
-                }
+                );
             });
             if let Some(head_bar_response) = &head_bar_response {
                 head_bar_response.context_menu(|ui| {
                     let frequency = ui
                         .ctx()
                         .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-                    if clip_context_menu(
+                    clip_context_menu(
                         ui,
                         clip_id,
                         channels,
                         frequency,
-                        document,
-                        processor_graphics,
+                        &mut document_edits,
                         &mut open_clip_settings,
                         &mut open_convert,
                         clipboard_has_clips,
                         &mut clipboard_action,
                         continuous_start_time,
-                    ) {
-                        document_changed = true;
-                    }
+                    );
                 });
             }
 
@@ -2565,9 +2538,9 @@ pub fn ui(
     // adjustment popup.
     if commit_snapped_drop
         && let Some(state) = clip_drag_state.take()
-        && commit_clip_drag(document, analysis, &state)
+        && let Some(edit) = commit_clip_drag(document, &state)
     {
-        document_changed = true;
+        document_edits.push(edit);
     }
 
     // Canvas background box select: primary drag on the figure background.
@@ -2692,16 +2665,13 @@ pub fn ui(
         let frequency = ui
             .ctx()
             .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-        if channel_preset_menu(
+        channel_preset_menu(
             ui,
             channels,
             frequency,
-            document,
-            processor_graphics,
+            &mut document_edits,
             continuous_start_time,
-        ) {
-            document_changed = true;
-        }
+        );
     });
 
     // Draw hover line in X-axis label region (when not playing/recording)
@@ -2788,9 +2758,7 @@ pub fn ui(
         });
         if delete_consumed {
             // Delete selected clips (skips active clips and keeps them selected)
-            if delete_selected_clips(document, document_graphics) {
-                document_changed = true;
-            }
+            delete_selected_clips = true;
         }
     }
 
@@ -2800,7 +2768,9 @@ pub fn ui(
     });
 
     CanvasOutput {
-        document_changed,
+        document_edits,
+        hardware_edits,
+        delete_selected_clips,
         open_clip_settings,
         clipboard_action,
         open_convert,
@@ -2811,21 +2781,9 @@ pub fn ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::Core;
     use std::collections::BTreeSet;
-
-    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("sdr canvas test"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .ok()?;
-        Some((device, queue))
-    }
+    use std::sync::Arc;
 
     fn insert_clip(document: &mut ActiveDocument, clip_id: usize) {
         document.document.clips.insert(
@@ -2839,50 +2797,40 @@ mod tests {
 
     #[test]
     fn canvas_delete_removes_selected_inactive_clips_and_reports_a_change() {
-        let mut document = ActiveDocument::new();
-        insert_clip(&mut document, 1);
-        insert_clip(&mut document, 2);
-        let mut graphics = DocumentGraphics::new();
-        graphics.selected = BTreeSet::from([1, 2]);
+        let mut core = Core::without_gpu(None);
+        insert_clip(&mut core.document, 1);
+        insert_clip(&mut core.document, 2);
+        let mut selection = BTreeSet::from([1, 2]);
 
-        // This is the call the canvas makes when Delete/Backspace is consumed.
-        assert!(delete_selected_clips(&mut document, &mut graphics));
-        assert!(document.document.clips.is_empty());
-        assert!(graphics.selected.is_empty());
+        assert!(core.delete_selected_clips(&mut selection));
+        assert!(core.document.document.clips.is_empty());
+        assert!(selection.is_empty());
 
         // Nothing left to delete: no document change.
-        assert!(!delete_selected_clips(&mut document, &mut graphics));
+        let generation = core.generation;
+        assert!(!core.delete_selected_clips(&mut selection));
+        assert_eq!(core.generation, generation);
     }
 
     #[test]
     fn committing_a_clip_drag_mutates_the_real_document() {
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter, skipping clip drag commit test");
-            return;
-        };
-        let mut analysis = Analysis::new(device, queue);
-        let mut document = ActiveDocument::new();
-        insert_clip(&mut document, 1);
+        let mut core = Core::without_gpu(None);
+        insert_clip(&mut core.document, 1);
+        let generation = core.generation;
 
-        // This is the function the canvas calls on Accept/ClickAway; its `true`
-        // return becomes `CanvasOutput::document_changed`.
-        assert!(commit_clip_drag(
-            &mut document,
-            &mut analysis,
-            &drag_state(Some(DragAxis::Time), 1.5),
-        ));
-        let clip = document.document.clips.get(&1).unwrap();
+        let edit = commit_clip_drag(&core.document, &drag_state(Some(DragAxis::Time), 1.5))
+            .expect("a nonzero drag emits a MoveClips edit");
+        core.apply_document_edit(edit);
+        let clip = core.document.document.clips.get(&1).unwrap();
         assert_eq!(
             clip.descriptor.reference_time,
             drag_original().reference_time + 1.5
         );
+        assert_eq!(core.generation, generation + 1);
+        assert!(core.can_undo());
 
-        // A zero delta is a no-op and must not report a change.
-        assert!(!commit_clip_drag(
-            &mut document,
-            &mut analysis,
-            &drag_state(Some(DragAxis::Time), 0.0),
-        ));
+        // A zero delta is a no-op and emits no edit.
+        assert!(commit_clip_drag(&core.document, &drag_state(Some(DragAxis::Time), 0.0)).is_none());
     }
 
     fn drag_original() -> ClipDescriptor {

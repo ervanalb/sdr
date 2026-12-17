@@ -5,8 +5,8 @@ use sdr::band_info::BandsInfo;
 use sdr::channel_plan::ChannelPlanCatalog;
 use sdr::clip_convert::{ConvertOutputFormat, ConvertPrefill};
 use sdr::core::{
-    AppMode, Core, CoreCommand, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction,
-    PlaybackState, drain_commands,
+    AppMode, Core, CoreCommand, CoreHandle, CoreJob, DocumentEditIntent, HardwareEditIntent,
+    HardwareStreamPatch, PendingLoopAction, PlaybackAction, PlaybackState, drain_commands,
 };
 use sdr::document::ClipId;
 use sdr::document_graphics::DocumentGraphics;
@@ -16,7 +16,7 @@ use sdr::processor_graphics::ProcessorGraphics;
 use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
 use sdr::spectrogram_config::SpectrogramMemoryDelta;
 use sdr::ui_glyphs;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -1032,16 +1032,26 @@ fn apply_clip_settings_edits(
     (changed_any, error)
 }
 
-/// Commit a GUI document edit: record the pre-edit snapshot for undo and bump
-/// the document generation once.
-///
-/// The processor sidebar, canvas, and clipboard actions report whether they
-/// changed the document; main owns the revision, so the commit lives here
-/// rather than in either widget. An MCP write carrying the previous generation
-/// is rejected.
-fn apply_gui_document_change(core: &mut Core, before: sdr::document::Document, changed: bool) {
-    if changed {
-        core.record_document_change(before);
+/// Apply widget-requested document edits through Core, focusing newly added
+/// processors in the sidebar.
+fn apply_document_edits(
+    core: &mut Core,
+    processor_graphics: &mut ProcessorGraphics,
+    edits: Vec<DocumentEditIntent>,
+) {
+    for edit in edits {
+        if let Some(processor_id) = core.apply_document_edit(edit) {
+            processor_graphics.request_focus(processor_id);
+        }
+    }
+}
+
+/// Apply widget-requested hardware edits through Core, logging rejected edits.
+fn apply_hardware_edits(core: &mut Core, edits: Vec<HardwareEditIntent>) {
+    for edit in edits {
+        if let Err(error) = core.apply_hardware_edit(edit) {
+            log::warn!("hardware edit rejected: {error:?}");
+        }
     }
 }
 
@@ -1077,14 +1087,14 @@ fn apply_clipboard_action(
             false
         }
         ClipboardAction::Cut => {
-            let changed = core.cut_selected_clips(&mut document_graphics.selected);
+            let changed = core.cut_selection(&mut document_graphics.selected);
             if changed && let Some(text) = core.clipboard.text() {
                 ctx.copy_text(text.to_string());
             }
             changed
         }
         ClipboardAction::Paste => {
-            let pasted = core.paste_clips_at(core.playhead);
+            let pasted = core.paste_at(core.playhead);
             if pasted.is_empty() {
                 false
             } else {
@@ -1191,17 +1201,11 @@ fn handle_document_shortcuts(
         apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Copy);
     }
     if cut {
-        let before = core.document.document.clone();
-        if apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Cut) {
-            core.record_document_change(before);
-        }
+        apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Cut);
     }
     for text in pasted_texts {
         if core.clipboard.matches_text(&text) {
-            let before = core.document.document.clone();
-            if apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Paste) {
-                core.record_document_change(before);
-            }
+            apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Paste);
         } else if !core.clipboard.is_empty() {
             // The system clipboard now holds unrelated text; the clip payload
             // is stale and must not be pasted over it.
@@ -1603,24 +1607,12 @@ impl eframe::App for SdrApp {
                             EditMenuAction::Paste => ClipboardAction::Paste,
                             EditMenuAction::Undo | EditMenuAction::Redo => unreachable!(),
                         };
-                        if clipboard_action == ClipboardAction::Copy {
-                            apply_clipboard_action(
-                                &mut self.core,
-                                &mut self.document_graphics,
-                                &ctx,
-                                clipboard_action,
-                            );
-                        } else {
-                            let before = self.core.document.document.clone();
-                            if apply_clipboard_action(
-                                &mut self.core,
-                                &mut self.document_graphics,
-                                &ctx,
-                                clipboard_action,
-                            ) {
-                                self.core.record_document_change(before);
-                            }
-                        }
+                        apply_clipboard_action(
+                            &mut self.core,
+                            &mut self.document_graphics,
+                            &ctx,
+                            clipboard_action,
+                        );
                     }
                 }
             }
@@ -1650,6 +1642,7 @@ impl eframe::App for SdrApp {
                 })
                 .collect();
 
+        let mut hardware_edits = Vec::new();
         egui::Panel::left("left_sidebar")
             .default_size(300.0)
             .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
@@ -1659,7 +1652,7 @@ impl eframe::App for SdrApp {
                 ui.separator();
 
                 if ui.button("Enumerate Devices").clicked() {
-                    self.core.hardware_params.enumerate = true;
+                    hardware_edits.push(HardwareEditIntent::Enumerate);
                 }
 
                 ui.add_space(10.0);
@@ -1670,30 +1663,51 @@ impl eframe::App for SdrApp {
                     let has_devices = !device_ids.is_empty();
 
                     for device_id in &device_ids {
-                        let device_params = self
-                            .core
-                            .hardware_params
-                            .devices
-                            .get_mut(device_id)
-                            .unwrap();
+                        let Some(device_params) =
+                            self.core.hardware_params.devices.get(device_id)
+                        else {
+                            continue;
+                        };
 
                         egui::Frame::group(ui.style())
                             .fill(ui.visuals().window_fill)
                             .show(ui, |ui| {
                                 ui.push_id(device_id, |ui| {
                                     ui.label(format!("Device: {}", device_id));
-                                    ui.checkbox(&mut device_params.active, "Active");
+                                    let mut device_active = device_params.active;
+                                    if ui.checkbox(&mut device_active, "Active").changed() {
+                                        hardware_edits.push(HardwareEditIntent::SetActive {
+                                            device_id: Some(device_id.clone()),
+                                            stream_index: None,
+                                            active: device_active,
+                                        });
+                                    }
 
-                                    if device_params.active {
+                                    if device_active {
                                         ui.separator();
 
                                         for (stream_index, stream) in
-                                            device_params.rx_streams.iter_mut().enumerate()
+                                            device_params.rx_streams.iter().enumerate()
                                         {
+                                            let mut stream_patch = HardwareStreamPatch::default();
                                             ui.collapsing(
                                                 format!("RX Stream {}", stream_index),
                                                 |ui| {
-                                                    ui.checkbox(&mut stream.active, "Active");
+                                                    let mut stream_active = stream.active;
+                                                    if ui
+                                                        .checkbox(&mut stream_active, "Active")
+                                                        .changed()
+                                                    {
+                                                        hardware_edits.push(
+                                                            HardwareEditIntent::SetActive {
+                                                                device_id: Some(
+                                                                    device_id.clone(),
+                                                                ),
+                                                                stream_index: Some(stream_index),
+                                                                active: stream_active,
+                                                            },
+                                                        );
+                                                    }
 
                                                     let native_format =
                                                         stream.native_sample_format;
@@ -1701,6 +1715,7 @@ impl eframe::App for SdrApp {
                                                         .sample_format
                                                         .or(native_format)
                                                         .unwrap_or(IqSampleFormat::F32);
+                                                    let original_format = selected_format;
                                                     let mut format_choices =
                                                         if stream.available_sample_formats.is_empty() {
                                                             vec![
@@ -1749,16 +1764,9 @@ impl eframe::App for SdrApp {
                                                             }
                                                         });
                                                     });
-                                                    if stream.sample_format != Some(selected_format)
-                                                    {
-                                                        stream.sample_format =
+                                                    if selected_format != original_format {
+                                                        stream_patch.sample_format =
                                                             Some(selected_format);
-                                                        stream.full_scale = Some(effective_full_scale(
-                                                            selected_format,
-                                                            None,
-                                                            stream.native_sample_format,
-                                                            stream.native_full_scale,
-                                                        ));
                                                     }
                                                     if selected_format == IqSampleFormat::I16 {
                                                         let mut full_scale = stream
@@ -1783,7 +1791,7 @@ impl eframe::App for SdrApp {
                                                                 )
                                                                 .changed()
                                                             {
-                                                                stream.full_scale =
+                                                                stream_patch.full_scale =
                                                                     Some(full_scale);
                                                             }
                                                         })
@@ -1808,68 +1816,93 @@ impl eframe::App for SdrApp {
                                                     let bandwidth_range =
                                                         stream.bandwidth_min..=stream.bandwidth_max;
 
-                                                    if let Some(frequency) = &mut stream.frequency {
+                                                    if let Some(frequency) = stream.frequency {
+                                                        let mut frequency = frequency;
                                                         ui.horizontal(|ui| {
-                                                            ui.add(
-                                                                egui::Slider::new(
-                                                                    frequency,
-                                                                    frequency_range.clone(),
+                                                            let slider_changed = ui
+                                                                .add(
+                                                                    egui::Slider::new(
+                                                                        &mut frequency,
+                                                                        frequency_range.clone(),
+                                                                    )
+                                                                    .text("Frequency (Hz)"),
                                                                 )
-                                                                .text("Frequency (Hz)"),
-                                                            );
-                                                            ui.add(sdr::ui::frequency_drag_value(
-                                                                frequency,
-                                                                frequency_range,
-                                                                None,
-                                                            ));
+                                                                .changed();
+                                                            let drag_changed = ui
+                                                                .add(sdr::ui::frequency_drag_value(
+                                                                    &mut frequency,
+                                                                    frequency_range,
+                                                                    None,
+                                                                ))
+                                                                .changed();
+                                                            if slider_changed || drag_changed {
+                                                                stream_patch.frequency =
+                                                                    Some(frequency);
+                                                            }
                                                         });
                                                         ui.label(sdr::format::format_freq_fixed(
-                                                            *frequency, 3,
+                                                            frequency, 3,
                                                         ));
                                                     }
 
-                                                    if let Some(sample_rate) =
-                                                        &mut stream.sample_rate
-                                                    {
+                                                    if let Some(sample_rate) = stream.sample_rate {
+                                                        let mut sample_rate = sample_rate;
                                                         ui.horizontal(|ui| {
-                                                            ui.add(
-                                                                egui::Slider::new(
-                                                                    sample_rate,
-                                                                    sample_rate_range.clone(),
+                                                            let slider_changed = ui
+                                                                .add(
+                                                                    egui::Slider::new(
+                                                                        &mut sample_rate,
+                                                                        sample_rate_range.clone(),
+                                                                    )
+                                                                    .text("Sample Rate (Hz)")
+                                                                    .logarithmic(true),
                                                                 )
-                                                                .text("Sample Rate (Hz)")
-                                                                .logarithmic(true),
-                                                            );
-                                                            ui.add(sdr::ui::frequency_drag_value(
-                                                                sample_rate,
-                                                                sample_rate_range,
-                                                                None,
-                                                            ));
+                                                                .changed();
+                                                            let drag_changed = ui
+                                                                .add(sdr::ui::frequency_drag_value(
+                                                                    &mut sample_rate,
+                                                                    sample_rate_range,
+                                                                    None,
+                                                                ))
+                                                                .changed();
+                                                            if slider_changed || drag_changed {
+                                                                stream_patch.sample_rate =
+                                                                    Some(sample_rate);
+                                                            }
                                                         });
                                                         ui.label(format!(
                                                             "{:.3} Msps",
-                                                            *sample_rate / 1e6
+                                                            sample_rate / 1e6
                                                         ));
                                                     }
 
-                                                    if let Some(bandwidth) = &mut stream.bandwidth {
+                                                    if let Some(bandwidth) = stream.bandwidth {
+                                                        let mut bandwidth = bandwidth;
                                                         ui.horizontal(|ui| {
-                                                            ui.add(
-                                                                egui::Slider::new(
-                                                                    bandwidth,
-                                                                    bandwidth_range.clone(),
+                                                            let slider_changed = ui
+                                                                .add(
+                                                                    egui::Slider::new(
+                                                                        &mut bandwidth,
+                                                                        bandwidth_range.clone(),
+                                                                    )
+                                                                    .text("Bandwidth (Hz)")
+                                                                    .logarithmic(true),
                                                                 )
-                                                                .text("Bandwidth (Hz)")
-                                                                .logarithmic(true),
-                                                            );
-                                                            ui.add(sdr::ui::frequency_drag_value(
-                                                                bandwidth,
-                                                                bandwidth_range,
-                                                                None,
-                                                            ));
+                                                                .changed();
+                                                            let drag_changed = ui
+                                                                .add(sdr::ui::frequency_drag_value(
+                                                                    &mut bandwidth,
+                                                                    bandwidth_range,
+                                                                    None,
+                                                                ))
+                                                                .changed();
+                                                            if slider_changed || drag_changed {
+                                                                stream_patch.bandwidth =
+                                                                    Some(bandwidth);
+                                                            }
                                                         });
                                                         ui.label(sdr::format::format_freq_fixed(
-                                                            *bandwidth, 3,
+                                                            bandwidth, 3,
                                                         ));
                                                     }
 
@@ -1885,23 +1918,37 @@ impl eframe::App for SdrApp {
                                                         for gain_name in gain_names {
                                                             let gain = stream
                                                                 .gains
-                                                                .get_mut(&gain_name)
+                                                                .get(&gain_name)
                                                                 .unwrap();
-                                                            ui.add(
-                                                                egui::Slider::new(
-                                                                    &mut gain.value,
-                                                                    gain.min..=gain.max,
+                                                            let mut gain_value = gain.value;
+                                                            if ui
+                                                                .add(
+                                                                    egui::Slider::new(
+                                                                        &mut gain_value,
+                                                                        gain.min..=gain.max,
+                                                                    )
+                                                                    .text(&gain_name),
                                                                 )
-                                                                .text(&gain_name),
-                                                            );
+                                                                .changed()
+                                                            {
+                                                                stream_patch
+                                                                    .gains
+                                                                    .get_or_insert_with(
+                                                                        BTreeMap::new,
+                                                                    )
+                                                                    .insert(
+                                                                        gain_name.clone(),
+                                                                        gain_value,
+                                                                    );
+                                                            }
                                                             ui.label(format!(
                                                                 "{:.1} dB",
-                                                                gain.value
+                                                                gain_value
                                                             ));
                                                         }
                                                     }
 
-                                                    if stream.active {
+                                                    if stream_active {
                                                         ui.separator();
                                                         let reading = stream_meter_readings
                                                             .iter()
@@ -1914,6 +1961,15 @@ impl eframe::App for SdrApp {
                                                     }
                                                 },
                                             );
+                                            if !stream_patch.is_empty() {
+                                                hardware_edits.push(
+                                                    HardwareEditIntent::Configure {
+                                                        device_id: Some(device_id.clone()),
+                                                        stream_index: Some(stream_index),
+                                                        patch: stream_patch,
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 });
@@ -1927,12 +1983,7 @@ impl eframe::App for SdrApp {
                     }
                 });
             });
-
-        // Snapshot the document after the menu actions and before the panels
-        // that can edit it, so a combined panel/clipboard edit records its
-        // exact pre-edit state for undo.
-        let before_panel_edits = self.core.document.document.clone();
-        let mut document_edited = false;
+        apply_hardware_edits(&mut self.core, hardware_edits);
 
         egui::Panel::right("right_sidebar")
             .default_size(450.0)
@@ -1943,18 +1994,23 @@ impl eframe::App for SdrApp {
                     processor_graphics,
                     ..
                 } = self;
-                let analysis = core.analysis.as_mut().expect("GUI core has analysis");
                 let document_epoch = core.document_epoch;
                 let continuous_start_time = core.loop_enabled.then_some(core.playhead);
-                let changed = processor_graphics.ui(
-                    ui,
-                    &mut core.document,
-                    analysis,
-                    dt,
-                    document_epoch,
-                    continuous_start_time,
-                );
-                document_edited |= changed;
+                let edits = {
+                    let Core {
+                        document, analysis, ..
+                    } = core;
+                    let analysis = analysis.as_mut().expect("GUI core has analysis");
+                    processor_graphics.ui(
+                        ui,
+                        document,
+                        analysis,
+                        dt,
+                        document_epoch,
+                        continuous_start_time,
+                    )
+                };
+                apply_document_edits(core, processor_graphics, edits);
             });
 
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
@@ -2157,35 +2213,52 @@ impl eframe::App for SdrApp {
                 clip_settings_window_open,
                 ..
             } = self;
-            let analysis = core.analysis.as_mut().expect("GUI core has analysis");
-            let clipboard_has_clips = !core.clipboard.is_empty();
-            let continuous_start_time = core.loop_enabled.then_some(core.playhead);
-            let canvas_output = sdr::ui::canvas::ui(
-                ui,
-                &mut core.viewport,
-                &mut core.document,
-                document_graphics,
-                analysis,
-                &mut core.playhead,
-                dt,
-                &mut core.hardware_params,
-                bands_info,
-                channels,
-                playback_enabled,
-                loop_active,
-                scroll_to_playhead,
-                processor_graphics,
-                core.document_epoch,
-                clipboard_has_clips,
-                continuous_start_time,
-            );
+            let canvas_output = {
+                let Core {
+                    viewport,
+                    document,
+                    analysis,
+                    playhead,
+                    hardware_params,
+                    document_epoch,
+                    loop_enabled,
+                    clipboard,
+                    ..
+                } = core;
+                let analysis = analysis.as_mut().expect("GUI core has analysis");
+                let clipboard_has_clips = !clipboard.is_empty();
+                let continuous_start_time = loop_enabled.then_some(*playhead);
+                sdr::ui::canvas::ui(
+                    ui,
+                    viewport,
+                    document,
+                    document_graphics,
+                    analysis,
+                    playhead,
+                    dt,
+                    hardware_params,
+                    bands_info,
+                    channels,
+                    playback_enabled,
+                    loop_active,
+                    scroll_to_playhead,
+                    processor_graphics,
+                    *document_epoch,
+                    clipboard_has_clips,
+                    continuous_start_time,
+                )
+            };
             core.note_viewport_canvas_size(
                 canvas_output.figure_size.x,
                 canvas_output.figure_size.y,
             );
-            document_edited |= canvas_output.document_changed;
+            apply_document_edits(core, processor_graphics, canvas_output.document_edits);
+            apply_hardware_edits(core, canvas_output.hardware_edits);
+            if canvas_output.delete_selected_clips {
+                core.delete_selected_clips(&mut document_graphics.selected);
+            }
             if let Some(action) = canvas_output.clipboard_action {
-                document_edited |= apply_clipboard_action(core, document_graphics, &ctx, action);
+                apply_clipboard_action(core, document_graphics, &ctx, action);
             }
             if canvas_output.open_clip_settings {
                 *clip_settings_window_open = true;
@@ -2197,10 +2270,6 @@ impl eframe::App for SdrApp {
 
         if let Some(prefill) = pending_convert {
             self.open_convert_dialog(prefill);
-        }
-
-        if document_edited {
-            apply_gui_document_change(&mut self.core, before_panel_edits, true);
         }
 
         // The clip settings overlay belongs to the canvas; show it after the
@@ -2686,31 +2755,6 @@ mod tests {
             (clip.descriptor.fft_size, clip.descriptor.averaging_count),
             (4, 1)
         );
-    }
-
-    #[test]
-    fn gui_structural_change_bumps_generation_before_mcp_writes() {
-        let mut core = Core::without_gpu(None);
-        insert_clip(&mut core, 0, clip_descriptor(8192, 8));
-        let generation = core.generation;
-
-        // A no-op GUI frame must not invalidate MCP clients.
-        let before = core.document.document.clone();
-        apply_gui_document_change(&mut core, before, false);
-        assert_eq!(core.generation, generation);
-
-        // The real widgets report a structural edit as `true`; main owns the
-        // snapshot, bump, and must advance exactly once.
-        let before = core.document.document.clone();
-        apply_gui_document_change(&mut core, before, true);
-        assert_eq!(core.generation, generation + 1);
-        assert!(core.can_undo());
-
-        let stale = core.execute(CoreCommand::DocumentDeleteClips {
-            clip_ids: vec![0],
-            generation: Some(generation),
-        });
-        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
     }
 
     #[test]
