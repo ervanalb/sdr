@@ -122,7 +122,6 @@ pub struct SpectrogramStore {
 #[derive(Default)]
 struct SpectrogramStoreInner {
     clips: BTreeMap<ClipId, Arc<ClipGraphics>>,
-    last_error: Option<String>,
 }
 
 impl SpectrogramStore {
@@ -130,46 +129,26 @@ impl SpectrogramStore {
         Self::default()
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, SpectrogramStoreInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn publish(&self, clip_id: ClipId, view: ClipGraphics) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(error) = &view.error {
-                inner.last_error = Some(error.clone());
-            }
-            inner.clips.insert(clip_id, Arc::new(view));
-        }
+        self.lock().clips.insert(clip_id, Arc::new(view));
     }
 
     pub fn remove(&self, clip_id: ClipId) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.clips.remove(&clip_id);
-        }
+        self.lock().clips.remove(&clip_id);
     }
 
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.clips.clear();
-            inner.last_error = None;
-        }
-    }
-
-    pub fn set_error(&self, error: Option<String>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.last_error = error;
-        }
+        self.lock().clips.clear();
     }
 
     pub fn snapshot(&self) -> BTreeMap<ClipId, Arc<ClipGraphics>> {
-        self.inner
-            .lock()
-            .map(|inner| inner.clips.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn last_error(&self) -> Option<String> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.last_error.clone())
+        self.lock().clips.clone()
     }
 }
 
@@ -1024,6 +1003,53 @@ mod tests {
         assert_eq!(pipeline.carry_rows, 1);
         assert_eq!(pipeline.segments.len(), 1);
         assert_eq!(pipeline.segments[0].valid_rows, 1);
+    }
+
+    fn test_view(device: &Device, error: Option<&str>) -> ClipGraphics {
+        let levels_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test levels"),
+            size: LEVEL_BUFFER_BYTES,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        ClipGraphics {
+            descriptor: descriptor(),
+            start_index: 0,
+            end_index: 0,
+            fft_size: 128,
+            row_period: 0.01,
+            segments: VecDeque::new(),
+            levels_buffer,
+            memory: ClipMemory::default(),
+            rebuild_progress: None,
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn store_publishes_per_clip_errors_and_recovers_poisoned_lock() {
+        let Some((device, _queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping spectrogram store test");
+            return;
+        };
+        let store = SpectrogramStore::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.inner.lock().unwrap();
+            panic!("poison store");
+        }));
+        assert!(store.inner.is_poisoned());
+
+        store.publish(1, test_view(&device, Some("stream failed")));
+        assert_eq!(store.snapshot()[&1].error.as_deref(), Some("stream failed"));
+
+        store.publish(1, test_view(&device, None));
+        assert!(
+            store.snapshot()[&1].error.is_none(),
+            "a clean view clears the clip error"
+        );
+
+        store.remove(1);
+        assert!(store.snapshot().is_empty());
     }
 
     fn gpu() -> Option<(Device, Queue)> {
