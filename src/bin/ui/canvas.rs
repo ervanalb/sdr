@@ -452,6 +452,83 @@ struct ClipBoxSelectState {
     current: egui::Pos2,
 }
 
+/// Screen-space overlay for an active box-select drag. One-axis drags expand
+/// across the full perpendicular extent of their bounds and suppress the
+/// borders in that expanded direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BoxOverlay {
+    rect: egui::Rect,
+    show_left_right: bool,
+    show_top_bottom: bool,
+}
+
+fn box_overlay_for_drag(
+    start: egui::Pos2,
+    current: egui::Pos2,
+    bounds: egui::Rect,
+    clip_to: egui::Rect,
+) -> Option<BoxOverlay> {
+    let eps = sdr::box_select::BOX_SELECT_AXIS_EPSILON_PX;
+    let width = (current.x - start.x).abs();
+    let height = (current.y - start.y).abs();
+    let height_only = width < eps;
+    let width_only = height < eps;
+    if height_only && width_only {
+        return None;
+    }
+    let (rect, show_left_right, show_top_bottom) = if height_only {
+        let y0 = start.y.clamp(bounds.top(), bounds.bottom());
+        let y1 = current.y.clamp(bounds.top(), bounds.bottom());
+        if (y1 - y0).abs() < eps {
+            return None;
+        }
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(bounds.left(), y0.min(y1)),
+                egui::pos2(bounds.right(), y0.max(y1)),
+            ),
+            false,
+            true,
+        )
+    } else if width_only {
+        let x0 = start.x.clamp(bounds.left(), bounds.right());
+        let x1 = current.x.clamp(bounds.left(), bounds.right());
+        if (x1 - x0).abs() < eps {
+            return None;
+        }
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(x0.min(x1), bounds.top()),
+                egui::pos2(x0.max(x1), bounds.bottom()),
+            ),
+            true,
+            false,
+        )
+    } else {
+        let x0 = start.x.clamp(bounds.left(), bounds.right());
+        let x1 = current.x.clamp(bounds.left(), bounds.right());
+        let y0 = start.y.clamp(bounds.top(), bounds.bottom());
+        let y1 = current.y.clamp(bounds.top(), bounds.bottom());
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(x0.min(x1), y0.min(y1)),
+                egui::pos2(x0.max(x1), y0.max(y1)),
+            ),
+            true,
+            true,
+        )
+    };
+    let rect = rect.intersect(clip_to);
+    if !rect.is_positive() {
+        return None;
+    }
+    Some(BoxOverlay {
+        rect,
+        show_left_right,
+        show_top_bottom,
+    })
+}
+
 /// Interpret a screen-space drag as a document-space box selection.
 fn box_selection_from_drag(
     start: egui::Pos2,
@@ -1209,7 +1286,7 @@ pub fn ui(
     let mut open_clip_settings = false;
     let mut clipboard_action = None;
     let mut open_convert: Option<ConvertPrefill> = None;
-    let mut box_overlay: Option<egui::Rect> = None;
+    let mut box_overlay: Option<BoxOverlay> = None;
     let highest_freq = bands_info.highest_freq;
 
     let ui_size = ui.available_size();
@@ -2270,8 +2347,12 @@ pub fn ui(
                 if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
                     state.current = pointer;
                 }
-                let box_rect = egui::Rect::from_two_pos(state.start, state.current);
-                box_overlay = Some(box_rect.intersect(figure_rect));
+                box_overlay = box_overlay_for_drag(
+                    state.start,
+                    state.current,
+                    clip_rect_for_box,
+                    figure_rect,
+                );
                 if !primary_down_clip {
                     if let Some(prefill) = clip_box_convert_prefill(
                         clip_id,
@@ -2532,9 +2613,8 @@ pub fn ui(
                         document_graphics.selected = hits;
                     }
                 }
-                let rect =
-                    egui::Rect::from_two_pos(state.start, state.current).intersect(figure_rect);
-                box_overlay = Some(rect);
+                box_overlay =
+                    box_overlay_for_drag(state.start, state.current, figure_rect, figure_rect);
                 if !primary_down_canvas {
                     canvas_box_select = None;
                 }
@@ -2548,19 +2628,23 @@ pub fn ui(
             .insert_temp(canvas_box_select_id, canvas_box_select.clone());
     });
 
-    if let Some(rect) = box_overlay {
+    if let Some(overlay) = box_overlay {
+        let rect = overlay.rect;
         let overlay_painter = ui.painter().with_clip_rect(ui_rect);
         overlay_painter.rect_filled(
             rect,
             0.0,
             egui::Color32::from_rgba_unmultiplied(120, 180, 255, 32),
         );
-        overlay_painter.rect_stroke(
-            rect,
-            0.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 200, 255)),
-            egui::StrokeKind::Inside,
-        );
+        let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 200, 255));
+        if overlay.show_top_bottom {
+            overlay_painter.hline(rect.left()..=rect.right(), rect.top(), stroke);
+            overlay_painter.hline(rect.left()..=rect.right(), rect.bottom(), stroke);
+        }
+        if overlay.show_left_right {
+            overlay_painter.vline(rect.left(), rect.top()..=rect.bottom(), stroke);
+            overlay_painter.vline(rect.right(), rect.top()..=rect.bottom(), stroke);
+        }
     }
 
     // A primary click on the canvas outside every processor band clears the
