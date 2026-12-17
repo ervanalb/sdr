@@ -91,14 +91,13 @@ impl DocumentGraphics {
         SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
         if let Some(store) = &self.store {
             self.clips = store.snapshot();
-            self.last_error = store.last_error();
-            for clip in self.clips.values() {
-                if let Some(error) = &clip.error {
-                    self.last_error.get_or_insert_with(|| error.clone());
-                }
-            }
+            self.last_error = self
+                .clips
+                .values()
+                .find_map(|clip| clip.error.as_ref().cloned());
         } else {
             self.clips.clear();
+            self.last_error = None;
         }
         self.draw_order
             .retain(|clip_id| self.clips.contains_key(clip_id));

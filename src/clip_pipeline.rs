@@ -605,10 +605,11 @@ impl SpectrogramClipPipeline {
         self.spectrogram
             .set_span(clip.chunks.start_index(), clip.chunks.end_index());
         self.spectrogram.set_progress(progress);
-        store.publish(self.clip_id, self.spectrogram.view());
-        if let Some(error) = &self.stream.error {
-            store.set_error(Some(error.clone()));
+        let mut view = self.spectrogram.view();
+        if self.stream.error.is_some() {
+            view.error = self.stream.error.clone();
         }
+        store.publish(self.clip_id, view);
     }
 }
 
