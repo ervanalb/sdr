@@ -281,6 +281,7 @@ fn reference_real_istft(
     assert_eq!(overlap.len(), k);
     let rows = spectra.len() / input_width;
     assert!(rows.is_multiple_of(2), "rows must be even");
+    let flip_odd_rows = (start_bin as i64 - left_pad as i64).rem_euclid(2) == 1;
 
     let mut planner = FftPlanner::<f64>::new();
     let inverse = planner.plan_fft_inverse(k);
@@ -297,7 +298,12 @@ fn reference_real_istft(
             full[k - j] = full[j].conj();
         }
         inverse.process(&mut full);
-        full.iter().map(|c| c.re).collect::<Vec<f64>>()
+        let sign = if flip_odd_rows && row % 2 == 1 {
+            -1.0
+        } else {
+            1.0
+        };
+        full.iter().map(|c| c.re * sign).collect::<Vec<f64>>()
     };
 
     let mut pending = overlap[..half].to_vec();

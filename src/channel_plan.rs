@@ -4,11 +4,14 @@
 //! directory as `preferences.json`. It is never stored in `.sdr` documents; a
 //! plan only affects processors created after it is loaded.
 //!
-//! Matching rule (ticket 0043): a plan matches when the clicked frequency is
-//! inside `frequency_min..=frequency_max`. The candidate snaps to the nearest
-//! center on the plan's grid (`frequency_min + k * spacing`), with ties
-//! rounding up. This makes the documented 88.1-107.9 MHz / 100 kHz plan snap
-//! a click in (102.85, 103.05) MHz to 102.9 MHz.
+//! Matching rule: a plan matches when the clicked frequency is inside
+//! `frequency_min..=frequency_max`. Every center on the plan's grid
+//! (`frequency_min + k * spacing`) whose passband (`center ± bandwidth / 2`)
+//! strictly contains the click becomes a candidate, so overlapping channels
+//! are all offered. When no passband contains the click (for example in a gap
+//! between narrower channels), it falls back to the nearest grid center with
+//! ties rounding up. For the documented 88.1-107.9 MHz / 100 kHz / 200 kHz
+//! plan, a click at 100.75 MHz offers both 100.7 and 100.8 MHz.
 
 use crate::{format::format_freq_compact, preferences::CONFIG_DIR_NAME};
 use serde::Deserialize;
@@ -144,32 +147,45 @@ impl ChannelPlanCatalog {
         Self { channels }
     }
 
-    /// Every plan whose range contains `frequency`, snapped to the nearest
-    /// center. One candidate per matching plan, ordered by snapped frequency,
-    /// then plan name, then processor key.
+    /// Every channel whose passband contains `frequency`. Each matching plan
+    /// contributes one candidate per covered grid center; a plan with no covered
+    /// center falls back to its nearest grid center. Candidates are ordered by
+    /// frequency, then plan name, then processor key.
     pub fn candidates(&self, frequency: f64) -> Vec<ChannelCandidate> {
         if !frequency.is_finite() {
             return Vec::new();
         }
-        let mut candidates: Vec<_> = self
-            .channels
-            .iter()
-            .filter_map(|plan| {
-                let frequency = snap_to_channel_center(
+        let mut candidates = Vec::new();
+        for plan in &self.channels {
+            let centers = channel_centers_covering(
+                frequency,
+                plan.frequency_min,
+                plan.frequency_max,
+                plan.spacing,
+                plan.bandwidth,
+            );
+            let centers = if centers.is_empty() {
+                snap_to_channel_center(
                     frequency,
                     plan.frequency_min,
                     plan.frequency_max,
                     plan.spacing,
-                )?;
-                Some(ChannelCandidate {
+                )
+                .into_iter()
+                .collect()
+            } else {
+                centers
+            };
+            for frequency in centers {
+                candidates.push(ChannelCandidate {
                     plan_name: plan.name.clone(),
                     processor_key: plan.processor_key.clone(),
                     frequency,
                     bandwidth: plan.bandwidth,
                     settings: plan.settings.clone(),
-                })
-            })
-            .collect();
+                });
+            }
+        }
         candidates.sort_by(|a, b| {
             a.frequency
                 .partial_cmp(&b.frequency)
@@ -183,6 +199,55 @@ impl ChannelPlanCatalog {
     pub fn is_empty(&self) -> bool {
         self.channels.is_empty()
     }
+}
+
+/// Grid centers whose channel passband (`center ± bandwidth / 2`) strictly
+/// contains `frequency`. Returns an empty list when the click is outside the
+/// plan range or in a gap between channels. Strict containment keeps channels
+/// that only touch at a boundary, and the channel centered on an exact center,
+/// from adding neighbors.
+pub fn channel_centers_covering(
+    frequency: f64,
+    frequency_min: f64,
+    frequency_max: f64,
+    spacing: f64,
+    bandwidth: f64,
+) -> Vec<f64> {
+    if !frequency.is_finite()
+        || !frequency_min.is_finite()
+        || !frequency_max.is_finite()
+        || !spacing.is_finite()
+        || spacing <= 0.0
+        || !bandwidth.is_finite()
+        || bandwidth <= 0.0
+        || frequency_min > frequency_max
+        || frequency < frequency_min
+        || frequency > frequency_max
+    {
+        return Vec::new();
+    }
+
+    let max_k = ((frequency_max - frequency_min) / spacing + 1e-9).floor();
+    if !max_k.is_finite() || max_k < 0.0 {
+        return Vec::new();
+    }
+    let max_k = max_k.min(i64::MAX as f64) as i64;
+
+    let half = 0.5 * bandwidth;
+    // Widen the integer bounds by one on each side and filter by the exact
+    // distance below, so floating-point division cannot drop a boundary center.
+    let k_min = (((frequency - half - frequency_min) / spacing).floor() - 1.0).max(0.0) as i64;
+    let k_max =
+        (((frequency + half - frequency_min) / spacing).ceil() + 1.0).min(max_k as f64) as i64;
+
+    let mut centers = Vec::new();
+    for k in k_min..=k_max {
+        let center = frequency_min + k as f64 * spacing;
+        if (frequency - center).abs() < half {
+            centers.push(center);
+        }
+    }
+    centers
 }
 
 /// Snap `frequency` to the nearest center on the `frequency_min + k * spacing`
@@ -310,25 +375,58 @@ mod tests {
     "#;
 
     #[test]
-    fn example_plan_snaps_a_click_to_the_nearest_center() {
+    fn example_plan_offers_every_channel_whose_passband_contains_the_click() {
         let catalog = ChannelPlanCatalog::from_json_str(EXAMPLE, "test");
         assert!(!catalog.is_empty());
 
-        let candidates = catalog.candidates(102.89e6);
-        assert_eq!(candidates.len(), 1);
-        let candidate = &candidates[0];
-        assert_eq!(candidate.frequency, 102.9e6);
-        assert_eq!(candidate.bandwidth, 200e3);
-        assert_eq!(candidate.plan_name, "Broadcast FM");
+        // 100.75 MHz lies in the overlap of the 100.7 and 100.8 MHz channels.
+        let candidates = catalog.candidates(100.75e6);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].frequency, 100.7e6);
+        assert_eq!(candidates[1].frequency, 100.8e6);
+        assert_eq!(candidates[0].bandwidth, 200e3);
+        assert_eq!(candidates[0].plan_name, "Broadcast FM");
         assert_eq!(
-            candidate.menu_label(),
-            "Add FM Demodulator — Broadcast FM at 102.9 MHz"
+            candidates[0].menu_label(),
+            "Add FM Demodulator — Broadcast FM at 100.7 MHz"
+        );
+        assert_eq!(
+            candidates[1].menu_label(),
+            "Add FM Demodulator — Broadcast FM at 100.8 MHz"
         );
 
-        let parameters = candidate.specific_parameters().expect("preset applies");
+        let parameters = candidates[1].specific_parameters().expect("preset applies");
         let (frequency, bandwidth) = parameters.band_center_bandwidth();
-        assert_eq!(frequency, 102.9e6);
+        assert_eq!(frequency, 100.8e6);
         assert_eq!(bandwidth, 200e3);
+
+        // At an exact center the neighboring channels touch its band edge
+        // only, so only that channel is offered.
+        let at_center = catalog.candidates(100.8e6);
+        assert_eq!(at_center.len(), 1);
+        assert_eq!(at_center[0].frequency, 100.8e6);
+    }
+
+    #[test]
+    fn non_overlapping_plan_falls_back_to_the_nearest_center() {
+        let json = r#"
+        {
+          "version": 1,
+          "channels": [
+            { "processor": "fm", "name": "Narrow", "frequency_min": 90e6, "frequency_max": 110e6,
+              "spacing": 100e3, "bandwidth": 50e3 }
+          ]
+        }
+        "#;
+        let catalog = ChannelPlanCatalog::from_json_str(json, "test");
+
+        let candidates = catalog.candidates(100.04e6);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].frequency, 100.0e6);
+
+        let tie = catalog.candidates(100.05e6);
+        assert_eq!(tie.len(), 1);
+        assert_eq!(tie[0].frequency, 100.1e6);
     }
 
     #[test]
@@ -373,13 +471,15 @@ mod tests {
         "#;
         let catalog = ChannelPlanCatalog::from_json_str(json, "test");
         let candidates = catalog.candidates(100.04e6);
-        assert_eq!(candidates.len(), 2);
-        // Earlier's 100 kHz grid snaps to 100.0; Later's 200 kHz grid also
-        // snaps to 100.0; ties order by plan name.
+        assert_eq!(candidates.len(), 3);
+        // Both plans cover 100.0; Earlier's overlapping 100 kHz grid also
+        // covers 100.1. Equal frequencies order by plan name.
         assert_eq!(candidates[0].frequency, 100.0e6);
-        assert_eq!(candidates[1].frequency, 100.0e6);
         assert_eq!(candidates[0].plan_name, "Earlier");
+        assert_eq!(candidates[1].frequency, 100.0e6);
         assert_eq!(candidates[1].plan_name, "Later");
+        assert_eq!(candidates[2].frequency, 100.1e6);
+        assert_eq!(candidates[2].plan_name, "Earlier");
     }
 
     #[test]
@@ -418,6 +518,66 @@ mod tests {
     }
 
     #[test]
+    fn am_plan_applies_agc_preset_and_rejects_bad_settings() {
+        let json = r#"
+        {
+          "version": 1,
+          "channels": [
+            { "processor": "am", "name": "Airband AM", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3,
+              "settings": { "gain_up_time_constant": 0.2, "gain_down_time_constant": 0.02,
+                            "dc_time_constant": 0.4, "target_max_amplitude": 0.9 } },
+            { "processor": "am", "name": "Bad target", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3, "settings": { "target_max_amplitude": 0.0 } },
+            { "processor": "am", "name": "Bad time", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3, "settings": { "dc_time_constant": -1.0 } },
+            { "processor": "am", "name": "Bad key", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3, "settings": { "gain": 2.0 } },
+            { "processor": "am", "name": "Defaults", "frequency_min": 118e6, "frequency_max": 137e6,
+              "spacing": 8.33e3, "bandwidth": 8.33e3 }
+          ]
+        }
+        "#;
+        let catalog = ChannelPlanCatalog::from_json_str(json, "test");
+        let candidates = catalog.candidates(118e6);
+        assert_eq!(candidates.len(), 2);
+
+        let configured = candidates
+            .iter()
+            .find(|candidate| candidate.plan_name == "Airband AM")
+            .unwrap()
+            .specific_parameters()
+            .expect("preset applies");
+        match configured {
+            crate::processor::SpecificProcessorParameters::Am(am) => {
+                assert_eq!(am.frequency, 118e6);
+                assert_eq!(am.bandwidth, 8.33e3);
+                assert_eq!(am.gain_up_time_constant, 0.2);
+                assert_eq!(am.gain_down_time_constant, 0.02);
+                assert_eq!(am.dc_time_constant, 0.4);
+                assert_eq!(am.target_max_amplitude, 0.9);
+            }
+            _ => panic!("expected AM"),
+        }
+
+        let defaults = candidates
+            .iter()
+            .find(|candidate| candidate.plan_name == "Defaults")
+            .unwrap()
+            .specific_parameters()
+            .expect("preset applies");
+        match defaults {
+            crate::processor::SpecificProcessorParameters::Am(am) => {
+                assert_eq!(am.gain_up_time_constant, 0.1);
+                assert_eq!(am.gain_down_time_constant, 0.01);
+                assert_eq!(am.dc_time_constant, 0.5);
+                assert_eq!(am.target_max_amplitude, 0.8);
+            }
+            _ => panic!("expected AM"),
+        }
+    }
+
+    #[test]
     fn missing_settings_keep_processor_defaults() {
         let json = r#"
         {
@@ -439,6 +599,7 @@ mod tests {
                 assert_eq!(fm.squelch_db, -100.0);
                 assert_eq!(fm.squelch_hysteresis_db, 3.0);
             }
+            crate::processor::SpecificProcessorParameters::Am(_) => panic!("expected FM"),
         }
     }
 }

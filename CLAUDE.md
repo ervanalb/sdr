@@ -31,6 +31,10 @@ the checked-in source of truth for the MCP tool surface.
 - Do not write tests for UI changes. Update existing tests that no longer
   compile or encode superseded behavior, but do not add new coverage for
   layout, drawing, or interaction changes.
+- Whenever implementing a UI element to pick a time or frequency, use the
+  custom unit-aware widgets in `src/ui.rs` (`frequency_drag_value` /
+  `frequency_delta_drag_value` and `duration_drag_value` /
+  `duration_delta_drag_value`) instead of raw sliders or numeric fields.
 - Every automated GUI interaction must be self-contained: use
   `tools/gui-session view --workspace claude-gui <name>` for a capture or
   `script <file>` for MCP sequences, each of which starts and stops the app
@@ -266,8 +270,9 @@ Chunk sizes are powers of two (`Stft`/`Spectrogram` need at least 2;
 `RealStft` at least 4).
 
 The processor set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
-`RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`, and the
-FFT-free `RowPowerSum`/`SpectrumAverager`/`RowQuantiles`.
+`RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`,
+`AmDemodulator`, `RealGain`, and the FFT-free
+`RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
 
 ### wgpu-sdr testing and docs
 

@@ -7,8 +7,8 @@ use std::fmt;
 
 /// Default target bin width in Hz.
 pub const DEFAULT_TARGET_BIN_WIDTH: f64 = 500.0;
-/// Default target memory use in MB/s per MSPS.
-pub const DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS: f64 = 1.0;
+/// Default averaging count (frames per display row).
+pub const DEFAULT_AVERAGING_COUNT: usize = 8;
 
 /// Rows per waterfall tile. The tile must fit in one storage buffer binding.
 pub const SEGMENT_HEIGHT: u32 = 256;
@@ -93,15 +93,15 @@ impl std::error::Error for SpectrogramSettingError {}
 pub struct SpectrogramTargets {
     /// Target frequency resolution: `sample_rate / fft_size <= target_bin_width`.
     pub target_bin_width: f64,
-    /// Target display-row storage: MB/s per MSPS.
-    pub target_megabytes_per_second_per_msps: f64,
+    /// Number of STFT frames averaged into each display row.
+    pub averaging_count: usize,
 }
 
 impl Default for SpectrogramTargets {
     fn default() -> Self {
         SpectrogramTargets {
             target_bin_width: DEFAULT_TARGET_BIN_WIDTH,
-            target_megabytes_per_second_per_msps: DEFAULT_TARGET_MEGABYTES_PER_SECOND_PER_MSPS,
+            averaging_count: DEFAULT_AVERAGING_COUNT,
         }
     }
 }
@@ -112,7 +112,7 @@ impl SpectrogramTargets {
     pub fn resolve(&self, sample_rate: f64) -> (usize, usize) {
         (
             resolve_fft_size(sample_rate, self.target_bin_width),
-            resolve_averaging_count(self.target_megabytes_per_second_per_msps),
+            self.averaging_count.max(1),
         )
     }
 }
@@ -141,14 +141,18 @@ pub fn resolve_fft_size(sample_rate: f64, target_bin_width: f64) -> usize {
         .max(MIN_FFT_SIZE)
 }
 
-/// Number of STFT spectra averaged into one display row.
+/// Retained-row data rate for an averaging count, in MB/s per MSPS.
 ///
 /// A clip emits `sample_rate / (fft_size / 2) / averaging_count` rows per
 /// second, each `fft_size * 4` bytes, so steady-state row storage is about
 /// `8 * sample_rate / averaging_count` bytes per second, independent of FFT
-/// size. Solving for the memory target gives
-/// `averaging_count ≈ 8 / target_MB_per_s_per_MSPS`, rounded to an integer at
-/// least 1.
+/// size.
+pub fn retained_row_mb_per_s_per_msps(averaging_count: usize) -> f64 {
+    8.0 / averaging_count.max(1) as f64
+}
+
+/// Number of STFT spectra averaged into one display row resolved from a
+/// retained-row target in MB/s per MSPS. Used to migrate legacy preferences.
 pub fn resolve_averaging_count(target_megabytes_per_second_per_msps: f64) -> usize {
     if !target_megabytes_per_second_per_msps.is_finite()
         || target_megabytes_per_second_per_msps <= 0.0
@@ -162,9 +166,11 @@ pub fn resolve_averaging_count(target_megabytes_per_second_per_msps: f64) -> usi
     count.round().max(1.0) as usize
 }
 
-/// Batch shape used by `ClipGraphics` for an averaging count: the number of
-/// FFT chunks per batch, the resulting spectra per batch, and the number of
-/// averaged display rows per batch.
+/// Row-aligned batch shape for an averaging count: the number of FFT chunks
+/// per batch, the resulting spectra per batch, and the number of averaged
+/// display rows per batch. Offline PNG export and the conservative settings
+/// buffer check use this shape; the live pipeline sizes batches from the
+/// global processing cadence instead.
 pub fn batch_grouping(averaging_count: usize) -> (usize, usize, usize) {
     let frames_per_row = averaging_count.max(1);
     // Make each batch emit a whole number of display rows. An even row uses
@@ -199,10 +205,11 @@ pub fn max_fft_size_for_device(max_storage_buffer_binding_size: u64) -> usize {
 /// GPU memory allocated for one clip's spectrogram, split by accounting
 /// category.
 ///
-/// Basis: the storage buffers `ClipGraphics` allocates (waterfall tiles plus
-/// the input, spectrum, two scratch, averaged, quantile output, and adaptive
-/// level buffers) and the buffers internal to the wgpu-sdr `Spectrogram`
-/// processor (window, twiddle table, and overlap state) when it exists.
+/// Basis: the storage buffers the spectrogram pipeline allocates (waterfall
+/// tiles plus spectrum, two scratch, combined, carry, averaged, quantile
+/// output, and adaptive level buffers) and the buffers internal to the
+/// wgpu-sdr `Spectrogram` processor (window, twiddle table, and overlap state)
+/// when it exists.
 ///
 /// Excluded: pipelines, bind groups, shader modules, textures, the CPU-side
 /// sample queue and readback vector, the waterfall renderer, and every other
@@ -246,14 +253,15 @@ pub fn tile_bytes(fft_size: usize) -> u64 {
         .saturating_mul(TILE_POWER_BYTES)
 }
 
-/// Bytes in the per-clip working buffers for one `(fft_size, averaging_count)`.
-///
-/// Mirrors `ClipGraphics::new`: input (`batch_fft_chunks * fft * complex`),
-/// spectrum output (`spectra_per_batch * fft * f32`), two scratch buffers
+/// Estimated per-clip working buffer bytes for one
+/// `(fft_size, averaging_count)` using the row-aligned offline/calibration
+/// batch shape: input (`batch_fft_chunks * fft * complex`), spectrum output
+/// (`spectra_per_batch * fft * f32`), two scratch buffers
 /// (`spectra_per_batch * fft * complex` each), averaged rows
 /// (`groups_per_batch * fft * f32`), the quantile output
 /// (`groups_per_batch * 2 * f32`), and the GPU-resident level buffer
-/// ([`LEVEL_BUFFER_BYTES`]).
+/// ([`LEVEL_BUFFER_BYTES`]). The live pipeline's actual working set is
+/// reported by its published clip views.
 pub fn working_buffer_bytes(fft_size: usize, averaging_count: usize) -> u64 {
     let (batch_fft_chunks, spectra_per_batch, groups_per_batch) =
         batch_grouping(averaging_count.max(1));
@@ -455,9 +463,10 @@ fn check_limit(
     }
 }
 
-/// Validate explicit per-clip settings against the format rules and the GPU
-/// buffers `ClipGraphics` will allocate. All-or-nothing callers validate every
-/// selected clip before mutating any of them.
+/// Conservatively validate explicit per-clip settings against the format
+/// rules and the GPU storage-buffer limits of a row-aligned spectrogram
+/// batch. All-or-nothing callers validate every selected clip before mutating
+/// any of them.
 pub fn validate_spectrogram_settings(
     fft_size: usize,
     averaging_count: usize,
@@ -483,7 +492,7 @@ pub fn validate_spectrogram_settings(
         return Err(SpectrogramSettingError::BatchInvariant { averaging_count });
     }
 
-    // Mirror the storage buffers created by ClipGraphics.
+    // Bound the row-aligned spectrogram storage buffers.
     let tile = checked_bytes(&[SEGMENT_HEIGHT as usize, fft_size, TILE_POWER_BYTES as usize])?;
     check_limit("waterfall tile", tile, max_storage_buffer_binding_size)?;
     let input = checked_bytes(&[batch_fft_chunks, fft_size, COMPLEX_F32_BYTES as usize])?;
@@ -611,10 +620,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_targets_are_500_hz_and_1_mb_per_msps() {
+    fn default_targets_are_500_hz_and_8_frames() {
         let targets = SpectrogramTargets::default();
         assert_eq!(targets.target_bin_width, 500.0);
-        assert_eq!(targets.target_megabytes_per_second_per_msps, 1.0);
+        assert_eq!(targets.averaging_count, 8);
+        assert_eq!(retained_row_mb_per_s_per_msps(8), 1.0);
     }
 
     #[test]
@@ -839,7 +849,7 @@ mod tests {
         // is 268435456 bytes, above a typical 128 MiB binding limit.
         let targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let limit = 128 * 1024 * 1024;
         assert_eq!(resolve_fft_size(20e6, 100.0), 262_144);
@@ -851,10 +861,10 @@ mod tests {
     }
 
     #[test]
-    fn device_resolution_clamps_a_tiny_memory_target() {
+    fn device_resolution_clamps_an_oversized_averaging_count() {
         let targets = SpectrogramTargets {
             target_bin_width: 500.0,
-            target_megabytes_per_second_per_msps: 0.001,
+            averaging_count: 8000,
         };
         let limit = 128 * 1024 * 1024;
         assert_eq!(resolve_averaging_count(0.001), 8000);

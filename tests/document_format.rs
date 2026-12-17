@@ -9,6 +9,7 @@ use sdr::document::{
 use sdr::hardware::RawIqSamples;
 use sdr::processor::ProcessorParameters;
 use sdr::processor::SpecificProcessorParameters;
+use sdr::processor::am::AmProcessorParameters;
 use sdr::processor::fm::FmProcessorParameters;
 use sdr::spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resolve_fft_size};
 use serde::Serialize;
@@ -51,6 +52,8 @@ fn processor(name: &str) -> ProcessorParameters {
         enabled: true,
         specific_parameters: default_processor_parameters(),
         associated_clip: None,
+        start_time: None,
+        end_time: None,
     }
 }
 
@@ -72,6 +75,21 @@ fn cs8_chunk(length: usize, seed: i8) -> Chunk {
             .map(|index| Complex::new(seed.wrapping_add(index as i8), -(index as i8)))
             .collect::<Vec<_>>()
             .into_boxed_slice(),
+    ))
+}
+
+fn cs16_chunk(length: usize, full_scale: f32) -> Chunk {
+    Chunk::new(RawIqSamples::cs16(
+        (0..length)
+            .map(|index| {
+                Complex::new(
+                    (index as i32 * 37 - 100).clamp(-32768, 32767) as i16,
+                    (index as i32 * -53 + 200).clamp(-32768, 32767) as i16,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+        full_scale,
     ))
 }
 
@@ -125,7 +143,16 @@ struct ProcessorsSavedFixture {
 #[derive(Serialize)]
 struct ProcessorsDocumentFixture {
     clips: BTreeMap<usize, BakedClipFixture>,
-    processors: BTreeMap<usize, ProcessorParameters>,
+    processors: BTreeMap<usize, LegacyProcessorFixture>,
+}
+
+/// Processor parameters matching the legacy layout before `start_time`.
+#[derive(Serialize)]
+struct LegacyProcessorFixture {
+    name: String,
+    enabled: bool,
+    specific_parameters: SpecificProcessorParameters,
+    associated_clip: Option<usize>,
 }
 
 fn baked_clip(name: &str) -> BakedClipFixture {
@@ -158,7 +185,7 @@ fn baked_fixture() -> Vec<u8> {
 }
 
 fn processors_fixture() -> Vec<u8> {
-    let processor = ProcessorParameters {
+    let processor = LegacyProcessorFixture {
         name: "Baked FM".to_string(),
         enabled: false,
         specific_parameters: SpecificProcessorParameters::Fm(FmProcessorParameters {
@@ -217,6 +244,19 @@ fn assert_document_eq(expected: &Document, actual: &Document) {
                 (RawIqSamples::CF32(expected), RawIqSamples::CF32(actual)) => {
                     assert_eq!(&expected[..], &actual[..]);
                 }
+                (
+                    RawIqSamples::CS16 {
+                        samples: expected,
+                        full_scale: expected_scale,
+                    },
+                    RawIqSamples::CS16 {
+                        samples: actual,
+                        full_scale: actual_scale,
+                    },
+                ) => {
+                    assert_eq!(expected_scale, actual_scale);
+                    assert_eq!(&expected[..], &actual[..]);
+                }
                 _ => panic!("IQ sample formats differ"),
             }
         }
@@ -257,7 +297,7 @@ fn v1_clip_fixture_restores_legacy_spectrogram_settings() {
             assert_eq!(samples.len(), 16);
             assert_eq!(samples[0], Complex::new(1, -1));
         }
-        RawIqSamples::CF32(_) => panic!("fixture should be CS8"),
+        RawIqSamples::CF32(_) | RawIqSamples::CS16 { .. } => panic!("fixture should be CS8"),
     }
 }
 
@@ -279,7 +319,7 @@ fn v1_baked_layout_loads_and_preserves_baked_settings() {
     assert_eq!(clip.chunks.end_index(), 1);
     match clip.chunks.get(0).unwrap().as_ref() {
         RawIqSamples::CS8(samples) => assert_eq!(samples.len(), 16),
-        RawIqSamples::CF32(_) => panic!("fixture should be CS8"),
+        RawIqSamples::CF32(_) | RawIqSamples::CS16 { .. } => panic!("fixture should be CS8"),
     }
 }
 
@@ -295,6 +335,7 @@ fn v1_processors_layout_loads_processors() {
     assert_eq!(processor.name, "Baked FM");
     assert!(!processor.enabled);
     assert_eq!(processor.associated_clip, Some(4));
+    assert_eq!(processor.start_time, None);
     match &processor.specific_parameters {
         SpecificProcessorParameters::Fm(parameters) => {
             assert_eq!(parameters.frequency, 101.7e6);
@@ -302,6 +343,7 @@ fn v1_processors_layout_loads_processors() {
             assert_eq!(parameters.squelch_db, -90.0);
             assert_eq!(parameters.squelch_hysteresis_db, 2.5);
         }
+        SpecificProcessorParameters::Am(_) => panic!("fixture should decode as FM"),
     }
 }
 
@@ -395,6 +437,33 @@ fn v2_multiple_clips_and_both_sample_formats_round_trip() {
 }
 
 #[test]
+fn v2_cs16_clip_with_custom_full_scale_round_trips() {
+    let mut document = ActiveDocument::new();
+    document.document.clips.insert(
+        4,
+        Arc::new(clip_with_chunks(
+            descriptor("CS16", 2.4e6, 12_000),
+            vec![cs16_chunk(24, 2048.0), cs16_chunk(8, 2048.0)],
+        )),
+    );
+
+    let bytes = save_bytes(&document, "v2-cs16");
+    let loaded = load_bytes(&bytes, "v2-cs16-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    let clip = loaded.document.clips.get(&4).unwrap();
+    match clip.chunks.get(0).unwrap().as_ref() {
+        RawIqSamples::CS16 {
+            samples,
+            full_scale,
+        } => {
+            assert_eq!(samples.len(), 24);
+            assert_eq!(*full_scale, 2048.0);
+        }
+        other => panic!("expected CS16, got {other:?}"),
+    }
+}
+
+#[test]
 fn v2_custom_spectrogram_overrides_round_trip() {
     let mut document = ActiveDocument::new();
     document.document.clips.insert(
@@ -426,6 +495,8 @@ fn v2_processors_round_trip() {
     document.add_processor(default_processor_parameters());
     document.add_processor(default_processor_parameters());
     document.document.processors.get_mut(&1).unwrap().enabled = false;
+    document.document.processors.get_mut(&1).unwrap().start_time = Some(12.5);
+    document.document.processors.get_mut(&1).unwrap().end_time = Some(22.5);
 
     let bytes = save_bytes(&document, "v2-processors");
     let loaded = load_bytes(&bytes, "v2-processors-load").unwrap();
@@ -437,9 +508,46 @@ fn v2_processors_round_trip() {
     );
     assert!(!loaded.document.processors.get(&1).unwrap().enabled);
     assert_eq!(
+        loaded.document.processors.get(&1).unwrap().start_time,
+        Some(12.5)
+    );
+    assert_eq!(
+        loaded.document.processors.get(&1).unwrap().end_time,
+        Some(22.5)
+    );
+    assert_eq!(
         loaded.document.processors.get(&1).unwrap().associated_clip,
         None
     );
+}
+
+#[test]
+fn v2_am_processor_round_trips() {
+    let mut document = ActiveDocument::new();
+    let id = document.add_processor(SpecificProcessorParameters::Am(AmProcessorParameters {
+        frequency: 118.5e6,
+        bandwidth: 8_330.0,
+        gain_up_time_constant: 0.25,
+        gain_down_time_constant: 0.02,
+        dc_time_constant: 0.75,
+        target_max_amplitude: 0.9,
+    }));
+    assert_eq!(document.document.processors[&id].name, "AM Demodulator 1");
+
+    let bytes = save_bytes(&document, "v2-am-processor");
+    let loaded = load_bytes(&bytes, "v2-am-processor-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    match &loaded.document.processors[&id].specific_parameters {
+        SpecificProcessorParameters::Am(am) => {
+            assert_eq!(am.frequency, 118.5e6);
+            assert_eq!(am.bandwidth, 8_330.0);
+            assert_eq!(am.gain_up_time_constant, 0.25);
+            assert_eq!(am.gain_down_time_constant, 0.02);
+            assert_eq!(am.dc_time_constant, 0.75);
+            assert_eq!(am.target_max_amplitude, 0.9);
+        }
+        _ => panic!("expected AM processor"),
+    }
 }
 
 #[test]

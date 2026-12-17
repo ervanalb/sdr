@@ -1,0 +1,473 @@
+//! GPU-assisted receive-level metering.
+//!
+//! Received IQ chunks are uploaded to the GPU and reduced by
+//! [`wgpu_sdr::IqPowerPeak`] to a single dB power value per stream: the
+//! second-largest sample power in a 1024-sample window, a P99.9 estimate. The
+//! result is read back asynchronously, smoothed on the CPU with an asymmetric
+//! peak filter, and exposed per stream for the GUI's VU meter.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::batch::IqFormat;
+use crate::hardware::{RawIqSamples, ReceiveStreamChunk, StreamId};
+use num_complex::Complex;
+use wgpu_sdr::{IqPowerPeak, TypedBufferSlice};
+
+/// Number of samples in each GPU peak-analysis window.
+pub const METER_SET_SIZE: usize = 1024;
+/// One-based rank selected from each window; rank 2 is the second-largest
+/// sample, approximating the 99.9th percentile of a 1024-sample set.
+pub const METER_RANK: usize = 2;
+/// Lowest dB level displayed by the meter and the CPU release target.
+pub const METER_DB_FLOOR: f32 = -120.0;
+/// Highest dB level displayed by the meter (full-scale complex power
+/// `|1 + 1i|^2 = 2` is +3.01 dB).
+pub const METER_DB_CEILING: f32 = 3.0;
+/// Time constant of the CPU-side leaky-integrator release.
+pub const METER_FILTER_TIME_CONSTANT_SECONDS: f64 = 0.3;
+/// How long without new samples before the meter decays toward the floor.
+const METER_IDLE_DECAY_DELAY_SECONDS: f64 = 0.05;
+
+const FLOAT_BYTES: u64 = 4;
+const OUTPUT_BYTES: u64 = FLOAT_BYTES;
+
+/// A filtered peak receive power reading for one stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeterReading {
+    /// Filtered peak level in dBFS.
+    pub peak_db: f32,
+}
+
+impl Default for MeterReading {
+    fn default() -> Self {
+        Self {
+            peak_db: METER_DB_FLOOR,
+        }
+    }
+}
+
+/// Asymmetric peak filter: increases pass through immediately, while decreases
+/// follow a leaky integrator `y[n] = y[n-1] + a * (x[n] - y[n-1])` with
+/// `a = 1 - exp(-dt / tau)`. The first sample initializes the state.
+#[derive(Clone, Debug)]
+pub struct PeakFilter {
+    state: f32,
+    time_constant_seconds: f64,
+    initialized: bool,
+}
+
+impl PeakFilter {
+    pub fn new(time_constant_seconds: f64) -> Self {
+        Self {
+            state: 0.0,
+            time_constant_seconds,
+            initialized: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = 0.0;
+        self.initialized = false;
+    }
+
+    pub fn update(&mut self, input: f32, dt: f64) -> f32 {
+        if !input.is_finite() {
+            return self.state;
+        }
+        if !self.initialized || input >= self.state {
+            self.state = input;
+            self.initialized = true;
+            return self.state;
+        }
+        let alpha = if dt.is_finite()
+            && dt > 0.0
+            && self.time_constant_seconds.is_finite()
+            && self.time_constant_seconds > 0.0
+        {
+            (1.0 - (-dt / self.time_constant_seconds).exp()) as f32
+        } else {
+            0.0
+        };
+        self.state += alpha * (input - self.state);
+        self.state
+    }
+}
+
+struct PendingReadback {
+    buffer: wgpu::Buffer,
+    result: Arc<Mutex<Option<bool>>>,
+}
+
+struct StreamMeter {
+    input_buffer: Option<wgpu::Buffer>,
+    input_capacity: u64,
+    output_buffer: wgpu::Buffer,
+    free_stagings: Vec<wgpu::Buffer>,
+    pending: Vec<PendingReadback>,
+    filter: PeakFilter,
+    reading: MeterReading,
+    has_reading: bool,
+    idle_seconds: f64,
+}
+
+impl StreamMeter {
+    fn new(device: &wgpu::Device) -> Self {
+        let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("receive meter output"),
+            size: OUTPUT_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self {
+            input_buffer: None,
+            input_capacity: 0,
+            output_buffer,
+            free_stagings: Vec::new(),
+            pending: Vec::new(),
+            filter: PeakFilter::new(METER_FILTER_TIME_CONSTANT_SECONDS),
+            reading: MeterReading::default(),
+            has_reading: false,
+            idle_seconds: 0.0,
+        }
+    }
+
+    fn staging_buffer(&mut self, device: &wgpu::Device) -> wgpu::Buffer {
+        self.free_stagings.pop().unwrap_or_else(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("receive meter readback"),
+                size: OUTPUT_BYTES,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+    }
+}
+
+/// Owns the GPU resources and filtered readings for received-stream meters.
+pub struct ReceiveMeter {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    cs8: IqPowerPeak<i8>,
+    f32: IqPowerPeak<f32>,
+    cs16: HashMap<u32, IqPowerPeak<i16>>,
+    streams: HashMap<StreamId, StreamMeter>,
+}
+
+impl ReceiveMeter {
+    /// Build the GPU peak processors for the supplied device and queue.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<Self> {
+        let cs8 = IqPowerPeak::<i8>::new(device, METER_SET_SIZE, METER_RANK)?;
+        let f32 = IqPowerPeak::<f32>::new(device, METER_SET_SIZE, METER_RANK)?;
+        Ok(Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            cs8,
+            f32,
+            cs16: HashMap::new(),
+            streams: HashMap::new(),
+        })
+    }
+
+    /// Upload and encode the received chunks for GPU peak analysis.
+    pub fn push_chunks(&mut self, chunks: &[ReceiveStreamChunk]) {
+        // Combine chunks per stream and format so a burst becomes one upload.
+        let mut groups: Vec<(StreamId, IqFormat, Vec<u8>)> = Vec::new();
+        for chunk in chunks {
+            let (format, bytes) = match &chunk.chunk {
+                RawIqSamples::CS8(samples) => (IqFormat::Cs8, bytemuck::cast_slice(samples)),
+                RawIqSamples::CF32(samples) => (IqFormat::F32, bytemuck::cast_slice(samples)),
+                RawIqSamples::CS16 {
+                    samples,
+                    full_scale,
+                } => (IqFormat::cs16(*full_scale), bytemuck::cast_slice(samples)),
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some((_, _, group_bytes)) =
+                groups.iter_mut().find(|(stream_id, group_format, _)| {
+                    *stream_id == chunk.stream_id && *group_format == format
+                })
+            {
+                group_bytes.extend_from_slice(bytes);
+            } else {
+                groups.push((chunk.stream_id, format, bytes.to_vec()));
+            }
+        }
+        for (stream_id, format, bytes) in groups {
+            self.submit_group(stream_id, format, &bytes);
+        }
+    }
+
+    fn submit_group(&mut self, stream_id: StreamId, format: IqFormat, raw: &[u8]) {
+        let sample_bytes = format.bytes_per_sample();
+        let mut samples = raw.len() / sample_bytes;
+        if format == IqFormat::Cs8 {
+            // The i8 processor binds whole 32-bit words; drop an odd trailing
+            // sample if a source ever delivers one.
+            samples &= !1;
+        }
+        if samples == 0 {
+            return;
+        }
+        let needed_bytes = METER_SET_SIZE * sample_bytes;
+
+        // The GPU analyzes one fixed-size window: the most recent samples, or
+        // zero-padded leading samples when fewer have arrived.
+        let mut upload = vec![0u8; needed_bytes];
+        if samples >= METER_SET_SIZE {
+            let start = (samples - METER_SET_SIZE) * sample_bytes;
+            upload.copy_from_slice(&raw[start..start + needed_bytes]);
+        } else {
+            let offset = needed_bytes - samples * sample_bytes;
+            upload[offset..].copy_from_slice(&raw[..samples * sample_bytes]);
+        }
+
+        let stream = self
+            .streams
+            .entry(stream_id)
+            .or_insert_with(|| StreamMeter::new(&self.device));
+        stream.idle_seconds = 0.0;
+
+        if stream.input_capacity < needed_bytes as u64 {
+            stream.input_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("receive meter input"),
+                size: needed_bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            stream.input_capacity = needed_bytes as u64;
+        }
+        let input_buffer = stream
+            .input_buffer
+            .as_ref()
+            .expect("input buffer created")
+            .clone();
+        self.queue.write_buffer(&input_buffer, 0, &upload);
+
+        let staging = stream.staging_buffer(&self.device);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("receive meter"),
+            });
+        let shape = [1, METER_SET_SIZE as u64, 1];
+        let output_shape = [1, 1, 1];
+        let input_slice = input_buffer.slice(0..needed_bytes as u64);
+        let output_slice = stream.output_buffer.slice(..);
+        let encode_result = match format {
+            IqFormat::Cs8 => {
+                let input = TypedBufferSlice::<Complex<i8>>::new(input_slice, shape);
+                let output = TypedBufferSlice::<f32>::new(output_slice, output_shape);
+                match (input, output) {
+                    (Ok(input), Ok(output)) => {
+                        self.cs8.encode(&self.device, input, output, &mut encoder)
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+            IqFormat::F32 => {
+                let input = TypedBufferSlice::<Complex<f32>>::new(input_slice, shape);
+                let output = TypedBufferSlice::<f32>::new(output_slice, output_shape);
+                match (input, output) {
+                    (Ok(input), Ok(output)) => {
+                        self.f32.encode(&self.device, input, output, &mut encoder)
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+            IqFormat::Cs16 { full_scale_bits } => {
+                if !self.cs16.contains_key(&full_scale_bits) {
+                    match IqPowerPeak::<i16>::new(
+                        &self.device,
+                        METER_SET_SIZE,
+                        METER_RANK,
+                        f32::from_bits(full_scale_bits),
+                    ) {
+                        Ok(processor) => {
+                            self.cs16.insert(full_scale_bits, processor);
+                        }
+                        Err(error) => {
+                            log::warn!("receive meter i16 encode failed: {error}");
+                            stream.free_stagings.push(staging);
+                            return;
+                        }
+                    }
+                }
+                let input = TypedBufferSlice::<Complex<i16>>::new(input_slice, shape);
+                let output = TypedBufferSlice::<f32>::new(output_slice, output_shape);
+                match (input, output) {
+                    (Ok(input), Ok(output)) => self
+                        .cs16
+                        .get_mut(&full_scale_bits)
+                        .expect("processor inserted above")
+                        .encode(&self.device, input, output, &mut encoder),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+        };
+        if let Err(error) = encode_result {
+            log::warn!("receive meter encode failed: {error}");
+            stream.free_stagings.push(staging);
+            return;
+        }
+        encoder.copy_buffer_to_buffer(&stream.output_buffer, 0, &staging, 0, OUTPUT_BYTES);
+        self.queue.submit([encoder.finish()]);
+
+        let result = Arc::new(Mutex::new(None));
+        let result_callback = Arc::clone(&result);
+        {
+            let slice = staging.slice(0..OUTPUT_BYTES);
+            slice.map_async(wgpu::MapMode::Read, move |map_result| {
+                let ok = match map_result {
+                    Ok(()) => true,
+                    Err(error) => {
+                        log::warn!("receive meter readback map failed: {error}");
+                        false
+                    }
+                };
+                if let Ok(mut slot) = result_callback.lock() {
+                    *slot = Some(ok);
+                }
+            });
+        }
+        stream.pending.push(PendingReadback {
+            buffer: staging,
+            result,
+        });
+    }
+
+    /// Poll pending readbacks, apply the CPU peak filter, and decay idle
+    /// streams. `dt` is the elapsed wall-clock time since the previous poll.
+    pub fn poll(&mut self, dt: f64) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        for stream in self.streams.values_mut() {
+            stream.idle_seconds = (stream.idle_seconds + dt).min(3600.0);
+            let mut latest: Option<f32> = None;
+            let mut index = 0usize;
+            while index < stream.pending.len() {
+                let done = stream.pending[index]
+                    .result
+                    .lock()
+                    .ok()
+                    .and_then(|slot| *slot);
+                let Some(ok) = done else {
+                    index += 1;
+                    continue;
+                };
+                let pending = stream.pending.swap_remove(index);
+                if !ok {
+                    continue;
+                }
+                let slice = pending.buffer.slice(0..OUTPUT_BYTES);
+                if let Ok(view) = slice.get_mapped_range()
+                    && view.len() >= 4
+                {
+                    let value = f32::from_le_bytes([view[0], view[1], view[2], view[3]]);
+                    if value.is_finite() {
+                        latest = Some(value);
+                    }
+                }
+                pending.buffer.unmap();
+                stream.free_stagings.push(pending.buffer);
+            }
+
+            if let Some(value) = latest {
+                stream.idle_seconds = 0.0;
+                stream.has_reading = true;
+                stream.filter.update(value.max(METER_DB_FLOOR), dt);
+            } else if stream.has_reading && stream.idle_seconds > METER_IDLE_DECAY_DELAY_SECONDS {
+                stream.filter.update(METER_DB_FLOOR, dt);
+            } else {
+                continue;
+            }
+            stream.reading.peak_db = stream.filter.state;
+        }
+    }
+
+    /// The latest filtered reading for `stream_id`, if any batch has completed.
+    pub fn reading(&self, stream_id: StreamId) -> Option<MeterReading> {
+        self.streams
+            .get(&stream_id)
+            .filter(|stream| stream.has_reading)
+            .map(|stream| stream.reading)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_filter_snaps_up_and_leaks_down() {
+        let mut filter = PeakFilter::new(0.15);
+        assert_eq!(filter.update(-10.0, 0.005), -10.0);
+        // A decrease is smoothed with the first-order leaky integrator.
+        let next = filter.update(-20.0, 0.15);
+        let expected = -10.0 + (1.0 - (-1.0f64).exp()) as f32 * (-10.0);
+        assert!((next - expected).abs() < 1e-4);
+        // An increase is captured immediately even with zero elapsed time.
+        assert_eq!(filter.update(-5.0, 0.0), -5.0);
+        assert_eq!(filter.update(f32::NAN, 0.15), -5.0);
+    }
+
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("receive meter test device"),
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    #[test]
+    fn receive_meter_reads_back_and_filters_gpu_peak() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping receive meter test");
+            return;
+        };
+        let mut meter = ReceiveMeter::new(&device, &queue).expect("meter");
+        let chunk = |amplitude: f32| ReceiveStreamChunk {
+            stream_id: 7,
+            time: chrono::Utc::now(),
+            chunk: RawIqSamples::CF32(vec![Complex::new(amplitude, 0.0); 4096].into_boxed_slice()),
+        };
+        meter.push_chunks(&[chunk(0.5)]);
+        meter
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        meter.poll(0.005);
+        let expected = 10.0 * 0.25f32.log10();
+        let reading = meter.reading(7).expect("reading after readback");
+        assert!((reading.peak_db - expected).abs() < 1e-3);
+
+        // A lower-power batch is smoothed by the leaky integrator.
+        meter.push_chunks(&[chunk(0.05)]);
+        meter
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        meter.poll(0.15);
+        let smoothed = meter.reading(7).unwrap();
+        let target = 10.0 * 0.0025f32.log10();
+        assert!(smoothed.peak_db < expected - 1.0);
+        assert!(smoothed.peak_db > target + 1.0);
+
+        // A higher-power batch is captured immediately.
+        meter.push_chunks(&[chunk(0.7)]);
+        meter
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        meter.poll(0.0);
+        let higher = 10.0 * 0.49f32.log10();
+        let updated = meter.reading(7).unwrap();
+        assert!((updated.peak_db - higher).abs() < 1e-3);
+    }
+}

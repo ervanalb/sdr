@@ -47,6 +47,27 @@ fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usi
     );
 }
 
+fn i16_case(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    chunk: usize,
+    chunks: usize,
+    full_scale: f32,
+) {
+    let samples = i16_samples(chunks * chunk * 2);
+    let stream = stream_i16(&samples, full_scale);
+    let mut processor = ReassignedSpectrogram::<i16>::new(device, chunk, full_scale).expect("new");
+    check_reassigned(
+        device,
+        queue,
+        &mut processor,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&samples),
+        &stream,
+    );
+}
+
 /// Run one call and return the decoded point list.
 fn run<T>(
     device: &wgpu::Device,
@@ -114,6 +135,20 @@ fn reassigned_complex_i8_all_chunk_sizes() {
     for chunk in [2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
         for chunks in [1usize, 3] {
             i8_case(&device, &queue, chunk, chunks);
+        }
+    }
+}
+
+#[test]
+fn reassigned_complex_i16_matches_reference() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    for full_scale in [32768.0f32, 2048.0] {
+        for chunk in [2usize, 4, 16, 64, 256] {
+            for chunks in [1usize, 3] {
+                i16_case(&device, &queue, chunk, chunks, full_scale);
+            }
         }
     }
 }
@@ -442,6 +477,19 @@ fn reassigned_validates_slices() {
     let Some((device, _queue)) = setup() else {
         return;
     };
+    for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+        let error = ReassignedSpectrogram::<i16>::new(&device, 64, bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidParameter {
+                    name: "full_scale",
+                    ..
+                }
+            ),
+            "unexpected error for full_scale {bad}: {error}"
+        );
+    }
     let mut processor = ReassignedSpectrogram::<f32>::new(&device, 64).unwrap();
     let chunk_bytes = processor.chunk_bytes();
     let output_size = processor.output_size(1);

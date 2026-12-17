@@ -93,9 +93,11 @@
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
 //! by the processor and is not part of the `encode` signature.
 //!
-//! Twelve processors are included. The complex [`Stft`], [`Spectrogram`],
+//! Fifteen processors are included. The complex [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering, input
-//! readers, and GPU plumbing. The spectrogram reduces each spectral sample to
+//! readers, and GPU plumbing. Complex input is accepted as `f32`, `i8`
+//! (normalized by dividing by 128), or `i16` (normalized by dividing by a
+//! construction-time `full_scale`). The spectrogram reduces each spectral sample to
 //! its raw power; the reassigned variant computes two extra FFTs and emits
 //! `[x, y, power, confidence]` points, where the confidence
 //! comes from a weighted plane fit over each cell's neighborhood; the inverse
@@ -114,13 +116,16 @@
 //! real stream by cubic interpolation.
 //!
 //! [`FmDemodulator`] turns a complex baseband stream into real
-//! frequency-deviation samples.
+//! frequency-deviation samples, and [`AmDemodulator`] turns one into real
+//! magnitude samples. [`RealGain`] applies first-order automatic gain control
+//! and DC removal to a real stream.
 //!
 //! Three simple, FFT-free processors round out the set: [`RowPowerSum`]
 //! reduces each row of a complex block to its total power,
 //! [`SpectrumAverager`] averages fixed groups of real rows into one row, and
 //! [`RowQuantiles`] reports adaptive low and high dB levels for each row of a
-//! power spectrum.
+//! power spectrum, and [`IqPowerPeak`] reports the k-th largest dB power
+//! sample of each fixed-size row.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -136,7 +141,8 @@ pub mod slice;
 pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
-    FmDemodulator, Istft, RealIstft, RealResampler, RealStft, ReassignedSpectrogram, Resampler,
-    RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, Stft,
+    AmDemodulator, FmDemodulator, IqPowerPeak, Istft, RealGain, RealIstft, RealResampler, RealStft,
+    ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines,
+    SpectrumAverager, Stft,
 };
 pub use slice::{TypedBufferSlice, TypedElement};

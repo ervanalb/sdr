@@ -54,6 +54,9 @@ pollster = "1.0"
 ctrlc = { version = "3.5", features = ["termination"] }
 # PNG encoding for headless spectrogram renders; already present in Cargo.lock.
 png = "0.18"
+# Reading the system clipboard for Edit > Paste when a text field is focused.
+# The GUI's normal keyboard paste goes through egui-winit; this covers the menu.
+arboard = "3.7"
 
 [dev-dependencies]
 pollster = "1.0"

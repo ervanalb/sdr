@@ -209,14 +209,14 @@ impl WaterfallRenderer {
 
     pub fn prepare(
         &mut self,
-        chunks: Vec<WaterfallDrawInfo>,
+        chunks: &[WaterfallDrawInfo],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         uniform_buffer: &wgpu::Buffer,
     ) {
         // The same visible geometry as last frame renders identically from the
         // buffers already uploaded, so skip all driver work.
-        if chunks == self.cached_chunks {
+        if chunks == self.cached_chunks.as_slice() {
             return;
         }
 
@@ -348,7 +348,7 @@ impl WaterfallRenderer {
                 self.vertex_uploads += 1;
             }
         }
-        self.cached_chunks = chunks;
+        self.cached_chunks = chunks.to_vec();
     }
 
     pub fn render(&self, render_pass: &mut wgpu::RenderPass) {
@@ -435,7 +435,7 @@ mod tests {
 
         let mut renderer = WaterfallRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        renderer.prepare(chunks, &device, &queue, &uniform_buffer);
+        renderer.prepare(&chunks, &device, &queue, &uniform_buffer);
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll");
@@ -518,13 +518,13 @@ mod tests {
         ];
 
         let mut renderer = WaterfallRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
-        renderer.prepare(chunks.clone(), &device, &queue, &uniform_buffer);
+        renderer.prepare(&chunks, &device, &queue, &uniform_buffer);
         assert_eq!(renderer.vertex_uploads, 1);
         let first_bind_group = renderer.draw_calls[0].bind_group.clone();
         let second_bind_group = renderer.draw_calls[1].bind_group.clone();
 
         // An unchanged frame performs no upload and creates no bind groups.
-        renderer.prepare(chunks.clone(), &device, &queue, &uniform_buffer);
+        renderer.prepare(&chunks, &device, &queue, &uniform_buffer);
         assert_eq!(
             renderer.vertex_uploads, 1,
             "unchanged frame must not upload"
@@ -535,7 +535,7 @@ mod tests {
         // New rows dirty the vertices but keep both segment bind groups.
         let mut grown = chunks.clone();
         grown[1].valid_rows = 4;
-        renderer.prepare(grown, &device, &queue, &uniform_buffer);
+        renderer.prepare(&grown, &device, &queue, &uniform_buffer);
         assert_eq!(renderer.vertex_uploads, 2);
         assert_eq!(renderer.draw_calls[0].bind_group, first_bind_group);
         assert_eq!(renderer.draw_calls[1].bind_group, second_bind_group);
@@ -544,7 +544,7 @@ mod tests {
         let tile_c = tile("tile c");
         let mut replaced = chunks.clone();
         replaced[0].buffer = tile_c;
-        renderer.prepare(replaced, &device, &queue, &uniform_buffer);
+        renderer.prepare(&replaced, &device, &queue, &uniform_buffer);
         assert_eq!(renderer.vertex_uploads, 3);
         assert_ne!(renderer.draw_calls[0].bind_group, first_bind_group);
         assert_eq!(renderer.draw_calls[1].bind_group, second_bind_group);

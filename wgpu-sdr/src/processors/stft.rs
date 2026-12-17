@@ -3,8 +3,10 @@
 //! [`Stft`] turns a stream of complex samples into overlapping, windowed,
 //! DC-centered spectra. It is generic over the input sample format: complex
 //! `i8` samples (two bytes per sample, interleaved) are divided by 128 and
-//! thus normalized to `[-1, 1)` while complex `f32` samples pass through
-//! unchanged. Output is always complex `f32`.
+//! thus normalized to `[-1, 1)`, complex `i16` samples (four bytes per
+//! sample, interleaved) are divided by a construction-time `full_scale`, and
+//! complex `f32` samples pass through unchanged. Output is always complex
+//! `f32`.
 //!
 //! # Example
 //!
@@ -38,6 +40,40 @@
 //!     &mut encoder,
 //! )?;
 //! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Complex `i16` input uses a construction-time `full_scale`:
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{Stft, TypedBufferSlice};
+//!
+//! # fn run_i16(device: &wgpu::Device, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! // Complex i16 input occupies four bytes per sample and is divided by
+//! // `full_scale` before the transform.
+//! let mut stft = Stft::<i16>::new(device, 1024, 32768.0)?;
+//! let chunks = input.size() / stft.chunk_bytes();
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("stft output"),
+//!     size: stft.output_size(chunks),
+//!     usage: wgpu::BufferUsages::STORAGE,
+//!     mapped_at_creation: false,
+//! });
+//! let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("stft scratch"),
+//!     size: stft.scratch_size(chunks).max(4),
+//!     usage: wgpu::BufferUsages::STORAGE,
+//!     mapped_at_creation: false,
+//! });
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! stft.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [chunks, 1024, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [2 * chunks, 1024, 1])?,
+//!     scratch.slice(..),
+//!     &mut encoder,
+//! )?;
 //! # Ok(())
 //! # }
 //! ```
@@ -84,8 +120,8 @@
 //!
 //! # Buffer contract
 //!
-//! For `n` input chunks, with `sample_bytes` equal to `2` for `i8` input and
-//! `8` for `f32` input:
+//! For `n` input chunks, with `sample_bytes` equal to `2` for `i8` input, `4`
+//! for `i16` input, and `8` for `f32` input:
 //!
 //! | buffer  | shape                   | bytes                                            |
 //! |---------|-------------------------|--------------------------------------------------|
@@ -108,9 +144,10 @@ use super::shared::{self, COMPLEX_F32_BYTES, InputKind, SHIFTED_STORE_DEFINITION
 
 /// A complex short-time Fourier transform processor.
 ///
-/// `T` is the input scalar type: `f32` or `i8`. Input buffers hold
+/// `T` is the input scalar type: `f32`, `i8`, or `i16`. Input buffers hold
 /// [`Complex<T>`] samples; output buffers always hold `Complex<f32>`. Use
-/// `Stft::<f32>::new` or `Stft::<i8>::new`.
+/// `Stft::<f32>::new`, `Stft::<i8>::new`, or `Stft::<i16>::new` (which also
+/// takes a `full_scale` normalization divisor).
 ///
 /// See the [module documentation](self) for the transform's definition, an
 /// example, and the buffer contract, and the
@@ -523,6 +560,17 @@ impl Stft<i8> {
     }
 }
 
+impl Stft<i16> {
+    /// Build an STFT processor for complex `i16` input.
+    ///
+    /// Each sample component is converted to `f32` and divided by `full_scale`.
+    /// `full_scale` must be finite and greater than zero. `chunk_size` must be
+    /// a power of two and at least 2.
+    pub fn new(device: &wgpu::Device, chunk_size: usize, full_scale: f32) -> Result<Self> {
+        Self::build(device, chunk_size, shared::i16_input(full_scale)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,25 +616,25 @@ mod tests {
 
     #[test]
     fn every_generated_shader_validates() {
+        let i16_inputs = [
+            shared::i16_input(32768.0).unwrap(),
+            shared::i16_input(3.25).unwrap(),
+        ];
         for log2 in 1..=12u32 {
             let chunk = 1u32 << log2;
             let plan = FftPlan::new(chunk).unwrap();
             let count = plan.stages().len();
 
             for (index, stage) in plan.stages().iter().enumerate() {
-                validate(&stft_stage(chunk, index, count, stage, shared::F32_INPUT));
-                validate(&stft_stage(chunk, index, count, stage, shared::I8_INPUT));
+                for input in [shared::F32_INPUT, shared::I8_INPUT, i16_inputs[0]] {
+                    validate(&stft_stage(chunk, index, count, stage, input));
+                }
+                validate(&stft_stage(chunk, index, count, stage, i16_inputs[1]));
             }
-            validate(&shared::state_shader(
-                chunk,
-                WORKGROUP_SIZE,
-                shared::F32_INPUT,
-            ));
-            validate(&shared::state_shader(
-                chunk,
-                WORKGROUP_SIZE,
-                shared::I8_INPUT,
-            ));
+            for input in [shared::F32_INPUT, shared::I8_INPUT, i16_inputs[0]] {
+                validate(&shared::state_shader(chunk, WORKGROUP_SIZE, input));
+            }
+            validate(&shared::state_shader(chunk, WORKGROUP_SIZE, i16_inputs[1]));
         }
     }
 

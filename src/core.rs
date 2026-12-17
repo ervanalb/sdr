@@ -20,16 +20,18 @@
 //! making the core `Send` (the playback state uses `Rc`).
 
 use crate::analysis::{Analysis, AnalysisError};
-use crate::document::{ActiveDocument, ClipId, ProcessorId, RecordingId};
-use crate::hardware::{HardwareParams, SignalSource};
+use crate::clipboard::{self, ClipClipboard};
+use crate::document::{ActiveDocument, ClipId, Document, ProcessorId, RecordingId};
+use crate::hardware::{HardwareParams, IqSampleFormat, SignalSource, effective_full_scale};
+use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
-use crate::spectrogram_config::resolve_averaging_count;
+use crate::spectrogram_config::retained_row_mb_per_s_per_msps;
 use crate::ui::Viewport;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -151,6 +153,8 @@ pub enum CoreCommand {
         sample_rate: Option<f64>,
         bandwidth: Option<f64>,
         gains: Option<BTreeMap<String, f64>>,
+        sample_format: Option<IqSampleFormat>,
+        full_scale: Option<f64>,
         active: Option<bool>,
     },
     /// Activate or deactivate a device, or one of its receive streams.
@@ -170,6 +174,41 @@ pub enum CoreCommand {
         center_time: Option<f64>,
         time_span: Option<f64>,
     },
+    /// Return the GUI clip selection.
+    SelectionGet,
+    /// Replace the GUI clip selection.
+    SelectionSet {
+        clip_ids: Vec<ClipId>,
+        generation: Option<u64>,
+    },
+    /// Apply a canvas box selection rectangle given by document-space corners.
+    CanvasBoxSelect {
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+        additive: bool,
+    },
+    /// Compute the conversion-dialog bounds produced by a within-clip box
+    /// drag in document-space corners.
+    CanvasClipBoxBounds {
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    },
+    /// Apply a within-clip box drag and request that the GUI open the
+    /// conversion dialog prefilled with its bounds.
+    CanvasClipBoxSelect {
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    },
+    /// Report the GUI conversion dialog state.
+    ConvertDialogGetState,
     /// Start playback from the playhead (or `start_time`). Refused while a
     /// transport action is already active.
     PlaybackStart {
@@ -222,9 +261,49 @@ pub enum CoreCommand {
         clip_ids: Vec<ClipId>,
         generation: Option<u64>,
     },
+    /// Copy clips into the session clipboard without changing the document.
+    DocumentCopyClips {
+        clip_ids: Vec<ClipId>,
+    },
+    /// Copy clips into the session clipboard and delete them from the document.
+    DocumentCutClips {
+        clip_ids: Vec<ClipId>,
+        generation: Option<u64>,
+    },
+    /// Paste the clips currently in the session clipboard. `time` defaults to
+    /// the playhead; the earliest copied clip starts at that time.
+    DocumentPasteClips {
+        time: Option<f64>,
+        generation: Option<u64>,
+    },
+    /// Revert the document to the previous undo snapshot.
+    DocumentUndo,
+    /// Reapply the document snapshot most recently undone.
+    DocumentRedo,
     DocumentSetClipName {
         clip_id: ClipId,
         name: String,
+        generation: Option<u64>,
+    },
+    /// Move one or more clips by the same time and/or frequency delta.
+    DocumentMoveClips {
+        clip_ids: Vec<ClipId>,
+        time_delta: Option<f64>,
+        frequency_delta: Option<f64>,
+        generation: Option<u64>,
+    },
+    /// Convert a clip through an STFT with selected time/frequency bounds,
+    /// creating a new clip and optionally deleting the original.
+    DocumentConvertClip {
+        clip_id: ClipId,
+        time_start: Option<f64>,
+        time_end: Option<f64>,
+        frequency_low: Option<f64>,
+        frequency_high: Option<f64>,
+        stft_size: Option<usize>,
+        output_format: Option<crate::clip_convert::ConvertOutputFormat>,
+        full_scale: Option<f64>,
+        keep_original: bool,
         generation: Option<u64>,
     },
     DocumentGetProcessors,
@@ -236,7 +315,7 @@ pub enum CoreCommand {
     PreferencesGet,
     PreferencesSet {
         target_bin_width_hz: Option<f64>,
-        target_memory_mb_per_s_per_msps: Option<f64>,
+        averaging_count: Option<usize>,
         processing_batch_target_ms: Option<f64>,
     },
     /// Render a clip's classic spectrogram to a PNG on the headless GPU.
@@ -399,6 +478,15 @@ pub struct Core {
     /// writes pass the generation they read; a mismatch is `stale_document`.
     /// This is the single revision authority for both the GUI and MCP paths.
     pub generation: u64,
+    /// GUI clip selection mirrored here so MCP can inspect and set it.
+    pub selected_clips: BTreeSet<ClipId>,
+    /// Bumped whenever an MCP command changes `selected_clips`; the GUI
+    /// applies the selection when it sees a new revision.
+    pub selection_revision: u64,
+    /// GUI conversion dialog request set by MCP and consumed by the GUI.
+    pending_convert_dialog: Option<crate::clip_convert::ConvertPrefill>,
+    /// GUI conversion dialog snapshot mirrored here for MCP inspection.
+    pub convert_dialog_state: Value,
     /// Monotonic counter bumped only when the document is replaced (new or
     /// open). Clip and processor ids restart at 0/1 per document, so frontends
     /// use this to detect a replacement and reset per-document UI state.
@@ -412,6 +500,9 @@ pub struct Core {
         usize,
         std::sync::Arc<crate::hardware::ReceiveStreamDescriptor>,
     )>,
+    /// GPU-assisted receive-level meter, present in GUI mode when a GPU is
+    /// available. Headless mode does no meter work.
+    pub receive_meter: Option<crate::receive_meter::ReceiveMeter>,
     /// Clip count at the end of the previous tick. A live recording adds
     /// clips without a command, so a change bumps the generation.
     last_clip_count: usize,
@@ -434,6 +525,10 @@ pub struct Core {
     /// Clips from a recording that was stopped outside its owning job, so the
     /// job's late `RecordingStop` can still return the finalized clips.
     last_stopped_recording: Option<(RecordingId, Vec<ClipId>)>,
+    /// Whole-document undo/redo stack.
+    pub history: DocumentHistory,
+    /// Session clipboard shared by the GUI and MCP paths.
+    pub clipboard: ClipClipboard,
 }
 
 impl Core {
@@ -459,6 +554,19 @@ impl Core {
             Some(analysis) => analysis.max_storage_buffer_binding_size(),
             None => u64::from(wgpu::Limits::default().max_storage_buffer_binding_size),
         };
+        let receive_meter = if mode == AppMode::Gui {
+            analysis.as_ref().and_then(|analysis| {
+                match crate::receive_meter::ReceiveMeter::new(analysis.device(), analysis.queue()) {
+                    Ok(meter) => Some(meter),
+                    Err(error) => {
+                        log::warn!("receive meter disabled: {error}");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
 
         Core {
             mode,
@@ -475,11 +583,16 @@ impl Core {
             preferences_store,
             prev_time: Utc::now(),
             generation: 0,
+            selected_clips: BTreeSet::new(),
+            selection_revision: 0,
+            pending_convert_dialog: None,
+            convert_dialog_state: json!({ "open": false }),
             document_epoch: 0,
             shutdown_requested: false,
             last_hardware_error: None,
             last_analysis_error: None,
             last_active_streams: Vec::new(),
+            receive_meter,
             last_clip_count: 0,
             pending_expiry: None,
             max_storage_buffer_binding_size,
@@ -487,6 +600,8 @@ impl Core {
             transport_token: 0,
             agent_transport: false,
             last_stopped_recording: None,
+            history: DocumentHistory::new(),
+            clipboard: ClipClipboard::new(),
         }
     }
 
@@ -511,10 +626,20 @@ impl Core {
         let dt = now.signed_duration_since(self.prev_time).as_seconds_f64();
         self.prev_time = now;
 
+        // Live capture appends chunks outside user edits; history snapshots
+        // would no longer match the document, so undo is unavailable while
+        // recording and starts fresh afterwards.
+        if self.is_recording() {
+            self.history.clear();
+        }
+
         if let Some(source) = &mut self.source {
             let hardware_results = source.update(&mut self.hardware_params);
             self.last_hardware_error = source.last_error();
             self.last_active_streams = hardware_results.active_streams.clone();
+            if let Some(meter) = &mut self.receive_meter {
+                meter.push_chunks(&hardware_results.chunks);
+            }
 
             if let Some(state) = &self.playback_state {
                 let recording_id = match &state.action {
@@ -549,6 +674,10 @@ impl Core {
             }
         }
 
+        if let Some(meter) = &mut self.receive_meter {
+            meter.poll(dt);
+        }
+
         self.document.update();
 
         // A recording creates clips without going through a command; make
@@ -570,7 +699,12 @@ impl Core {
         if let Some(state) = &self.playback_state {
             if state.r#loop {
                 let retain_time = self.playhead - LOOP_LENGTH;
-                self.document.expire(retain_time);
+                if self.document.expire(retain_time) {
+                    // Expiry trims retained clip data, which would make an
+                    // older snapshot resurrect expired chunks or drop recent
+                    // ones; start history fresh from the trimmed document.
+                    self.history.clear();
+                }
                 // Graphics live in the frontend; remember the expiry so it can
                 // update its clip tracking before seeing the new start index.
                 self.pending_expiry = Some(retain_time);
@@ -635,11 +769,98 @@ impl Core {
 
     /// Remove a processor and bump the document revision when one was removed.
     pub fn remove_processor(&mut self, processor_id: ProcessorId) -> Option<ProcessorParameters> {
+        let before = self.document.document.clone();
         let removed = self.document.remove_processor(processor_id);
         if removed.is_some() {
-            self.bump_generation();
+            self.record_document_change(before);
         }
         removed
+    }
+
+    /// Record a completed GUI or command edit: push `before` onto the undo
+    /// stack and advance the document generation exactly once.
+    pub fn record_document_change(&mut self, before: Document) {
+        self.history.record_before(before);
+        self.bump_generation();
+    }
+
+    /// Whether there is a document snapshot to undo right now.
+    pub fn can_undo(&self) -> bool {
+        !self.is_recording() && self.history.can_undo()
+    }
+
+    /// Whether there is an undone document snapshot to redo right now.
+    pub fn can_redo(&self) -> bool {
+        !self.is_recording() && self.history.can_redo()
+    }
+
+    /// Undo the most recent document edit. Returns whether anything was
+    /// undone. Undo is refused while recording because capture mutates the
+    /// document outside edit snapshots.
+    pub fn undo_document(&mut self) -> Result<bool, CoreError> {
+        if self.is_recording() {
+            return Err(CoreError::Busy {
+                message: "cannot undo while recording".to_string(),
+            });
+        }
+        let Some(previous) = self.history.undo(&self.document.document) else {
+            return Ok(false);
+        };
+        self.install_document_snapshot(previous);
+        Ok(true)
+    }
+
+    /// Redo the most recently undone document edit. Returns whether anything
+    /// was redone.
+    pub fn redo_document(&mut self) -> Result<bool, CoreError> {
+        if self.is_recording() {
+            return Err(CoreError::Busy {
+                message: "cannot redo while recording".to_string(),
+            });
+        }
+        let Some(next) = self.history.redo(&self.document.document) else {
+            return Ok(false);
+        };
+        self.install_document_snapshot(next);
+        Ok(true)
+    }
+
+    /// Replace the live document with a history snapshot, refreshing runtime
+    /// state and invalidating both graphics and analysis.
+    fn install_document_snapshot(&mut self, snapshot: Document) {
+        self.document.document = snapshot;
+        self.document.update();
+        self.last_clip_count = self.document.document.clips.len();
+        self.analysis_wait = None;
+        self.pending_expiry = None;
+        if let Some(analysis) = &mut self.analysis {
+            analysis.invalidate("document undo/redo");
+        }
+        self.bump_generation();
+    }
+
+    /// Copy the selected clips into the session clipboard. Returns the IDs
+    /// actually copied (missing IDs are ignored).
+    pub fn copy_selected_clips(
+        &mut self,
+        selection: &std::collections::BTreeSet<ClipId>,
+    ) -> Vec<ClipId> {
+        self.clipboard.copy(&self.document.document, selection)
+    }
+
+    /// Cut inactive selected clips into the session clipboard and remove them
+    /// from the document. Active clips stay selected and are not copied.
+    pub fn cut_selected_clips(
+        &mut self,
+        selection: &mut std::collections::BTreeSet<ClipId>,
+    ) -> bool {
+        clipboard::cut_selection(&mut self.document, &mut self.clipboard, selection)
+    }
+
+    /// Paste the session clipboard's clips with their earliest retained data
+    /// start at `at_time`. Returns the new clip IDs.
+    pub fn paste_clips_at(&mut self, at_time: f64) -> Vec<ClipId> {
+        self.clipboard.paste(&mut self.document, at_time)
     }
 
     /// Mark processor analysis as unavailable when GPU initialization failed.
@@ -724,6 +945,7 @@ impl Core {
 
     fn replace_document(&mut self, document: ActiveDocument) {
         self.document = document;
+        self.history.clear();
         self.apply_preferences_to_document();
         if let Some(analysis) = &mut self.analysis {
             analysis.reset();
@@ -752,6 +974,28 @@ impl Core {
         self.finalize_recording_before_document_switch()?;
         self.replace_document(ActiveDocument::new());
         Ok(())
+    }
+
+    /// Clear all clips and the processors bound to specific clips, keeping
+    /// processors that apply to all matching clips. Resets the playhead and
+    /// analysis for a fresh continuous recording without replacing the document or
+    /// restarting IDs.
+    pub fn clear_clips_for_loop_recording(&mut self) {
+        self.document.clear_clips_and_specific_processors();
+        self.history.clear();
+        if let Some(analysis) = &mut self.analysis {
+            analysis.reset();
+        }
+        self.playback_state = None;
+        self.playhead = 0.0;
+        self.last_clip_count = 0;
+        self.pending_expiry = None;
+        self.analysis_wait = None;
+        self.last_active_streams.clear();
+        self.agent_transport = false;
+        self.transport_token = self.transport_token.wrapping_add(1);
+        self.last_stopped_recording = None;
+        self.bump_generation();
     }
 
     pub fn open_document(&mut self, path: &std::path::Path) -> Result<(), CoreError> {
@@ -783,6 +1027,7 @@ impl Core {
     /// Start recording from the current playhead. Returns the recording ID;
     /// callers keep it alive in `playback_state`.
     pub fn start_recording(&mut self) -> Rc<RecordingId> {
+        self.history.clear();
         let recording_id = self.document.record(Utc::now(), self.playhead);
         self.bump_generation();
         recording_id
@@ -792,13 +1037,21 @@ impl Core {
         // Preserve a recording's clip ids before dropping its last strong
         // reference, so a job whose recording was stopped externally can still
         // return the finalized clips.
-        if let Some(PlaybackState {
+        let was_recording = if let Some(PlaybackState {
             action: PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id),
             ..
         }) = &self.playback_state
         {
             let clip_ids = self.document.recording_clip_ids(**id);
             self.last_stopped_recording = Some((**id, clip_ids));
+            true
+        } else {
+            false
+        };
+        if was_recording {
+            // Finalize capture before any new edit can be undone; snapshots
+            // recorded during capture may predate appended chunks.
+            self.history.clear();
         }
         self.loop_enabled = false;
         self.playback_state = None;
@@ -861,6 +1114,8 @@ impl Core {
                 sample_rate,
                 bandwidth,
                 gains,
+                sample_format,
+                full_scale,
                 active,
             } => self.configure_hardware(
                 device_id,
@@ -869,6 +1124,8 @@ impl Core {
                 sample_rate,
                 bandwidth,
                 gains,
+                sample_format,
+                full_scale,
                 active,
             ),
             CoreCommand::HardwareSetActive {
@@ -883,6 +1140,51 @@ impl Core {
                 center_time,
                 time_span,
             } => self.set_viewport(center_frequency, frequency_span, center_time, time_span),
+            CoreCommand::SelectionGet => Ok(self.selection_json()),
+            CoreCommand::SelectionSet {
+                clip_ids,
+                generation,
+            } => self.set_selection(clip_ids, generation),
+            CoreCommand::CanvasBoxSelect {
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                additive,
+            } => self.canvas_box_select(
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                additive,
+            ),
+            CoreCommand::CanvasClipBoxBounds {
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            } => self.canvas_clip_box_bounds(
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            ),
+            CoreCommand::CanvasClipBoxSelect {
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            } => self.canvas_clip_box_select(
+                clip_id,
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+            ),
+            CoreCommand::ConvertDialogGetState => self.convert_dialog_get_state(),
             CoreCommand::RecordingStart => self.start_recording_command(),
             CoreCommand::RecordingStop {
                 name,
@@ -939,13 +1241,123 @@ impl Core {
                     }
                     deleted.push(clip_id);
                 }
+                let before = self.document.document.clone();
                 for clip_id in &deleted {
                     self.document.document.clips.remove(clip_id);
+                }
+                let removed_processors =
+                    self.document.document.remove_processors_for_missing_clips();
+                if !deleted.is_empty() || removed_processors {
+                    self.history.record_before(before);
                 }
                 self.bump_generation();
                 Ok(json!({
                     "deleted": deleted,
                     "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentCopyClips { clip_ids } => {
+                let mut ids = Vec::with_capacity(clip_ids.len());
+                for clip_id in clip_ids {
+                    if !self.document.document.clips.contains_key(&clip_id) {
+                        return Err(CoreError::not_found("clip", clip_id));
+                    }
+                    ids.push(clip_id);
+                }
+                let selection: std::collections::BTreeSet<ClipId> = ids.into_iter().collect();
+                let copied = self.copy_selected_clips(&selection);
+                Ok(json!({
+                    "copied": copied,
+                    "clipboard_count": self.clipboard.clip_count(),
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentCutClips {
+                clip_ids,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                let mut ids = Vec::with_capacity(clip_ids.len());
+                for clip_id in clip_ids {
+                    if !self.document.document.clips.contains_key(&clip_id) {
+                        return Err(CoreError::not_found("clip", clip_id));
+                    }
+                    if self.document.active_clips.contains(&clip_id) {
+                        return Err(CoreError::invalid(format!(
+                            "clip {clip_id} is still recording"
+                        )));
+                    }
+                    ids.push(clip_id);
+                }
+                let before = self.document.document.clone();
+                let selection_set: std::collections::BTreeSet<ClipId> =
+                    ids.iter().copied().collect();
+                let requested: Vec<ClipId> = selection_set.iter().copied().collect();
+                let mut selection = selection_set;
+                let changed = self.cut_selected_clips(&mut selection);
+                let cut = if changed { requested } else { Vec::new() };
+                if changed {
+                    self.record_document_change(before);
+                }
+                Ok(json!({
+                    "cut": cut,
+                    "clipboard_count": self.clipboard.clip_count(),
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentPasteClips { time, generation } => {
+                self.check_generation(generation)?;
+                let at_time = match time {
+                    Some(time) if time.is_finite() => time,
+                    Some(_) => {
+                        return Err(CoreError::invalid("time must be a finite number"));
+                    }
+                    None => self.playhead,
+                };
+                if self.clipboard.is_empty() {
+                    return Ok(json!({
+                        "pasted": [],
+                        "clips": [],
+                        "generation": self.generation,
+                    }));
+                }
+                let before = self.document.document.clone();
+                let pasted = self.paste_clips_at(at_time);
+                if !pasted.is_empty() {
+                    self.record_document_change(before);
+                }
+                let clips: Vec<Value> = pasted
+                    .iter()
+                    .filter_map(|clip_id| {
+                        self.document
+                            .document
+                            .clips
+                            .get(clip_id)
+                            .map(|clip| clip_json(*clip_id, clip, false))
+                    })
+                    .collect();
+                Ok(json!({
+                    "pasted": pasted,
+                    "clips": clips,
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentUndo => {
+                let undone = self.undo_document()?;
+                Ok(json!({
+                    "undone": undone,
+                    "generation": self.generation,
+                    "can_undo": self.can_undo(),
+                    "can_redo": self.can_redo(),
+                }))
+            }
+            CoreCommand::DocumentRedo => {
+                let redone = self.redo_document()?;
+                Ok(json!({
+                    "redone": redone,
+                    "generation": self.generation,
+                    "can_undo": self.can_undo(),
+                    "can_redo": self.can_redo(),
                 }))
             }
             CoreCommand::DocumentSetClipName {
@@ -954,18 +1366,219 @@ impl Core {
                 generation,
             } => {
                 self.check_generation(generation)?;
-                let clip = self
-                    .document
-                    .document
-                    .clips
-                    .get_mut(&clip_id)
-                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
-                std::sync::Arc::make_mut(clip).descriptor.name = name.clone();
-                self.bump_generation();
+                let before = self.document.document.clone();
+                let changed = {
+                    let clip = self
+                        .document
+                        .document
+                        .clips
+                        .get_mut(&clip_id)
+                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                    let clip = std::sync::Arc::make_mut(clip);
+                    let changed = clip.descriptor.name != name;
+                    clip.descriptor.name = name.clone();
+                    changed
+                };
+                if changed {
+                    self.record_document_change(before);
+                } else {
+                    self.bump_generation();
+                }
                 Ok(json!({
                     "clip_id": clip_id,
                     "name": name,
                     "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentMoveClips {
+                clip_ids,
+                time_delta,
+                frequency_delta,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                for (field, value) in [
+                    ("time_delta", time_delta),
+                    ("frequency_delta", frequency_delta),
+                ] {
+                    if let Some(value) = value
+                        && !value.is_finite()
+                    {
+                        return Err(CoreError::invalid(format!("{field} must be finite")));
+                    }
+                }
+                let time_delta = time_delta.unwrap_or(0.0);
+                let frequency_delta = frequency_delta.unwrap_or(0.0);
+                if time_delta == 0.0 && frequency_delta == 0.0 {
+                    return Err(CoreError::invalid(
+                        "at least one non-zero move delta is required",
+                    ));
+                }
+                let mut ids = Vec::new();
+                for clip_id in clip_ids {
+                    if !ids.contains(&clip_id) {
+                        ids.push(clip_id);
+                    }
+                }
+                if ids.is_empty() {
+                    return Err(CoreError::invalid("no clip IDs were provided"));
+                }
+                for &clip_id in &ids {
+                    let clip = self
+                        .document
+                        .document
+                        .clips
+                        .get(&clip_id)
+                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                    if self.document.active_clips.contains(&clip_id) {
+                        return Err(CoreError::invalid(format!(
+                            "clip {clip_id} is still recording"
+                        )));
+                    }
+                    let reference_time = clip.descriptor.reference_time + time_delta;
+                    let frequency = clip.descriptor.frequency + frequency_delta;
+                    if !reference_time.is_finite() || !frequency.is_finite() {
+                        return Err(CoreError::invalid(format!(
+                            "moving clip {clip_id} would produce a non-finite position"
+                        )));
+                    }
+                }
+                let before = self.document.document.clone();
+                for &clip_id in &ids {
+                    let clip = self
+                        .document
+                        .document
+                        .clips
+                        .get_mut(&clip_id)
+                        .expect("clip validated above");
+                    let descriptor = &mut Arc::make_mut(clip).descriptor;
+                    descriptor.reference_time += time_delta;
+                    descriptor.frequency += frequency_delta;
+                }
+                self.record_document_change(before);
+                let clips: Vec<Value> = ids
+                    .iter()
+                    .filter_map(|clip_id| {
+                        self.document
+                            .document
+                            .clips
+                            .get(clip_id)
+                            .map(|clip| clip_json(*clip_id, clip, false))
+                    })
+                    .collect();
+                Ok(json!({
+                    "moved": ids,
+                    "clips": clips,
+                    "generation": self.generation,
+                }))
+            }
+            CoreCommand::DocumentConvertClip {
+                clip_id,
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
+                stft_size,
+                output_format,
+                full_scale,
+                keep_original,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                let clip = self
+                    .document
+                    .document
+                    .clips
+                    .get(&clip_id)
+                    .cloned()
+                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                if !keep_original && self.document.active_clips.contains(&clip_id) {
+                    return Err(CoreError::invalid(format!(
+                        "clip {clip_id} is still recording"
+                    )));
+                }
+                let analysis = self
+                    .analysis
+                    .as_ref()
+                    .ok_or_else(|| CoreError::Unavailable {
+                        message: "clip conversion requires a GPU device".to_string(),
+                    })?;
+                let output_format =
+                    match output_format.unwrap_or(crate::clip_convert::ConvertOutputFormat::F32) {
+                        crate::clip_convert::ConvertOutputFormat::I16 { .. } => {
+                            let scale = full_scale.unwrap_or(32768.0);
+                            if !scale.is_finite() || scale <= 0.0 || scale > f32::MAX as f64 {
+                                return Err(CoreError::invalid(
+                                    "full_scale must be a finite positive number",
+                                ));
+                            }
+                            crate::clip_convert::ConvertOutputFormat::I16 {
+                                full_scale: scale as f32,
+                            }
+                        }
+                        format => {
+                            if full_scale.is_some() {
+                                return Err(CoreError::invalid(
+                                    "full_scale is only supported for i16 output",
+                                ));
+                            }
+                            format
+                        }
+                    };
+                let request = crate::clip_convert::ConvertRequest {
+                    time_start,
+                    time_end,
+                    frequency_low,
+                    frequency_high,
+                    fft_size: stft_size.unwrap_or(clip.descriptor.fft_size),
+                    output_format,
+                };
+                let (mut converted, metadata) = crate::clip_convert::convert_clip(
+                    analysis.device(),
+                    analysis.queue(),
+                    &clip,
+                    String::new(),
+                    &request,
+                    self.document.spectrogram_targets,
+                    self.max_storage_buffer_binding_size,
+                )
+                .map_err(|error| match error {
+                    crate::clip_convert::ConvertError::Gpu(_) => {
+                        CoreError::invalid(error.to_string())
+                    }
+                    other => CoreError::invalid(other.to_string()),
+                })?;
+                let name = self.document.allocate_clip_name().ok_or_else(|| {
+                    CoreError::invalid("clip name counter overflow; cannot create converted clip")
+                })?;
+                converted.descriptor.name = name;
+                let before = self.document.document.clone();
+                let new_clip_id = self
+                    .document
+                    .insert_clip(std::sync::Arc::new(converted.clone()));
+                let mut deleted_original = false;
+                if !keep_original {
+                    self.document.document.clips.remove(&clip_id);
+                    self.document.document.remove_processors_for_missing_clips();
+                    deleted_original = true;
+                }
+                self.record_document_change(before);
+                let clip_value = clip_json(
+                    new_clip_id,
+                    self.document
+                        .document
+                        .clips
+                        .get(&new_clip_id)
+                        .expect("converted clip inserted"),
+                    false,
+                );
+                Ok(json!({
+                    "clip_id": new_clip_id,
+                    "clip": clip_value,
+                    "generation": self.generation,
+                    "keep_original": keep_original,
+                    "deleted_original": deleted_original,
+                    "conversion": metadata,
                 }))
             }
             CoreCommand::DocumentGetProcessors => Ok(json!({
@@ -983,15 +1596,15 @@ impl Core {
             CoreCommand::PreferencesGet => Ok(preferences_json(&self.preferences)),
             CoreCommand::PreferencesSet {
                 target_bin_width_hz,
-                target_memory_mb_per_s_per_msps,
+                averaging_count,
                 processing_batch_target_ms,
             } => {
                 let mut spectrogram = self.preferences.spectrogram;
                 if let Some(value) = target_bin_width_hz {
                     spectrogram.target_bin_width_hz = value;
                 }
-                if let Some(value) = target_memory_mb_per_s_per_msps {
-                    spectrogram.target_memory_mb_per_s_per_msps = value;
+                if let Some(value) = averaging_count {
+                    spectrogram.averaging_count = value;
                 }
                 spectrogram.validate().map_err(|error| {
                     CoreError::invalid(format!("invalid spectrogram preference: {error}"))
@@ -1040,6 +1653,191 @@ impl Core {
         if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
             self.viewport_canvas_size = Some((width, height));
         }
+    }
+
+    fn selection_json(&self) -> Value {
+        let clip_ids: Vec<ClipId> = self
+            .selected_clips
+            .iter()
+            .copied()
+            .filter(|clip_id| self.document.document.clips.contains_key(clip_id))
+            .collect();
+        json!({
+            "clip_ids": clip_ids,
+            "selection_revision": self.selection_revision,
+        })
+    }
+
+    fn set_selection(&mut self, clip_ids: Vec<ClipId>, generation: Option<u64>) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "clip selection is only available in the GUI".to_string(),
+            });
+        }
+        self.check_generation(generation)?;
+        let mut selection = BTreeSet::new();
+        for clip_id in clip_ids {
+            if !self.document.document.clips.contains_key(&clip_id) {
+                return Err(CoreError::not_found("clip", clip_id));
+            }
+            selection.insert(clip_id);
+        }
+        self.selected_clips = selection;
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        Ok(self.selection_json())
+    }
+
+    fn canvas_box_select(
+        &mut self,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+        additive: bool,
+    ) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "box selection is only available in the GUI".to_string(),
+            });
+        }
+        let Some(selection) = crate::box_select::box_selection_from_document_corners(
+            start_time,
+            start_frequency,
+            end_time,
+            end_frequency,
+            self.viewport.scale_x.abs(),
+            self.viewport.scale_y.abs(),
+        ) else {
+            return Err(CoreError::invalid(
+                "box selection is smaller than the axis threshold",
+            ));
+        };
+        let hits = crate::box_select::clips_in_box_selection(&self.document.document, selection);
+        if additive {
+            self.selected_clips.extend(hits);
+        } else {
+            self.selected_clips = hits;
+        }
+        self.selected_clips
+            .retain(|clip_id| self.document.document.clips.contains_key(clip_id));
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        let mut value = self.selection_json();
+        value["time_range"] = optional_range_json(selection.time_range);
+        value["frequency_range"] = optional_range_json(selection.frequency_range);
+        value["fully_inside"] = json!(selection.fully_inside);
+        Ok(value)
+    }
+
+    fn canvas_clip_box_bounds(
+        &mut self,
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    ) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "clip box selection is only available in the GUI".to_string(),
+            });
+        }
+        let clip = self
+            .document
+            .document
+            .clips
+            .get(&clip_id)
+            .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+        let descriptor = &clip.descriptor;
+        let clip_time_start = descriptor.time(clip.chunks.start_index() as f64);
+        let clip_time_end = descriptor.time(clip.chunks.end_index() as f64);
+        let Some((time_range, frequency_range)) =
+            crate::box_select::clip_box_bounds_from_document_corners(
+                clip_time_start,
+                clip_time_end,
+                descriptor.freq_min(),
+                descriptor.freq_max(),
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                self.viewport.scale_x.abs(),
+                self.viewport.scale_y.abs(),
+            )
+        else {
+            return Err(CoreError::invalid(
+                "clip box selection is smaller than the axis threshold",
+            ));
+        };
+        Ok(json!({
+            "clip_id": clip_id,
+            "time_range": optional_range_json(time_range),
+            "frequency_range": optional_range_json(frequency_range),
+        }))
+    }
+
+    fn canvas_clip_box_select(
+        &mut self,
+        clip_id: ClipId,
+        start_time: f64,
+        start_frequency: f64,
+        end_time: f64,
+        end_frequency: f64,
+    ) -> CoreReply {
+        let clip = self
+            .document
+            .document
+            .clips
+            .get(&clip_id)
+            .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+        let descriptor = &clip.descriptor;
+        let clip_time_start = descriptor.time(clip.chunks.start_index() as f64);
+        let clip_time_end = descriptor.time(clip.chunks.end_index() as f64);
+        let Some((time_range, frequency_range)) =
+            crate::box_select::clip_box_bounds_from_document_corners(
+                clip_time_start,
+                clip_time_end,
+                descriptor.freq_min(),
+                descriptor.freq_max(),
+                start_time,
+                start_frequency,
+                end_time,
+                end_frequency,
+                self.viewport.scale_x.abs(),
+                self.viewport.scale_y.abs(),
+            )
+        else {
+            return Err(CoreError::invalid(
+                "clip box selection is smaller than the axis threshold",
+            ));
+        };
+        let prefill = crate::clip_convert::ConvertPrefill {
+            clip_id,
+            time_start: time_range.map(|range| range.0),
+            time_end: time_range.map(|range| range.1),
+            frequency_low: frequency_range.map(|range| range.0),
+            frequency_high: frequency_range.map(|range| range.1),
+        };
+        self.pending_convert_dialog = Some(prefill);
+        Ok(json!({
+            "clip_id": clip_id,
+            "time_range": optional_range_json(time_range),
+            "frequency_range": optional_range_json(frequency_range),
+            "dialog_open_requested": true,
+        }))
+    }
+
+    /// Take a pending conversion-dialog request set by MCP.
+    pub fn take_pending_convert_dialog(&mut self) -> Option<crate::clip_convert::ConvertPrefill> {
+        self.pending_convert_dialog.take()
+    }
+
+    fn convert_dialog_get_state(&self) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "the conversion dialog is only available in the GUI".to_string(),
+            });
+        }
+        Ok(self.convert_dialog_state.clone())
     }
 
     fn viewport_json(&self) -> Value {
@@ -1158,7 +1956,13 @@ impl Core {
                 | CoreCommand::DocumentNew
                 | CoreCommand::DocumentOpen { .. }
                 | CoreCommand::DocumentDeleteClips { .. }
+                | CoreCommand::DocumentCutClips { .. }
+                | CoreCommand::DocumentPasteClips { .. }
+                | CoreCommand::DocumentUndo
+                | CoreCommand::DocumentRedo
                 | CoreCommand::DocumentSetClipName { .. }
+                | CoreCommand::DocumentMoveClips { .. }
+                | CoreCommand::DocumentConvertClip { .. }
                 | CoreCommand::DocumentSetProcessor { .. }
                 | CoreCommand::PreferencesSet { .. }
                 | CoreCommand::SpectrogramRenderPng { .. }
@@ -1467,11 +2271,17 @@ impl Core {
         sample_rate: Option<f64>,
         bandwidth: Option<f64>,
         gains: Option<BTreeMap<String, f64>>,
+        sample_format: Option<IqSampleFormat>,
+        full_scale: Option<f64>,
         active: Option<bool>,
     ) -> CoreReply {
         let device_id = self.resolve_hardware_device(device_id.as_deref())?;
-        let has_stream_fields =
-            frequency.is_some() || sample_rate.is_some() || bandwidth.is_some() || gains.is_some();
+        let has_stream_fields = frequency.is_some()
+            || sample_rate.is_some()
+            || bandwidth.is_some()
+            || gains.is_some()
+            || sample_format.is_some()
+            || full_scale.is_some();
         if !has_stream_fields && active.is_none() {
             return Err(CoreError::invalid(
                 "no hardware fields were provided to configure",
@@ -1535,6 +2345,23 @@ impl Core {
                         validated_gains.push((name.clone(), *value));
                     }
                 }
+                if let Some(format) = sample_format
+                    && !stream.available_sample_formats.is_empty()
+                    && !stream.available_sample_formats.contains(&format)
+                {
+                    return Err(CoreError::invalid(format!(
+                        "sample format {} is not available on device {device_id:?} \
+                         stream {index}",
+                        format.as_str()
+                    )));
+                }
+                if let Some(value) = full_scale
+                    && (!value.is_finite() || value <= 0.0)
+                {
+                    return Err(CoreError::invalid(
+                        "full_scale must be a finite positive number",
+                    ));
+                }
             }
         }
 
@@ -1556,6 +2383,21 @@ impl Core {
             }
             if let Some(value) = bandwidth {
                 stream.bandwidth = Some(value);
+            }
+            if let Some(format) = sample_format {
+                let format_changed = stream.sample_format != Some(format);
+                stream.sample_format = Some(format);
+                if format_changed && full_scale.is_none() {
+                    stream.full_scale = Some(effective_full_scale(
+                        format,
+                        None,
+                        stream.native_sample_format,
+                        stream.native_full_scale,
+                    ));
+                }
+            }
+            if let Some(value) = full_scale {
+                stream.full_scale = Some(value);
             }
             for (name, value) in validated_gains {
                 if let Some(gain) = stream.gains.get_mut(&name) {
@@ -1756,6 +2598,10 @@ impl Core {
             // an explicit JSON `null` deserializes to `Some(None)` (clear it).
             #[serde(deserialize_with = "deserialize_optional_clip")]
             associated_clip: Option<Option<ClipId>>,
+            #[serde(deserialize_with = "deserialize_optional_f64")]
+            start_time: Option<Option<f64>>,
+            #[serde(deserialize_with = "deserialize_optional_f64")]
+            end_time: Option<Option<f64>>,
             processor_type: Option<String>,
         }
         impl Default for ProcessorPatch {
@@ -1764,6 +2610,8 @@ impl Core {
                     name: None,
                     enabled: None,
                     associated_clip: None,
+                    start_time: None,
+                    end_time: None,
                     processor_type: None,
                 }
             }
@@ -1781,7 +2629,22 @@ impl Core {
                 return Err(CoreError::not_found("clip", clip_id));
             }
         }
+        for (field, value) in [
+            ("start_time", patch.start_time),
+            ("end_time", patch.end_time),
+        ] {
+            if let Some(Some(value)) = value
+                && !value.is_finite()
+            {
+                return Err(CoreError::invalid(format!(
+                    "{field} must be a finite number"
+                )));
+            }
+        }
 
+        let before = self.document.document.clone();
+        let continuous_start_time = self.loop_enabled.then_some(self.playhead);
+        let mut created = false;
         let processor_id = match processor_id {
             Some(id) => {
                 if !self.document.document.processors.contains_key(&id) {
@@ -1794,18 +2657,32 @@ impl Core {
                 let create = SpecificProcessorParameters::available_types()
                     .into_iter()
                     .find(|(name, _)| {
+                        let requested_lower = requested.to_ascii_lowercase();
                         name.eq_ignore_ascii_case(requested)
-                            || (name.starts_with("FM")
-                                && requested.to_ascii_lowercase().contains("fm"))
+                            || (name.starts_with("FM") && requested_lower.contains("fm"))
+                            || (name.starts_with("AM") && requested_lower.contains("am"))
                     })
                     .map(|(_, create)| create)
                     .ok_or_else(|| {
                         CoreError::invalid(format!("unknown processor type {requested:?}"))
                     })?;
-                self.document.add_processor(create())
+                created = true;
+                let start_time = match patch.start_time {
+                    Some(value) => value,
+                    None => self.loop_enabled.then_some(self.playhead),
+                };
+                let processor_id = self.document.add_processor_at(create(), start_time);
+                if let Some(end_time) = patch.end_time
+                    && let Some(parameters) =
+                        self.document.document.processors.get_mut(&processor_id)
+                {
+                    parameters.end_time = end_time;
+                }
+                processor_id
             }
         };
 
+        let mut changed = created;
         let processor = {
             let parameters = self
                 .document
@@ -1813,19 +2690,55 @@ impl Core {
                 .processors
                 .get_mut(&processor_id)
                 .expect("processor existence checked above");
+            let before_parameters = parameters.clone();
             if let Some(name) = patch.name {
+                if parameters.name != name {
+                    changed = true;
+                }
                 parameters.name = name;
             }
             if let Some(enabled) = patch.enabled {
+                if parameters.enabled != enabled {
+                    changed = true;
+                }
                 parameters.enabled = enabled;
             }
             if let Some(associated) = patch.associated_clip {
+                if parameters.associated_clip != associated {
+                    changed = true;
+                }
                 parameters.associated_clip = associated;
+            }
+            if let Some(start_time) = patch.start_time {
+                if parameters.start_time != start_time {
+                    changed = true;
+                }
+                parameters.start_time = start_time;
+            }
+            if let Some(end_time) = patch.end_time {
+                if parameters.end_time != end_time {
+                    changed = true;
+                }
+                parameters.end_time = end_time;
+            }
+            if !created
+                && patch.start_time.is_none()
+                && before_parameters.start_time == parameters.start_time
+                && before_parameters.end_time == parameters.end_time
+                && before_parameters.invalidates_processing_state(parameters)
+                && let Some(start_time) = continuous_start_time
+            {
+                parameters.start_time = Some(start_time);
+                changed = true;
             }
             processor_json(processor_id, parameters)
         };
 
-        self.bump_generation();
+        if changed {
+            self.record_document_change(before);
+        } else {
+            self.bump_generation();
+        }
         Ok(json!({
             "processor_id": processor_id,
             "generation": self.generation,
@@ -1893,6 +2806,15 @@ impl Core {
                                 )
                             })
                             .collect();
+                        let selected_format = stream.sample_format;
+                        let full_scale = selected_format.map(|format| {
+                            effective_full_scale(
+                                format,
+                                stream.full_scale,
+                                stream.native_sample_format,
+                                stream.native_full_scale,
+                            )
+                        });
                         json!({
                             "index": index,
                             "active": stream.active,
@@ -1900,6 +2822,17 @@ impl Core {
                             "frequency": stream.frequency,
                             "bandwidth": stream.bandwidth,
                             "gains": gains,
+                            "sample_format": selected_format.map(IqSampleFormat::as_str),
+                            "full_scale": full_scale,
+                            "native_sample_format": stream
+                                .native_sample_format
+                                .map(IqSampleFormat::as_str),
+                            "native_full_scale": stream.native_full_scale,
+                            "available_sample_formats": stream
+                                .available_sample_formats
+                                .iter()
+                                .map(|format| format.as_str())
+                                .collect::<Vec<_>>(),
                         })
                     })
                     .collect();
@@ -1960,10 +2893,12 @@ impl Core {
             "processors": self.processors_json(),
             "spectrogram_targets": {
                 "target_bin_width_hz": self.document.spectrogram_targets.target_bin_width,
-                "target_memory_mb_per_s_per_msps":
-                    self.document.spectrogram_targets.target_megabytes_per_second_per_msps,
+                "averaging_count": self.document.spectrogram_targets.averaging_count,
             },
             "playback": self.playback_json(),
+            "can_undo": self.can_undo(),
+            "can_redo": self.can_redo(),
+            "clipboard_clip_count": self.clipboard.clip_count(),
         })
     }
 
@@ -1987,6 +2922,16 @@ impl Core {
 
 fn clip_json(clip_id: ClipId, clip: &std::sync::Arc<crate::document::Clip>, active: bool) -> Value {
     let descriptor = &clip.descriptor;
+    let (sample_format, full_scale) = match clip.chunks.front() {
+        Some(chunk) => {
+            let samples = chunk.as_ref();
+            (
+                Some(samples.sample_format().as_str()),
+                Some(samples.full_scale()),
+            )
+        }
+        None => (None, None),
+    };
     json!({
         "clip_id": clip_id,
         "name": descriptor.name,
@@ -2000,7 +2945,16 @@ fn clip_json(clip_id: ClipId, clip: &std::sync::Arc<crate::document::Clip>, acti
         "start_time": descriptor.time(clip.chunks.start_index() as f64),
         "end_time": descriptor.time(clip.chunks.end_index() as f64),
         "active": active,
+        "sample_format": sample_format,
+        "full_scale": full_scale,
     })
+}
+
+fn optional_range_json(range: Option<(f64, f64)>) -> Value {
+    match range {
+        Some((low, high)) => json!([low, high]),
+        None => Value::Null,
+    }
 }
 
 fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -> Value {
@@ -2009,20 +2963,21 @@ fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -
         "name": parameters.name,
         "enabled": parameters.enabled,
         "type": parameters.specific_parameters.type_name(),
+        "scope": parameters.specific_parameters.scope().as_str(),
         "associated_clip": parameters.associated_clip,
+        "start_time": parameters.start_time,
+        "end_time": parameters.end_time,
     })
 }
 
 pub fn preferences_json(preferences: &Preferences) -> Value {
-    let averaging_count =
-        resolve_averaging_count(preferences.spectrogram.target_memory_mb_per_s_per_msps);
     json!({
         "version": preferences.version,
         "spectrogram": {
             "target_bin_width_hz": preferences.spectrogram.target_bin_width_hz,
-            "target_memory_mb_per_s_per_msps":
-                preferences.spectrogram.target_memory_mb_per_s_per_msps,
-            "resolved_averaging_count": averaging_count,
+            "averaging_count": preferences.spectrogram.averaging_count,
+            "retained_row_mb_per_s_per_msps":
+                retained_row_mb_per_s_per_msps(preferences.spectrogram.averaging_count),
         },
         "processing_batch_target_ms": preferences.effective_processing_batch_target_ms(),
         "processing_batch_target_bounds_ms": {
@@ -2041,6 +2996,13 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<ClipId>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_optional_f64<'de, D>(deserializer: D) -> Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -2191,6 +3153,8 @@ mod tests {
                 sample_rate: Some(20_000_000.0),
                 bandwidth: Some(20_000_000.0),
                 gains: Some(gain_map(&[("LNA", 24.0), ("VGA", 30.0), ("AMP", 10.0)])),
+                sample_format: None,
+                full_scale: None,
                 active: Some(true),
             })
             .unwrap();
@@ -2221,6 +3185,8 @@ mod tests {
             sample_rate: Some(20_000_000.0),
             bandwidth: Some(20_000_000.0),
             gains: Some(gain_map(&[("LNA", 24.0)])),
+            sample_format: None,
+            full_scale: None,
             active: Some(true),
         })
         .unwrap();
@@ -2234,6 +3200,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2243,6 +3211,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2252,6 +3222,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: Some(gain_map(&[("NOT_A_GAIN", 1.0)])),
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2261,6 +3233,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2270,6 +3244,8 @@ mod tests {
                 sample_rate: Some(0.0),
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2279,6 +3255,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: Some(gain_map(&[("LNA", 100.0)])),
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -2288,6 +3266,8 @@ mod tests {
                 sample_rate: None,
                 bandwidth: None,
                 gains: None,
+                sample_format: None,
+                full_scale: None,
                 active: None,
             },
         ];
@@ -2487,11 +3467,12 @@ mod tests {
         let mut core = Core::without_gpu(None);
         let reply = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(250.0),
-            target_memory_mb_per_s_per_msps: Some(2.0),
+            averaging_count: Some(4),
             processing_batch_target_ms: Some(30.0),
         });
         assert!(reply.is_ok());
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
+        assert_eq!(core.document.spectrogram_targets.averaging_count, 4);
         assert_eq!(core.preferences.processing_batch_target_ms, 30.0);
 
         // The batch target is not document state: changing it leaves the
@@ -2500,7 +3481,7 @@ mod tests {
         assert!(
             core.execute(CoreCommand::PreferencesSet {
                 target_bin_width_hz: None,
-                target_memory_mb_per_s_per_msps: None,
+                averaging_count: None,
                 processing_batch_target_ms: Some(5.0),
             })
             .is_ok()
@@ -2510,7 +3491,7 @@ mod tests {
 
         let bad = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(0.0),
-            target_memory_mb_per_s_per_msps: None,
+            averaging_count: None,
             processing_batch_target_ms: None,
         });
         assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
@@ -2532,6 +3513,121 @@ mod tests {
 
         assert!(core.remove_processor(processor_id).is_some());
         assert_eq!(core.generation, generation + 1);
+    }
+
+    #[test]
+    fn loop_recording_clear_keeps_processors_for_all_clips() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Clip, ClipDescriptor};
+        use crate::processor::SpecificProcessorParameters;
+
+        let mut core = Core::without_gpu(None);
+        let clip_id = 7;
+        core.document.document.clips.insert(
+            clip_id,
+            Arc::new(Clip {
+                descriptor: ClipDescriptor {
+                    name: "Clip".into(),
+                    frequency: 0.0,
+                    sample_rate: 128.0,
+                    reference_time: 0.0,
+                    chunk_size: 128,
+                    fft_size: 128,
+                    averaging_count: 2,
+                },
+                chunks: ChunkedDeque::new(),
+            }),
+        );
+        let all_clips = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        let specific = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        core.document
+            .document
+            .processors
+            .get_mut(&specific)
+            .unwrap()
+            .associated_clip = Some(clip_id);
+        core.playhead = 12.0;
+        let generation = core.generation;
+
+        core.clear_clips_for_loop_recording();
+
+        assert!(core.document.document.clips.is_empty());
+        assert!(core.document.active_clips.is_empty());
+        assert!(core.document.document.processors.contains_key(&all_clips));
+        assert!(!core.document.document.processors.contains_key(&specific));
+        assert_eq!(core.document.document.processors.len(), 1);
+        assert_eq!(core.playhead, 0.0);
+        assert!(core.generation > generation);
+    }
+
+    #[test]
+    fn deleting_clips_removes_their_associated_processors() {
+        use crate::chunked_deque::ChunkedDeque;
+        use crate::document::{Clip, ClipDescriptor};
+        use crate::processor::SpecificProcessorParameters;
+
+        fn clip() -> Arc<Clip> {
+            Arc::new(Clip {
+                descriptor: ClipDescriptor {
+                    name: "Clip".into(),
+                    frequency: 0.0,
+                    sample_rate: 128.0,
+                    reference_time: 0.0,
+                    chunk_size: 128,
+                    fft_size: 128,
+                    averaging_count: 2,
+                },
+                chunks: ChunkedDeque::new(),
+            })
+        }
+
+        let mut core = Core::without_gpu(None);
+        core.document.document.clips.insert(1, clip());
+        core.document.document.clips.insert(2, clip());
+        let all_clips = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        let first = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        let second = core
+            .document
+            .add_processor(SpecificProcessorParameters::Fm(Default::default()));
+        core.document
+            .document
+            .processors
+            .get_mut(&first)
+            .unwrap()
+            .associated_clip = Some(1);
+        core.document
+            .document
+            .processors
+            .get_mut(&second)
+            .unwrap()
+            .associated_clip = Some(2);
+
+        let generation = core.generation;
+        core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![1],
+            generation: Some(generation),
+        })
+        .unwrap();
+
+        assert!(!core.document.document.clips.contains_key(&1));
+        assert!(!core.document.document.processors.contains_key(&first));
+        assert!(core.document.document.processors.contains_key(&all_clips));
+        assert!(core.document.document.processors.contains_key(&second));
+
+        // Canvas/keyboard deletion follows the same rule.
+        let mut selection = std::collections::BTreeSet::from([2]);
+        assert!(core.document.delete_selection(&mut selection));
+        assert!(core.document.document.clips.is_empty());
+        assert!(!core.document.document.processors.contains_key(&second));
+        assert!(core.document.document.processors.contains_key(&all_clips));
     }
 
     #[test]
@@ -2612,6 +3708,31 @@ mod tests {
         let parameters = &core.document.document.processors[&(processor_id as usize)];
         assert_eq!(parameters.name, "Renamed");
         assert!(!parameters.enabled);
+
+        // AM processors are selectable by display name or shorthand key.
+        let am = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "AM Demodulator" }),
+                generation: None,
+            })
+            .unwrap();
+        let am_id = am["processor_id"].as_u64().unwrap();
+        assert_eq!(am["processor"]["type"], "AM Demodulator");
+        let shorthand = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "am" }),
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(shorthand["processor"]["type"], "AM Demodulator");
+        assert_eq!(
+            core.document.document.processors.len(),
+            3,
+            "both AM requests create processors"
+        );
+        assert_ne!(am_id, processor_id);
     }
 
     #[test]
@@ -3129,5 +4250,333 @@ mod tests {
         // Checking without a begin is an invalid argument, not a panic.
         let error = core.execute(CoreCommand::AnalysisWaitCheck).unwrap_err();
         assert!(matches!(error, CoreError::InvalidArgument { .. }));
+    }
+
+    fn insert_test_clip(core: &mut Core, name: &str, reference_time: f64) -> ClipId {
+        core.document.insert_clip(Arc::new(crate::document::Clip {
+            descriptor: crate::document::ClipDescriptor {
+                name: name.to_string(),
+                frequency: 100e6,
+                sample_rate: 2.4e6,
+                reference_time,
+                chunk_size: 128,
+                fft_size: 8192,
+                averaging_count: 8,
+            },
+            chunks: crate::chunked_deque::ChunkedDeque::new(),
+        }))
+    }
+
+    #[test]
+    fn undo_and_redo_restore_whole_document_edits() {
+        let mut core = Core::without_gpu(None);
+        let clip_id = insert_test_clip(&mut core, "Original", 0.0);
+        let generation = core.generation;
+
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Renamed".into(),
+            generation: Some(generation),
+        })
+        .unwrap();
+        let after_rename = core.generation;
+        assert!(after_rename > generation);
+        assert!(core.can_undo());
+
+        let undone = core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert_eq!(undone["undone"], true);
+        assert_eq!(
+            core.document.document.clips[&clip_id].descriptor.name,
+            "Original"
+        );
+        assert!(core.generation > after_rename);
+        assert!(core.can_redo());
+
+        let redone = core.execute(CoreCommand::DocumentRedo).unwrap();
+        assert_eq!(redone["redone"], true);
+        assert_eq!(
+            core.document.document.clips[&clip_id].descriptor.name,
+            "Renamed"
+        );
+
+        // Deleting the clip is one whole-document step and undo restores both
+        // the clip and its processor association.
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({}),
+                generation: None,
+            })
+            .unwrap();
+        let processor_id = added["processor_id"].as_u64().unwrap() as ProcessorId;
+        core.execute(CoreCommand::DocumentDeleteClips {
+            clip_ids: vec![clip_id],
+            generation: None,
+        })
+        .unwrap();
+        assert!(core.document.document.clips.is_empty());
+        core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert_eq!(core.document.document.clips.len(), 1);
+        assert!(
+            core.document
+                .document
+                .processors
+                .contains_key(&processor_id)
+        );
+
+        // A new edit clears the redo branch.
+        core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert!(core.can_redo());
+        let clip_id = *core.document.document.clips.keys().next().unwrap();
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Branch".into(),
+            generation: None,
+        })
+        .unwrap();
+        assert!(!core.can_redo());
+    }
+
+    #[test]
+    fn clipboard_commands_copy_cut_and_paste_relative_to_time() {
+        let mut core = Core::without_gpu(None);
+        let first = insert_test_clip(&mut core, "First", 1.0);
+        let second = insert_test_clip(&mut core, "Second", 3.0);
+        let generation = core.generation;
+
+        let copied = core
+            .execute(CoreCommand::DocumentCopyClips {
+                clip_ids: vec![first, second],
+            })
+            .unwrap();
+        assert_eq!(copied["copied"], json!([first, second]));
+        assert_eq!(copied["generation"], generation);
+        assert_eq!(core.clipboard.clip_count(), 2);
+
+        let pasted = core
+            .execute(CoreCommand::DocumentPasteClips {
+                time: Some(10.0),
+                generation: Some(generation),
+            })
+            .unwrap();
+        let pasted_ids = pasted["pasted"].as_array().unwrap();
+        assert_eq!(pasted_ids.len(), 2);
+        let pasted_first = pasted_ids[0].as_u64().unwrap() as ClipId;
+        let pasted_second = pasted_ids[1].as_u64().unwrap() as ClipId;
+        assert_eq!(
+            core.document.document.clips[&pasted_first]
+                .descriptor
+                .reference_time,
+            10.0
+        );
+        assert_eq!(
+            core.document.document.clips[&pasted_second]
+                .descriptor
+                .reference_time,
+            12.0
+        );
+        let after_paste = core.generation;
+        assert!(after_paste > generation);
+
+        let cut = core
+            .execute(CoreCommand::DocumentCutClips {
+                clip_ids: vec![first],
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(cut["cut"], json!([first]));
+        assert!(!core.document.document.clips.contains_key(&first));
+        assert_eq!(core.clipboard.clip_count(), 1);
+
+        // Cut is undoable as one document edit.
+        core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert!(core.document.document.clips.contains_key(&first));
+
+        // Copy rejects missing IDs and is a no-op without clips.
+        let error = core
+            .execute(CoreCommand::DocumentCopyClips {
+                clip_ids: vec![999],
+            })
+            .unwrap_err();
+        assert!(matches!(error, CoreError::NotFound { .. }));
+    }
+
+    #[test]
+    fn history_is_cleared_when_the_document_or_capture_changes_it() {
+        let mut core = Core::without_gpu(None);
+        let clip_id = insert_test_clip(&mut core, "Original", 0.0);
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Renamed".into(),
+            generation: None,
+        })
+        .unwrap();
+        assert!(core.can_undo());
+
+        // Replacing the document discards history.
+        core.execute(CoreCommand::DocumentNew).unwrap();
+        assert!(!core.can_undo());
+        assert!(!core.can_redo());
+
+        // Starting a recording also starts history fresh, and undo is refused
+        // while capture is active.
+        let clip_id = insert_test_clip(&mut core, "Original", 0.0);
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id,
+            name: "Renamed".into(),
+            generation: None,
+        })
+        .unwrap();
+        assert!(core.can_undo());
+        let recording_id = core.start_recording();
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording_id),
+        });
+        assert!(!core.can_undo());
+        assert!(matches!(
+            core.execute(CoreCommand::DocumentUndo),
+            Err(CoreError::Busy { .. })
+        ));
+    }
+    #[test]
+    fn processor_start_time_defaults_to_playhead_in_continuous_mode() {
+        let mut core = Core::without_gpu(None);
+        core.loop_enabled = true;
+        core.playhead = 42.5;
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "AM Demodulator" }),
+                generation: None,
+            })
+            .unwrap();
+        let processor_id = added["processor_id"].as_u64().unwrap();
+        assert_eq!(added["processor"]["start_time"], 42.5);
+        assert_eq!(added["processor"]["scope"], "per-clip");
+        assert_eq!(
+            core.document.document.processors[&(processor_id as usize)].start_time,
+            Some(42.5)
+        );
+
+        // An explicit time range overrides the continuous-mode default.
+        let explicit = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "FM Demodulator", "start_time": 7.0, "end_time": 9.0 }),
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(explicit["processor"]["start_time"], 7.0);
+        assert_eq!(explicit["processor"]["end_time"], 9.0);
+
+        // Updating and clearing the field through a patch.
+        let updated = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: Some(processor_id as usize),
+                patch: json!({ "start_time": 3.25 }),
+                generation: None,
+            })
+            .unwrap();
+        assert_eq!(updated["processor"]["start_time"], 3.25);
+        let cleared = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: Some(processor_id as usize),
+                patch: json!({ "start_time": null, "end_time": null }),
+                generation: None,
+            })
+            .unwrap();
+        assert!(cleared["processor"]["start_time"].is_null());
+        assert!(cleared["processor"]["end_time"].is_null());
+    }
+    #[test]
+    fn continuous_mode_invalidating_edits_advance_start_time() {
+        let mut core = Core::without_gpu(None);
+        core.loop_enabled = true;
+        core.playhead = 10.0;
+        let added = core
+            .execute(CoreCommand::DocumentSetProcessor {
+                processor_id: None,
+                patch: json!({ "processor_type": "AM Demodulator" }),
+                generation: None,
+            })
+            .unwrap();
+        let processor_id = added["processor_id"].as_u64().unwrap() as usize;
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(10.0)
+        );
+
+        // Renaming does not invalidate processing, so start time is kept.
+        core.playhead = 20.0;
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "name": "Renamed" }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(10.0)
+        );
+
+        // An invalidating edit advances start time to the playhead.
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": false }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(20.0)
+        );
+
+        // An explicit range in the same patch is preserved.
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": true, "start_time": 5.0, "end_time": 30.0 }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(5.0)
+        );
+        assert_eq!(
+            core.document.document.processors[&processor_id].end_time,
+            Some(30.0)
+        );
+
+        // Invalidating edits advance only the start bound, keeping the end.
+        core.playhead = 35.0;
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": false }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(35.0)
+        );
+        assert_eq!(
+            core.document.document.processors[&processor_id].end_time,
+            Some(30.0)
+        );
+
+        // Outside continuous mode, invalidating edits keep the existing time.
+        core.loop_enabled = false;
+        core.playhead = 50.0;
+        core.execute(CoreCommand::DocumentSetProcessor {
+            processor_id: Some(processor_id),
+            patch: json!({ "enabled": true }),
+            generation: None,
+        })
+        .unwrap();
+        assert_eq!(
+            core.document.document.processors[&processor_id].start_time,
+            Some(35.0)
+        );
     }
 }

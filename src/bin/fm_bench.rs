@@ -1,12 +1,14 @@
 //! Reproducible benchmark for the FM GPU chain (ticket 0003).
 //!
-//! Drives the production `FmProcessor` / `ClipProcessor` path exactly as the
-//! analysis thread does: raw IQ chunks are queued by `process_chunk` serially
-//! and flushed serially. All processors share one clip chain, so the
-//! shared STFT runs once per chunk and each flushed batch costs one submission
-//! regardless of the processor count. `--batch-targets` varies the maximum
-//! span grouped into one submission; `--flush-chunks` varies how much backlog
-//! is queued before a flush.
+//! Drives the production `FmProcessor` / `ClipProcessor` path the way the
+//! analysis worker does: incoming IQ chunks are accumulated at the configured
+//! processing cadence, uploaded once to a shared batch buffer, and delivered
+//! to every attached processor in lockstep. All processors share one clip
+//! chain, so the shared STFT runs once per batch and each batch costs one
+//! submission regardless of processor count. `--batch-targets` varies the
+//! global cadence target; `--flush-chunks` varies how many hardware chunks are
+//! added between drain opportunities while the cadence controls submitted
+//! batch sizes.
 //! Optional `SDR_FM_PERF` instrumentation splits the time into stages.
 //!
 //! Examples:
@@ -42,19 +44,19 @@ use std::{
 
 use num_complex::Complex;
 use sdr::{
+    batch::{BatchCadence, IqFormat, processor_quantum_samples},
     document::{ActiveDocument, Clip, ClipDescriptor},
     fm_perf::{self, Counter},
     hardware::RawIqSamples,
     processor::{
-        Processor, ProcessorGroup, ProcessorHistory, fm::FmProcessorParameters, new_processor_group,
+        BatchInput, Processor, ProcessorGroup, ProcessorHistory, fm::FmProcessorParameters,
+        new_processor_group,
     },
 };
 use wgpu_sdr::{Stft, TypedBufferSlice};
 
 /// Hardware chunk period, mirrored from `src/hardware.rs`.
 const STREAM_CHUNK_PERIOD: f64 = 0.005;
-/// Mirrored from `src/processor/fm.rs`.
-const TARGET_BIN_SIZE: f64 = 2.5e3;
 
 // ---------------------------------------------------------------------------
 // Minimal executor: `pollster` is only a dev-dependency, so the bench carries
@@ -148,6 +150,9 @@ fn dump_cs8(input: &Input, path: &Path, total_chunks: usize) -> Result<(), Strin
             RawIqSamples::CS8(samples) => writer
                 .write_all(bytemuck::cast_slice(samples))
                 .map_err(|error| format!("write {path:?}: {error}"))?,
+            RawIqSamples::CS16 { .. } => {
+                return Err("--dump-cs8 currently supports CS8 input only".into());
+            }
             RawIqSamples::CF32(_) => {
                 return Err("--dump-cs8 currently supports CS8 input only".into());
             }
@@ -319,9 +324,64 @@ fn gpu() -> Result<Gpu, String> {
 // ---------------------------------------------------------------------------
 
 fn fft_size_for(sample_rate: f64) -> usize {
-    ((sample_rate / TARGET_BIN_SIZE).ceil() as usize)
-        .next_power_of_two()
-        .max(4)
+    sdr::batch::fm_stft_fft_size(sample_rate)
+}
+
+fn upload_input(queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: &[u8]) {
+    if bytes.len().is_multiple_of(4) {
+        queue.write_buffer(buffer, 0, bytes);
+    } else {
+        let mut padded = vec![0u8; bytes.len().next_multiple_of(4)];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        queue.write_buffer(buffer, 0, &padded);
+    }
+}
+
+fn drain_batches(
+    pending: &mut Vec<u8>,
+    pending_start_sample: &mut i128,
+    cadence: &mut BatchCadence,
+    input_buffer: &wgpu::Buffer,
+    queue: &wgpu::Queue,
+    format: IqFormat,
+    sample_rate: f64,
+    processors: &mut [Box<dyn Processor>],
+    mut flush_times: Option<&mut Vec<Duration>>,
+) {
+    let bytes_per_sample = format.bytes_per_sample();
+    let mut batches = 0usize;
+    loop {
+        let available = pending.len() as u64 / bytes_per_sample as u64;
+        let required = cadence.required_samples();
+        if available < required || required == 0 {
+            break;
+        }
+        let bytes = required as usize * bytes_per_sample;
+        upload_input(queue, input_buffer, &pending[..bytes]);
+        let start_time = *pending_start_sample as f64 / sample_rate;
+        let batch = BatchInput {
+            buffer: input_buffer,
+            format,
+            samples: required,
+            start_time,
+            reset_front_end: false,
+        };
+        for processor in processors.iter_mut() {
+            processor.begin_batch(1, &batch);
+        }
+        for processor in processors.iter_mut() {
+            let flush_start = Instant::now();
+            processor.flush_clip(1);
+            if let Some(times) = flush_times.as_deref_mut() {
+                times.push(flush_start.elapsed());
+            }
+        }
+        pending.drain(..bytes);
+        *pending_start_sample += required as i128;
+        cadence.commit_batch();
+        batches += 1;
+    }
+    let _ = batches;
 }
 
 fn percentile(sorted: &[Duration], fraction: f64) -> f64 {
@@ -400,16 +460,43 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     }
     let clip_start = created.elapsed();
 
-    // First hardware chunk: includes Stft pipeline creation and the first GPU
+    let format = IqFormat::of(input.chunk(0));
+    let bytes_per_sample = format.bytes_per_sample();
+    let quantum = processor_quantum_samples(descriptor);
+    let mut cadence = BatchCadence::new(config.batch_target_ms, descriptor.sample_rate, quantum);
+    let input_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fm_bench shared input batch"),
+        size: (cadence.max_batch_samples() as usize * bytes_per_sample)
+            .max(4)
+            .next_multiple_of(4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut pending: Vec<u8> = Vec::new();
+    let mut pending_start_sample: i128 = 0;
+
+    // First cadence batch: includes STFT pipeline creation and the first GPU
     // chain submission.
+    let first_group = {
+        let samples_needed = cadence.required_samples();
+        let chunk_samples = descriptor.chunk_size.max(1) as u64;
+        (samples_needed.div_ceil(chunk_samples) as usize).clamp(1, total_chunks)
+    };
+    for index in 0..first_group {
+        pending.extend_from_slice(IqFormat::bytes_of(input.chunk(index)));
+    }
     let first_start = Instant::now();
-    let first_data = input.chunk(0);
-    for processor in &mut processors {
-        processor.process_chunk(1, 0, first_data);
-    }
-    for processor in &mut processors {
-        processor.flush();
-    }
+    drain_batches(
+        &mut pending,
+        &mut pending_start_sample,
+        &mut cadence,
+        &input_buffer,
+        &gpu.queue,
+        format,
+        descriptor.sample_rate,
+        &mut processors,
+        None,
+    );
     let first_flush = first_start.elapsed();
     let startup = fm_perf::snapshot();
     for history in &mut histories {
@@ -420,20 +507,23 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     fm_perf::reset();
     let mut flush_times = Vec::with_capacity(total_chunks / config.flush_chunks + 1);
     let steady_start = Instant::now();
-    let mut next = 1;
+    let mut next = first_group;
     while next < total_chunks {
         let end = (next + config.flush_chunks).min(total_chunks);
-        let data_indices: Vec<usize> = (next..end).collect();
-        for processor in &mut processors {
-            for &index in &data_indices {
-                processor.process_chunk(1, index as isize, input.chunk(index));
-            }
+        for index in next..end {
+            pending.extend_from_slice(IqFormat::bytes_of(input.chunk(index)));
         }
-        for processor in &mut processors {
-            let flush_start = Instant::now();
-            processor.flush();
-            flush_times.push(flush_start.elapsed());
-        }
+        drain_batches(
+            &mut pending,
+            &mut pending_start_sample,
+            &mut cadence,
+            &input_buffer,
+            &gpu.queue,
+            format,
+            descriptor.sample_rate,
+            &mut processors,
+            Some(&mut flush_times),
+        );
         for history in &mut histories {
             history.update();
             history.expire(0.0);

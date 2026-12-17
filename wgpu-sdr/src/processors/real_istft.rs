@@ -66,6 +66,14 @@
 //! even/odd output samples are packed into one complex sequence, transformed,
 //! and unpacked. `S` must be at least 3.
 //!
+//! Input rows are consecutive `N`-sample real STFT frames with hop `N / 2`.
+//! When the selected range is translated by an odd number of bins
+//! (`start_bin - left_pad` is odd), consecutive frames carry opposite phases
+//! after the translation: the frame hop is `N / 2` samples, so an odd-bin
+//! shift advances the phase by an odd multiple of `pi` per frame. The inverse
+//! transform negates odd input rows before overlap-add so the stream stays
+//! coherent across frames.
+//!
 //! To change the output sample rate, feed the output through
 //! [`RealResampler`](super::RealResampler).
 //!
@@ -158,6 +166,15 @@ pub struct RealIstft {
     max_binding_size: u64,
 }
 
+/// Whether odd input rows need a `-1` phasor for coherent overlap-add.
+///
+/// A selected range shifted by an odd number of bins (`start_bin` relative to
+/// `left_pad`) advances the frame phase by an odd multiple of `pi` across the
+/// half-frame hop.
+fn flips_odd_rows(start_bin: u32, left_pad: u32) -> bool {
+    (i64::from(start_bin) - i64::from(left_pad)).rem_euclid(2) == 1
+}
+
 impl RealIstft {
     /// Build a real inverse STFT processor.
     ///
@@ -201,6 +218,7 @@ impl RealIstft {
             .ok_or(Error::AddressOverflow {
                 what: "selected bin range",
             })?;
+        let flip_odd_rows = flips_odd_rows(start_bin_u32, left_u32);
 
         let one_sided_usize = left_pad
             .checked_add(n_bins)
@@ -367,7 +385,7 @@ impl RealIstft {
         let postprocess_pipeline = shared::create_pipeline(
             device,
             &postprocess_pl,
-            &postprocess_shader(length, half, padded_fft_length),
+            &postprocess_shader(length, half, padded_fft_length, flip_odd_rows),
             "wgpu-sdr real istft postprocess",
         );
         let overlap_pipeline = shared::create_pipeline(
@@ -905,7 +923,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
 /// WGSL for the post-chirp and unpacking of the half-length inverse into `K`
 /// real time samples.
-fn postprocess_shader(k: u32, half: u32, padded: u32) -> String {
+///
+/// When `flip_odd_rows` is set, odd input rows are negated so ranges translated
+/// by an odd number of bins add coherently across the row hop.
+fn postprocess_shader(k: u32, half: u32, padded: u32, flip_odd_rows: bool) -> String {
     format!(
         r#"
 @group(0) @binding(0) var<storage, read> spectrum: array<vec2<f32>>;
@@ -915,6 +936,7 @@ fn postprocess_shader(k: u32, half: u32, padded: u32) -> String {
 const K: u32 = {k}u;
 const HALF: u32 = {half}u;
 const PADDED: u32 = {padded}u;
+const FLIP_ODD_ROWS: bool = {flip};
 
 {cmul}
 
@@ -925,7 +947,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     if (index >= HALF) {{ return; }}
 
     let value = spectrum[row * PADDED + index];
-    let sample = cmul(vec2<f32>(value.x, -value.y), post_chirp[index]);
+    var sample = cmul(vec2<f32>(value.x, -value.y), post_chirp[index]);
+    if (FLIP_ODD_ROWS && (row & 1u) == 1u) {{
+        sample = -sample;
+    }}
 
     // The Bluestein inverse computes the packed even/odd sequence directly:
     // g[index] = time[2*index] + i * time[2*index + 1].
@@ -937,6 +962,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         k = k,
         half = half,
         padded = padded,
+        flip = flip_odd_rows,
         cmul = CMUL_WGSL,
         workgroup_size = WORKGROUP_SIZE,
     )
@@ -1023,6 +1049,15 @@ mod tests {
     }
 
     #[test]
+    fn odd_row_flip_follows_band_shift_parity() {
+        assert!(!flips_odd_rows(0, 0));
+        assert!(!flips_odd_rows(1, 1));
+        assert!(flips_odd_rows(1, 0));
+        assert!(flips_odd_rows(0, 1));
+        assert!(!flips_odd_rows(3, 1));
+    }
+
+    #[test]
     fn generated_shaders_validate() {
         for one_sided in [3usize, 4, 6, 18, 51, 101, 257, 501] {
             let half = (one_sided - 1) as u32;
@@ -1032,7 +1067,8 @@ mod tests {
             let left = half / 2;
             validate(&prepare_shader(one_sided as u32, padded, left, 1, 3));
             validate(&pack_shader(half, padded));
-            validate(&postprocess_shader(k, half, padded));
+            validate(&postprocess_shader(k, half, padded, false));
+            validate(&postprocess_shader(k, half, padded, true));
             validate(&overlap_shader(k));
             validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
 

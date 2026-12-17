@@ -3,7 +3,7 @@ use crate::{
     document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
     format::format_freq_compact,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
-    ui::{Viewport, paint_elided_text},
+    ui::{Viewport, optional_duration_drag_value, paint_elided_text},
     ui_glyphs,
 };
 use std::{
@@ -14,8 +14,8 @@ use std::{
 type ProcessorInstanceId = usize;
 
 /// Height of the processor band's header bar, in screen pixels. The bar is the
-/// band's only drag target, mirroring the clip header above a clip.
-const BAND_HEADER_HEIGHT: f32 = 18.0;
+/// band's only drag target and matches the clip name bar's height.
+const BAND_HEADER_HEIGHT: f32 = 20.0;
 /// Width of each explicit bandwidth-resize grip at the header's ends. Grips are
 /// capped to a third of the header width so a short header still has a retune
 /// region between them.
@@ -62,6 +62,35 @@ impl BandDragMode {
 struct BandSpec {
     frequency: f64,
     bandwidth: f64,
+}
+
+/// The processor band selected on the canvas. The document epoch is part of
+/// the key because processor ids restart when a document is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessorSelection {
+    processor_id: ProcessorId,
+    document_epoch: u64,
+}
+
+/// What drawing a clip's processor overlays produced this frame.
+pub struct ProcessorOverlayOutput {
+    /// Whether an overlay edit committed a document change.
+    pub changed: bool,
+    /// Whether a primary press or click landed on a processor band.
+    pub band_clicked: bool,
+    /// Whether a processor band or its header is hovered or being dragged.
+    pub band_hovered: bool,
+    /// Band body responses, one per drawn band, so the canvas can keep the
+    /// clip's context menu working over a band body.
+    pub band_body_responses: Vec<egui::Response>,
+}
+
+/// What drawing one processor band produced this frame.
+struct BandDrawOutcome {
+    changed: bool,
+    band_clicked: bool,
+    band_hovered: bool,
+    body_response: egui::Response,
 }
 
 /// Screen rect of a processor band's header bar.
@@ -207,11 +236,18 @@ fn processor_ui_id(root: egui::Id, document_epoch: u64, processor_id: ProcessorI
     root.with(("processor", document_epoch, processor_id))
 }
 
+struct ProcessorUiEntry {
+    instance_id: ProcessorInstanceId,
+    ui: Box<dyn ProcessorUi>,
+}
+
 pub struct ProcessorGraphics {
-    uis: BTreeMap<ProcessorInstanceId, Box<dyn ProcessorUi>>,
+    uis: BTreeMap<ProcessorId, ProcessorUiEntry>,
     filter_enabled: bool,
     /// In-progress canvas band edit, if any.
     band_drag: Option<ProcessorBandDrag>,
+    /// Processor band selected on the canvas, if any.
+    selected: Option<ProcessorSelection>,
     /// Processor created outside the sidebar that should open its name/setup
     /// editor on the next sidebar frame.
     pending_focus: Option<ProcessorId>,
@@ -223,6 +259,7 @@ impl ProcessorGraphics {
             uis: BTreeMap::new(),
             filter_enabled: false,
             band_drag: None,
+            selected: None,
             pending_focus: None,
         }
     }
@@ -232,6 +269,12 @@ impl ProcessorGraphics {
     /// the same.
     pub fn request_focus(&mut self, processor_id: ProcessorId) {
         self.pending_focus = Some(processor_id);
+    }
+
+    /// Clear the selected canvas band. Called when a click lands outside every
+    /// processor band.
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
     }
 
     /// Render the entire right sidebar with all processors.
@@ -245,8 +288,8 @@ impl ProcessorGraphics {
         document: &mut ActiveDocument,
         analysis: &mut Analysis,
         dt: f64,
-        delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
         document_epoch: u64,
+        continuous_start_time: Option<f64>,
     ) -> bool {
         let mut document_changed = false;
         ui.add_space(8.0);
@@ -262,7 +305,8 @@ impl ProcessorGraphics {
                         for (type_name, create_fn) in SpecificProcessorParameters::available_types()
                         {
                             if ui.button(type_name).clicked() {
-                                let next_id = document.add_processor(create_fn());
+                                let next_id =
+                                    document.add_processor_at(create_fn(), continuous_start_time);
                                 document_changed = true;
                                 let name = document
                                     .document
@@ -317,10 +361,12 @@ impl ProcessorGraphics {
         let clips = &document_data.clips;
         let processors = &mut document_data.processors;
 
-        let mut active_instance_ids = BTreeSet::new();
+        let mut active_processor_ids = BTreeSet::new();
+        let mut remove_processor = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (processor_id, parameters) in processors.iter_mut() {
+                let before_parameters = parameters.clone();
                 let id = processor_ui_id(processors_root_ui_id, document_epoch, *processor_id);
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
@@ -413,8 +459,7 @@ impl ProcessorGraphics {
                                                 .on_hover_text("Delete")
                                                 .clicked()
                                             {
-                                                *delete_confirmation_processor =
-                                                    Some((*processor_id, parameters.name.clone()));
+                                                remove_processor = Some(*processor_id);
                                             }
 
                                             ui.toggle_value(&mut show_setup, "Setup");
@@ -451,24 +496,53 @@ impl ProcessorGraphics {
                                 && let Some((instance_id, history)) =
                                     analysis.get_processor_instance_and_history_mut(*processor_id)
                             {
-                                // Get or create UI for this instance
-                                let processor_ui = self
-                                    .uis
-                                    .entry(instance_id)
-                                    .or_insert_with(|| history.new_ui());
-                                active_instance_ids.insert(instance_id);
+                                // Keep the UI across instance replacements so
+                                // view/playback state survives parameter edits.
+                                if !self.uis.contains_key(processor_id) {
+                                    self.uis.insert(
+                                        *processor_id,
+                                        ProcessorUiEntry {
+                                            instance_id,
+                                            ui: history.new_ui(),
+                                        },
+                                    );
+                                }
+                                let entry =
+                                    self.uis.get_mut(processor_id).expect("UI inserted above");
+                                if entry.instance_id != instance_id {
+                                    entry.instance_id = instance_id;
+                                    entry.ui.on_processor_replaced();
+                                }
+                                active_processor_ids.insert(*processor_id);
 
                                 // Draw the processor UI
-                                processor_ui.draw(history, ui, egui::Id::unique(processor_id), dt);
+                                entry
+                                    .ui
+                                    .draw(history, ui, egui::Id::unique(processor_id), dt);
                             }
                         });
                 });
+
+                if let Some(start_time) = continuous_start_time
+                    && before_parameters.start_time == parameters.start_time
+                    && before_parameters.end_time == parameters.end_time
+                    && before_parameters.invalidates_processing_state(parameters)
+                {
+                    parameters.start_time = Some(start_time);
+                    document_changed = true;
+                }
             }
         });
 
+        if let Some(processor_id) = remove_processor {
+            if document.remove_processor(processor_id).is_some() {
+                document_changed = true;
+            }
+        }
+
         // Clean up UIs for processors that are no longer active
         self.uis
-            .retain(|instance_id, _| active_instance_ids.contains(instance_id));
+            .retain(|processor_id, _| active_processor_ids.contains(processor_id));
 
         document_changed
     }
@@ -494,15 +568,25 @@ impl ProcessorGraphics {
         document: &mut Document,
         analysis: &mut Analysis,
         document_epoch: u64,
-    ) -> bool {
-        // A drag from a replaced document is discarded: processor ids restart
-        // per document.
+        continuous_start_time: Option<f64>,
+    ) -> ProcessorOverlayOutput {
+        // A drag or selection from a replaced document is discarded:
+        // processor ids restart per document.
         if self
             .band_drag
             .as_ref()
             .is_some_and(|drag| drag.document_epoch != document_epoch)
         {
             self.band_drag = None;
+        }
+        if self.selected.is_some_and(|selection| {
+            selection.document_epoch != document_epoch
+                || !document
+                    .processors
+                    .get(&selection.processor_id)
+                    .is_some_and(|parameters| parameters.enabled)
+        }) {
+            self.selected = None;
         }
 
         let Some((start_time, end_time, sample_rate)) = document.clips.get(&clip_id).map(|clip| {
@@ -512,12 +596,21 @@ impl ProcessorGraphics {
                 clip.descriptor.sample_rate,
             )
         }) else {
-            return false;
+            return ProcessorOverlayOutput {
+                changed: false,
+                band_clicked: false,
+                band_hovered: false,
+                band_body_responses: Vec::new(),
+            };
         };
 
         let mut changed = false;
+        let mut band_clicked = false;
+        let mut band_hovered = false;
+        let mut band_body_responses = Vec::new();
         let uis = &mut self.uis;
         let band_drag = &mut self.band_drag;
+        let selected = &mut self.selected;
         for (processor_id, parameters) in document.processors.iter_mut() {
             // Associated processors overlay only the clip they are bound to.
             if !parameters.enabled || !parameters.processes_clip(clip_id) {
@@ -528,7 +621,7 @@ impl ProcessorGraphics {
                 // The band is registered before transmission overlays, so
                 // transmission clicks/context menus keep priority in their
                 // own regions.
-                if draw_processor_band(
+                if let Some(outcome) = draw_processor_band(
                     ui,
                     figure_painter,
                     figure_rect,
@@ -543,15 +636,25 @@ impl ProcessorGraphics {
                     &mut parameters.specific_parameters,
                     clip_name_bar,
                     band_drag,
+                    selected,
                 ) {
-                    changed = true;
+                    changed |= outcome.changed;
+                    if outcome.changed
+                        && let Some(start_time) = continuous_start_time
+                    {
+                        parameters.start_time = Some(start_time);
+                    }
+                    band_clicked |= outcome.band_clicked;
+                    band_hovered |= outcome.band_hovered;
+                    band_body_responses.push(outcome.body_response);
                 }
 
                 if let Some((instance_id, history)) =
                     analysis.get_processor_instance_and_history_mut(*processor_id)
-                    && let Some(processor_ui) = uis.get_mut(&instance_id)
+                    && let Some(entry) = uis.get_mut(processor_id)
+                    && entry.instance_id == instance_id
                 {
-                    processor_ui.draw_clip(
+                    entry.ui.draw_clip(
                         history,
                         ui,
                         figure_painter,
@@ -570,17 +673,22 @@ impl ProcessorGraphics {
             // finish stale work for the old target band.
             analysis.invalidate("processor band drag committed");
         }
-        changed
+        ProcessorOverlayOutput {
+            changed,
+            band_clicked,
+            band_hovered,
+            band_body_responses,
+        }
     }
 }
 
 /// Draw and edit one processor's target band across the clip's time range.
 ///
-/// The band body is display-only. A header bar above it is the drag target:
-/// dragging the center retunes and dragging either end grip resizes bandwidth.
-/// Returns whether a drag was committed. `specific` is the live processor
-/// parameters; the document is never mutated during a preview, only once on
-/// release.
+/// The band body selects the band on click. A header bar above it is shown
+/// while the band is hovered or selected and is the drag target: dragging the
+/// center retunes and dragging either end grip resizes bandwidth. `specific`
+/// is the live processor parameters; the document is never mutated during a
+/// preview, only once on release.
 #[allow(clippy::too_many_arguments)]
 fn draw_processor_band(
     ui: &mut egui::Ui,
@@ -597,16 +705,17 @@ fn draw_processor_band(
     specific: &mut SpecificProcessorParameters,
     clip_name_bar: Option<egui::Rect>,
     drag: &mut Option<ProcessorBandDrag>,
-) -> bool {
+    selected: &mut Option<ProcessorSelection>,
+) -> Option<BandDrawOutcome> {
     let (frequency, bandwidth) = specific.band_center_bandwidth();
     if !frequency.is_finite() || !bandwidth.is_finite() || bandwidth <= 0.0 {
-        return false;
+        return None;
     }
 
     if drag.as_ref().is_some_and(|state| {
         state.processor_id != processor_id || state.document_epoch != document_epoch
     }) {
-        return false;
+        return None;
     }
 
     // Escape cancels the whole drag without touching the processor.
@@ -615,12 +724,9 @@ fn draw_processor_band(
     }) && ui.input(|i| i.key_pressed(egui::Key::Escape))
     {
         *drag = None;
-        return false;
+        return None;
     }
 
-    let drag_active = drag
-        .as_ref()
-        .is_some_and(|state| state.processor_id == processor_id);
     let active_mode = drag
         .as_ref()
         .and_then(|state| (state.processor_id == processor_id).then_some(state.mode));
@@ -648,20 +754,20 @@ fn draw_processor_band(
     );
     let visible_rect = band_rect.intersect(figure_rect);
     if !visible_rect.is_positive() {
-        return false;
+        return None;
     }
 
     // The header is the band's only drag target. It sits above the band top
     // and is pinned to the figure edge when the band reaches it. Only the
     // header senses drags, so a press on the band body never starts a retune
-    // or resize.
-    // Hover-only: clicks and context menus on the band body reach the clip
-    // beneath it, keeping selection and menus working. Registered before the
-    // header so the header stays on top where the two overlap.
+    // or resize. The body senses clicks to select the band; the canvas keeps
+    // the clip context menu available over it through the returned response.
+    // Registered before the header so the header stays on top where the two
+    // overlap.
     let body_response = ui.interact(
         visible_rect,
         ui.scope_id().with("processor_band_body"),
-        egui::Sense::hover(),
+        egui::Sense::click(),
     );
     let header_rect = band_header_rect_avoiding_clip_bar(
         band_header_rect(visible_rect, figure_rect),
@@ -677,6 +783,28 @@ fn draw_processor_band(
             egui::Sense::drag(),
         )
     });
+
+    let selection = ProcessorSelection {
+        processor_id,
+        document_epoch,
+    };
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
+    let body_clicked = body_response.clicked_by(egui::PointerButton::Primary);
+    let header_hovered = header_response
+        .as_ref()
+        .is_some_and(|response| response.hovered());
+    let header_pressed = header_hovered && primary_pressed;
+    // Interaction overlays on top of the band (such as transmissions) can
+    // claim clicks from the band body, so also treat any primary click inside
+    // the band region or its header as selecting this band.
+    let pointer_on_band = ui.rect_contains_pointer(visible_rect)
+        || (header_rect.is_positive() && ui.rect_contains_pointer(header_rect));
+    let band_clicked_here = primary_clicked && pointer_on_band;
+    if body_clicked || header_pressed || band_clicked_here {
+        *selected = Some(selection);
+    }
+    let is_selected = *selected == Some(selection);
 
     if let Some(pointer) = header_response
         .as_ref()
@@ -751,16 +879,16 @@ fn draw_processor_band(
         }
     }
 
-    // Visuals: a translucent body with a center line, and an opaque header bar
-    // carrying the label and the drag grips.
+    // Visuals: a translucent body with a center line, and a header bar styled
+    // like the clip name bar that appears on hover or selection.
     let accent = ui.visuals().selection.bg_fill;
-    let hovered = header_response
+    let dragging_now = drag
         .as_ref()
-        .is_some_and(|response| response.hovered())
-        || body_response.hovered();
-    let fill_alpha = if drag_active {
+        .is_some_and(|state| state.processor_id == processor_id);
+    let hovered = header_hovered || body_response.hovered() || pointer_on_band;
+    let fill_alpha = if dragging_now {
         90
-    } else if hovered {
+    } else if hovered || is_selected {
         48
     } else {
         24
@@ -789,42 +917,35 @@ fn draw_processor_band(
         );
     }
 
-    // An empty header (fully hidden behind the clip name bar) is not drawn.
-    if header_rect.is_positive() {
-        let header_fill = if drag_active { 235 } else { 210 };
-        figure_painter.rect_filled(
-            header_rect,
-            2.0,
-            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), header_fill),
-        );
-        figure_painter.rect_stroke(
-            header_rect,
-            2.0,
-            egui::Stroke::new(1.0, accent),
-            egui::StrokeKind::Inside,
-        );
-        let grip_y = egui::Rangef::new(header_rect.top() + 4.0, header_rect.bottom() - 4.0);
-        for x in [header_rect.left() + 6.0, header_rect.right() - 6.0] {
-            for dx in [-1.5, 1.5] {
-                figure_painter.vline(x + dx, grip_y, egui::Stroke::new(1.0, egui::Color32::BLACK));
-            }
-        }
+    // The header is shown only while the band is hovered or selected. An
+    // empty header (fully hidden behind the clip name bar) is not drawn.
+    let show_header = header_rect.is_positive() && (hovered || is_selected || dragging_now);
+    if show_header {
+        // Match the clip name bar: the selected color while selected,
+        // otherwise the hover color, with an unrounded fill and black text.
+        let header_fill = if is_selected || dragging_now {
+            ui.visuals().widgets.active.fg_stroke.color
+        } else {
+            ui.visuals().widgets.hovered.bg_stroke.color
+        };
+        figure_painter.rect_filled(header_rect, 0.0, header_fill);
 
         let label = format!(
             "{name}  {}  {}",
             format_freq_compact(drawn.frequency),
             format_freq_compact(drawn.bandwidth)
         );
-        let label_left = header_rect.left() + BAND_HEADER_HANDLE_WIDTH;
-        let label_right = (header_rect.right() - BAND_HEADER_HANDLE_WIDTH).max(label_left);
+        let padding = 4.0;
+        let label_left = header_rect.left() + padding;
+        let label_right = (header_rect.right() - padding).max(label_left);
         paint_elided_text(
             figure_painter,
             egui::Rect::from_min_max(
                 egui::pos2(label_left, header_rect.top()),
                 egui::pos2(label_right, header_rect.bottom()),
             ),
-            label,
-            egui::FontId::proportional(11.0),
+            &label,
+            egui::FontId::proportional(14.0),
             egui::Color32::BLACK,
             false,
             false,
@@ -835,15 +956,22 @@ fn draw_processor_band(
             BandDragMode::hint,
         );
         if let Some(header_response) = header_response {
-            let _ = header_response.on_hover_text(format!(
-                "{} center, {} bandwidth — {mode_hint}",
-                format_freq_compact(drawn.frequency),
-                format_freq_compact(drawn.bandwidth),
-            ));
+            let _ = header_response.on_hover_ui(|ui| {
+                ui.label(format!(
+                    "{} center, {} bandwidth — {mode_hint}",
+                    format_freq_compact(drawn.frequency),
+                    format_freq_compact(drawn.bandwidth),
+                ));
+            });
         }
     }
 
-    committed
+    Some(BandDrawOutcome {
+        changed: committed,
+        band_clicked: body_clicked || header_pressed || band_clicked_here || dragging_now,
+        band_hovered: hovered || dragging_now,
+        body_response,
+    })
 }
 
 /// Per-processor clip association selector. "All matching clips" maps to
@@ -886,6 +1014,30 @@ fn clip_association_ui(
                     }
                 }
             });
+        ui.label("Time range:");
+        if ui
+            .add(optional_duration_drag_value(
+                &mut parameters.start_time,
+                0.0..=f64::MAX,
+                None,
+                "Beginning",
+            ))
+            .changed()
+        {
+            changed = true;
+        }
+        ui.label("..");
+        if ui
+            .add(optional_duration_drag_value(
+                &mut parameters.end_time,
+                0.0..=f64::MAX,
+                None,
+                "End",
+            ))
+            .changed()
+        {
+            changed = true;
+        }
     });
 
     match parameters.associated_clip {
@@ -974,7 +1126,6 @@ mod tests {
         document: &mut ActiveDocument,
         graphics: &mut ProcessorGraphics,
         analysis: &mut Analysis,
-        delete_confirmation: &mut Option<(ProcessorId, String)>,
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, bool) {
         let input = egui::RawInput {
@@ -988,7 +1139,7 @@ mod tests {
         let mut changed = false;
         let mut output = ctx.run_ui(input, |root_ui| {
             egui::CentralPanel::default().show(root_ui, |ui| {
-                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, delete_confirmation, 0);
+                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, 0, None);
             });
         });
         // This harness never uploads textures; discard the deltas instead of
@@ -1006,7 +1157,6 @@ mod tests {
         let mut document = ActiveDocument::new();
         let mut graphics = ProcessorGraphics::new();
         let mut analysis = Analysis::new(device, queue);
-        let mut delete_confirmation = None;
         let ctx = egui::Context::default();
 
         let (output, changed) = run_frame(
@@ -1014,7 +1164,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             Vec::new(),
         );
         assert!(!changed);
@@ -1028,7 +1177,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             press(add_pos),
         );
         let _ = run_frame(
@@ -1036,7 +1184,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             release(add_pos),
         );
         let (output, _) = run_frame(
@@ -1044,7 +1191,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             Vec::new(),
         );
         let item_pos = text_center(&output, "FM Demodulator")
@@ -1054,7 +1200,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             press(item_pos),
         );
         let (_, changed) = run_frame(
@@ -1062,7 +1207,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             release(item_pos),
         );
 
@@ -1088,7 +1232,6 @@ mod tests {
             .clone();
         let mut graphics = ProcessorGraphics::new();
         let mut analysis = Analysis::new(device, queue);
-        let mut delete_confirmation = None;
         let ctx = egui::Context::default();
 
         let (output, changed) = run_frame(
@@ -1096,7 +1239,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             Vec::new(),
         );
         assert!(!changed);
@@ -1108,7 +1250,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             press(heading_pos),
         );
         let (_output, changed) = run_frame(
@@ -1116,7 +1257,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             release(heading_pos),
         );
         assert!(!changed, "starting an edit does not change the document");
@@ -1125,7 +1265,6 @@ mod tests {
             &mut document,
             &mut graphics,
             &mut analysis,
-            &mut delete_confirmation,
             vec![egui::Event::Key {
                 key: egui::Key::Enter,
                 physical_key: None,

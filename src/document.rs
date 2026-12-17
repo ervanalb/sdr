@@ -174,6 +174,32 @@ impl Document {
             .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     }
 
+    /// Whether both documents contain the same clip IDs pointing at the same
+    /// copy-on-write clip data. A clip descriptor or chunk mutation through
+    /// `Arc::make_mut` changes the pointer, so an unchanged snapshot has
+    /// identical arcs.
+    pub fn clips_are_identical(&self, other: &Document) -> bool {
+        self.clips.len() == other.clips.len()
+            && self.clips.iter().zip(other.clips.iter()).all(
+                |((self_id, self_clip), (other_id, other_clip))| {
+                    self_id == other_id && Arc::ptr_eq(self_clip, other_clip)
+                },
+            )
+    }
+
+    /// Remove processors bound to clips that are no longer in the document.
+    /// Returns whether any processor was removed.
+    pub fn remove_processors_for_missing_clips(&mut self) -> bool {
+        let clips = &self.clips;
+        let before = self.processors.len();
+        self.processors.retain(|_, processor| {
+            processor
+                .associated_clip
+                .map_or(true, |clip_id| clips.contains_key(&clip_id))
+        });
+        self.processors.len() != before
+    }
+
     pub fn removed_clips<'a>(
         &'a self,
         new: &'a Document,
@@ -232,10 +258,10 @@ pub const MAX_LOADED_ID: usize = 1 << 24;
 /// Largest loaded `averaging_count` the spectrum averager can represent.
 ///
 /// `SpectrumAverager::new` takes the group size as a `u32` and rejects larger
-/// values; `ClipGraphics` unwraps that result. The device-aware check in
-/// [`ActiveDocument::validate_for_device`] is the primary guard, but a loader
-/// without a device must still never accept a value that would panic on the
-/// first graphics frame.
+/// values; the spectrogram pipeline creates it when a clip stream starts. The
+/// device-aware check in [`ActiveDocument::validate_for_device`] is the primary
+/// guard, but a loader without a device must still never accept a value that
+/// would panic on the first processed batch.
 pub const MAX_LOADED_AVERAGING_COUNT: usize = u32::MAX as usize;
 
 fn v2_header(payload_len: u64) -> [u8; HEADER_LEN as usize] {
@@ -277,6 +303,12 @@ pub enum LoadError {
     /// A clip descriptor carries a value the runtime cannot use.
     InvalidClipDescriptor {
         clip_id: ClipId,
+        field: &'static str,
+        reason: &'static str,
+    },
+    /// A loaded processor carries a value the runtime cannot use.
+    InvalidProcessorParameters {
+        processor_id: ProcessorId,
         field: &'static str,
         reason: &'static str,
     },
@@ -348,6 +380,14 @@ impl std::fmt::Display for LoadError {
             } => write!(
                 f,
                 "clip {clip_id} has an invalid descriptor: {field} {reason}"
+            ),
+            LoadError::InvalidProcessorParameters {
+                processor_id,
+                field,
+                reason,
+            } => write!(
+                f,
+                "processor {processor_id} has an invalid parameter: {field} {reason}"
             ),
             LoadError::InvalidClipSpectrogramSettings {
                 clip_id,
@@ -519,7 +559,29 @@ mod legacy_intermediate {
     #[derive(Deserialize)]
     pub struct ProcessorsDocument {
         pub clips: BTreeMap<ClipId, Clip>,
-        pub processors: BTreeMap<ProcessorId, ProcessorParameters>,
+        pub processors: BTreeMap<ProcessorId, LegacyProcessorParameters>,
+    }
+
+    /// Processor parameters before optional `start_time` was added.
+    #[derive(Deserialize)]
+    pub struct LegacyProcessorParameters {
+        pub name: String,
+        pub enabled: bool,
+        pub specific_parameters: SpecificProcessorParameters,
+        pub associated_clip: Option<ClipId>,
+    }
+
+    impl LegacyProcessorParameters {
+        fn into_current(self) -> ProcessorParameters {
+            ProcessorParameters {
+                name: self.name,
+                enabled: self.enabled,
+                specific_parameters: self.specific_parameters,
+                associated_clip: self.associated_clip,
+                start_time: None,
+                end_time: None,
+            }
+        }
     }
 
     #[derive(Deserialize)]
@@ -578,7 +640,11 @@ mod legacy_intermediate {
                 .collect();
             crate::document::Document {
                 clips,
-                processors: self.processors,
+                processors: self
+                    .processors
+                    .into_iter()
+                    .map(|(processor_id, processor)| (processor_id, processor.into_current()))
+                    .collect(),
             }
         }
     }
@@ -748,6 +814,22 @@ impl ActiveDocument {
         for (clip_id, clip) in &document.clips {
             validate_clip_descriptor(*clip_id, &clip.descriptor)?;
         }
+        for (processor_id, processor) in &document.processors {
+            for (field, value) in [
+                ("start_time", processor.start_time),
+                ("end_time", processor.end_time),
+            ] {
+                if let Some(value) = value
+                    && !value.is_finite()
+                {
+                    return Err(LoadError::InvalidProcessorParameters {
+                        processor_id: *processor_id,
+                        field,
+                        reason: "must be finite",
+                    });
+                }
+            }
+        }
 
         // Set the allocator high-water mark directly from `max + 1` rather than
         // iterating every id below it. An absent maximum is treated as 0, so a
@@ -792,11 +874,12 @@ impl ActiveDocument {
     }
 
     /// Validate every loaded clip's baked spectrogram settings against the
-    /// device storage-buffer limit that `ClipGraphics` allocates under.
+    /// device storage-buffer limit that the spectrogram pipeline allocates
+    /// under.
     ///
     /// The static descriptor validation only checks format rules; this is the
     /// boundary that keeps a crafted `fft_size`/`averaging_count` from reaching
-    /// `ClipGraphics::new` and panicking there.
+    /// the worker pipeline and panicking there.
     pub fn validate_for_device(
         &self,
         max_storage_buffer_binding_size: u64,
@@ -836,6 +919,15 @@ impl ActiveDocument {
         &mut self,
         specific_parameters: SpecificProcessorParameters,
     ) -> ProcessorId {
+        self.add_processor_at(specific_parameters, None)
+    }
+
+    /// Add an enabled processor with an optional document start time.
+    pub fn add_processor_at(
+        &mut self,
+        specific_parameters: SpecificProcessorParameters,
+        start_time: Option<f64>,
+    ) -> ProcessorId {
         let processor_id = self.next_processor_id;
         self.next_processor_id += 1;
         let name = self.unique_processor_name(specific_parameters.type_name());
@@ -846,6 +938,8 @@ impl ActiveDocument {
                 enabled: true,
                 specific_parameters,
                 associated_clip: None,
+                start_time,
+                end_time: None,
             },
         );
         processor_id
@@ -854,6 +948,24 @@ impl ActiveDocument {
     /// Remove a processor from the document, if it exists.
     pub fn remove_processor(&mut self, processor_id: ProcessorId) -> Option<ProcessorParameters> {
         self.document.processors.remove(&processor_id)
+    }
+
+    /// Insert a clip that already owns its descriptor and chunk data, assigning
+    /// the next document-scoped clip ID. Used by paste to duplicate clips
+    /// without re-recording their chunks.
+    pub fn insert_clip(&mut self, clip: Arc<Clip>) -> ClipId {
+        let clip_id = self.clip_id_factory.create();
+        self.document.clips.insert(clip_id, clip);
+        clip_id
+    }
+
+    /// Allocate the next default clip name (`Clip N`). Returns `None` when the
+    /// name counter has overflowed.
+    pub fn allocate_clip_name(&mut self) -> Option<String> {
+        let next = self.clip_name_counter.checked_add(1)?;
+        let name = format!("Clip {}", self.clip_name_counter);
+        self.clip_name_counter = next;
+        Some(name)
     }
 
     /// A unique default name for a new processor of the given type.
@@ -1329,8 +1441,13 @@ impl ActiveDocument {
         )
     }
 
-    pub fn expire(&mut self, retain_time: f64) {
+    /// Drop data older than `retain_time`. Returns whether any clip,
+    /// processor, or retained chunk actually changed; callers use this to
+    /// invalidate edit history only when the document really moved.
+    pub fn expire(&mut self, retain_time: f64) -> bool {
+        let mut changed = false;
         // Remove chunks that are older than retain_time
+        let before_clips = self.document.clips.len();
         self.document.clips.retain(|clip_id, clip| {
             // Calculate elapsed time from clip start to retain_time
             if retain_time > clip.descriptor.reference_time {
@@ -1343,7 +1460,10 @@ impl ActiveDocument {
                     clip.chunks.end_index() as f64,
                 );
                 let retain_index = retain_index as isize;
-                Arc::make_mut(clip).chunks.remove_front(retain_index);
+                if retain_index > clip.chunks.start_index() {
+                    changed = true;
+                    Arc::make_mut(clip).chunks.remove_front(retain_index);
+                }
 
                 // Retain empty clips that are part of an active recording
                 !clip.chunks.is_empty() || self.active_clips.contains(clip_id)
@@ -1351,6 +1471,24 @@ impl ActiveDocument {
                 true
             }
         });
+        if self.document.clips.len() != before_clips {
+            changed = true;
+        }
+        if self.document.remove_processors_for_missing_clips() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Remove every clip and every processor bound to a specific clip, keeping
+    /// processors that apply to all clips. Returns whether anything was
+    /// removed. The caller is responsible for bumping the document generation.
+    pub fn clear_clips_and_specific_processors(&mut self) -> bool {
+        let had_clips = !self.document.clips.is_empty();
+        self.document.clips.clear();
+        self.active_clips.clear();
+        let removed_processors = self.document.remove_processors_for_missing_clips();
+        had_clips || removed_processors
     }
 
     /// Remove clips that are not active, returning whether any were removed.
@@ -1369,7 +1507,9 @@ impl ActiveDocument {
                 false
             }
         });
-        self.document.clips.len() != before
+        let removed_clips = self.document.clips.len() != before;
+        self.document.remove_processors_for_missing_clips();
+        removed_clips
     }
 }
 
@@ -1426,7 +1566,7 @@ mod tests {
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let limit = 128 * 1024 * 1024;
         record_one_clip(&mut document, 20e6, limit).unwrap();
@@ -1441,11 +1581,11 @@ mod tests {
     }
 
     #[test]
-    fn clip_creation_clamps_a_tiny_memory_target() {
+    fn clip_creation_clamps_an_oversized_averaging_count() {
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 500.0,
-            target_megabytes_per_second_per_msps: 0.001,
+            averaging_count: 8000,
         };
         let limit = 128 * 1024 * 1024;
         record_one_clip(&mut document, 2.4e6, limit).unwrap();
@@ -1717,7 +1857,7 @@ mod tests {
         ]);
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 500.0,
-            target_megabytes_per_second_per_msps: 2.0,
+            averaging_count: 4,
         };
 
         assert!(
@@ -1743,7 +1883,7 @@ mod tests {
         let mut document = document_with_clips(&[descriptor(20e6, 4, 1)]);
         let targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         document.spectrogram_targets = targets;
         let limit = 128 * 1024 * 1024;
@@ -1769,7 +1909,7 @@ mod tests {
             document_with_clips(&[descriptor(20e6, 4, 1), descriptor(2.4e6, 8192, 8)]);
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let selection = BTreeSet::from([0, 1]);
 
@@ -1842,6 +1982,31 @@ mod tests {
                 .reset_selected_spectrogram_settings(&BTreeSet::new(), u64::MAX)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn clips_are_identical_tracks_shared_arcs_and_mutations() {
+        let document = document_from_descriptors(&[descriptor(2.4e6, 8192, 8)]);
+        let snapshot = document.clone();
+        assert!(document.clips_are_identical(&snapshot));
+
+        // Copy-on-write mutation changes the clip Arc, so the snapshot and the
+        // live document are detected as different without comparing chunks.
+        let mut renamed = document.clone();
+        Arc::make_mut(renamed.clips.get_mut(&0).unwrap())
+            .descriptor
+            .name = "Renamed".into();
+        assert!(!document.clips_are_identical(&renamed));
+
+        let mut extended = document.clone();
+        extended.clips.insert(
+            1,
+            Arc::new(Clip {
+                descriptor: descriptor(2.4e6, 8192, 8),
+                chunks: ChunkedDeque::new(),
+            }),
+        );
+        assert!(!document.clips_are_identical(&extended));
     }
 
     #[test]

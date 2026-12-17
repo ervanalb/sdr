@@ -3,15 +3,17 @@
 use eframe::egui;
 use sdr::band_info::BandsInfo;
 use sdr::channel_plan::ChannelPlanCatalog;
+use sdr::clip_convert::{ConvertOutputFormat, ConvertPrefill};
 use sdr::core::{
-    AppMode, Core, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction, PlaybackState,
-    drain_commands,
+    AppMode, Core, CoreCommand, CoreHandle, CoreJob, PendingLoopAction, PlaybackAction,
+    PlaybackState, drain_commands,
 };
-use sdr::document::{ClipId, ProcessorId};
+use sdr::document::ClipId;
 use sdr::document_graphics::DocumentGraphics;
-use sdr::hardware::Hardware;
+use sdr::hardware::{Hardware, IqSampleFormat, effective_full_scale};
 use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
 use sdr::processor_graphics::ProcessorGraphics;
+use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
 use sdr::spectrogram_config::SpectrogramMemoryDelta;
 use sdr::ui_glyphs;
 use std::collections::BTreeSet;
@@ -20,6 +22,56 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
 mod ui;
+
+use ui::canvas::ClipboardAction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConvertDatatype {
+    I8,
+    I16,
+    F32,
+}
+
+impl ConvertDatatype {
+    fn label(self) -> &'static str {
+        match self {
+            ConvertDatatype::I8 => "Complex i8",
+            ConvertDatatype::I16 => "Complex i16",
+            ConvertDatatype::F32 => "Complex f32",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ConvertDatatype::I8 => "i8",
+            ConvertDatatype::I16 => "i16",
+            ConvertDatatype::F32 => "f32",
+        }
+    }
+
+    fn output_format(self, full_scale: f64) -> ConvertOutputFormat {
+        match self {
+            ConvertDatatype::I8 => ConvertOutputFormat::I8,
+            ConvertDatatype::I16 => ConvertOutputFormat::I16 {
+                full_scale: full_scale as f32,
+            },
+            ConvertDatatype::F32 => ConvertOutputFormat::F32,
+        }
+    }
+}
+
+struct ConvertDialogState {
+    clip_id: ClipId,
+    time_start: Option<f64>,
+    time_end: Option<f64>,
+    frequency_low: Option<f64>,
+    frequency_high: Option<f64>,
+    stft_size: usize,
+    datatype: ConvertDatatype,
+    full_scale: f64,
+    keep_original: bool,
+    error: Option<String>,
+}
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -72,16 +124,95 @@ struct SdrApp {
     /// startup; it is never part of a document.
     channels: ChannelPlanCatalog,
     loop_confirmation_pending: Option<PendingLoopAction>,
-    delete_confirmation_processor: Option<(ProcessorId, String)>,
     preferences_window_open: bool,
-    preferences_bin_width_text: String,
-    preferences_memory_text: String,
-    preferences_error: Option<String>,
+    preferences_bin_width_hz: f64,
+    preferences_averaging_count: usize,
     clip_settings_error: Option<String>,
     /// Whether the canvas overlay for per-clip spectrogram settings is open.
     /// This is GUI-only state; it is never part of the document.
     clip_settings_window_open: bool,
+    convert_dialog: Option<ConvertDialogState>,
+    /// Core selection revision last applied to `document_graphics.selected`.
+    seen_selection_revision: u64,
     document_switch_error: Option<String>,
+}
+
+/// Draw a horizontal VU meter for one receive stream from its filtered peak
+/// level in dBFS.
+fn receive_meter_ui(ui: &mut egui::Ui, reading: Option<sdr::receive_meter::MeterReading>) {
+    let peak = reading
+        .map(|reading| reading.peak_db)
+        .unwrap_or(METER_DB_FLOOR);
+
+    ui.label(egui::RichText::new("Receive peak power").strong());
+    let width = ui.available_width().max(40.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+
+    let db_to_x = |db: f32| -> f32 {
+        let clamped = db.clamp(METER_DB_FLOOR, METER_DB_CEILING);
+        let t = (clamped - METER_DB_FLOOR) / (METER_DB_CEILING - METER_DB_FLOOR);
+        rect.left() + t * rect.width()
+    };
+
+    // Colored scale zones behind the reading.
+    for (start, end, color) in [
+        (METER_DB_FLOOR, -18.0, egui::Color32::from_rgb(45, 110, 200)),
+        (-18.0, -6.0, egui::Color32::from_rgb(40, 140, 60)),
+        (-6.0, METER_DB_CEILING, egui::Color32::from_rgb(190, 55, 45)),
+    ] {
+        let x0 = db_to_x(start);
+        let x1 = db_to_x(end);
+        if x1 > x0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x0, rect.top() + 1.0),
+                    egui::pos2(x1, rect.bottom() - 1.0),
+                ),
+                0.0,
+                color.gamma_multiply(0.35),
+            );
+        }
+    }
+
+    if reading.is_some() {
+        let peak_x = db_to_x(peak);
+        if peak_x > rect.left() + 1.0 {
+            let bar_color = if peak > -6.0 {
+                egui::Color32::from_rgb(230, 70, 60)
+            } else if peak > -18.0 {
+                egui::Color32::from_rgb(80, 200, 100)
+            } else {
+                egui::Color32::from_rgb(70, 140, 230)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+                    egui::pos2(peak_x, rect.bottom() - 1.0),
+                ),
+                1.0,
+                bar_color,
+            );
+        }
+        painter.vline(
+            peak_x,
+            rect.top()..=rect.bottom(),
+            egui::Stroke::new(2.0, egui::Color32::WHITE),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        2.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    ui.label(egui::RichText::new(format!("Peak: {peak:.1} dBFS")).strong());
+    response.on_hover_ui(|ui| {
+        ui.label("Filtered receive peak power (P99.9 estimate):");
+        ui.label(format!("{peak:.1} dBFS"));
+    });
 }
 
 impl SdrApp {
@@ -96,12 +227,14 @@ impl SdrApp {
 
         // Preferences are system-level; the core loads them and applies the
         // targets to clips created from now on.
+        let spectrogram_store = sdr::spectrogram_pipeline::SpectrogramStore::new();
         let core = Core::new(
             AppMode::Gui,
             Some(Box::new(Hardware::new())),
-            Some(sdr::analysis::Analysis::new(
+            Some(sdr::analysis::Analysis::new_with_store(
                 wgpu_render_state.device.clone(),
                 wgpu_render_state.queue.clone(),
+                Some(spectrogram_store.clone()),
             )),
             PreferencesStore::system(),
         );
@@ -131,22 +264,18 @@ impl SdrApp {
             core,
             command_receiver,
             seen_document_epoch,
-            document_graphics: DocumentGraphics::new(),
+            document_graphics: DocumentGraphics::new_with_store(Some(spectrogram_store)),
             processor_graphics: ProcessorGraphics::new(),
             loop_confirmation_pending: None,
             bands_info,
             channels: ChannelPlanCatalog::system(),
-            delete_confirmation_processor: None,
-            preferences_bin_width_text: preferences_text(
-                preferences.spectrogram.target_bin_width_hz,
-            ),
-            preferences_memory_text: preferences_text(
-                preferences.spectrogram.target_memory_mb_per_s_per_msps,
-            ),
+            preferences_bin_width_hz: preferences.spectrogram.target_bin_width_hz,
+            preferences_averaging_count: preferences.spectrogram.averaging_count,
             preferences_window_open: false,
-            preferences_error: None,
             clip_settings_error: None,
             clip_settings_window_open: false,
+            convert_dialog: None,
+            seen_selection_revision: 0,
             document_switch_error: None,
         }
     }
@@ -158,13 +287,15 @@ impl SdrApp {
     /// document epoch.
     fn reset_document_ui(&mut self) {
         self.seen_document_epoch = self.core.document_epoch;
+        self.core.selected_clips.clear();
+        self.seen_selection_revision = self.core.selection_revision;
         reset_gui_document_state(
             &mut self.document_graphics,
             &mut self.processor_graphics,
-            &mut self.delete_confirmation_processor,
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.clip_settings_window_open,
+            &mut self.convert_dialog,
             &mut self.document_switch_error,
         );
     }
@@ -178,10 +309,10 @@ impl SdrApp {
             &mut self.seen_document_epoch,
             &mut self.document_graphics,
             &mut self.processor_graphics,
-            &mut self.delete_confirmation_processor,
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_error,
             &mut self.clip_settings_window_open,
+            &mut self.convert_dialog,
             &mut self.document_switch_error,
         )
     }
@@ -194,20 +325,28 @@ impl SdrApp {
         if let Some(receiver) = &self.command_receiver {
             drain_commands(receiver, &mut self.core);
         }
-        self.sync_document_epoch()
+        let reset = self.sync_document_epoch();
+        if reset && self.core.selection_revision == self.seen_selection_revision {
+            self.core.selected_clips.clear();
+        }
+        if self.core.selection_revision != self.seen_selection_revision {
+            let clips = &self.core.document.document.clips;
+            self.document_graphics.selected = self
+                .core
+                .selected_clips
+                .iter()
+                .copied()
+                .filter(|clip_id| clips.contains_key(clip_id))
+                .collect();
+            self.seen_selection_revision = self.core.selection_revision;
+        }
+        reset
     }
 
     fn open_preferences_window(&mut self) {
         self.preferences_window_open = true;
-        self.preferences_bin_width_text =
-            preferences_text(self.core.preferences.spectrogram.target_bin_width_hz);
-        self.preferences_memory_text = preferences_text(
-            self.core
-                .preferences
-                .spectrogram
-                .target_memory_mb_per_s_per_msps,
-        );
-        self.preferences_error = None;
+        self.preferences_bin_width_hz = self.core.preferences.spectrogram.target_bin_width_hz;
+        self.preferences_averaging_count = self.core.preferences.spectrogram.averaging_count;
     }
 
     fn preferences_window(&mut self, ctx: &egui::Context) {
@@ -222,70 +361,66 @@ impl SdrApp {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.heading("Default spectrogram");
-                ui.label("These targets apply to newly created clips only.");
-                ui.label("Existing clips keep the settings baked when they were created.");
                 ui.separator();
 
                 ui.horizontal(|ui| {
-                    ui.label("Target bin width (Hz):");
-                    ui.text_edit_singleline(&mut self.preferences_bin_width_text);
+                    ui.label("Target bin width:");
+                    ui.add(sdr::ui::frequency_drag_value(
+                        &mut self.preferences_bin_width_hz,
+                        f64::MIN_POSITIVE..=f64::MAX,
+                        Some(2),
+                    ));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Target memory (MB/s per MSPS):");
-                    ui.text_edit_singleline(&mut self.preferences_memory_text);
+                    ui.label("Averaging window:");
+                    let mut chosen = self.preferences_averaging_count;
+                    egui::ComboBox::from_id_salt("preferences_averaging_count")
+                        .selected_text(format_averaging_option(chosen))
+                        .show_ui(ui, |ui| {
+                            for count in sdr::spectrogram_config::averaging_count_options([chosen])
+                            {
+                                ui.selectable_value(
+                                    &mut chosen,
+                                    count,
+                                    format_averaging_option(count),
+                                );
+                            }
+                        });
+                    self.preferences_averaging_count = chosen;
                 });
 
-                let parsed = parse_spectrogram_preferences(
-                    &self.preferences_bin_width_text,
-                    &self.preferences_memory_text,
-                );
-                match parsed {
-                    Ok(spectrogram) => {
-                        self.preferences_error = None;
-                        let averaging_count = sdr::spectrogram_config::resolve_averaging_count(
-                            spectrogram.target_memory_mb_per_s_per_msps,
-                        );
-                        let resolved_rate = 8.0 / averaging_count as f64;
-                        ui.small(format!(
-                            "Resolved averaging count {averaging_count}: \
-                             {resolved_rate:.2} MB/s per MSPS of retained rows."
-                        ));
-                        let updated = Preferences {
-                            spectrogram,
-                            ..self.core.preferences.clone()
-                        };
-                        if updated != self.core.preferences {
-                            self.core.preferences = updated;
-                            self.core.apply_preferences_to_document();
-                            self.core.persist_preferences();
-                        }
-                    }
-                    Err(message) => self.preferences_error = Some(message),
-                }
-
-                if let Some(message) = &self.preferences_error {
-                    ui.colored_label(ui.visuals().error_fg_color, message);
+                let updated = Preferences {
+                    spectrogram: SpectrogramPreferences {
+                        target_bin_width_hz: self.preferences_bin_width_hz,
+                        averaging_count: self.preferences_averaging_count,
+                    },
+                    ..self.core.preferences.clone()
+                };
+                if updated != self.core.preferences {
+                    self.core.preferences = updated;
+                    self.core.apply_preferences_to_document();
+                    self.core.persist_preferences();
                 }
 
                 ui.separator();
-                ui.heading("Processing batch");
+                ui.heading("Latency");
                 ui.label(
-                    "Maximum IQ span grouped into one GPU submission. Larger batches \
-                     reduce submission and readback overhead at the cost of latency and \
-                     per-batch GPU memory; signal quality is unchanged.",
+                    "Approximate IQ span per batch for the independent processor and \
+                     spectrogram streams. Batch boundaries quantize to each stream's FFT; \
+                     larger targets reduce submission and readback overhead at the cost of \
+                     latency and per-batch GPU memory. Signal quality is unchanged.",
                 );
-                let mut batch_target = self.core.preferences.processing_batch_target_ms;
-                let response = ui.add(
-                    egui::Slider::new(
-                        &mut batch_target,
-                        sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS
-                            ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS,
-                    )
-                    .suffix(" ms")
-                    .step_by(1.0),
-                );
+                let mut latency_seconds = self.core.preferences.processing_batch_target_ms * 1e-3;
+                let response = ui.add(sdr::ui::duration_drag_value(
+                    &mut latency_seconds,
+                    sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS * 1e-3
+                        ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS * 1e-3,
+                    Some(2),
+                ));
                 if response.changed() {
-                    self.core.preferences.processing_batch_target_ms = batch_target;
+                    let latency_ms = (latency_seconds * 1e6).round() / 1e3;
+                    self.core.preferences.processing_batch_target_ms =
+                        sdr::preferences::normalize_processing_batch_target_ms(latency_ms);
                     self.core.apply_preferences_to_document();
                     self.core.persist_preferences();
                 }
@@ -403,17 +538,14 @@ impl SdrApp {
     }
 
     /// Compact overall document spectrogram memory for the persistent bottom
-    /// status bar. The accounting basis lives in the tooltip so the bar stays
-    /// legible at normal window sizes.
+    /// status bar.
     fn document_memory_status_ui(&self, ui: &mut egui::Ui) {
-        let (memory, rate) = self.document_graphics.document_memory_usage();
+        let memory = self.document_graphics.document_memory_usage().0;
         ui.horizontal(|ui| {
             ui.label(format!(
-                "Spectrogram GPU memory: {} allocated, {}/s retained rows",
+                "Spectrogram GPU memory: {}",
                 format_megabytes(memory.total_bytes()),
-                format_megabytes_per_second(rate),
-            ))
-            .on_hover_text(SPECTROGRAM_MEMORY_BASIS);
+            ));
 
             // A settings rebuild runs incrementally across frames; report the
             // aggregate so a multi-clip change shows one progress figure.
@@ -642,6 +774,204 @@ impl SdrApp {
             });
         self.clip_settings_window_open = open;
     }
+
+    fn open_convert_dialog(&mut self, prefill: ConvertPrefill) {
+        let Some(clip) = self.core.document.document.clips.get(&prefill.clip_id) else {
+            return;
+        };
+        let stft_size = clip.descriptor.fft_size.max(4);
+        self.convert_dialog = Some(ConvertDialogState {
+            clip_id: prefill.clip_id,
+            time_start: prefill.time_start,
+            time_end: prefill.time_end,
+            frequency_low: prefill.frequency_low,
+            frequency_high: prefill.frequency_high,
+            stft_size,
+            datatype: ConvertDatatype::F32,
+            full_scale: 32768.0,
+            keep_original: true,
+            error: None,
+        });
+    }
+
+    fn convert_dialog_window(&mut self, ctx: &egui::Context, max_storage_buffer_binding_size: u64) {
+        let Some(mut dialog) = self.convert_dialog.take() else {
+            return;
+        };
+        let Some((clip_name, sample_rate)) = self
+            .core
+            .document
+            .document
+            .clips
+            .get(&dialog.clip_id)
+            .map(|clip| (clip.descriptor.name.clone(), clip.descriptor.sample_rate))
+        else {
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("Convert clip")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_pos(ctx.content_rect().center() - egui::vec2(190.0, 170.0))
+            .show(ctx, |ui| {
+                ui.label(format!("Convert {clip_name}"));
+                ui.separator();
+                ui.label("Time range (blank = any):");
+                ui.horizontal(|ui| {
+                    ui.label("Start");
+                    ui.add(sdr::ui::optional_time_drag_value(
+                        &mut dialog.time_start,
+                        -1.0e9..=1.0e9,
+                        None,
+                        "none",
+                    ));
+                    ui.label("End");
+                    ui.add(sdr::ui::optional_time_drag_value(
+                        &mut dialog.time_end,
+                        -1.0e9..=1.0e9,
+                        None,
+                        "none",
+                    ));
+                });
+                ui.label("Frequency range (blank = any):");
+                ui.horizontal(|ui| {
+                    ui.label("Low");
+                    ui.add(sdr::ui::optional_frequency_drag_value(
+                        &mut dialog.frequency_low,
+                        0.0..=1.0e12,
+                        None,
+                        "none",
+                    ));
+                    ui.label("High");
+                    ui.add(sdr::ui::optional_frequency_drag_value(
+                        &mut dialog.frequency_high,
+                        0.0..=1.0e12,
+                        None,
+                        "none",
+                    ));
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("STFT size:");
+                    let mut options =
+                        sdr::spectrogram_config::fft_size_options(max_storage_buffer_binding_size);
+                    if !options.contains(&dialog.stft_size) {
+                        options.push(dialog.stft_size);
+                        options.sort_unstable();
+                    }
+                    egui::ComboBox::from_id_salt("convert_stft_size")
+                        .selected_text(format!("{} bins", dialog.stft_size))
+                        .show_ui(ui, |ui| {
+                            for size in options {
+                                ui.selectable_value(
+                                    &mut dialog.stft_size,
+                                    size,
+                                    format!("{size} bins"),
+                                );
+                            }
+                        });
+                });
+                if sample_rate > 0.0 && dialog.stft_size > 0 {
+                    let bin_width = sample_rate / dialog.stft_size as f64;
+                    let time_step = dialog.stft_size as f64 / (2.0 * sample_rate);
+                    ui.small(format!(
+                        "Resolution: {bin_width:.1} Hz, {:.3} ms time step",
+                        time_step * 1e3
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Datatype:");
+                    egui::ComboBox::from_id_salt("convert_datatype")
+                        .selected_text(dialog.datatype.label())
+                        .show_ui(ui, |ui| {
+                            for datatype in [
+                                ConvertDatatype::I8,
+                                ConvertDatatype::I16,
+                                ConvertDatatype::F32,
+                            ] {
+                                ui.selectable_value(
+                                    &mut dialog.datatype,
+                                    datatype,
+                                    datatype.label(),
+                                );
+                            }
+                        });
+                });
+                if dialog.datatype == ConvertDatatype::I16 {
+                    ui.horizontal(|ui| {
+                        ui.label("Full scale:");
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.full_scale)
+                                .speed(1.0)
+                                .range(1.0..=1.0e9),
+                        );
+                    })
+                    .response
+                    .on_hover_text(
+                        "Normalization full scale for i16 samples (32768 for 16-bit, \
+                         2048 for 12-bit, 512 for 10-bit).",
+                    );
+                }
+                ui.checkbox(&mut dialog.keep_original, "Retain original clip");
+                if let Some(error) = &dialog.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Convert").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !submit {
+            self.convert_dialog = Some(dialog);
+            return;
+        }
+        if !dialog.full_scale.is_finite() || dialog.full_scale <= 0.0 {
+            dialog.error = Some("Full scale must be a finite positive number.".to_string());
+            self.convert_dialog = Some(dialog);
+            return;
+        }
+        let output_format = dialog.datatype.output_format(dialog.full_scale);
+        let command = CoreCommand::DocumentConvertClip {
+            clip_id: dialog.clip_id,
+            time_start: dialog.time_start,
+            time_end: dialog.time_end,
+            frequency_low: dialog.frequency_low,
+            frequency_high: dialog.frequency_high,
+            stft_size: Some(dialog.stft_size),
+            output_format: Some(output_format),
+            full_scale: match dialog.datatype {
+                ConvertDatatype::I16 => Some(dialog.full_scale),
+                _ => None,
+            },
+            keep_original: dialog.keep_original,
+            generation: None,
+        };
+        match self.core.execute(command) {
+            Ok(value) => {
+                if let Some(new_id) = value.get("clip_id").and_then(|id| id.as_u64()) {
+                    let new_id = new_id as ClipId;
+                    self.document_graphics.selected.clear();
+                    self.document_graphics.selected.insert(new_id);
+                    self.document_graphics.bring_to_top(new_id);
+                }
+            }
+            Err(error) => {
+                dialog.error = Some(format!("Conversion failed: {error:?}"));
+                self.convert_dialog = Some(dialog);
+            }
+        }
+    }
 }
 
 /// Apply the clip-settings editor's requested mutations and bump the document
@@ -659,6 +989,7 @@ fn apply_clip_settings_edits(
     requested_averaging: Option<usize>,
     max_storage_buffer_binding_size: u64,
 ) -> (bool, Option<String>) {
+    let before = core.document.document.clone();
     let mut changed_any = false;
     let mut error = None;
 
@@ -695,29 +1026,264 @@ fn apply_clip_settings_edits(
     }
 
     if changed_any {
-        core.bump_generation();
+        core.record_document_change(before);
     }
 
     (changed_any, error)
 }
 
-/// Bump the document generation once for a GUI structural change.
+/// Commit a GUI document edit: record the pre-edit snapshot for undo and bump
+/// the document generation once.
 ///
-/// The processor sidebar and the canvas report whether they changed the
-/// document; main owns the revision, so the bump lives here rather than in
-/// either widget. An MCP write carrying the previous generation is rejected.
-fn apply_gui_document_change(core: &mut Core, changed: bool) {
+/// The processor sidebar, canvas, and clipboard actions report whether they
+/// changed the document; main owns the revision, so the commit lives here
+/// rather than in either widget. An MCP write carrying the previous generation
+/// is rejected.
+fn apply_gui_document_change(core: &mut Core, before: sdr::document::Document, changed: bool) {
     if changed {
-        core.bump_generation();
+        core.record_document_change(before);
     }
 }
 
-fn preferences_text(value: f64) -> String {
-    format!("{}", value)
+/// `Edit` menu entries. Text-field focus decides whether Undo/Redo/Cut/Copy/
+/// Paste acts on text or on the document's clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditMenuAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
 }
 
-/// Accounting basis shared by every spectrogram-memory surface so the status
-/// bar and the clip editor cannot describe the numbers differently.
+/// Apply a clip clipboard action to the current document and selection.
+/// Returns whether the document changed. Copy is the only action that does not
+/// mutate the document; it writes the clipboard's text form to the system
+/// clipboard for pasting into text fields.
+fn apply_clipboard_action(
+    core: &mut Core,
+    document_graphics: &mut DocumentGraphics,
+    ctx: &egui::Context,
+    action: ClipboardAction,
+) -> bool {
+    match action {
+        ClipboardAction::Copy => {
+            let copied = core.copy_selected_clips(&document_graphics.selected);
+            if !copied.is_empty()
+                && let Some(text) = core.clipboard.text()
+            {
+                ctx.copy_text(text.to_string());
+            }
+            false
+        }
+        ClipboardAction::Cut => {
+            let changed = core.cut_selected_clips(&mut document_graphics.selected);
+            if changed && let Some(text) = core.clipboard.text() {
+                ctx.copy_text(text.to_string());
+            }
+            changed
+        }
+        ClipboardAction::Paste => {
+            let pasted = core.paste_clips_at(core.playhead);
+            if pasted.is_empty() {
+                false
+            } else {
+                document_graphics.selected = pasted.iter().copied().collect();
+                for clip_id in pasted {
+                    document_graphics.bring_to_top(clip_id);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Drop selection/hover entries and processor selection that name objects no
+/// longer present after an undo or redo snapshot swap.
+fn prune_document_ui_state(
+    core: &Core,
+    document_graphics: &mut DocumentGraphics,
+    processor_graphics: &mut ProcessorGraphics,
+) {
+    let clips = &core.document.document.clips;
+    document_graphics
+        .selected
+        .retain(|clip_id| clips.contains_key(clip_id));
+    document_graphics
+        .hovered
+        .retain(|clip_id| clips.contains_key(clip_id));
+    document_graphics
+        .draw_order
+        .retain(|clip_id| clips.contains_key(clip_id));
+    processor_graphics.clear_selection();
+}
+
+/// Read text from the system clipboard for Edit > Paste while a text field has
+/// focus. Keyboard paste is handled by egui-winit directly.
+fn system_clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// Handle document-level keyboard shortcuts for undo/redo and clip
+/// copy/cut/paste. Text fields keep their own editing shortcuts: when a text
+/// edit has focus this function does nothing, so egui delivers clipboard events
+/// and undo keys to the field.
+fn handle_document_shortcuts(
+    core: &mut Core,
+    document_graphics: &mut DocumentGraphics,
+    processor_graphics: &mut ProcessorGraphics,
+    ctx: &egui::Context,
+    text_focus: bool,
+) {
+    if text_focus {
+        return;
+    }
+
+    let mut undo = false;
+    let mut redo = false;
+    let mut copy = false;
+    let mut cut = false;
+    let mut pasted_texts = Vec::new();
+    ctx.input_mut(|input| {
+        if input.consume_key(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::Z,
+        ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+        {
+            redo = true;
+        } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
+            undo = true;
+        }
+        if undo || redo {
+            return;
+        }
+        input.events.retain(|event| match event {
+            egui::Event::Copy => {
+                copy = true;
+                false
+            }
+            egui::Event::Cut => {
+                cut = true;
+                false
+            }
+            egui::Event::Paste(text) => {
+                pasted_texts.push(text.clone());
+                false
+            }
+            _ => true,
+        });
+    });
+
+    if redo {
+        if matches!(core.redo_document(), Ok(true)) {
+            prune_document_ui_state(core, document_graphics, processor_graphics);
+        }
+        return;
+    }
+    if undo {
+        if matches!(core.undo_document(), Ok(true)) {
+            prune_document_ui_state(core, document_graphics, processor_graphics);
+        }
+        return;
+    }
+
+    if copy {
+        apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Copy);
+    }
+    if cut {
+        let before = core.document.document.clone();
+        if apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Cut) {
+            core.record_document_change(before);
+        }
+    }
+    for text in pasted_texts {
+        if core.clipboard.matches_text(&text) {
+            let before = core.document.document.clone();
+            if apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Paste) {
+                core.record_document_change(before);
+            }
+        } else if !core.clipboard.is_empty() {
+            // The system clipboard now holds unrelated text; the clip payload
+            // is stale and must not be pasted over it.
+            core.clipboard.clear();
+        }
+    }
+}
+
+/// Apply an Edit-menu action aimed at a focused text field by injecting the
+/// event egui's TextEdit handles, after restoring focus to that field because
+/// clicking the menu may have moved it.
+fn apply_text_edit_menu_action(
+    ctx: &egui::Context,
+    focused_id: Option<egui::Id>,
+    action: EditMenuAction,
+) {
+    let event = match action {
+        EditMenuAction::Undo => egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        EditMenuAction::Redo => egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        },
+        EditMenuAction::Cut => egui::Event::Cut,
+        EditMenuAction::Copy => egui::Event::Copy,
+        EditMenuAction::Paste => {
+            let Some(text) = system_clipboard_text() else {
+                return;
+            };
+            egui::Event::Paste(text)
+        }
+    };
+    if let Some(id) = focused_id {
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+    ctx.input_mut(|input| input.events.push(event));
+}
+
+/// Clear the clip clipboard when a text widget copied text onto the system
+/// clipboard during this frame. Our own clip copy writes the clipboard's text
+/// form, which matches and keeps the clip payload valid.
+fn reconcile_clipboard_output(ctx: &egui::Context, core: &mut Core) {
+    if core.clipboard.is_empty() {
+        return;
+    }
+    let own_text = core.clipboard.text().map(str::to_owned);
+    let copied_texts = ctx.output(|output| {
+        output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    if copied_texts
+        .iter()
+        .any(|text| Some(text.as_str()) != own_text.as_deref())
+    {
+        core.clipboard.clear();
+    }
+}
+
+/// Option text for the preferences averaging window: frame count and the
+/// resulting retained-row data rate.
+fn format_averaging_option(frames: usize) -> String {
+    format!(
+        "{frames} frames / {:.2} MB/s per MSPS",
+        sdr::spectrogram_config::retained_row_mb_per_s_per_msps(frames)
+    )
+}
+
+/// Accounting basis shown in the clip editor's spectrogram-memory tooltip.
 ///
 /// The numbers are a lower bound: they count allocated waterfall tiles, the
 /// per-clip working buffers, and the wgpu-sdr processor's window/twiddle/state
@@ -838,29 +1404,6 @@ fn format_option_label(lead: &str, middle: &str, delta: SpectrogramMemoryDelta) 
     format!("{lead} / {middle} / {}", format_compact_memory_delta(delta))
 }
 
-/// Parse the two text fields and validate them. Invalid input is rejected
-/// (the previous valid preferences stay in effect) with a user-visible message.
-fn parse_spectrogram_preferences(
-    bin_width: &str,
-    memory_per_msps: &str,
-) -> Result<SpectrogramPreferences, String> {
-    let target_bin_width_hz: f64 = bin_width
-        .trim()
-        .parse()
-        .map_err(|_| "Target bin width must be a number.".to_string())?;
-    let target_memory_mb_per_s_per_msps: f64 = memory_per_msps
-        .trim()
-        .parse()
-        .map_err(|_| "Target memory usage must be a number.".to_string())?;
-
-    let spectrogram = SpectrogramPreferences {
-        target_bin_width_hz,
-        target_memory_mb_per_s_per_msps,
-    };
-    spectrogram.validate().map_err(|error| error.to_string())?;
-    Ok(spectrogram)
-}
-
 impl eframe::App for SdrApp {
     fn on_exit(&mut self) {
         self.core.shutdown();
@@ -890,6 +1433,9 @@ impl eframe::App for SdrApp {
         // document; reset GUI state before drawing this frame's new document.
         self.pump_document_commands();
         let dt = self.core.tick();
+        if let Some(prefill) = self.core.take_pending_convert_dialog() {
+            self.open_convert_dialog(prefill);
+        }
 
         if self.core.shutdown_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -899,28 +1445,21 @@ impl eframe::App for SdrApp {
             return;
         }
 
-        let wgpu_render_state = frame.wgpu_render_state().unwrap();
-
-        // The GUI frontend is the only place that computes spectrogram tiles.
-        // The core tick does not, so headless idling does no spectrogram work.
-        //
-        // A loop tick may have expired the document. Forward that to the
-        // graphics tracking before `process` so the advanced start index is
-        // not mistaken for a discontinuity and the retained tiles are not
-        // rebuilt. Document switches either ran before the tick (MCP commands)
-        // or replace `DocumentGraphics` below; the core clears the pending
-        // expiry when it replaces the document.
-        if let Some(retain_time) = self.core.take_pending_expiry() {
-            self.document_graphics
-                .process_expiry(&self.core.document.document, retain_time);
-        }
-        self.document_graphics.process(
-            &wgpu_render_state.device,
-            &wgpu_render_state.queue,
-            &self.core.document.document,
-            &self.core.document.active_clips,
+        // Text fields own their clipboard and undo keys; only when no text edit
+        // is focused do shortcuts target clips and the document.
+        let text_focus_at_start = ctx.text_edit_focused();
+        let focused_text_id = ctx.memory(|memory| memory.focused());
+        handle_document_shortcuts(
+            &mut self.core,
+            &mut self.document_graphics,
+            &mut self.processor_graphics,
+            &ctx,
+            text_focus_at_start,
         );
 
+        let wgpu_render_state = frame.wgpu_render_state().unwrap();
+
+        let mut menu_action: Option<EditMenuAction> = None;
         egui::Panel::top("menu_bar").show(root_ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -970,8 +1509,51 @@ impl eframe::App for SdrApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-                ui.menu_button("Preferences", |ui| {
-                    if ui.button("Default spectrogram...").clicked() {
+                ui.menu_button("Edit", |ui| {
+                    let has_selection = self
+                        .document_graphics
+                        .selected
+                        .iter()
+                        .any(|clip_id| self.core.document.document.clips.contains_key(clip_id));
+                    let has_cuttable = self.document_graphics.selected.iter().any(|clip_id| {
+                        self.core.document.document.clips.contains_key(clip_id)
+                            && !self.core.document.active_clips.contains(clip_id)
+                    });
+                    let has_clipboard = !self.core.clipboard.is_empty();
+                    let (undo_enabled, redo_enabled, cut_enabled, copy_enabled, paste_enabled) =
+                        if text_focus_at_start {
+                            (true, true, true, true, true)
+                        } else {
+                            (
+                                self.core.can_undo(),
+                                self.core.can_redo(),
+                                has_cuttable,
+                                has_selection,
+                                has_clipboard,
+                            )
+                        };
+                    for (label, enabled, action) in [
+                        ("Undo", undo_enabled, EditMenuAction::Undo),
+                        ("Redo", redo_enabled, EditMenuAction::Redo),
+                    ] {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            menu_action = Some(action);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    for (label, enabled, action) in [
+                        ("Cut", cut_enabled, EditMenuAction::Cut),
+                        ("Copy", copy_enabled, EditMenuAction::Copy),
+                        ("Paste", paste_enabled, EditMenuAction::Paste),
+                    ] {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            menu_action = Some(action);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Preferences...").clicked() {
                         self.open_preferences_window();
                         ui.close();
                     }
@@ -991,7 +1573,98 @@ impl eframe::App for SdrApp {
             }
         });
 
+        if let Some(action) = menu_action {
+            if text_focus_at_start {
+                apply_text_edit_menu_action(&ctx, focused_text_id, action);
+            } else {
+                match action {
+                    EditMenuAction::Undo => {
+                        if matches!(self.core.undo_document(), Ok(true)) {
+                            prune_document_ui_state(
+                                &self.core,
+                                &mut self.document_graphics,
+                                &mut self.processor_graphics,
+                            );
+                        }
+                    }
+                    EditMenuAction::Redo => {
+                        if matches!(self.core.redo_document(), Ok(true)) {
+                            prune_document_ui_state(
+                                &self.core,
+                                &mut self.document_graphics,
+                                &mut self.processor_graphics,
+                            );
+                        }
+                    }
+                    EditMenuAction::Cut | EditMenuAction::Copy | EditMenuAction::Paste => {
+                        let clipboard_action = match action {
+                            EditMenuAction::Cut => ClipboardAction::Cut,
+                            EditMenuAction::Copy => ClipboardAction::Copy,
+                            EditMenuAction::Paste => ClipboardAction::Paste,
+                            EditMenuAction::Undo | EditMenuAction::Redo => unreachable!(),
+                        };
+                        if clipboard_action == ClipboardAction::Copy {
+                            apply_clipboard_action(
+                                &mut self.core,
+                                &mut self.document_graphics,
+                                &ctx,
+                                clipboard_action,
+                            );
+                        } else {
+                            let before = self.core.document.document.clone();
+                            if apply_clipboard_action(
+                                &mut self.core,
+                                &mut self.document_graphics,
+                                &ctx,
+                                clipboard_action,
+                            ) {
+                                self.core.record_document_change(before);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The GUI frontend is the only place that computes spectrogram tiles.
+        // The core tick does not, so headless idling does no spectrogram work.
+        // Menu undo/redo and clipboard actions have run by now, so graphics
+        // sees the document that this frame will draw.
+        //
+        // A loop tick may have expired the document. Forward that to the
+        // graphics tracking before `process` so the advanced start index is
+        // not mistaken for a discontinuity and the retained tiles are not
+        // rebuilt. Document switches either ran before the tick (MCP commands)
+        // or replace `DocumentGraphics` in the menu above; the core clears the
+        // pending expiry when it replaces the document.
+        if let Some(retain_time) = self.core.take_pending_expiry() {
+            self.document_graphics
+                .process_expiry(&self.core.document.document, retain_time);
+        }
+        self.document_graphics.process(
+            &wgpu_render_state.device,
+            &wgpu_render_state.queue,
+            &self.core.document.document,
+            &self.core.document.active_clips,
+        );
+
         self.preferences_window(&ctx);
+
+        let stream_meter_readings: Vec<(String, usize, Option<sdr::receive_meter::MeterReading>)> =
+            self.core
+                .last_active_streams
+                .iter()
+                .map(|(stream_id, descriptor)| {
+                    (
+                        descriptor.device_id.clone(),
+                        descriptor.stream_index,
+                        self.core
+                            .receive_meter
+                            .as_ref()
+                            .and_then(|meter| meter.reading(*stream_id)),
+                    )
+                })
+                .collect();
 
         egui::Panel::left("left_sidebar")
             .default_size(300.0)
@@ -1038,6 +1711,112 @@ impl eframe::App for SdrApp {
                                                 |ui| {
                                                     ui.checkbox(&mut stream.active, "Active");
 
+                                                    let native_format =
+                                                        stream.native_sample_format;
+                                                    let mut selected_format = stream
+                                                        .sample_format
+                                                        .or(native_format)
+                                                        .unwrap_or(IqSampleFormat::F32);
+                                                    let mut format_choices =
+                                                        if stream.available_sample_formats.is_empty() {
+                                                            vec![
+                                                                IqSampleFormat::I8,
+                                                                IqSampleFormat::I16,
+                                                                IqSampleFormat::F32,
+                                                            ]
+                                                        } else {
+                                                            stream
+                                                                .available_sample_formats
+                                                                .clone()
+                                                        };
+                                                    if !format_choices.contains(&selected_format) {
+                                                        format_choices.push(selected_format);
+                                                    }
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Sample format:");
+                                                        egui::ComboBox::from_id_salt((
+                                                            "rx_sample_format",
+                                                            device_id,
+                                                            stream_index,
+                                                        ))
+                                                        .selected_text(format!(
+                                                            "{}{}",
+                                                            selected_format.as_str(),
+                                                            if Some(selected_format) == native_format {
+                                                                " (native)"
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        ))
+                                                        .show_ui(ui, |ui| {
+                                                            for format in &format_choices {
+                                                                let label = if Some(*format)
+                                                                    == native_format
+                                                                {
+                                                                    format!("{} (native)", format.as_str())
+                                                                } else {
+                                                                    format.as_str().to_string()
+                                                                };
+                                                                ui.selectable_value(
+                                                                    &mut selected_format,
+                                                                    *format,
+                                                                    label,
+                                                                );
+                                                            }
+                                                        });
+                                                    });
+                                                    if stream.sample_format != Some(selected_format)
+                                                    {
+                                                        stream.sample_format =
+                                                            Some(selected_format);
+                                                        stream.full_scale = Some(effective_full_scale(
+                                                            selected_format,
+                                                            None,
+                                                            stream.native_sample_format,
+                                                            stream.native_full_scale,
+                                                        ));
+                                                    }
+                                                    if selected_format == IqSampleFormat::I16 {
+                                                        let mut full_scale = stream
+                                                            .full_scale
+                                                            .unwrap_or_else(|| {
+                                                                effective_full_scale(
+                                                                    selected_format,
+                                                                    None,
+                                                                    stream.native_sample_format,
+                                                                    stream.native_full_scale,
+                                                                )
+                                                            });
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Full scale:");
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut full_scale,
+                                                                    )
+                                                                    .speed(1.0)
+                                                                    .range(1.0..=1.0e9),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                stream.full_scale =
+                                                                    Some(full_scale);
+                                                            }
+                                                        })
+                                                        .response
+                                                        .on_hover_text(
+                                                            "Normalization full scale for i16 samples \
+                                                             (32768 for 16-bit, 2048 for 12-bit, \
+                                                             512 for 10-bit).",
+                                                        );
+                                                    }
+                                                    if let Some(native) = native_format {
+                                                        ui.small(format!(
+                                                            "Native format: {}",
+                                                            native.as_str()
+                                                        ));
+                                                    }
+
                                                     let frequency_range =
                                                         stream.frequency_min..=stream.frequency_max;
                                                     let sample_rate_range = stream.sample_rate_min
@@ -1057,6 +1836,7 @@ impl eframe::App for SdrApp {
                                                             ui.add(sdr::ui::frequency_drag_value(
                                                                 frequency,
                                                                 frequency_range,
+                                                                None,
                                                             ));
                                                         });
                                                         ui.label(sdr::format::format_freq_fixed(
@@ -1079,6 +1859,7 @@ impl eframe::App for SdrApp {
                                                             ui.add(sdr::ui::frequency_drag_value(
                                                                 sample_rate,
                                                                 sample_rate_range,
+                                                                None,
                                                             ));
                                                         });
                                                         ui.label(format!(
@@ -1100,6 +1881,7 @@ impl eframe::App for SdrApp {
                                                             ui.add(sdr::ui::frequency_drag_value(
                                                                 bandwidth,
                                                                 bandwidth_range,
+                                                                None,
                                                             ));
                                                         });
                                                         ui.label(sdr::format::format_freq_fixed(
@@ -1135,32 +1917,17 @@ impl eframe::App for SdrApp {
                                                         }
                                                     }
 
-                                                    // Peak meter
-                                                    // TODO: fix by moving into hardware
-                                                    /*
-                                                    let mut peak = None;
-                                                    for active_stream in
-                                                        self.stream_history.active_streams.values()
-                                                    {
-                                                        if &active_stream.descriptor.device_id
-                                                            == device_id
-                                                            && active_stream.descriptor.stream_index
-                                                                == stream_index
-                                                        {
-                                                            peak = Some((
-                                                                active_stream.peak,
-                                                                active_stream.overload,
-                                                            ));
-                                                        }
+                                                    if stream.active {
+                                                        ui.separator();
+                                                        let reading = stream_meter_readings
+                                                            .iter()
+                                                            .find(|(reading_device, reading_stream, _)| {
+                                                                reading_device == device_id
+                                                                    && *reading_stream == stream_index
+                                                            })
+                                                            .and_then(|(_, _, reading)| *reading);
+                                                        receive_meter_ui(ui, reading);
                                                     }
-                                                    if let Some((peak, overload)) = peak {
-                                                        ui.label(format!(
-                                                            "Peak: {:.1} dBFS {}",
-                                                            20. * peak.log10(),
-                                                            if overload { "O" } else { "" }
-                                                        ));
-                                                    }
-                                                    */
                                                 },
                                             );
                                         }
@@ -1177,6 +1944,8 @@ impl eframe::App for SdrApp {
                 });
             });
 
+        let mut document_edited = false;
+
         egui::Panel::right("right_sidebar")
             .default_size(450.0)
             .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
@@ -1184,26 +1953,27 @@ impl eframe::App for SdrApp {
                 let Self {
                     core,
                     processor_graphics,
-                    delete_confirmation_processor,
                     ..
                 } = self;
                 let analysis = core.analysis.as_mut().expect("GUI core has analysis");
                 let document_epoch = core.document_epoch;
+                let continuous_start_time = core.loop_enabled.then_some(core.playhead);
                 let changed = processor_graphics.ui(
                     ui,
                     &mut core.document,
                     analysis,
                     dt,
-                    delete_confirmation_processor,
                     document_epoch,
+                    continuous_start_time,
                 );
-                apply_gui_document_change(core, changed);
+                document_edited |= changed;
             });
 
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
             self.document_memory_status_ui(ui);
         });
 
+        let mut pending_convert = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
             let mut scroll_to_playhead = false;
@@ -1374,28 +2144,13 @@ impl eframe::App for SdrApp {
 
                     if ui
                         .add_sized(button_size, loop_button)
-                        .on_hover_text("Loop")
+                        .on_hover_text("Continuous")
                         .clicked()
                     {
-                        // Toggle loop (only when not playing/recording)
+                        // Toggle continuous mode (only when not playing/recording)
                         self.core.loop_enabled = !self.core.loop_enabled;
                     }
                 });
-
-                ui.separator();
-                let clip_settings_enabled = !self.document_graphics.selected.is_empty();
-                if ui
-                    .add_enabled(
-                        clip_settings_enabled,
-                        egui::Button::new("Spectrogram settings..."),
-                    )
-                    .on_disabled_hover_text(
-                        "Select one or more clips to edit their spectrogram settings.",
-                    )
-                    .clicked()
-                {
-                    self.clip_settings_window_open = true;
-                }
             });
 
             let playback_enabled = self.core.playback_state.is_some();
@@ -1415,6 +2170,8 @@ impl eframe::App for SdrApp {
                 ..
             } = self;
             let analysis = core.analysis.as_mut().expect("GUI core has analysis");
+            let clipboard_has_clips = !core.clipboard.is_empty();
+            let continuous_start_time = core.loop_enabled.then_some(core.playhead);
             let canvas_output = self::ui::canvas::ui(
                 ui,
                 &mut core.viewport,
@@ -1431,16 +2188,36 @@ impl eframe::App for SdrApp {
                 scroll_to_playhead,
                 processor_graphics,
                 core.document_epoch,
+                clipboard_has_clips,
+                continuous_start_time,
             );
             core.note_viewport_canvas_size(
                 canvas_output.figure_size.x,
                 canvas_output.figure_size.y,
             );
-            apply_gui_document_change(core, canvas_output.document_changed);
+            document_edited |= canvas_output.document_changed;
+            if let Some(action) = canvas_output.clipboard_action {
+                document_edited |= apply_clipboard_action(core, document_graphics, &ctx, action);
+            }
             if canvas_output.open_clip_settings {
                 *clip_settings_window_open = true;
             }
+            if let Some(prefill) = canvas_output.open_convert {
+                pending_convert = Some(prefill);
+            }
         });
+
+        if let Some(prefill) = pending_convert {
+            self.open_convert_dialog(prefill);
+        }
+
+        if document_edited {
+            // `process` refreshed `prev_document` after the menu shortcuts and
+            // before these panel edits, so it holds the exact pre-edit state.
+            // Reusing it avoids cloning the whole document on every idle frame.
+            let before = self.document_graphics.prev_document.clone();
+            apply_gui_document_change(&mut self.core, before, true);
+        }
 
         // The clip settings overlay belongs to the canvas; show it after the
         // panel so it floats above the clip content.
@@ -1449,6 +2226,7 @@ impl eframe::App for SdrApp {
             .limits()
             .max_storage_buffer_binding_size;
         self.clip_settings_window(&ctx, max_storage_buffer_binding_size);
+        self.convert_dialog_window(&ctx, max_storage_buffer_binding_size);
 
         // Document switch refusal modal
         if let Some(message) = self.document_switch_error.clone() {
@@ -1464,14 +2242,25 @@ impl eframe::App for SdrApp {
                 });
         }
 
-        // Loop mode confirmation modal
+        // Continuous mode confirmation modal
         if let Some(pending_action) = self.loop_confirmation_pending.clone() {
-            egui::Window::new("Enable Loop Mode")
+            egui::Window::new("Enable Continuous Mode")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
-                    ui.label("Loop mode will clear all existing content.");
+                    match pending_action {
+                        PendingLoopAction::Record => {
+                            ui.label(
+                                "Continuous recording will clear all clips and processors assigned \
+                                 to specific clips. Processors assigned to all matching clips \
+                                 are kept.",
+                            );
+                        }
+                        PendingLoopAction::Play => {
+                            ui.label("Continuous mode will clear all existing content.");
+                        }
+                    }
                     ui.label("Do you want to proceed?");
                     ui.add_space(10.0);
 
@@ -1481,33 +2270,36 @@ impl eframe::App for SdrApp {
                         }
 
                         if ui.button("Yes").clicked() {
-                            // Clear document and reset playhead
-                            match self.core.new_document() {
-                                Ok(()) => {
+                            match pending_action {
+                                PendingLoopAction::Record => {
+                                    self.core.clear_clips_for_loop_recording();
                                     self.reset_document_ui();
-                                    self.core.playhead = 0.0;
-
-                                    // Start playback/recording with loop enabled
-                                    self.core.playback_state = match pending_action {
-                                        PendingLoopAction::Play => Some(PlaybackState {
-                                            r#loop: true,
-                                            action: PlaybackAction::Play,
-                                        }),
-                                        PendingLoopAction::Record => {
-                                            let recording_id = self.core.start_recording();
-                                            Some(PlaybackState {
-                                                r#loop: true,
-                                                action: PlaybackAction::Record(recording_id),
-                                            })
-                                        }
-                                    };
-
+                                    let recording_id = self.core.start_recording();
+                                    self.core.playback_state = Some(PlaybackState {
+                                        r#loop: true,
+                                        action: PlaybackAction::Record(recording_id),
+                                    });
                                     self.loop_confirmation_pending = None;
                                 }
-                                Err(error) => {
-                                    self.document_switch_error = Some(format!(
-                                        "Cannot clear the document while recording: {error:?}"
-                                    ));
+                                PendingLoopAction::Play => {
+                                    // Clear document and reset playhead
+                                    match self.core.new_document() {
+                                        Ok(()) => {
+                                            self.reset_document_ui();
+                                            self.core.playhead = 0.0;
+                                            self.core.playback_state = Some(PlaybackState {
+                                                r#loop: true,
+                                                action: PlaybackAction::Play,
+                                            });
+                                            self.loop_confirmation_pending = None;
+                                        }
+                                        Err(error) => {
+                                            self.document_switch_error = Some(format!(
+                                                "Cannot clear the document while recording: \
+                                                 {error:?}"
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1515,31 +2307,31 @@ impl eframe::App for SdrApp {
                 });
         }
 
-        // Delete confirmation modal
-        if let Some((processor_id, processor_name)) = self.delete_confirmation_processor.clone() {
-            egui::Window::new("Delete Processor")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(&ctx, |ui| {
-                    ui.label(format!(
-                        "Are you sure you want to delete '{}'?",
-                        processor_name
-                    ));
-                    ui.add_space(10.0);
-
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.delete_confirmation_processor = None;
-                        }
-
-                        if ui.button("Delete").clicked() {
-                            self.core.remove_processor(processor_id);
-                            self.delete_confirmation_processor = None;
-                        }
-                    });
-                });
-        }
+        let clips = &self.core.document.document.clips;
+        self.core.selected_clips = self
+            .document_graphics
+            .selected
+            .iter()
+            .copied()
+            .filter(|clip_id| clips.contains_key(clip_id))
+            .collect();
+        self.core.convert_dialog_state = match &self.convert_dialog {
+            None => serde_json::json!({ "open": false }),
+            Some(dialog) => serde_json::json!({
+                "open": true,
+                "clip_id": dialog.clip_id,
+                "time_start": dialog.time_start,
+                "time_end": dialog.time_end,
+                "frequency_low": dialog.frequency_low,
+                "frequency_high": dialog.frequency_high,
+                "stft_size": dialog.stft_size,
+                "datatype": dialog.datatype.as_str(),
+                "full_scale": dialog.full_scale,
+                "keep_original": dialog.keep_original,
+                "error": dialog.error,
+            }),
+        };
+        reconcile_clipboard_output(&ctx, &mut self.core);
     }
 }
 
@@ -1548,18 +2340,18 @@ impl eframe::App for SdrApp {
 fn reset_gui_document_state(
     document_graphics: &mut DocumentGraphics,
     processor_graphics: &mut ProcessorGraphics,
-    delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     clip_settings_window_open: &mut bool,
+    convert_dialog: &mut Option<ConvertDialogState>,
     document_switch_error: &mut Option<String>,
 ) {
-    *document_graphics = DocumentGraphics::new();
+    document_graphics.reset_document_state();
     *processor_graphics = ProcessorGraphics::new();
-    *delete_confirmation_processor = None;
     *loop_confirmation_pending = None;
     *clip_settings_error = None;
     *clip_settings_window_open = false;
+    *convert_dialog = None;
     *document_switch_error = None;
 }
 
@@ -1574,10 +2366,10 @@ fn sync_document_epoch(
     seen_document_epoch: &mut u64,
     document_graphics: &mut DocumentGraphics,
     processor_graphics: &mut ProcessorGraphics,
-    delete_confirmation_processor: &mut Option<(ProcessorId, String)>,
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_error: &mut Option<String>,
     clip_settings_window_open: &mut bool,
+    convert_dialog: &mut Option<ConvertDialogState>,
     document_switch_error: &mut Option<String>,
 ) -> bool {
     if *seen_document_epoch == document_epoch {
@@ -1587,10 +2379,10 @@ fn sync_document_epoch(
     reset_gui_document_state(
         document_graphics,
         processor_graphics,
-        delete_confirmation_processor,
         loop_confirmation_pending,
         clip_settings_error,
         clip_settings_window_open,
+        convert_dialog,
         document_switch_error,
     );
     true
@@ -1637,10 +2429,10 @@ mod tests {
         document_graphics.hovered.insert(9);
         document_graphics.draw_order.push(7);
         let mut processor_graphics = ProcessorGraphics::new();
-        let mut delete_confirmation = Some((3, "Old".to_string()));
         let mut loop_confirmation = Some(PendingLoopAction::Play);
         let mut clip_settings_error = Some("old error".to_string());
         let mut clip_settings_window_open = true;
+        let mut convert_dialog = None;
         let mut document_switch_error = Some("old switch error".to_string());
 
         let mut seen_document_epoch = seen_epoch;
@@ -1649,10 +2441,10 @@ mod tests {
             &mut seen_document_epoch,
             &mut document_graphics,
             &mut processor_graphics,
-            &mut delete_confirmation,
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut clip_settings_window_open,
+            &mut convert_dialog,
             &mut document_switch_error,
         ));
         assert_eq!(seen_document_epoch, core.document_epoch);
@@ -1660,7 +2452,6 @@ mod tests {
         assert!(document_graphics.selected.is_empty());
         assert!(document_graphics.hovered.is_empty());
         assert!(document_graphics.draw_order.is_empty());
-        assert!(delete_confirmation.is_none());
         assert!(loop_confirmation.is_none());
         assert!(clip_settings_error.is_none());
         assert!(!clip_settings_window_open);
@@ -1672,10 +2463,10 @@ mod tests {
             &mut seen_document_epoch,
             &mut document_graphics,
             &mut processor_graphics,
-            &mut delete_confirmation,
             &mut loop_confirmation,
             &mut clip_settings_error,
             &mut clip_settings_window_open,
+            &mut convert_dialog,
             &mut document_switch_error,
         ));
 
@@ -1699,17 +2490,13 @@ mod tests {
             bands_info,
             channels: ChannelPlanCatalog::system(),
             loop_confirmation_pending: None,
-            delete_confirmation_processor: None,
             preferences_window_open: false,
-            preferences_bin_width_text: preferences_text(
-                preferences.spectrogram.target_bin_width_hz,
-            ),
-            preferences_memory_text: preferences_text(
-                preferences.spectrogram.target_memory_mb_per_s_per_msps,
-            ),
-            preferences_error: None,
+            preferences_bin_width_hz: preferences.spectrogram.target_bin_width_hz,
+            preferences_averaging_count: preferences.spectrogram.averaging_count,
             clip_settings_error: None,
             clip_settings_window_open: false,
+            convert_dialog: None,
+            seen_selection_revision: 0,
             document_switch_error: None,
         }
     }
@@ -1741,12 +2528,11 @@ mod tests {
         let seen_epoch = app.seen_document_epoch;
 
         // Seed every stale per-document field the reset must clear: a canvas
-        // selection and draw order, a pending delete confirmation and loop
-        // action, and an open clip-settings overlay with its error.
+        // selection and draw order, a pending loop action, and an open
+        // clip-settings overlay with its error.
         app.document_graphics.selected.insert(7);
         app.document_graphics.hovered.insert(9);
         app.document_graphics.draw_order.push(7);
-        app.delete_confirmation_processor = Some((3, "Old".to_string()));
         app.loop_confirmation_pending = Some(PendingLoopAction::Play);
         app.clip_settings_error = Some("old error".to_string());
         app.clip_settings_window_open = true;
@@ -1768,7 +2554,6 @@ mod tests {
         assert!(app.document_graphics.selected.is_empty());
         assert!(app.document_graphics.hovered.is_empty());
         assert!(app.document_graphics.draw_order.is_empty());
-        assert!(app.delete_confirmation_processor.is_none());
         assert!(app.loop_confirmation_pending.is_none());
         assert!(app.clip_settings_error.is_none());
         assert!(!app.clip_settings_window_open);
@@ -1874,7 +2659,7 @@ mod tests {
         insert_clip(&mut core, 0, descriptor);
         core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let selection = BTreeSet::from([0]);
         let generation = core.generation;
@@ -1903,7 +2688,7 @@ mod tests {
         insert_clip(&mut core, 0, descriptor);
         core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
             target_bin_width: 100.0,
-            target_megabytes_per_second_per_msps: 1.0,
+            averaging_count: 8,
         };
         let selection = BTreeSet::from([0]);
         let generation = core.generation;
@@ -1929,13 +2714,16 @@ mod tests {
         let generation = core.generation;
 
         // A no-op GUI frame must not invalidate MCP clients.
-        apply_gui_document_change(&mut core, false);
+        let before = core.document.document.clone();
+        apply_gui_document_change(&mut core, before, false);
         assert_eq!(core.generation, generation);
 
         // The real widgets report a structural edit as `true`; main owns the
-        // bump and must advance exactly once.
-        apply_gui_document_change(&mut core, true);
+        // snapshot, bump, and must advance exactly once.
+        let before = core.document.document.clone();
+        apply_gui_document_change(&mut core, before, true);
         assert_eq!(core.generation, generation + 1);
+        assert!(core.can_undo());
 
         let stale = core.execute(CoreCommand::DocumentDeleteClips {
             clip_ids: vec![0],

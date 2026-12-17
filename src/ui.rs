@@ -1,12 +1,13 @@
 use crate::format::{
-    duration_unit_scale, format_duration_compact, format_freq_compact, format_frequency_delta,
-    frequency_unit_scale, parse_duration, parse_frequency, parse_frequency_delta,
+    duration_unit_scale, format_duration_compact, format_duration_significant, format_freq_compact,
+    format_freq_significant, format_frequency_delta, frequency_unit_scale, parse_duration,
+    parse_frequency, parse_frequency_delta, round_to_significant_figures, significant_figure_step,
 };
 
 /// Fraction of the currently displayed frequency unit moved per logical pixel
-/// of drag. At 0.01, roughly 100 px moves one displayed unit, and the step
+/// of drag. At 0.1, roughly 10 px moves one displayed unit, and the step
 /// scales by 1000x as the displayed prefix changes.
-pub const FREQUENCY_DRAG_UNIT_FRACTION: f64 = 0.01;
+pub const FREQUENCY_DRAG_UNIT_FRACTION: f64 = 0.1;
 
 /// A unit-aware frequency entry widget for a value stored in Hz.
 ///
@@ -15,18 +16,33 @@ pub const FREQUENCY_DRAG_UNIT_FRACTION: f64 = 0.01;
 /// input accepts unit suffixes such as `1090M`, `1.09 GHz`, or `500k` and
 /// rejects negative, malformed, and non-finite values without changing the
 /// committed value. The drag step is derived from the displayed unit, so it
-/// changes by 1000x between Hz/kHz/MHz/GHz.
+/// changes by 1000x between Hz/kHz/MHz/GHz. When `sig_figs` is set, display,
+/// typed input, committed values, and drag steps are rounded to that many
+/// significant figures.
 pub fn frequency_drag_value<'a>(
     value: &'a mut f64,
     range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
 ) -> egui::DragValue<'a> {
-    let speed = frequency_drag_speed(*value);
-    egui::DragValue::new(value)
-        .range(range)
-        .speed(speed)
-        .max_decimals(3)
-        .custom_formatter(|value, _| format_freq_compact(value))
-        .custom_parser(parse_frequency)
+    let speed = match sig_figs {
+        Some(sig_figs) => significant_figure_step(*value, sig_figs) * FREQUENCY_DRAG_UNIT_FRACTION,
+        None => frequency_drag_speed(*value),
+    };
+    build_value_drag(
+        value,
+        range,
+        sig_figs,
+        speed,
+        format_frequency_drag_value,
+        parse_frequency,
+    )
+}
+
+fn format_frequency_drag_value(value: f64, sig_figs: Option<u8>) -> String {
+    match sig_figs {
+        Some(sig_figs) => format_freq_significant(value, sig_figs),
+        None => format_freq_compact(value),
+    }
 }
 
 /// Drag speed in Hz per logical pixel for a frequency stored in `freq` Hz.
@@ -57,7 +73,290 @@ pub fn frequency_delta_drag_speed(delta: f64) -> f64 {
 }
 
 /// Fraction of the displayed time unit moved per logical pixel of drag.
-pub const DURATION_DRAG_UNIT_FRACTION: f64 = 0.01;
+pub const DURATION_DRAG_UNIT_FRACTION: f64 = 0.1;
+
+/// A unit-aware duration entry widget for a value stored in seconds.
+///
+/// The committed value is shown through the shared compact formatter, which
+/// switches between milliseconds and seconds. Typed input accepts both with a
+/// `ms`/`msec`/`s`/`sec` suffix or a bare number in seconds and rejects
+/// negative, malformed, and non-finite values without changing the committed
+/// value. The drag step is derived from the displayed unit. When `sig_figs` is
+/// set, display, typed input, committed values, and drag steps are rounded to
+/// that many significant figures.
+pub fn duration_drag_value<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+) -> egui::DragValue<'a> {
+    let speed = match sig_figs {
+        Some(sig_figs) => significant_figure_step(*value, sig_figs) * DURATION_DRAG_UNIT_FRACTION,
+        None => duration_drag_speed(*value),
+    };
+    build_value_drag(
+        value,
+        range,
+        sig_figs,
+        speed,
+        format_duration_drag_value,
+        parse_positive_duration,
+    )
+}
+
+fn format_duration_drag_value(value: f64, sig_figs: Option<u8>) -> String {
+    match sig_figs {
+        Some(sig_figs) => format_duration_significant(value, sig_figs),
+        None => format_duration_compact(value),
+    }
+}
+
+fn build_value_drag<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    speed: f64,
+    format: fn(f64, Option<u8>) -> String,
+    parse: fn(&str) -> Option<f64>,
+) -> egui::DragValue<'a> {
+    let min = *range.start();
+    let max = *range.end();
+    egui::DragValue::from_get_set(move |new_value| {
+        if let Some(mut new_value) = new_value {
+            if let Some(sig_figs) = sig_figs {
+                new_value = round_to_significant_figures(new_value, sig_figs);
+            }
+            *value = new_value.clamp(min, max);
+        }
+        *value
+    })
+    .range(range)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| format(value, sig_figs))
+    .custom_parser(move |text| {
+        let parsed = parse(text)?;
+        Some(match sig_figs {
+            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
+            None => parsed,
+        })
+    })
+}
+
+fn parse_positive_duration(input: &str) -> Option<f64> {
+    parse_duration(input).filter(|value| *value >= 0.0)
+}
+
+/// Drag speed in seconds per logical pixel for a positive duration.
+pub fn duration_drag_speed(duration: f64) -> f64 {
+    duration_unit_scale(duration.abs()) * DURATION_DRAG_UNIT_FRACTION
+}
+
+/// A unit-aware optional duration entry widget for a value stored in seconds.
+///
+/// `None` displays `none_text`, and deleting all text in the entry sets the
+/// value back to `None`. Typed input otherwise accepts the same `ms`/`msec`/
+/// `s`/`sec` suffixes or a bare number in seconds as [`duration_drag_value`].
+/// The drag step tracks the displayed unit; when `sig_figs` is set, display,
+/// typed input, committed values, and drag steps are rounded to that many
+/// significant figures.
+pub fn optional_duration_drag_value<'a>(
+    value: &'a mut Option<f64>,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    none_text: &'a str,
+) -> impl egui::Widget + 'a {
+    // Negative zero is reserved as the internal None sentinel. It lies at the
+    // non-negative range start, so DragValue clamping preserves it.
+    const NONE_SENTINEL: f64 = -0.0;
+    let min = *range.start();
+    let max = *range.end();
+    let none = |value: f64| value == 0.0 && value.is_sign_negative();
+    let speed = duration_drag_speed(value.unwrap_or(0.0));
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let changed_ref = std::rc::Rc::clone(&changed);
+    let drag = egui::DragValue::from_get_set(move |new_value| {
+        if let Some(mut new_value) = new_value {
+            let new_option = if none(new_value) {
+                None
+            } else {
+                if let Some(sig_figs) = sig_figs {
+                    new_value = round_to_significant_figures(new_value, sig_figs);
+                }
+                Some(new_value.clamp(min, max))
+            };
+            if *value != new_option {
+                *value = new_option;
+                changed_ref.set(true);
+            }
+        }
+        match *value {
+            Some(value) => value,
+            None => NONE_SENTINEL,
+        }
+    })
+    .range(NONE_SENTINEL..=max)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| {
+        if none(value) {
+            none_text.to_string()
+        } else {
+            format_duration_drag_value(value, sig_figs)
+        }
+    })
+    .custom_parser(move |text| {
+        if text.trim().is_empty() {
+            return Some(NONE_SENTINEL);
+        }
+        let parsed = parse_positive_duration(text)?;
+        Some(match sig_figs {
+            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
+            None => parsed,
+        })
+    });
+    OptionalDurationWidget { drag, changed }
+}
+
+struct OptionalDurationWidget<'a> {
+    drag: egui::DragValue<'a>,
+    changed: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl egui::Widget for OptionalDurationWidget<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let mut response = ui.add(self.drag);
+        if self.changed.get() {
+            response.mark_changed();
+        }
+        response
+    }
+}
+
+/// A signed, unit-aware optional time entry widget for a value stored in
+/// seconds. `None` displays `none_text`; deleting all text clears the value.
+/// Typed input accepts the same signed durations as
+/// [`duration_delta_drag_value`].
+pub fn optional_time_drag_value<'a>(
+    value: &'a mut Option<f64>,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    none_text: &'a str,
+) -> impl egui::Widget + 'a {
+    const NONE_SENTINEL: f64 = -0.0;
+    let min = *range.start();
+    let max = *range.end();
+    let none = |value: f64| value == 0.0 && value.is_sign_negative();
+    let speed = duration_drag_speed(value.unwrap_or(0.0));
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let changed_ref = std::rc::Rc::clone(&changed);
+    let drag = egui::DragValue::from_get_set(move |new_value| {
+        if let Some(mut new_value) = new_value {
+            let new_option = if none(new_value) {
+                None
+            } else {
+                if let Some(sig_figs) = sig_figs {
+                    new_value = round_to_significant_figures(new_value, sig_figs);
+                }
+                Some(new_value.clamp(min, max))
+            };
+            if *value != new_option {
+                *value = new_option;
+                changed_ref.set(true);
+            }
+        }
+        match *value {
+            Some(value) => value,
+            None => NONE_SENTINEL,
+        }
+    })
+    .range(min..=max)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| {
+        if none(value) {
+            none_text.to_string()
+        } else {
+            format_duration_drag_value(value, sig_figs)
+        }
+    })
+    .custom_parser(move |text| {
+        if text.trim().is_empty() {
+            return Some(NONE_SENTINEL);
+        }
+        let parsed = parse_duration(text)?;
+        Some(match sig_figs {
+            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
+            None => parsed,
+        })
+    });
+    OptionalDurationWidget { drag, changed }
+}
+
+/// A unit-aware optional frequency entry widget for a value stored in Hz.
+///
+/// `None` displays `none_text`, and deleting all text in the entry sets the
+/// value back to `None`. Typed input otherwise accepts the same unit suffixes
+/// as [`frequency_drag_value`]. The drag step tracks the displayed unit.
+pub fn optional_frequency_drag_value<'a>(
+    value: &'a mut Option<f64>,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    none_text: &'a str,
+) -> impl egui::Widget + 'a {
+    const NONE_SENTINEL: f64 = -0.0;
+    let min = *range.start();
+    let max = *range.end();
+    let none = |value: f64| value == 0.0 && value.is_sign_negative();
+    let speed = match sig_figs {
+        Some(sig_figs) => {
+            significant_figure_step(value.unwrap_or(0.0), sig_figs) * FREQUENCY_DRAG_UNIT_FRACTION
+        }
+        None => frequency_drag_speed(value.unwrap_or(0.0)),
+    };
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let changed_ref = std::rc::Rc::clone(&changed);
+    let drag = egui::DragValue::from_get_set(move |new_value| {
+        if let Some(mut new_value) = new_value {
+            let new_option = if none(new_value) {
+                None
+            } else {
+                if let Some(sig_figs) = sig_figs {
+                    new_value = round_to_significant_figures(new_value, sig_figs);
+                }
+                Some(new_value.clamp(min.max(0.0), max))
+            };
+            if *value != new_option {
+                *value = new_option;
+                changed_ref.set(true);
+            }
+        }
+        match *value {
+            Some(value) => value,
+            None => NONE_SENTINEL,
+        }
+    })
+    .range(NONE_SENTINEL..=max)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| {
+        if none(value) {
+            none_text.to_string()
+        } else {
+            format_frequency_drag_value(value, sig_figs)
+        }
+    })
+    .custom_parser(move |text| {
+        if text.trim().is_empty() {
+            return Some(NONE_SENTINEL);
+        }
+        let parsed = parse_frequency(text)?;
+        Some(match sig_figs {
+            Some(sig_figs) => round_to_significant_figures(parsed, sig_figs),
+            None => parsed,
+        })
+    });
+    OptionalDurationWidget { drag, changed }
+}
 
 /// A signed, unit-aware duration delta widget for a value stored in seconds.
 ///
@@ -81,7 +380,7 @@ pub fn duration_delta_drag_speed(delta: f64) -> f64 {
 pub fn paint_elided_text(
     painter: &egui::Painter,
     rect: egui::Rect,
-    text: String,
+    text: &str,
     font_id: egui::FontId,
     color: egui::Color32,
     centered: bool,
@@ -89,7 +388,7 @@ pub fn paint_elided_text(
 ) {
     let rect_width = if rotated { rect.height() } else { rect.width() };
 
-    let galley = painter.layout_no_wrap(text.clone(), font_id.clone(), color);
+    let galley = painter.layout_no_wrap(text.to_owned(), font_id.clone(), color);
     let text_width = galley.rect.width();
 
     let galley = if text_width > rect_width {
@@ -98,16 +397,34 @@ pub fn paint_elided_text(
         let available_width = rect_width - ellipsis_width;
 
         if available_width > 0.0 {
-            let mut truncated_text = text.clone();
-            while !truncated_text.is_empty() {
-                let test_galley =
-                    painter.layout_no_wrap(truncated_text.clone(), font_id.clone(), color);
-                if test_galley.rect.width() <= available_width {
-                    break;
+            // Width grows with prefix length, so binary-search the longest
+            // prefix that fits instead of re-laying out every character count.
+            let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+            let mut low = 0usize;
+            let mut high = boundaries.len();
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                let end = if mid == boundaries.len() {
+                    text.len()
+                } else {
+                    boundaries[mid]
+                };
+                let width = painter
+                    .layout_no_wrap(text[..end].to_owned(), font_id.clone(), color)
+                    .rect
+                    .width();
+                if width <= available_width {
+                    low = mid;
+                } else {
+                    high = mid - 1;
                 }
-                truncated_text.pop();
             }
-            let combined = format!("{}...", truncated_text);
+            let end = if low == boundaries.len() {
+                text.len()
+            } else {
+                boundaries[low]
+            };
+            let combined = format!("{}...", &text[..end]);
             let final_galley = painter.layout_no_wrap(combined, font_id, color);
             Some(final_galley)
         } else {
@@ -287,7 +604,7 @@ mod tests {
         let mhz = frequency_drag_speed(20_000_000.0);
         let ghz = frequency_drag_speed(20_000_000_000.0);
 
-        assert_eq!(hz, 0.01);
+        assert_eq!(hz, FREQUENCY_DRAG_UNIT_FRACTION);
         assert!((khz / hz - 1e3).abs() < 1e-9);
         assert!((mhz / khz - 1e3).abs() < 1e-9);
         assert!((ghz / mhz - 1e3).abs() < 1e-9);
