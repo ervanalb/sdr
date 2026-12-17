@@ -63,10 +63,7 @@ use num_complex::Complex;
 use crate::error::{Error, Result};
 use crate::slice::TypedBufferSlice;
 
-use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
-
-/// Bytes per `f32` output element.
-const F32_BYTES: u64 = 4;
+use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
 /// A complex-magnitude AM demodulator.
 ///
@@ -78,9 +75,8 @@ pub struct AmDemodulator {
     bind_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
 
-    buffer_alignment: u64,
+    bind: shared::BindLimits,
     max_workgroups: u32,
-    max_binding_size: u64,
 }
 
 impl AmDemodulator {
@@ -110,9 +106,8 @@ impl AmDemodulator {
         Ok(Self {
             bind_layout,
             pipeline,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_workgroups: limits.max_workgroups,
-            max_binding_size: limits.max_binding_size,
         })
     }
 
@@ -180,8 +175,8 @@ impl AmDemodulator {
                 what: "output byte length",
             })?;
 
-        self.check_bindable("input", &input, input_bytes)?;
-        self.check_bindable("output", &output, output_bytes)?;
+        self.bind.check("input", &input, input_bytes)?;
+        self.bind.check("output", &output, output_bytes)?;
 
         let workgroups = elements.div_ceil(u64::from(WORKGROUP_SIZE));
         let (x, y) = shared::split_dispatch(workgroups, self.max_workgroups)?;
@@ -219,21 +214,6 @@ impl AmDemodulator {
         }
         Ok(())
     }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
-    }
 }
 
 /// WGSL for complex magnitude.
@@ -268,27 +248,8 @@ fn main(
 mod tests {
     use super::*;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "am shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "am shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn generated_shaders_validate() {
-        validate(&demod_shader());
+        crate::processors::shared::validate_wgsl(&demod_shader());
     }
 }

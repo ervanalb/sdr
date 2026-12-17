@@ -108,10 +108,7 @@ use crate::fft::{BluesteinPlan, FftDirection};
 use crate::kernels::CMUL_WGSL;
 use crate::slice::TypedBufferSlice;
 
-use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
-
-/// Bytes per real `f32` sample.
-const F32_BYTES: u64 = 4;
+use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
 /// A complex-to-real inverse STFT processor.
 ///
@@ -161,9 +158,8 @@ pub struct RealIstft {
     /// Number of valid samples in `remainder`.
     carry_len: u32,
 
-    buffer_alignment: u64,
+    bind: shared::BindLimits,
     max_frames: u32,
-    max_binding_size: u64,
 }
 
 /// Whether odd input rows need a `-1` phasor for coherent overlap-add.
@@ -429,9 +425,8 @@ impl RealIstft {
             overlap_active: 0,
             remainder,
             carry_len: 0,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_frames: limits.max_frames,
-            max_binding_size: limits.max_binding_size,
         })
     }
 
@@ -575,12 +570,12 @@ impl RealIstft {
                 what: "output byte length",
             })?;
 
-        self.check_bindable("input", &input, input_bytes)?;
+        self.bind.check("input", &input, input_bytes)?;
         if scratch[0].buffer() == scratch[1].buffer() {
             return Err(Error::ScratchBuffersAlias);
         }
         for (name, slice) in [("scratch[0]", &scratch[0]), ("scratch[1]", &scratch[1])] {
-            self.check_bindable(name, slice, scratch_bytes)?;
+            self.bind.check(name, slice, scratch_bytes)?;
             if !slice
                 .buffer()
                 .usage()
@@ -601,11 +596,11 @@ impl RealIstft {
             }
         }
         if expected_chunks > 0 {
-            if output.offset() % self.buffer_alignment != 0 {
+            if output.offset() % self.bind.buffer_alignment != 0 {
                 return Err(Error::MisalignedBufferSlice {
                     name: "output",
                     offset: output.offset(),
-                    alignment: self.buffer_alignment,
+                    alignment: self.bind.buffer_alignment,
                 });
             }
             if !output
@@ -801,21 +796,6 @@ impl RealIstft {
             u64::from(self.output_chunk),
         );
         Ok(())
-    }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
     }
 }
 
@@ -1029,25 +1009,6 @@ fn main(
 mod tests {
     use super::*;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "real inverse STFT shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "real inverse STFT shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn odd_row_flip_follows_band_shift_parity() {
         assert!(!flips_odd_rows(0, 0));
@@ -1065,15 +1026,24 @@ mod tests {
             let plan = BluesteinPlan::new(half as usize, FftDirection::Inverse).unwrap();
             let padded = plan.m();
             let left = half / 2;
-            validate(&prepare_shader(one_sided as u32, padded, left, 1, 3));
-            validate(&pack_shader(half, padded));
-            validate(&postprocess_shader(k, half, padded, false));
-            validate(&postprocess_shader(k, half, padded, true));
-            validate(&overlap_shader(k));
-            validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
+            crate::processors::shared::validate_wgsl(&prepare_shader(
+                one_sided as u32,
+                padded,
+                left,
+                1,
+                3,
+            ));
+            crate::processors::shared::validate_wgsl(&pack_shader(half, padded));
+            crate::processors::shared::validate_wgsl(&postprocess_shader(k, half, padded, false));
+            crate::processors::shared::validate_wgsl(&postprocess_shader(k, half, padded, true));
+            crate::processors::shared::validate_wgsl(&overlap_shader(k));
+            crate::processors::shared::validate_wgsl(&shared::bluestein_multiply_shader(
+                padded,
+                WORKGROUP_SIZE,
+            ));
 
             for stage in plan.fft_plan().stages() {
-                validate(&crate::kernels::render_plain_stage(
+                crate::processors::shared::validate_wgsl(&crate::kernels::render_plain_stage(
                     stage.radix,
                     padded,
                     WORKGROUP_SIZE,

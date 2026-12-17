@@ -206,9 +206,8 @@ pub struct Istft {
     /// report exact output sizes.
     carry_len: u32,
 
-    buffer_alignment: u64,
+    bind: shared::BindLimits,
     max_frames: u32,
-    max_binding_size: u64,
 }
 
 /// GPU and CPU state for the optional output frequency shift.
@@ -542,9 +541,8 @@ impl Istft {
             shift,
             remainder,
             carry_len: 0,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_frames: limits.max_frames,
-            max_binding_size: limits.max_binding_size,
         })
     }
 
@@ -692,12 +690,12 @@ impl Istft {
                 what: "output byte length",
             })?;
 
-        self.check_bindable("input", &input, input_bytes)?;
+        self.bind.check("input", &input, input_bytes)?;
         if scratch[0].buffer() == scratch[1].buffer() {
             return Err(Error::ScratchBuffersAlias);
         }
         for (name, slice) in [("scratch[0]", &scratch[0]), ("scratch[1]", &scratch[1])] {
-            self.check_bindable(name, slice, scratch_bytes)?;
+            self.bind.check(name, slice, scratch_bytes)?;
             if !slice
                 .buffer()
                 .usage()
@@ -720,11 +718,11 @@ impl Istft {
         if expected_chunks > 0 {
             // The output is assembled with buffer-to-buffer copies, never
             // bound to a shader, so it needs `COPY_DST` rather than `STORAGE`.
-            if output.offset() % self.buffer_alignment != 0 {
+            if output.offset() % self.bind.buffer_alignment != 0 {
                 return Err(Error::MisalignedBufferSlice {
                     name: "output",
                     offset: output.offset(),
-                    alignment: self.buffer_alignment,
+                    alignment: self.bind.buffer_alignment,
                 });
             }
             if !output
@@ -936,21 +934,6 @@ impl Istft {
         );
 
         Ok(())
-    }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
     }
 }
 
@@ -1209,25 +1192,6 @@ mod tests {
     use super::*;
     use crate::fft::BluesteinPlan;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "inverse STFT shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "inverse STFT shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn odd_row_flip_follows_dc_bin_parity() {
         // Full band: output DC maps to input DC.
@@ -1251,19 +1215,24 @@ mod tests {
             let half = k as u32 / 2;
             let left = half / 2;
             let n_bins = 1;
-            validate(&prepare_shader(k as u32, padded, left, n_bins, 3));
-            validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
-            validate(&postprocess_shader(k as u32, padded, false));
-            validate(&postprocess_shader(k as u32, padded, true));
-            validate(&overlap_shader(k as u32));
-            validate(&overlap_shader_shifted(
+            crate::processors::shared::validate_wgsl(&prepare_shader(
+                k as u32, padded, left, n_bins, 3,
+            ));
+            crate::processors::shared::validate_wgsl(&shared::bluestein_multiply_shader(
+                padded,
+                WORKGROUP_SIZE,
+            ));
+            crate::processors::shared::validate_wgsl(&postprocess_shader(k as u32, padded, false));
+            crate::processors::shared::validate_wgsl(&postprocess_shader(k as u32, padded, true));
+            crate::processors::shared::validate_wgsl(&overlap_shader(k as u32));
+            crate::processors::shared::validate_wgsl(&overlap_shader_shifted(
                 k as u32,
                 shift_phase(0.123).step,
                 shift_phase(0.123).residual,
             ));
 
             for stage in plan.fft_plan().stages() {
-                validate(&crate::kernels::render_plain_stage(
+                crate::processors::shared::validate_wgsl(&crate::kernels::render_plain_stage(
                     stage.radix,
                     padded,
                     WORKGROUP_SIZE,

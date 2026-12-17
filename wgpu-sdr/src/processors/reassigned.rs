@@ -324,10 +324,9 @@ pub struct ReassignedSpectrogram<T> {
     state_pipeline: wgpu::ComputePipeline,
     /// Workgroups in the state-update dispatch (fixed by the chunk size).
     state_workgroups: u32,
-    /// Required alignment of caller slice offsets for storage bindings.
-    buffer_alignment: u64,
+    /// Validation limits for caller buffer slices.
+    bind: shared::BindLimits,
     max_frames: u32,
-    max_binding_size: u64,
     _input: PhantomData<T>,
 }
 
@@ -471,9 +470,8 @@ impl<T> ReassignedSpectrogram<T> {
             confidence_pipeline,
             state_pipeline,
             state_workgroups: limits.state_workgroups,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_frames: limits.max_frames,
-            max_binding_size: limits.max_binding_size,
             _input: PhantomData,
         })
     }
@@ -615,8 +613,8 @@ impl<T> ReassignedSpectrogram<T> {
             what: "cell byte length",
         })?;
 
-        self.check_bindable("input", &input, input_bytes)?;
-        self.check_bindable("output", &output, required_output)?;
+        self.bind.check("input", &input, input_bytes)?;
+        self.bind.check("output", &output, required_output)?;
         let scratch_names = [
             "scratch[0]",
             "scratch[1]",
@@ -636,7 +634,7 @@ impl<T> ReassignedSpectrogram<T> {
                 cell_bytes
             };
             let name = scratch_names[index];
-            self.check_bindable(name, slice, required)?;
+            self.bind.check(name, slice, required)?;
             if slice.size() < required {
                 return Err(Error::BufferSliceTooSmall {
                     name,
@@ -902,21 +900,6 @@ impl<T> ReassignedSpectrogram<T> {
             ],
         })
     }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
-    }
 }
 
 impl ReassignedSpectrogram<f32> {
@@ -1166,25 +1149,6 @@ mod tests {
     use super::*;
     use crate::fft::FftPlan;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "reassigned shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "reassigned shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn confidence_dispatch_counts_workgroups_not_cells() {
         let maximum = 65_535;
@@ -1221,7 +1185,7 @@ mod tests {
 
             for (index, stage) in plan.stages().iter().enumerate() {
                 for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                    validate(&shared::stage_shader(
+                    crate::processors::shared::validate_wgsl(&shared::stage_shader(
                         chunk,
                         WORKGROUP_SIZE,
                         index,
@@ -1235,7 +1199,7 @@ mod tests {
             }
 
             for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                validate(&shared::stage_shader(
+                crate::processors::shared::validate_wgsl(&shared::stage_shader(
                     chunk,
                     WORKGROUP_SIZE,
                     count - 1,
@@ -1245,9 +1209,13 @@ mod tests {
                     REASSIGNED_STORE_DEFINITION,
                     "store_reassigned",
                 ));
-                validate(&shared::state_shader(chunk, WORKGROUP_SIZE, input));
+                crate::processors::shared::validate_wgsl(&shared::state_shader(
+                    chunk,
+                    WORKGROUP_SIZE,
+                    input,
+                ));
             }
-            validate(&confidence_shader(chunk));
+            crate::processors::shared::validate_wgsl(&confidence_shader(chunk));
         }
     }
 }

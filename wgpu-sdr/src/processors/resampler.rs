@@ -76,7 +76,7 @@ use wgpu::util::DeviceExt;
 use crate::error::{Error, Result};
 use crate::slice::{TypedBufferSlice, TypedElement};
 
-use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
+use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
 /// Number of input samples of history retained for interpolation.
 ///
@@ -130,7 +130,11 @@ impl Core {
             });
         }
 
-        let sample_bytes = if complex { COMPLEX_F32_BYTES } else { 4 };
+        let sample_bytes = if complex {
+            COMPLEX_F32_BYTES
+        } else {
+            F32_BYTES
+        };
         let history_bytes = u64::from(HISTORY) * sample_bytes;
         let history = std::array::from_fn(|index| {
             shared::storage_buffer(
@@ -468,9 +472,9 @@ fn encode_impl<T: TypedElement>(
         .ok_or(Error::AddressOverflow {
             what: "output byte length",
         })?;
-    check_bindable(limits, "input", &input, input_bytes)?;
+    limits.bind.check("input", &input, input_bytes)?;
     if count > 0 {
-        check_bindable(limits, "output", &output, output_bytes)?;
+        limits.bind.check("output", &output, output_bytes)?;
     }
 
     let params = core.params_buffer(device, elements as u32, count as u32);
@@ -521,7 +525,7 @@ fn flush_impl<T: TypedElement>(
         .ok_or(Error::AddressOverflow {
             what: "output byte length",
         })?;
-    check_bindable(limits, "output", &output, output_bytes)?;
+    limits.bind.check("output", &output, output_bytes)?;
     let params = core.params_buffer(device, FLUSH_ZEROS, count as u32);
     let bind = core.flush_bind_group(
         device,
@@ -538,21 +542,6 @@ fn flush_impl<T: TypedElement>(
     pass.dispatch_workgroups(x, y, 1);
     core.finished = true;
     Ok(())
-}
-
-fn check_bindable(
-    limits: &shared::KernelLimits,
-    name: &'static str,
-    slice: &wgpu::BufferSlice<'_>,
-    bound_size: u64,
-) -> Result<()> {
-    shared::check_bindable(
-        name,
-        slice,
-        bound_size,
-        limits.buffer_alignment,
-        limits.max_binding_size,
-    )
 }
 
 /// Lay out the 1D output index across the two dispatch dimensions.
@@ -663,30 +652,11 @@ fn main(
 mod tests {
     use super::*;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "resampler shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "resampler shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn generated_shaders_validate() {
         for rate in [0.1f32, 0.5, 1.0, 1.3, 2.5, 100.0] {
-            validate(&resample_shader(true, rate));
-            validate(&resample_shader(false, rate));
+            crate::processors::shared::validate_wgsl(&resample_shader(true, rate));
+            crate::processors::shared::validate_wgsl(&resample_shader(false, rate));
         }
     }
 }

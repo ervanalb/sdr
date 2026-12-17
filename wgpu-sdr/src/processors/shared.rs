@@ -19,6 +19,9 @@ use crate::kernels::{
 };
 use crate::slice::TypedElement;
 
+/// Bytes per real `f32` element.
+pub(crate) const F32_BYTES: u64 = core::mem::size_of::<f32>() as u64;
+
 /// Bytes per complex `f32` sample.
 pub(crate) const COMPLEX_F32_BYTES: u64 = <Complex<f32> as TypedElement>::BYTE_SIZE;
 
@@ -185,15 +188,64 @@ pub(crate) fn plan(chunk_size: usize) -> Result<(u32, FftPlan)> {
     Ok((chunk_size, plan))
 }
 
+/// Device limits applied when validating caller buffer slices.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BindLimits {
+    /// Required alignment of caller slice offsets for storage bindings.
+    pub(crate) buffer_alignment: u64,
+    /// Largest storage-buffer binding the device accepts.
+    pub(crate) max_binding_size: u64,
+}
+
+impl BindLimits {
+    /// Build slice binding limits from raw alignment and binding-size limits.
+    pub(crate) fn new(buffer_alignment: u64, max_binding_size: u64) -> Self {
+        Self {
+            buffer_alignment,
+            max_binding_size,
+        }
+    }
+
+    /// Validate a slice's alignment, usage, and binding size.
+    pub(crate) fn check(
+        &self,
+        name: &'static str,
+        slice: &wgpu::BufferSlice<'_>,
+        bound_size: u64,
+    ) -> Result<()> {
+        if slice.offset() % self.buffer_alignment != 0 {
+            return Err(Error::MisalignedBufferSlice {
+                name,
+                offset: slice.offset(),
+                alignment: self.buffer_alignment,
+            });
+        }
+        let usage = slice.buffer().usage();
+        if !usage.contains(wgpu::BufferUsages::STORAGE) {
+            return Err(Error::MissingBufferUsage {
+                name,
+                required: wgpu::BufferUsages::STORAGE,
+                actual: usage,
+            });
+        }
+        if bound_size > self.max_binding_size {
+            return Err(Error::BufferTooLarge {
+                name,
+                size: bound_size,
+                maximum: self.max_binding_size,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Device limits a processor needs at construction time.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DeviceLimits {
-    /// Required alignment of caller slice offsets for storage bindings.
-    pub(crate) buffer_alignment: u64,
+    /// Validation limits for caller buffer slices.
+    pub(crate) bind: BindLimits,
     /// Largest number of frames a single dispatch may address.
     pub(crate) max_frames: u32,
-    /// Largest storage-buffer binding the device accepts.
-    pub(crate) max_binding_size: u64,
     /// Workgroups in the overlap-state update dispatch.
     pub(crate) state_workgroups: u32,
 }
@@ -258,9 +310,11 @@ pub(crate) fn device_limits(
     )?;
 
     Ok(DeviceLimits {
-        buffer_alignment: u64::from(limits.min_storage_buffer_offset_alignment),
+        bind: BindLimits::new(
+            u64::from(limits.min_storage_buffer_offset_alignment),
+            limits.max_storage_buffer_binding_size,
+        ),
         max_frames: limits.max_compute_workgroups_per_dimension,
-        max_binding_size: limits.max_storage_buffer_binding_size,
         state_workgroups,
     })
 }
@@ -278,12 +332,10 @@ pub(crate) fn hann_window(chunk_size: u32) -> Vec<f32> {
 /// Device limits needed by processors that do not plan an FFT.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KernelLimits {
-    /// Required alignment of caller slice offsets for storage bindings.
-    pub(crate) buffer_alignment: u64,
+    /// Validation limits for caller buffer slices.
+    pub(crate) bind: BindLimits,
     /// Largest number of workgroups a single dispatch dimension accepts.
     pub(crate) max_workgroups: u32,
-    /// Largest storage-buffer binding the device accepts.
-    pub(crate) max_binding_size: u64,
 }
 
 /// Check the device's fixed workgroup size and return the limits a simple
@@ -300,9 +352,11 @@ pub(crate) fn kernel_limits(device: &wgpu::Device) -> Result<KernelLimits> {
         });
     }
     Ok(KernelLimits {
-        buffer_alignment: u64::from(limits.min_storage_buffer_offset_alignment),
+        bind: BindLimits::new(
+            u64::from(limits.min_storage_buffer_offset_alignment),
+            limits.max_storage_buffer_binding_size,
+        ),
         max_workgroups: limits.max_compute_workgroups_per_dimension,
-        max_binding_size: limits.max_storage_buffer_binding_size,
     })
 }
 
@@ -548,39 +602,6 @@ pub(crate) fn bind_slice<'a>(slice: &wgpu::BufferSlice<'a>, size: u64) -> wgpu::
     }
 }
 
-/// Validate a slice's alignment, usage, and binding size.
-pub(crate) fn check_bindable(
-    name: &'static str,
-    slice: &wgpu::BufferSlice<'_>,
-    bound_size: u64,
-    buffer_alignment: u64,
-    max_binding_size: u64,
-) -> Result<()> {
-    if slice.offset() % buffer_alignment != 0 {
-        return Err(Error::MisalignedBufferSlice {
-            name,
-            offset: slice.offset(),
-            alignment: buffer_alignment,
-        });
-    }
-    let usage = slice.buffer().usage();
-    if !usage.contains(wgpu::BufferUsages::STORAGE) {
-        return Err(Error::MissingBufferUsage {
-            name,
-            required: wgpu::BufferUsages::STORAGE,
-            actual: usage,
-        });
-    }
-    if bound_size > max_binding_size {
-        return Err(Error::BufferTooLarge {
-            name,
-            size: bound_size,
-            maximum: max_binding_size,
-        });
-    }
-    Ok(())
-}
-
 /// One compiled FFT stage and its dispatch geometry.
 #[derive(Debug, Clone)]
 pub(crate) struct StagePipeline {
@@ -813,6 +834,28 @@ pub(crate) fn state_shader(chunk_size: u32, workgroup_size: u32, input: InputKin
         prologue: "",
         epilogue: "",
     })
+}
+
+/// Parse and validate one generated WGSL shader with naga, panicking with the
+/// shader source when parsing or validation fails.
+#[cfg(test)]
+pub(crate) fn validate_wgsl(source: &str) {
+    let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
+        panic!(
+            "shader failed to parse:\n{}\n--- source ---\n{source}",
+            err.emit_to_string(source)
+        )
+    });
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    validator.validate(&module).unwrap_or_else(|err| {
+        panic!(
+            "shader failed validation:\n{}\n--- source ---\n{source}",
+            err.emit_to_string(source)
+        )
+    });
 }
 
 #[cfg(test)]

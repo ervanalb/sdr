@@ -82,10 +82,7 @@
 use crate::error::{Error, Result};
 use crate::slice::TypedBufferSlice;
 
-use super::shared;
-
-/// Bytes per `f32` element.
-const F32_BYTES: u64 = 4;
+use super::shared::{self, F32_BYTES};
 
 /// A real-sample automatic gain control and DC removal stage.
 ///
@@ -102,8 +99,7 @@ pub struct RealGain {
     bind_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
 
-    buffer_alignment: u64,
-    max_binding_size: u64,
+    bind: shared::BindLimits,
 }
 
 impl RealGain {
@@ -179,8 +175,7 @@ impl RealGain {
             active: 0,
             bind_layout,
             pipeline,
-            buffer_alignment: limits.buffer_alignment,
-            max_binding_size: limits.max_binding_size,
+            bind: limits.bind,
         })
     }
 
@@ -253,8 +248,8 @@ impl RealGain {
                 what: "input byte length",
             })?;
 
-        self.check_bindable("input", &input, bytes)?;
-        self.check_bindable("output", &output, bytes)?;
+        self.bind.check("input", &input, bytes)?;
+        self.bind.check("output", &output, bytes)?;
 
         let input_binding = shared::bind_slice(&input, bytes);
         let output_binding = shared::bind_slice(&output, bytes);
@@ -283,21 +278,6 @@ impl RealGain {
         }
         self.active = next;
         Ok(())
-    }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
     }
 }
 
@@ -362,25 +342,6 @@ fn main() {{
 mod tests {
     use super::*;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "gain shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "gain shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn generated_shaders_validate() {
         for (up, down, dc, target) in [
@@ -388,7 +349,7 @@ mod tests {
             (1.0, 1.0, 1.0, 0.1),
             (1e7, 1e-4, 1e7, 1.0),
         ] {
-            validate(&gain_shader(
+            crate::processors::shared::validate_wgsl(&gain_shader(
                 time_constant_alpha(up),
                 time_constant_alpha(down),
                 time_constant_alpha(dc),
