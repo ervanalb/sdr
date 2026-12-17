@@ -13,7 +13,6 @@ pub mod clipboard;
 pub mod core;
 pub mod document;
 pub mod document_graphics;
-pub mod duration_ext;
 #[doc(hidden)]
 pub mod fm_perf;
 pub mod format;

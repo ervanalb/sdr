@@ -750,15 +750,6 @@ impl Core {
         })
     }
 
-    pub fn is_playing(&self) -> bool {
-        self.playback_state.as_ref().is_some_and(|state| {
-            matches!(
-                state.action,
-                PlaybackAction::Play | PlaybackAction::PlayAndRecord(_)
-            )
-        })
-    }
-
     /// Advance the document revision. Every structural edit must bump exactly
     /// once, whether it originates from a core command, the GUI, or MCP; MCP
     /// clients use the value to reject writes based on a stale document.

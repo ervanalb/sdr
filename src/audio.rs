@@ -7,12 +7,6 @@ use std::sync::{
 
 pub const SAMPLE_RATE: f64 = 48000.;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AudioError {
-    Overrun,
-    Underrun,
-}
-
 /// Failure to open an audio output stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioInitError {

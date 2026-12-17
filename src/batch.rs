@@ -15,7 +15,7 @@
 
 use crate::{
     document::ClipDescriptor,
-    hardware::{IqSampleFormat, RawIqSamples},
+    hardware::RawIqSamples,
     preferences::{DEFAULT_PROCESSING_BATCH_TARGET_MS, normalize_processing_batch_target_ms},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,14 +67,6 @@ impl IqFormat {
             IqFormat::Cs8 => 128.0,
             IqFormat::F32 => 1.0,
             IqFormat::Cs16 { full_scale_bits } => f32::from_bits(full_scale_bits),
-        }
-    }
-
-    pub fn sample_format(self) -> IqSampleFormat {
-        match self {
-            IqFormat::Cs8 => IqSampleFormat::I8,
-            IqFormat::F32 => IqSampleFormat::F32,
-            IqFormat::Cs16 { .. } => IqSampleFormat::I16,
         }
     }
 
@@ -148,20 +140,14 @@ impl BatchCadence {
     pub fn new(target_ms: f64, sample_rate: f64, quantum_samples: usize) -> Self {
         let quantum_samples = quantum_samples.max(1);
         let target_ms = normalize_processing_batch_target_ms(target_ms);
-        let target_samples = (target_ms / 1_000.0 * sample_rate).max(0.0);
-        let max_quanta = if target_samples <= 0.0 {
-            1
-        } else {
-            let quanta = (target_samples / quantum_samples as f64).ceil();
-            (quanta as usize).max(1)
-        };
+        let target_samples = cadence_target_samples(target_ms, sample_rate);
         BatchCadence {
             target_ms,
             sample_rate,
             quantum_samples,
             target_samples,
             credit_samples: target_samples,
-            max_quanta,
+            max_quanta: cadence_max_quanta(target_samples, quantum_samples),
         }
     }
 
@@ -225,15 +211,22 @@ impl BatchCadence {
             return false;
         }
         self.target_ms = target_ms;
-        self.target_samples = (target_ms / 1_000.0 * self.sample_rate).max(0.0);
+        self.target_samples = cadence_target_samples(target_ms, self.sample_rate);
         self.credit_samples = self.target_samples;
-        let quanta = if self.target_samples <= 0.0 {
-            1
-        } else {
-            ((self.target_samples / self.quantum_samples as f64).ceil() as usize).max(1)
-        };
-        self.max_quanta = quanta;
+        self.max_quanta = cadence_max_quanta(self.target_samples, self.quantum_samples);
         true
+    }
+}
+
+fn cadence_target_samples(target_ms: f64, sample_rate: f64) -> f64 {
+    (target_ms / 1_000.0 * sample_rate).max(0.0)
+}
+
+fn cadence_max_quanta(target_samples: f64, quantum_samples: usize) -> usize {
+    if target_samples <= 0.0 {
+        1
+    } else {
+        ((target_samples / quantum_samples as f64).ceil() as usize).max(1)
     }
 }
 
