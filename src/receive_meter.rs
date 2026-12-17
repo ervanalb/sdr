@@ -6,11 +6,11 @@
 //! result is read back asynchronously, smoothed on the CPU with an asymmetric
 //! peak filter, and exposed per stream for the GUI's VU meter.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::batch::IqFormat;
-use crate::hardware::{RawIqSamples, ReceiveStreamChunk, StreamId};
+use crate::hardware::{ReceiveStreamChunk, StreamId};
 use num_complex::Complex;
 use wgpu_sdr::{IqPowerPeak, TypedBufferSlice};
 
@@ -100,6 +100,7 @@ struct PendingReadback {
 }
 
 struct StreamMeter {
+    format: IqFormat,
     input_buffer: Option<wgpu::Buffer>,
     input_capacity: u64,
     output_buffer: wgpu::Buffer,
@@ -112,7 +113,7 @@ struct StreamMeter {
 }
 
 impl StreamMeter {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, format: IqFormat) -> Self {
         let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("receive meter output"),
             size: OUTPUT_BYTES,
@@ -120,6 +121,7 @@ impl StreamMeter {
             mapped_at_creation: false,
         });
         Self {
+            format,
             input_buffer: None,
             input_capacity: 0,
             output_buffer,
@@ -174,14 +176,8 @@ impl ReceiveMeter {
         // Combine chunks per stream and format so a burst becomes one upload.
         let mut groups: Vec<(StreamId, IqFormat, Vec<u8>)> = Vec::new();
         for chunk in chunks {
-            let (format, bytes) = match &chunk.chunk {
-                RawIqSamples::CS8(samples) => (IqFormat::Cs8, bytemuck::cast_slice(samples)),
-                RawIqSamples::CF32(samples) => (IqFormat::F32, bytemuck::cast_slice(samples)),
-                RawIqSamples::CS16 {
-                    samples,
-                    full_scale,
-                } => (IqFormat::cs16(*full_scale), bytemuck::cast_slice(samples)),
-            };
+            let format = IqFormat::of(&chunk.chunk);
+            let bytes = IqFormat::bytes_of(&chunk.chunk);
             if bytes.is_empty() {
                 continue;
             }
@@ -227,7 +223,8 @@ impl ReceiveMeter {
         let stream = self
             .streams
             .entry(stream_id)
-            .or_insert_with(|| StreamMeter::new(&self.device));
+            .or_insert_with(|| StreamMeter::new(&self.device, format));
+        stream.format = format;
         stream.idle_seconds = 0.0;
 
         if stream.input_capacity < needed_bytes as u64 {
@@ -387,6 +384,26 @@ impl ReceiveMeter {
         }
     }
 
+    /// Drop GPU state for streams no longer reported active by the hardware
+    /// source, along with i16 scale processors no remaining stream uses.
+    ///
+    /// A stream with readbacks still in flight is kept until a later call
+    /// after [`poll`](Self::poll) has drained them, so mapped staging buffers
+    /// are not dropped mid-map.
+    pub fn retain_streams(&mut self, active: &BTreeSet<StreamId>) {
+        self.streams
+            .retain(|stream_id, stream| active.contains(stream_id) || !stream.pending.is_empty());
+        let live_cs16: BTreeSet<u32> = self
+            .streams
+            .values()
+            .filter_map(|stream| match stream.format {
+                IqFormat::Cs16 { full_scale_bits } => Some(full_scale_bits),
+                IqFormat::Cs8 | IqFormat::F32 => None,
+            })
+            .collect();
+        self.cs16.retain(|bits, _| live_cs16.contains(bits));
+    }
+
     /// The latest filtered reading for `stream_id`, if any batch has completed.
     pub fn reading(&self, stream_id: StreamId) -> Option<MeterReading> {
         self.streams
@@ -399,6 +416,7 @@ impl ReceiveMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::RawIqSamples;
 
     #[test]
     fn peak_filter_snaps_up_and_leaks_down() {
@@ -469,5 +487,22 @@ mod tests {
         let higher = 10.0 * 0.49f32.log10();
         let updated = meter.reading(7).unwrap();
         assert!((updated.peak_db - higher).abs() < 1e-3);
+
+        // A stream with a readback in flight survives retention until poll
+        // drains it, then is dropped once it is no longer active.
+        meter.push_chunks(&[chunk(0.25)]);
+        let inactive = BTreeSet::new();
+        meter.retain_streams(&inactive);
+        assert!(
+            meter.reading(7).is_some(),
+            "a pending readback keeps the stream alive"
+        );
+        meter
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        meter.poll(0.005);
+        meter.retain_streams(&inactive);
+        assert!(meter.reading(7).is_none());
     }
 }

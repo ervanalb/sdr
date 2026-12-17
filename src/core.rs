@@ -22,7 +22,9 @@
 use crate::analysis::{Analysis, AnalysisError};
 use crate::clipboard::{self, ClipClipboard};
 use crate::document::{ActiveDocument, ClipId, Document, ProcessorId, RecordingId};
-use crate::hardware::{HardwareParams, IqSampleFormat, SignalSource, effective_full_scale};
+use crate::hardware::{
+    HardwareParams, IqSampleFormat, SignalSource, StreamId, effective_full_scale,
+};
 use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
@@ -628,10 +630,17 @@ impl Core {
             self.history.clear();
         }
 
+        let mut active_stream_ids: Option<BTreeSet<StreamId>> = None;
         if let Some(source) = &mut self.source {
             let hardware_results = source.update(&mut self.hardware_params);
             self.last_hardware_error = source.last_error();
             self.last_active_streams = hardware_results.active_streams.clone();
+            active_stream_ids = Some(
+                self.last_active_streams
+                    .iter()
+                    .map(|(stream_id, _)| *stream_id)
+                    .collect(),
+            );
             if let Some(meter) = &mut self.receive_meter {
                 meter.push_chunks(&hardware_results.chunks);
             }
@@ -671,6 +680,9 @@ impl Core {
 
         if let Some(meter) = &mut self.receive_meter {
             meter.poll(dt);
+            if let Some(active_stream_ids) = &active_stream_ids {
+                meter.retain_streams(active_stream_ids);
+            }
         }
 
         self.document.update();
