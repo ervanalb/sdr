@@ -164,10 +164,9 @@ pub struct Stft<T> {
     state_pipeline: wgpu::ComputePipeline,
     /// Workgroups in the state-update dispatch (fixed by the chunk size).
     state_workgroups: u32,
-    /// Required alignment of caller slice offsets for storage bindings.
-    buffer_alignment: u64,
+    /// Validation limits for caller buffer slices.
+    bind: shared::BindLimits,
     max_frames: u32,
-    max_binding_size: u64,
     _input: PhantomData<T>,
 }
 
@@ -267,9 +266,8 @@ impl<T> Stft<T> {
             stages,
             state_pipeline,
             state_workgroups: limits.state_workgroups,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_frames: limits.max_frames,
-            max_binding_size: limits.max_binding_size,
             _input: PhantomData,
         })
     }
@@ -396,10 +394,10 @@ impl<T> Stft<T> {
         let use_scratch = self.stages.len() > 1;
         let required_scratch = self.scratch_size(chunks);
 
-        self.check_bindable("input", &input, input_bytes)?;
-        self.check_bindable("output", &output, required_output)?;
+        self.bind.check("input", &input, input_bytes)?;
+        self.bind.check("output", &output, required_output)?;
         if use_scratch {
-            self.check_bindable("scratch", &scratch, required_scratch)?;
+            self.bind.check("scratch", &scratch, required_scratch)?;
             if scratch.size() < required_scratch {
                 return Err(Error::BufferSliceTooSmall {
                     name: "scratch",
@@ -525,21 +523,6 @@ impl<T> Stft<T> {
             ],
         })
     }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
-    }
 }
 
 impl Stft<f32> {
@@ -576,25 +559,6 @@ mod tests {
     use super::*;
     use crate::fft::FftPlan;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "STFT shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "STFT shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     fn stft_stage(
         chunk: u32,
         index: usize,
@@ -627,14 +591,30 @@ mod tests {
 
             for (index, stage) in plan.stages().iter().enumerate() {
                 for input in [shared::F32_INPUT, shared::I8_INPUT, i16_inputs[0]] {
-                    validate(&stft_stage(chunk, index, count, stage, input));
+                    crate::processors::shared::validate_wgsl(&stft_stage(
+                        chunk, index, count, stage, input,
+                    ));
                 }
-                validate(&stft_stage(chunk, index, count, stage, i16_inputs[1]));
+                crate::processors::shared::validate_wgsl(&stft_stage(
+                    chunk,
+                    index,
+                    count,
+                    stage,
+                    i16_inputs[1],
+                ));
             }
             for input in [shared::F32_INPUT, shared::I8_INPUT, i16_inputs[0]] {
-                validate(&shared::state_shader(chunk, WORKGROUP_SIZE, input));
+                crate::processors::shared::validate_wgsl(&shared::state_shader(
+                    chunk,
+                    WORKGROUP_SIZE,
+                    input,
+                ));
             }
-            validate(&shared::state_shader(chunk, WORKGROUP_SIZE, i16_inputs[1]));
+            crate::processors::shared::validate_wgsl(&shared::state_shader(
+                chunk,
+                WORKGROUP_SIZE,
+                i16_inputs[1],
+            ));
         }
     }
 

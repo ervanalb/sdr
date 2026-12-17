@@ -120,12 +120,11 @@
 //! magnitude samples. [`RealGain`] applies first-order automatic gain control
 //! and DC removal to a real stream.
 //!
-//! Three simple, FFT-free processors round out the set: [`RowPowerSum`]
-//! reduces each row of a complex block to its total power,
-//! [`SpectrumAverager`] averages fixed groups of real rows into one row, and
-//! [`RowQuantiles`] reports adaptive low and high dB levels for each row of a
-//! power spectrum, and [`IqPowerPeak`] reports the k-th largest dB power
-//! sample of each fixed-size row.
+//! Four FFT-free processors round out the set: [`RowPowerSum`] reduces each
+//! row of a complex block to its total power, [`SpectrumAverager`] averages
+//! fixed groups of real rows into one row, [`RowQuantiles`] reports adaptive
+//! low and high dB levels for each row of a power spectrum, and [`IqPowerPeak`]
+//! reports the k-th largest dB power sample of each fixed-size row.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

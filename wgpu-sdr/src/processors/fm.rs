@@ -70,10 +70,7 @@ use num_complex::Complex;
 use crate::error::{Error, Result};
 use crate::slice::TypedBufferSlice;
 
-use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
-
-/// Bytes per `f32` output element.
-const F32_BYTES: u64 = 4;
+use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
 /// A streaming FM demodulator.
 ///
@@ -92,9 +89,8 @@ pub struct FmDemodulator {
     demod_pipeline: wgpu::ComputePipeline,
     state_pipeline: wgpu::ComputePipeline,
 
-    buffer_alignment: u64,
+    bind: shared::BindLimits,
     max_workgroups: u32,
-    max_binding_size: u64,
 }
 
 impl FmDemodulator {
@@ -170,9 +166,8 @@ impl FmDemodulator {
             state_layout,
             demod_pipeline,
             state_pipeline,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_workgroups: limits.max_workgroups,
-            max_binding_size: limits.max_binding_size,
         })
     }
 
@@ -252,8 +247,8 @@ impl FmDemodulator {
                 what: "output byte length",
             })?;
 
-        self.check_bindable("input", &input, input_bytes)?;
-        self.check_bindable("output", &output, output_bytes)?;
+        self.bind.check("input", &input, input_bytes)?;
+        self.bind.check("output", &output, output_bytes)?;
 
         let workgroups = elements.div_ceil(u64::from(WORKGROUP_SIZE));
         let (x, y) = shared::split_dispatch(workgroups, self.max_workgroups)?;
@@ -312,21 +307,6 @@ impl FmDemodulator {
 
         self.active = next;
         Ok(())
-    }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
     }
 }
 
@@ -396,25 +376,6 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "fm shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "fm shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn generated_shaders_validate() {
         for (omega_e, omega_max) in [
@@ -423,8 +384,8 @@ mod tests {
             (-0.25, 0.5),
             (1e-7, 1e7),
         ] {
-            validate(&demod_shader(omega_e, 1.0 / omega_max));
+            crate::processors::shared::validate_wgsl(&demod_shader(omega_e, 1.0 / omega_max));
         }
-        validate(STATE_SHADER);
+        crate::processors::shared::validate_wgsl(STATE_SHADER);
     }
 }

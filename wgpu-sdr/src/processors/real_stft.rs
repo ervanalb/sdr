@@ -79,10 +79,7 @@ use crate::fft::FftPlan;
 use crate::kernels::render_real_stage;
 use crate::slice::TypedBufferSlice;
 
-use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
-
-/// Bytes per real `f32` sample.
-const F32_BYTES: u64 = 4;
+use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
 /// A real-input short-time Fourier transform processor.
 ///
@@ -105,9 +102,8 @@ pub struct RealStft {
     postprocess_pipeline: wgpu::ComputePipeline,
     state_pipeline: wgpu::ComputePipeline,
     state_workgroups: u32,
-    buffer_alignment: u64,
+    bind: shared::BindLimits,
     max_frames: u32,
-    max_binding_size: u64,
 }
 
 #[derive(Debug)]
@@ -249,9 +245,8 @@ impl RealStft {
             postprocess_pipeline,
             state_pipeline,
             state_workgroups,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_frames: limits.max_frames,
-            max_binding_size: limits.max_binding_size,
         })
     }
 
@@ -372,9 +367,9 @@ impl RealStft {
                 what: "scratch byte length",
             })?;
 
-        self.check_bindable("input", &input, input_bytes)?;
-        self.check_bindable("output", &output, required_output)?;
-        self.check_bindable("scratch", &scratch, stage_bytes)?;
+        self.bind.check("input", &input, input_bytes)?;
+        self.bind.check("output", &output, required_output)?;
+        self.bind.check("scratch", &scratch, stage_bytes)?;
         if scratch.size() < stage_bytes {
             return Err(Error::BufferSliceTooSmall {
                 name: "scratch",
@@ -488,21 +483,6 @@ impl RealStft {
         }
         bind_groups
     }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
-    }
 }
 
 /// WGSL that expands one packed half-spectrum into the natural-order one-sided
@@ -565,30 +545,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 mod tests {
     use super::*;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "real stft shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "real stft shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn generated_shaders_validate() {
         for frame in [4u32, 8, 16, 32, 64, 128, 1024] {
-            validate(&postprocess_shader(frame));
-            validate(&shared::real_state_shader(frame, WORKGROUP_SIZE));
+            crate::processors::shared::validate_wgsl(&postprocess_shader(frame));
+            crate::processors::shared::validate_wgsl(&shared::real_state_shader(
+                frame,
+                WORKGROUP_SIZE,
+            ));
         }
     }
 

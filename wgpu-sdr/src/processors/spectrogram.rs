@@ -143,7 +143,7 @@ use crate::slice::{TypedBufferSlice, TypedElement};
 use super::shared::{self, COMPLEX_F32_BYTES, InputKind, WORKGROUP_SIZE};
 
 /// Bytes per `f32` output cell.
-const POWER_BYTES: u64 = core::mem::size_of::<f32>() as u64;
+const POWER_BYTES: u64 = shared::F32_BYTES;
 
 /// WGSL fragment that reduces an FFT output sample to its squared magnitude
 /// and writes it in the DC-centered bin layout.
@@ -185,10 +185,9 @@ pub struct Spectrogram<T> {
     state_pipeline: wgpu::ComputePipeline,
     /// Workgroups in the state-update dispatch (fixed by the chunk size).
     state_workgroups: u32,
-    /// Required alignment of caller slice offsets for storage bindings.
-    buffer_alignment: u64,
+    /// Validation limits for caller buffer slices.
+    bind: shared::BindLimits,
     max_frames: u32,
-    max_binding_size: u64,
     _input: PhantomData<T>,
 }
 
@@ -213,9 +212,8 @@ pub struct SpectrogramPipelines<T> {
     stages: Vec<shared::StagePipeline>,
     state_pipeline: wgpu::ComputePipeline,
     state_workgroups: u32,
-    buffer_alignment: u64,
+    bind: shared::BindLimits,
     max_frames: u32,
-    max_binding_size: u64,
     _input: PhantomData<T>,
 }
 
@@ -264,9 +262,8 @@ impl<T> SpectrogramPipelines<T> {
             stages,
             state_pipeline,
             state_workgroups: limits.state_workgroups,
-            buffer_alignment: limits.buffer_alignment,
+            bind: limits.bind,
             max_frames: limits.max_frames,
-            max_binding_size: limits.max_binding_size,
             _input: PhantomData,
         })
     }
@@ -318,9 +315,8 @@ impl<T> Spectrogram<T> {
             stages: pipelines.stages.clone(),
             state_pipeline: pipelines.state_pipeline.clone(),
             state_workgroups: pipelines.state_workgroups,
-            buffer_alignment: pipelines.buffer_alignment,
+            bind: pipelines.bind,
             max_frames: pipelines.max_frames,
-            max_binding_size: pipelines.max_binding_size,
             _input: PhantomData,
         })
     }
@@ -462,8 +458,8 @@ impl<T> Spectrogram<T> {
                 what: "output byte length",
             })?;
 
-        self.check_bindable("input", &input, input_bytes)?;
-        self.check_bindable("output", &output, output_bytes)?;
+        self.bind.check("input", &input, input_bytes)?;
+        self.bind.check("output", &output, output_bytes)?;
         let scratch_names = ["scratch[0]", "scratch[1]"];
         for (index, slice) in scratch.iter().enumerate() {
             for other in &scratch[..index] {
@@ -472,7 +468,7 @@ impl<T> Spectrogram<T> {
                 }
             }
             let name = scratch_names[index];
-            self.check_bindable(name, slice, spectrum_bytes)?;
+            self.bind.check(name, slice, spectrum_bytes)?;
             if slice.size() < spectrum_bytes {
                 return Err(Error::BufferSliceTooSmall {
                     name,
@@ -566,21 +562,6 @@ impl<T> Spectrogram<T> {
                 },
             ],
         })
-    }
-
-    fn check_bindable(
-        &self,
-        name: &'static str,
-        slice: &wgpu::BufferSlice<'_>,
-        bound_size: u64,
-    ) -> Result<()> {
-        shared::check_bindable(
-            name,
-            slice,
-            bound_size,
-            self.buffer_alignment,
-            self.max_binding_size,
-        )
     }
 }
 
@@ -691,25 +672,6 @@ mod tests {
     use super::*;
     use crate::fft::FftPlan;
 
-    fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
-            panic!(
-                "spectrogram shader failed to parse:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator.validate(&module).unwrap_or_else(|err| {
-            panic!(
-                "spectrogram shader failed validation:\n{}\n--- source ---\n{source}",
-                err.emit_to_string(source)
-            )
-        });
-    }
-
     #[test]
     fn every_generated_shader_validates() {
         let i16_input = shared::i16_input(2048.0).unwrap();
@@ -720,7 +682,7 @@ mod tests {
 
             for (index, stage) in plan.stages().iter().enumerate() {
                 for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                    validate(&shared::stage_shader(
+                    crate::processors::shared::validate_wgsl(&shared::stage_shader(
                         chunk,
                         WORKGROUP_SIZE,
                         index,
@@ -733,7 +695,11 @@ mod tests {
                 }
             }
             for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                validate(&shared::state_shader(chunk, WORKGROUP_SIZE, input));
+                crate::processors::shared::validate_wgsl(&shared::state_shader(
+                    chunk,
+                    WORKGROUP_SIZE,
+                    input,
+                ));
             }
         }
     }
