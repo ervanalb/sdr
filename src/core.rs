@@ -543,7 +543,7 @@ impl Core {
         };
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = preferences.spectrogram_targets();
-        crate::processor::fm::set_processing_batch_target_ms(
+        crate::batch::set_processing_batch_target_ms(
             preferences.effective_processing_batch_target_ms(),
         );
         let max_storage_buffer_binding_size = match &analysis {
@@ -882,7 +882,7 @@ impl Core {
         // The batch target is a system scheduling preference, not document
         // state: it applies to subsequent batches without touching the
         // document or resetting processing.
-        crate::processor::fm::set_processing_batch_target_ms(
+        crate::batch::set_processing_batch_target_ms(
             self.preferences.effective_processing_batch_target_ms(),
         );
     }
