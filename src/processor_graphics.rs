@@ -1,5 +1,6 @@
 use crate::{
     analysis::Analysis,
+    core::DocumentEditIntent,
     document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
     format::format_freq_compact,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
@@ -76,6 +77,8 @@ struct ProcessorSelection {
 pub struct ProcessorOverlayOutput {
     /// Whether an overlay edit committed a document change.
     pub changed: bool,
+    /// Document edits requested by this frame's overlay interactions.
+    pub edits: Vec<DocumentEditIntent>,
     /// Whether a primary press or click landed on a processor band.
     pub band_clicked: bool,
     /// Whether a processor band or its header is hovered or being dragged.
@@ -285,13 +288,13 @@ impl ProcessorGraphics {
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
-        document: &mut ActiveDocument,
+        document: &ActiveDocument,
         analysis: &mut Analysis,
         dt: f64,
         document_epoch: u64,
         continuous_start_time: Option<f64>,
-    ) -> bool {
-        let mut document_changed = false;
+    ) -> Vec<DocumentEditIntent> {
+        let mut edits = Vec::new();
         ui.add_space(8.0);
         let processors_root_ui_id = ui.scope_id();
 
@@ -305,38 +308,10 @@ impl ProcessorGraphics {
                         for (type_name, create_fn) in SpecificProcessorParameters::available_types()
                         {
                             if ui.button(type_name).clicked() {
-                                let next_id =
-                                    document.add_processor_at(create_fn(), continuous_start_time);
-                                document_changed = true;
-                                let name = document
-                                    .document
-                                    .processors
-                                    .get(&next_id)
-                                    .map(|processor| processor.name.clone())
-                                    .unwrap_or_default();
-
-                                // Mark this processor for initial editing and setup
-                                ui.data_mut(|d| {
-                                    d.insert_temp(
-                                        processor_ui_id(
-                                            processors_root_ui_id,
-                                            document_epoch,
-                                            next_id,
-                                        )
-                                        .with("processor_name_editing"),
-                                        Some(name),
-                                    );
-                                    d.insert_temp(
-                                        processor_ui_id(
-                                            processors_root_ui_id,
-                                            document_epoch,
-                                            next_id,
-                                        )
-                                        .with("processor_setup_open"),
-                                        true,
-                                    );
+                                edits.push(DocumentEditIntent::AddProcessor {
+                                    parameters: create_fn(),
+                                    start_time: continuous_start_time,
                                 });
-
                                 ui.close();
                             }
                         }
@@ -357,16 +332,15 @@ impl ProcessorGraphics {
             ui.label("No processors. Use Add processor to create one.");
         }
 
-        let document_data = &mut document.document;
-        let clips = &document_data.clips;
-        let processors = &mut document_data.processors;
+        let clips = &document.document.clips;
 
         let mut active_processor_ids = BTreeSet::new();
         let mut remove_processor = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (processor_id, parameters) in processors.iter_mut() {
-                let before_parameters = parameters.clone();
+            for (processor_id, original_parameters) in &document.document.processors {
+                let mut parameters = original_parameters.clone();
+                let mut processor_changed = false;
                 let id = processor_ui_id(processors_root_ui_id, document_epoch, *processor_id);
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
@@ -398,7 +372,7 @@ impl ProcessorGraphics {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     if ui.checkbox(&mut parameters.enabled, "").changed() {
-                                        document_changed = true;
+                                        processor_changed = true;
                                     }
 
                                     let name_edit_id = id.with("processor_name_editing");
@@ -421,7 +395,7 @@ impl ProcessorGraphics {
 
                                         if accept {
                                             parameters.name = temp_name;
-                                            document_changed = true;
+                                            processor_changed = true;
                                             ui.data_mut(|d| {
                                                 d.insert_temp(name_edit_id, None::<String>)
                                             });
@@ -471,8 +445,8 @@ impl ProcessorGraphics {
                             ui.data_mut(|d| d.insert_temp(setup_id, show_setup));
 
                             // Clip association applies to every processor type.
-                            if clip_association_ui(ui, id, parameters, clips) {
-                                document_changed = true;
+                            if clip_association_ui(ui, id, &mut parameters, clips) {
+                                processor_changed = true;
                             }
 
                             // Draw setup UI if toggle is on
@@ -486,7 +460,7 @@ impl ProcessorGraphics {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         if parameters.specific_parameters.draw_setup(ui) {
-                                            document_changed = true;
+                                            processor_changed = true;
                                         }
                                     });
                             }
@@ -523,37 +497,36 @@ impl ProcessorGraphics {
                         });
                 });
 
-                if let Some(start_time) = continuous_start_time
-                    && before_parameters.start_time == parameters.start_time
-                    && before_parameters.end_time == parameters.end_time
-                    && before_parameters.invalidates_processing_state(parameters)
+                if processor_changed
+                    && remove_processor != Some(*processor_id)
+                    && parameters != *original_parameters
                 {
-                    parameters.start_time = Some(start_time);
-                    document_changed = true;
+                    edits.push(DocumentEditIntent::UpdateProcessor {
+                        processor_id: *processor_id,
+                        parameters,
+                    });
                 }
             }
         });
 
         if let Some(processor_id) = remove_processor {
-            if document.remove_processor(processor_id).is_some() {
-                document_changed = true;
-            }
+            edits.push(DocumentEditIntent::RemoveProcessor { processor_id });
+            active_processor_ids.remove(&processor_id);
         }
 
         // Clean up UIs for processors that are no longer active
         self.uis
             .retain(|processor_id, _| active_processor_ids.contains(processor_id));
 
-        document_changed
+        edits
     }
 
     /// Draw processor UI overlays on the canvas for a specific clip.
     ///
     /// The editable frequency band is drawn from the live
     /// `ProcessorParameters`, not from the (possibly stale) history, so a
-    /// committed edit is visible immediately. A committed band edit reports a
-    /// document change and stops in-flight processing before the next core
-    /// tick forwards the new document.
+    /// committed edit is visible immediately. A committed band edit is returned
+    /// as a [`DocumentEditIntent`] for the application to apply through Core.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_clip(
         &mut self,
@@ -565,10 +538,9 @@ impl ProcessorGraphics {
         clip_id: ClipId,
         clip_response: &mut egui::Response,
         clip_name_bar: Option<egui::Rect>,
-        document: &mut Document,
+        document: &Document,
         analysis: &mut Analysis,
         document_epoch: u64,
-        continuous_start_time: Option<f64>,
     ) -> ProcessorOverlayOutput {
         // A drag or selection from a replaced document is discarded:
         // processor ids restart per document.
@@ -598,24 +570,26 @@ impl ProcessorGraphics {
         }) else {
             return ProcessorOverlayOutput {
                 changed: false,
+                edits: Vec::new(),
                 band_clicked: false,
                 band_hovered: false,
                 band_body_responses: Vec::new(),
             };
         };
 
-        let mut changed = false;
+        let mut edits = Vec::new();
         let mut band_clicked = false;
         let mut band_hovered = false;
         let mut band_body_responses = Vec::new();
         let uis = &mut self.uis;
         let band_drag = &mut self.band_drag;
         let selected = &mut self.selected;
-        for (processor_id, parameters) in document.processors.iter_mut() {
+        for (processor_id, parameters) in &document.processors {
             // Associated processors overlay only the clip they are bound to.
             if !parameters.enabled || !parameters.processes_clip(clip_id) {
                 continue;
             }
+            let mut updated = parameters.clone();
 
             ui.push_id(ui.scope_id().with(("processor", processor_id)), |ui| {
                 // The band is registered before transmission overlays, so
@@ -633,16 +607,16 @@ impl ProcessorGraphics {
                     clip_id,
                     document_epoch,
                     &parameters.name,
-                    &mut parameters.specific_parameters,
+                    &mut updated.specific_parameters,
                     clip_name_bar,
                     band_drag,
                     selected,
                 ) {
-                    changed |= outcome.changed;
-                    if outcome.changed
-                        && let Some(start_time) = continuous_start_time
-                    {
-                        parameters.start_time = Some(start_time);
+                    if outcome.changed {
+                        edits.push(DocumentEditIntent::UpdateProcessor {
+                            processor_id: *processor_id,
+                            parameters: updated.clone(),
+                        });
                     }
                     band_clicked |= outcome.band_clicked;
                     band_hovered |= outcome.band_hovered;
@@ -668,13 +642,10 @@ impl ProcessorGraphics {
             });
         }
 
-        if changed {
-            // Invalidate before the next core tick so the worker does not
-            // finish stale work for the old target band.
-            analysis.invalidate("processor band drag committed");
-        }
+        let changed = !edits.is_empty();
         ProcessorOverlayOutput {
             changed,
+            edits,
             band_clicked,
             band_hovered,
             band_body_responses,
@@ -1067,6 +1038,7 @@ fn clip_association_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{AppMode, Core};
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -1118,14 +1090,12 @@ mod tests {
         }]
     }
 
-    /// Run one real `ProcessorGraphics::ui` frame and return its output plus
-    /// whether it reported a document change.
-    #[allow(clippy::too_many_arguments)]
+    /// Run one real `ProcessorGraphics::ui` frame against a Core and return
+    /// its output plus whether it emitted a document edit.
     fn run_frame(
         ctx: &egui::Context,
-        document: &mut ActiveDocument,
+        core: &mut Core,
         graphics: &mut ProcessorGraphics,
-        analysis: &mut Analysis,
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, bool) {
         let input = egui::RawInput {
@@ -1136,12 +1106,22 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut changed = false;
+        let mut edits = Vec::new();
         let mut output = ctx.run_ui(input, |root_ui| {
             egui::CentralPanel::default().show(root_ui, |ui| {
-                changed = graphics.ui(ui, document, analysis, 1.0 / 60.0, 0, None);
+                let Core {
+                    document, analysis, ..
+                } = &mut *core;
+                let analysis = analysis.as_mut().expect("test core has analysis");
+                edits = graphics.ui(ui, document, analysis, 1.0 / 60.0, 0, None);
             });
         });
+        let changed = !edits.is_empty();
+        for edit in edits {
+            if let Some(processor_id) = core.apply_document_edit(edit) {
+                graphics.request_focus(processor_id);
+            }
+        }
         // This harness never uploads textures; discard the deltas instead of
         // tripping `TexturesDelta::drop`.
         output.textures_delta.clear();
@@ -1154,76 +1134,42 @@ mod tests {
             eprintln!("no GPU adapter, skipping processor add UI test");
             return;
         };
-        let mut document = ActiveDocument::new();
+        let mut core = Core::new(AppMode::Gui, None, Some(Analysis::new(device, queue)), None);
         let mut graphics = ProcessorGraphics::new();
-        let mut analysis = Analysis::new(device, queue);
         let ctx = egui::Context::default();
 
-        let (output, changed) = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            Vec::new(),
-        );
+        let (output, changed) = run_frame(&ctx, &mut core, &mut graphics, Vec::new());
         assert!(!changed);
         let add_pos =
             text_center(&output, "Add processor").expect("the real Add processor control is drawn");
 
-        // Open the processor-type menu and click the FM entry. This runs the
-        // same closure that calls `document.add_processor`.
-        let _ = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            press(add_pos),
-        );
-        let _ = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            release(add_pos),
-        );
-        let (output, _) = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            Vec::new(),
-        );
+        // Open the processor-type menu and click the FM entry. This emits an
+        // AddProcessor edit that the harness applies through Core.
+        let _ = run_frame(&ctx, &mut core, &mut graphics, press(add_pos));
+        let _ = run_frame(&ctx, &mut core, &mut graphics, release(add_pos));
+        let (output, _) = run_frame(&ctx, &mut core, &mut graphics, Vec::new());
         let item_pos = text_center(&output, "FM Demodulator")
             .expect("the processor type menu is open after the click");
-        let _ = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            press(item_pos),
-        );
-        let (_, changed) = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            release(item_pos),
-        );
+        let _ = run_frame(&ctx, &mut core, &mut graphics, press(item_pos));
+        let (_, changed) = run_frame(&ctx, &mut core, &mut graphics, release(item_pos));
 
         assert!(changed, "adding a processor reports a document change");
-        assert_eq!(document.document.processors.len(), 1);
+        assert_eq!(core.document.document.processors.len(), 1);
     }
 
     #[test]
-    fn processor_rename_through_ui_reports_a_document_change() {
+    fn processor_unchanged_rename_through_ui_emits_no_change() {
         let Some((device, queue)) = gpu() else {
             eprintln!("no GPU adapter, skipping processor rename UI test");
             return;
         };
-        let mut document = ActiveDocument::new();
-        let processor_id =
-            document.add_processor((SpecificProcessorParameters::available_types()[0].1)());
-        let name = document
+        let mut core = Core::new(AppMode::Gui, None, Some(Analysis::new(device, queue)), None);
+        let processor_id = core.add_processor(
+            (SpecificProcessorParameters::available_types()[0].1)(),
+            None,
+        );
+        let name = core
+            .document
             .document
             .processors
             .get(&processor_id)
@@ -1231,40 +1177,21 @@ mod tests {
             .name
             .clone();
         let mut graphics = ProcessorGraphics::new();
-        let mut analysis = Analysis::new(device, queue);
         let ctx = egui::Context::default();
 
-        let (output, changed) = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            Vec::new(),
-        );
+        let (output, changed) = run_frame(&ctx, &mut core, &mut graphics, Vec::new());
         assert!(!changed);
         let heading_pos = text_center(&output, &name).expect("the real processor heading is drawn");
 
-        // Clicking the heading starts an inline rename, then Enter accepts it.
-        let _ = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            press(heading_pos),
-        );
-        let (_output, changed) = run_frame(
-            &ctx,
-            &mut document,
-            &mut graphics,
-            &mut analysis,
-            release(heading_pos),
-        );
+        // Clicking the heading starts an inline rename, then Enter accepts it
+        // without changing the text, so no document edit is emitted.
+        let _ = run_frame(&ctx, &mut core, &mut graphics, press(heading_pos));
+        let (_output, changed) = run_frame(&ctx, &mut core, &mut graphics, release(heading_pos));
         assert!(!changed, "starting an edit does not change the document");
         let (_, changed) = run_frame(
             &ctx,
-            &mut document,
+            &mut core,
             &mut graphics,
-            &mut analysis,
             vec![egui::Event::Key {
                 key: egui::Key::Enter,
                 physical_key: None,
@@ -1274,11 +1201,11 @@ mod tests {
             }],
         );
         assert!(
-            changed,
-            "accepting a rename reports a document change through the real UI"
+            !changed,
+            "accepting an unchanged rename emits no document edit"
         );
         assert_eq!(
-            document
+            core.document
                 .document
                 .processors
                 .get(&processor_id)

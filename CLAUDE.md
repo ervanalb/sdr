@@ -104,6 +104,13 @@ processing → loop expiry.
   from the owning frontend are human actions and bypass that guard.
 - System preferences are validated, normalized, applied, and persisted through
   `Core::set_preferences`; both the GUI and MCP use that path.
+- GUI widgets do not edit `ActiveDocument` or `HardwareParams` directly. They
+  return typed `DocumentEditIntent` / `HardwareEditIntent` values from
+  `src/ui/canvas.rs` and `src/processor_graphics.rs`, and `src/bin/main.rs`
+  applies them through `Core::apply_document_edit` /
+  `Core::apply_hardware_edit`. Core owns the undo snapshot, generation bump,
+  analysis invalidation, continuous-mode start-time rule, and hardware
+  validation/defaulting for those edits.
 
 `Analysis` (`src/analysis.rs`) owns a processing worker, an optional
 independent spectrogram worker, a shared `ProcessingEpoch`, and worker
