@@ -11,7 +11,7 @@ use sdr::core::{
 use sdr::document::ClipId;
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{Hardware, IqSampleFormat, effective_full_scale};
-use sdr::preferences::{Preferences, PreferencesStore, SpectrogramPreferences};
+use sdr::preferences::PreferencesStore;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
 use sdr::spectrogram_config::SpectrogramMemoryDelta;
@@ -125,8 +125,6 @@ struct SdrApp {
     channels: ChannelPlanCatalog,
     loop_confirmation_pending: Option<PendingLoopAction>,
     preferences_window_open: bool,
-    preferences_bin_width_hz: f64,
-    preferences_averaging_count: usize,
     clip_settings_error: Option<String>,
     /// Whether the canvas overlay for per-clip spectrogram settings is open.
     /// This is GUI-only state; it is never part of the document.
@@ -258,7 +256,6 @@ impl SdrApp {
             None
         };
 
-        let preferences = core.preferences.clone();
         let seen_document_epoch = core.document_epoch;
         Self {
             core,
@@ -269,8 +266,6 @@ impl SdrApp {
             loop_confirmation_pending: None,
             bands_info,
             channels: ChannelPlanCatalog::system(),
-            preferences_bin_width_hz: preferences.spectrogram.target_bin_width_hz,
-            preferences_averaging_count: preferences.spectrogram.averaging_count,
             preferences_window_open: false,
             clip_settings_error: None,
             clip_settings_window_open: false,
@@ -345,8 +340,6 @@ impl SdrApp {
 
     fn open_preferences_window(&mut self) {
         self.preferences_window_open = true;
-        self.preferences_bin_width_hz = self.core.preferences.spectrogram.target_bin_width_hz;
-        self.preferences_averaging_count = self.core.preferences.spectrogram.averaging_count;
     }
 
     fn preferences_window(&mut self, ctx: &egui::Context) {
@@ -354,6 +347,15 @@ impl SdrApp {
             return;
         }
 
+        // Read the live preferences each frame so an external update (for
+        // example from MCP) is reflected instead of being overwritten by a
+        // stale widget copy.
+        let current = self.core.preferences.clone();
+        let mut target_bin_width_hz = current.spectrogram.target_bin_width_hz;
+        let mut averaging_count = current.spectrogram.averaging_count;
+        let mut latency_seconds = current.processing_batch_target_ms * 1e-3;
+        let mut spectrogram_changed = false;
+        let mut latency_changed = false;
         let mut open = self.preferences_window_open;
         egui::Window::new("Preferences")
             .open(&mut open)
@@ -365,15 +367,17 @@ impl SdrApp {
 
                 ui.horizontal(|ui| {
                     ui.label("Target bin width:");
-                    ui.add(sdr::ui::frequency_drag_value(
-                        &mut self.preferences_bin_width_hz,
-                        f64::MIN_POSITIVE..=f64::MAX,
-                        Some(2),
-                    ));
+                    spectrogram_changed |= ui
+                        .add(sdr::ui::frequency_drag_value(
+                            &mut target_bin_width_hz,
+                            f64::MIN_POSITIVE..=f64::MAX,
+                            Some(2),
+                        ))
+                        .changed();
                 });
                 ui.horizontal(|ui| {
                     ui.label("Averaging window:");
-                    let mut chosen = self.preferences_averaging_count;
+                    let mut chosen = averaging_count;
                     egui::ComboBox::from_id_salt("preferences_averaging_count")
                         .selected_text(format_averaging_option(chosen))
                         .show_ui(ui, |ui| {
@@ -386,21 +390,11 @@ impl SdrApp {
                                 );
                             }
                         });
-                    self.preferences_averaging_count = chosen;
+                    if chosen != averaging_count {
+                        averaging_count = chosen;
+                        spectrogram_changed = true;
+                    }
                 });
-
-                let updated = Preferences {
-                    spectrogram: SpectrogramPreferences {
-                        target_bin_width_hz: self.preferences_bin_width_hz,
-                        averaging_count: self.preferences_averaging_count,
-                    },
-                    ..self.core.preferences.clone()
-                };
-                if updated != self.core.preferences {
-                    self.core.preferences = updated;
-                    self.core.apply_preferences_to_document();
-                    self.core.persist_preferences();
-                }
 
                 ui.separator();
                 ui.heading("Latency");
@@ -410,22 +404,30 @@ impl SdrApp {
                      larger targets reduce submission and readback overhead at the cost of \
                      latency and per-batch GPU memory. Signal quality is unchanged.",
                 );
-                let mut latency_seconds = self.core.preferences.processing_batch_target_ms * 1e-3;
                 let response = ui.add(sdr::ui::duration_drag_value(
                     &mut latency_seconds,
                     sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS * 1e-3
                         ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS * 1e-3,
                     Some(2),
                 ));
-                if response.changed() {
-                    let latency_ms = (latency_seconds * 1e6).round() / 1e3;
-                    self.core.preferences.processing_batch_target_ms =
-                        sdr::preferences::normalize_processing_batch_target_ms(latency_ms);
-                    self.core.apply_preferences_to_document();
-                    self.core.persist_preferences();
-                }
+                latency_changed |= response.changed();
             });
         self.preferences_window_open = open;
+
+        if !spectrogram_changed && !latency_changed {
+            return;
+        }
+        let mut updated = current;
+        if spectrogram_changed {
+            updated.spectrogram.target_bin_width_hz = target_bin_width_hz;
+            updated.spectrogram.averaging_count = averaging_count;
+        }
+        if latency_changed {
+            updated.processing_batch_target_ms = (latency_seconds * 1e6).round() / 1e3;
+        }
+        if let Err(error) = self.core.set_preferences(updated) {
+            log::warn!("failed to apply preferences: {error:?}");
+        }
     }
 
     /// Sum the working-set and retained-row deltas of a candidate settings
@@ -2463,7 +2465,6 @@ mod tests {
     fn test_app(core: Core, command_receiver: Option<Receiver<CoreJob>>) -> SdrApp {
         const BANDS_JSON: &str = include_str!("../../bands.json");
         let bands_info: BandsInfo = serde_json::from_str(BANDS_JSON).unwrap();
-        let preferences = core.preferences.clone();
         let seen_document_epoch = core.document_epoch;
         SdrApp {
             core,
@@ -2475,8 +2476,6 @@ mod tests {
             channels: ChannelPlanCatalog::system(),
             loop_confirmation_pending: None,
             preferences_window_open: false,
-            preferences_bin_width_hz: preferences.spectrogram.target_bin_width_hz,
-            preferences_averaging_count: preferences.spectrogram.averaging_count,
             clip_settings_error: None,
             clip_settings_window_open: false,
             convert_dialog: None,

@@ -447,7 +447,7 @@ pub fn drain_commands(receiver: &Receiver<CoreJob>, core: &mut Core) -> usize {
             // The caller gave up and cancelled this job before it started.
             continue;
         }
-        let reply = core.execute(job.command);
+        let reply = core.execute_queued(job.command);
         job.state.store(JOB_DONE, Ordering::SeqCst);
         let _ = job.reply.send(reply);
         handled += 1;
@@ -908,6 +908,33 @@ impl Core {
         }
     }
 
+    /// Validate, normalize, apply, and persist a complete preferences update.
+    ///
+    /// Spectrogram values are validated, the processing batch target must be
+    /// finite and is clamped to its supported range, and the stored preferences
+    /// change only after every value passes validation.
+    pub fn set_preferences(&mut self, mut preferences: Preferences) -> Result<Value, CoreError> {
+        preferences.spectrogram.validate().map_err(|error| {
+            CoreError::invalid(format!("invalid spectrogram preference: {error}"))
+        })?;
+        if !preferences.processing_batch_target_ms.is_finite() {
+            return Err(CoreError::invalid(
+                "processing_batch_target_ms must be a finite number",
+            ));
+        }
+        preferences.processing_batch_target_ms =
+            crate::preferences::normalize_processing_batch_target_ms(
+                preferences.processing_batch_target_ms,
+            );
+        preferences
+            .validate()
+            .map_err(|error| CoreError::invalid(format!("invalid preference: {error}")))?;
+        self.preferences = preferences;
+        self.apply_preferences_to_document();
+        self.persist_preferences();
+        Ok(preferences_json(&self.preferences))
+    }
+
     /// Stop an active recording and finalize it in the current document.
     ///
     /// If playback state names a recording that this document no longer
@@ -1077,8 +1104,12 @@ impl Core {
     // Command execution
     // ------------------------------------------------------------------
 
+    /// Execute a command directly from the frontend that owns the core.
+    ///
+    /// Direct calls are human/frontend actions and bypass the GUI/MCP
+    /// concurrency policy; commands submitted by external threads through
+    /// [`CoreHandle`] enter through [`Self::execute_queued`].
     pub fn execute(&mut self, command: CoreCommand) -> CoreReply {
-        self.check_gui_concurrency(&command)?;
         match command {
             CoreCommand::AppStatus => Ok(self.app_status_json()),
             CoreCommand::AppShutdown => {
@@ -1590,32 +1621,17 @@ impl Core {
                 averaging_count,
                 processing_batch_target_ms,
             } => {
-                let mut spectrogram = self.preferences.spectrogram;
+                let mut preferences = self.preferences.clone();
                 if let Some(value) = target_bin_width_hz {
-                    spectrogram.target_bin_width_hz = value;
+                    preferences.spectrogram.target_bin_width_hz = value;
                 }
                 if let Some(value) = averaging_count {
-                    spectrogram.averaging_count = value;
+                    preferences.spectrogram.averaging_count = value;
                 }
-                spectrogram.validate().map_err(|error| {
-                    CoreError::invalid(format!("invalid spectrogram preference: {error}"))
-                })?;
                 if let Some(value) = processing_batch_target_ms {
-                    if !value.is_finite() {
-                        return Err(CoreError::invalid(
-                            "processing_batch_target_ms must be a finite number",
-                        ));
-                    }
-                    self.preferences.processing_batch_target_ms =
-                        crate::preferences::normalize_processing_batch_target_ms(value);
+                    preferences.processing_batch_target_ms = value;
                 }
-                self.preferences.spectrogram = spectrogram;
-                self.preferences
-                    .validate()
-                    .map_err(|error| CoreError::invalid(format!("invalid preference: {error}")))?;
-                self.apply_preferences_to_document();
-                self.persist_preferences();
-                Ok(preferences_json(&self.preferences))
+                self.set_preferences(preferences)
             }
             CoreCommand::SpectrogramRenderPng {
                 clip_id,
@@ -1916,6 +1932,16 @@ impl Core {
         self.viewport.translation_y = center_frequency * self.viewport.scale_y + height / 2.0;
 
         Ok(self.viewport_json())
+    }
+
+    /// Execute a command queued by an external frontend or MCP client.
+    ///
+    /// Queued commands pass the GUI/MCP concurrency policy before executing;
+    /// direct [`Core::execute`] calls from the owning GUI are human actions and
+    /// are not subject to it.
+    fn execute_queued(&mut self, command: CoreCommand) -> CoreReply {
+        self.check_gui_concurrency(&command)?;
+        self.execute(command)
     }
 
     /// Conservative GUI/MCP concurrency policy (decision D8).
@@ -3993,33 +4019,44 @@ mod tests {
     }
 
     #[test]
-    fn gui_mode_refuses_mutations_during_a_transport_action() {
+    fn gui_mode_refuses_queued_mutations_during_a_transport_action() {
         let mut core = Core::new(AppMode::Gui, None, None, None);
         core.execute(CoreCommand::PlaybackStart { start_time: None })
             .unwrap();
 
-        let busy = core.execute(CoreCommand::DocumentNew);
+        let busy = core.execute_queued(CoreCommand::DocumentNew);
         assert!(matches!(busy, Err(CoreError::Busy { .. })));
-        let busy = core.execute(CoreCommand::HardwareSetActive {
+        let busy = core.execute_queued(CoreCommand::HardwareSetActive {
             device_id: None,
             stream_index: None,
             active: false,
         });
         assert!(matches!(busy, Err(CoreError::Busy { .. })));
 
-        // Reads and the transport stop stay available.
-        assert!(core.execute(CoreCommand::AppStatus).is_ok());
-        assert!(core.execute(CoreCommand::DocumentGetState).is_ok());
-        core.execute(CoreCommand::PlaybackStop { token: None })
+        // Direct GUI actions are not MCP commands and stay available while
+        // the human owns the transport action.
+        assert!(
+            core.execute(CoreCommand::PreferencesSet {
+                target_bin_width_hz: Some(250.0),
+                averaging_count: None,
+                processing_batch_target_ms: None,
+            })
+            .is_ok()
+        );
+
+        // Reads and the transport stop stay available through the queue too.
+        assert!(core.execute_queued(CoreCommand::AppStatus).is_ok());
+        assert!(core.execute_queued(CoreCommand::DocumentGetState).is_ok());
+        core.execute_queued(CoreCommand::PlaybackStop { token: None })
             .unwrap();
-        assert!(core.execute(CoreCommand::DocumentNew).is_ok());
+        assert!(core.execute_queued(CoreCommand::DocumentNew).is_ok());
 
         // Headless sessions are not restricted (no human shares them).
         let mut headless = Core::without_gpu(None);
         headless
             .execute(CoreCommand::PlaybackStart { start_time: None })
             .unwrap();
-        assert!(headless.execute(CoreCommand::DocumentNew).is_ok());
+        assert!(headless.execute_queued(CoreCommand::DocumentNew).is_ok());
     }
 
     #[test]
