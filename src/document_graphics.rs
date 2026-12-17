@@ -9,7 +9,6 @@ use egui::Rect;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use wgpu::{Device, Queue};
 
 /// Test instrumentation counting `DocumentGraphics::process` calls. Core and
 /// headless tests use it to prove document ticks do no graphics work.
@@ -59,7 +58,6 @@ impl RebuildSummary {
 /// interaction state.
 pub struct DocumentGraphics {
     pub clips: BTreeMap<ClipId, Arc<ClipGraphics>>,
-    pub prev_document: Document,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
     pub draw_order: Vec<ClipId>,
@@ -76,7 +74,6 @@ impl DocumentGraphics {
     pub fn new_with_store(store: Option<SpectrogramStore>) -> Self {
         DocumentGraphics {
             clips: BTreeMap::new(),
-            prev_document: Document::new(),
             selected: BTreeSet::new(),
             hovered: BTreeSet::new(),
             draw_order: Vec::new(),
@@ -90,13 +87,7 @@ impl DocumentGraphics {
     ///
     /// Spectrogram compute happens on the analysis worker on its own batch
     /// cadence; this only reads shared views.
-    pub fn process(
-        &mut self,
-        _device: &Device,
-        _queue: &Queue,
-        document: &Document,
-        _active_clips: &BTreeSet<ClipId>,
-    ) {
+    pub fn process(&mut self, document: &Document) {
         SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
         if let Some(store) = &self.store {
             self.clips = store.snapshot();
@@ -116,22 +107,14 @@ impl DocumentGraphics {
                 self.draw_order.push(*clip_id);
             }
         }
-        self.prev_document = document.clone();
     }
 
     pub fn reset_document_state(&mut self) {
         self.clips.clear();
-        self.prev_document = Document::new();
         self.selected.clear();
         self.hovered.clear();
         self.draw_order.clear();
         self.last_error = None;
-    }
-
-    pub fn process_expiry(&mut self, document: &Document, _retain_time: f64) {
-        // Expiry is handled by the processing worker, which trims shared
-        // spectrogram views before publishing them again.
-        let _ = document;
     }
 
     pub fn rebuild_progress(&self) -> Vec<RebuildProgress> {
