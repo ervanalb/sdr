@@ -46,9 +46,9 @@ impl TypedElement for f32 {
 ///
 /// ```
 /// use num_complex::Complex;
-/// use wgpu_sdr::TypedBufferSlice;
+/// use sdr::TypedBufferSlice;
 ///
-/// # fn wrap<'a>(slice: wgpu::BufferSlice<'a>) -> wgpu_sdr::Result<TypedBufferSlice<'a, Complex<f32>>> {
+/// # fn wrap<'a>(slice: wgpu::BufferSlice<'a>) -> sdr::Result<TypedBufferSlice<'a, Complex<f32>>> {
 /// TypedBufferSlice::new(slice, [4, 1024, 1])
 /// # }
 /// ```

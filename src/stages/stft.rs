@@ -11,9 +11,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{Stft, TypedBufferSlice};
+//! use sdr::{Stft, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! // A 1024-point transform over complex f32 input.
 //! let mut stft = Stft::<f32>::new(device, 1024)?;
 //! let chunks = input.size() / stft.chunk_bytes();
@@ -47,9 +47,9 @@
 //! Complex `i16` input uses a construction-time `full_scale`:
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{Stft, TypedBufferSlice};
+//! use sdr::{Stft, TypedBufferSlice};
 //!
-//! # fn run_i16(device: &wgpu::Device, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # fn run_i16(device: &wgpu::Device, input: wgpu::Buffer) -> sdr::Result<()> {
 //! // Complex i16 input occupies four bytes per sample and is divided by
 //! // `full_scale` before the transform.
 //! let mut stft = Stft::<i16>::new(device, 1024, 32768.0)?;

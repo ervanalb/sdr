@@ -15,9 +15,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{RowQuantiles, TypedBufferSlice};
+//! use sdr::{RowQuantiles, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, rows: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, rows: wgpu::Buffer) -> sdr::Result<()> {
 //! // Report the 10th and 99.9th percentiles over [-140, 0] dB.
 //! let mut quantiles = RowQuantiles::new(device, 0.1, 0.999, -140.0, 0.0)?;
 //! let row_count = 8u64;

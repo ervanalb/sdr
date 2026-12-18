@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use wgpu_sdr::{Error, RowQuantiles, SpectrumAverager, TypedBufferSlice};
+use sdr::{Error, RowQuantiles, SpectrumAverager, TypedBufferSlice};
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();

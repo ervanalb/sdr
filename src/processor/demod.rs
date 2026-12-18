@@ -6,12 +6,12 @@ use std::{
     },
 };
 
-use egui::{Align, Layout};
-use num_complex::Complex;
-use wgpu_sdr::{
+use crate::{
     AmDemodulator, FmDemodulator, Istft, RealGain, RealIstft, RealResampler, RealStft, RowPowerSum,
     Stft, TypedBufferSlice,
 };
+use egui::{Align, Layout};
+use num_complex::Complex;
 
 use crate::{
     audio::{self, AudioBuffer, AudioOutput, FeedResult},
@@ -90,7 +90,7 @@ enum StftKind {
 }
 
 impl StftKind {
-    fn new(device: &wgpu::Device, chunk_size: usize, format: IqFormat) -> wgpu_sdr::Result<Self> {
+    fn new(device: &wgpu::Device, chunk_size: usize, format: IqFormat) -> crate::Result<Self> {
         Ok(match format {
             IqFormat::Cs8 => StftKind::I8(Stft::<i8>::new(device, chunk_size)?),
             IqFormat::Cs16 { .. } => {
@@ -126,7 +126,7 @@ impl StftKind {
         output: &wgpu::Buffer,
         scratch: wgpu::BufferSlice<'_>,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu_sdr::Result<()> {
+    ) -> crate::Result<()> {
         let frames = 2 * chunks;
         let output_bytes = frames * chunk_size * 8;
         match self {
@@ -343,7 +343,7 @@ impl Demodulator {
         output_bytes: u64,
         shape: [u64; 3],
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu_sdr::Result<()> {
+    ) -> crate::Result<()> {
         let input = TypedBufferSlice::new(input.slice(0..input_bytes), shape)?;
         let output = TypedBufferSlice::new(output.slice(0..output_bytes), shape)?;
         match self {
@@ -742,7 +742,7 @@ impl ChannelState {
         fft_size: u64,
         frames: u64,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu_sdr::Result<Option<ChannelEncoded>> {
+    ) -> crate::Result<Option<ChannelEncoded>> {
         let istft_rows = self.istft.output_chunks(frames);
         let istft_output_bytes = istft_rows * self.demod_chunk as u64 * 8;
         let encode_start = fm_perf::span();

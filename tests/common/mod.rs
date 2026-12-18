@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use pollster::block_on;
-use wgpu_sdr::{Complex, ReassignedSpectrogram, Spectrogram, Stft, TypedBufferSlice, TypedElement};
+use sdr::{Complex, ReassignedSpectrogram, Spectrogram, Stft, TypedBufferSlice, TypedElement};
 
 /// Try to create a device and queue. Returns `None` when no adapter is
 /// available, which makes tests skip rather than fail.

@@ -14,9 +14,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{SpectrumAverager, TypedBufferSlice};
+//! use sdr::{SpectrumAverager, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, rows: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, rows: wgpu::Buffer) -> sdr::Result<()> {
 //! // Average every 4 spectra into one.
 //! let mut averager = SpectrumAverager::new(device, 4)?;
 //! let input_rows = 16u64;

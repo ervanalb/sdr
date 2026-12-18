@@ -8,9 +8,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{RealStft, TypedBufferSlice};
+//! use sdr::{RealStft, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, samples: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, samples: wgpu::Buffer) -> sdr::Result<()> {
 //! let mut stft = RealStft::new(device, 1024)?;
 //! let chunks = samples.size() / stft.chunk_bytes();
 //!

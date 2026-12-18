@@ -22,9 +22,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{IqPowerPeak, TypedBufferSlice};
+//! use sdr::{IqPowerPeak, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! // P99.9 estimate: second-largest power in each 1024-sample row.
 //! let mut peak = IqPowerPeak::<f32>::new(device, 1024, 2)?;
 //!
@@ -50,9 +50,9 @@
 //! Complex `i16` input uses a construction-time `full_scale`:
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{IqPowerPeak, TypedBufferSlice};
+//! use sdr::{IqPowerPeak, TypedBufferSlice};
 //!
-//! # fn run_i16(device: &wgpu::Device, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # fn run_i16(device: &wgpu::Device, input: wgpu::Buffer) -> sdr::Result<()> {
 //! // Complex i16 input occupies four bytes per sample and is divided by
 //! // `full_scale` before computing sample power.
 //! let mut peak = IqPowerPeak::<i16>::new(device, 1024, 2, 32768.0)?;

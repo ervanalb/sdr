@@ -42,6 +42,7 @@ use std::{
 use num_complex::Complex;
 use pollster::block_on;
 use sdr::{
+    Stft, TypedBufferSlice,
     batch::{BatchCadence, IqFormat, processor_quantum_samples},
     document::{ActiveDocument, Clip, ClipDescriptor},
     fm_perf::{self, Counter},
@@ -51,7 +52,6 @@ use sdr::{
         new_processor_group,
     },
 };
-use wgpu_sdr::{Stft, TypedBufferSlice};
 
 // ---------------------------------------------------------------------------
 // Input sources

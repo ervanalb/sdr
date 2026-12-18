@@ -13,9 +13,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{ReassignedSpectrogram, TypedBufferSlice};
+//! use sdr::{ReassignedSpectrogram, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! let mut stage = ReassignedSpectrogram::<f32>::new(device, 1024)?;
 //! let chunks = input.size() / stage.chunk_bytes();
 //!
@@ -62,9 +62,9 @@
 //! Complex `i16` input uses a construction-time `full_scale`:
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::ReassignedSpectrogram;
+//! use sdr::ReassignedSpectrogram;
 //!
-//! # fn run_i16(device: &wgpu::Device) -> wgpu_sdr::Result<()> {
+//! # fn run_i16(device: &wgpu::Device) -> sdr::Result<()> {
 //! // Complex i16 input occupies four bytes per sample and is divided by
 //! // `full_scale` before each transform.
 //! let stage = ReassignedSpectrogram::<i16>::new(device, 1024, 32768.0)?;

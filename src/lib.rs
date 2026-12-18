@@ -32,3 +32,18 @@ pub mod state;
 pub mod ui;
 pub mod ui_glyphs;
 pub mod waterfall_renderer;
+
+pub mod error;
+pub mod fft;
+pub mod kernels;
+pub mod slice;
+pub mod stages;
+
+pub use error::{Error, Result};
+pub use num_complex::Complex;
+pub use slice::{TypedBufferSlice, TypedElement};
+pub use stages::{
+    AmDemodulator, FmDemodulator, IqPowerPeak, Istft, RealGain, RealIstft, RealResampler, RealStft,
+    ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines,
+    SpectrumAverager, Stft,
+};

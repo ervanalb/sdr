@@ -28,9 +28,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{FmDemodulator, TypedBufferSlice};
+//! use sdr::{FmDemodulator, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! let samples = 4096u64;
 //! // Carrier offset of 0.1 rad/sample, full-channel deviation of pi.
 //! let mut demod = FmDemodulator::new(device, 0.1, std::f32::consts::PI)?;

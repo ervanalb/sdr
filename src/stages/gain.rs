@@ -29,9 +29,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{RealGain, TypedBufferSlice};
+//! use sdr::{RealGain, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! let samples = 4096u64;
 //! // Time constants in samples: 10 ms gain down, 100 ms gain up, 500 ms DC
 //! // tracking at 48 kHz; target peak amplitude 0.8.

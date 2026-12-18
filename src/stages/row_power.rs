@@ -12,9 +12,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{RowPowerSum, TypedBufferSlice};
+//! use sdr::{RowPowerSum, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! let rows = 8u64;
 //! let width = 256u64;
 //! let mut power = RowPowerSum::new(device)?;

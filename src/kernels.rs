@@ -19,8 +19,8 @@
 //! # Usage
 //!
 //! ```
-//! use wgpu_sdr::fft::Radix;
-//! use wgpu_sdr::kernels::{render_stage, IoFusion, StageOptions};
+//! use sdr::fft::Radix;
+//! use sdr::kernels::{render_stage, IoFusion, StageOptions};
 //!
 //! let fusion = IoFusion::plain();
 //! let source = render_stage(

@@ -2766,11 +2766,11 @@ dependencies = [
  "pollster 1.0.3",
  "postcard",
  "rfd",
+ "rustfft",
  "serde",
  "serde_json",
  "soapysdr",
  "wgpu",
- "wgpu-sdr",
 ]
 
 [[package]]
@@ -3627,18 +3627,6 @@ checksum = "44a62ead68aad7cd40ac9e2cd2b8ec64f32dfbad2765f429b9fb74b8b735869f"
 dependencies = [
  "naga",
  "wgpu-types",
-]
-
-[[package]]
-name = "wgpu-sdr"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "naga",
- "num-complex",
- "pollster 1.0.3",
- "rustfft",
- "wgpu",
 ]
 
 [[package]]

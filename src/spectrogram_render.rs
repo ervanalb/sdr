@@ -25,10 +25,10 @@ use crate::spectrogram_config::{
     ADAPTIVE_QUANTILE_BINS, F32_BYTES, MIN_FFT_SIZE, batch_grouping,
 };
 use crate::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB};
+use crate::{Spectrogram, SpectrumAverager, TypedBufferSlice};
 use num_complex::Complex;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use wgpu_sdr::{Spectrogram, SpectrumAverager, TypedBufferSlice};
 
 /// Default output width in pixels when a request omits one.
 pub const DEFAULT_WIDTH: u32 = 1024;

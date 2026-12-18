@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::batch::IqFormat;
 use crate::hardware::{ReceiveStreamChunk, StreamId};
+use crate::{IqPowerPeak, TypedBufferSlice};
 use num_complex::Complex;
-use wgpu_sdr::{IqPowerPeak, TypedBufferSlice};
 
 /// Number of samples in each GPU peak-analysis window.
 pub const METER_SET_SIZE: usize = 1024;
@@ -158,7 +158,7 @@ pub struct ReceiveMeter {
 
 impl ReceiveMeter {
     /// Build the GPU peak processors for the supplied device and queue.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<Self> {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> crate::Result<Self> {
         let cs8 = IqPowerPeak::<i8>::new(device, METER_SET_SIZE, METER_RANK)?;
         let f32 = IqPowerPeak::<f32>::new(device, METER_SET_SIZE, METER_RANK)?;
         Ok(Self {

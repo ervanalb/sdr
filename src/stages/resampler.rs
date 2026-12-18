@@ -8,9 +8,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{Resampler, TypedBufferSlice};
+//! use sdr::{Resampler, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! // 48 kHz -> 44.1 kHz: one output per 48_000 / 44_100 input samples.
 //! let mut resampler = Resampler::new(device, 48_000.0 / 44_100.0)?;
 //! let input_samples = input.size() / 8; // complex f32

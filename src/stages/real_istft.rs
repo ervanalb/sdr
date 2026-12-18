@@ -12,9 +12,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{RealIstft, TypedBufferSlice};
+//! use sdr::{RealIstft, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, spectra: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, spectra: wgpu::Buffer) -> sdr::Result<()> {
 //! // 513 one-sided bins; select the upper half.
 //! let mut istft = RealIstft::new(device, 256, 257, 0, 0, 512)?;
 //!

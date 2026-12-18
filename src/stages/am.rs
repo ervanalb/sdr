@@ -15,9 +15,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{AmDemodulator, TypedBufferSlice};
+//! use sdr::{AmDemodulator, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> sdr::Result<()> {
 //! let samples = 4096u64;
 //! let mut demod = AmDemodulator::new(device)?;
 //! let output = device.create_buffer(&wgpu::BufferDescriptor {

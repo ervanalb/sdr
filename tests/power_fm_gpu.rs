@@ -7,9 +7,7 @@
 mod common;
 
 use common::*;
-use wgpu_sdr::{
-    AmDemodulator, Complex, Error, FmDemodulator, RealGain, RowPowerSum, TypedBufferSlice,
-};
+use sdr::{AmDemodulator, Complex, Error, FmDemodulator, RealGain, RowPowerSum, TypedBufferSlice};
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();

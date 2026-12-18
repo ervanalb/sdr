@@ -9,9 +9,9 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use wgpu_sdr::{Istft, TypedBufferSlice};
+//! use sdr::{Istft, TypedBufferSlice};
 //!
-//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, spectra: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, spectra: wgpu::Buffer) -> sdr::Result<()> {
 //! // Select 256 bins starting at bin 384 of each DC-centered input row.
 //! let mut istft = Istft::new(device, 384, 256, 0, 0, 512, 0.0)?;
 //!

@@ -1,15 +1,7 @@
-[workspace]
-members = ["wgpu-sdr"]
-resolver = "3"
-
 [package]
 name = "sdr"
 version = "0.1.0"
 edition = "2024"
-
-[lib]
-# The crate has no doc examples; skip the doctest harness.
-doctest = false
 
 [[bin]]
 name = "sdr-gui"
@@ -22,7 +14,6 @@ path = "src/bin/headless.rs"
 [dependencies]
 soapysdr = "0.4.5"
 num-complex = { version = "0.4", features = ["serde", "bytemuck"] }
-wgpu-sdr = { path = "wgpu-sdr" }
 eframe = { version = "0.38.0", default-features = false, features = [
     "default_fonts",
     "wgpu",
@@ -61,6 +52,9 @@ arboard = "3.7"
 [dev-dependencies]
 pollster = "1.0"
 naga = { version = "30.0.1", features = ["wgsl-in"] }
+rustfft = "6.4.1"
 
 [profile.dev]
 opt-level = 3
+
+[workspace]
