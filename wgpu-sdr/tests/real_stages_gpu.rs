@@ -1,4 +1,4 @@
-//! End-to-end tests for the real-input processors.
+//! End-to-end tests for the real-input stages.
 //!
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
@@ -213,7 +213,7 @@ fn real_stft_reset_state_starts_a_new_stream() {
 fn run_real_istft(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut RealIstft,
+    stage: &mut RealIstft,
     spectra: &[f32],
     width: usize,
     rows: usize,
@@ -222,17 +222,17 @@ fn run_real_istft(
     let input = storage_buffer(device, (rows * width * 8) as u64, "input");
     queue.write_buffer(&input, 0, bytemuck::cast_slice(spectra));
 
-    let output_size = processor.output_size(rows as u64);
+    let output_size = stage.output_size(rows as u64);
     // A zero-size wgpu buffer is awkward; the shaped region is empty either way.
     let output = storage_buffer(device, output_size.max(4), "output");
-    let scratch_size = processor.scratch_size(rows as u64).max(8);
+    let scratch_size = stage.scratch_size(rows as u64).max(8);
     let scratch0 = storage_buffer(device, scratch_size, "scratch0");
     let scratch1 = storage_buffer(device, scratch_size, "scratch1");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("real istft"),
     });
-    processor
+    stage
         .encode(
             device,
             TypedBufferSlice::new(input.slice(..), [rows as u64, width as u64, 1])
@@ -240,8 +240,8 @@ fn run_real_istft(
             TypedBufferSlice::new(
                 output.slice(..),
                 [
-                    processor.output_chunks(rows as u64),
-                    processor.output_chunk() as u64,
+                    stage.output_chunks(rows as u64),
+                    stage.output_chunk() as u64,
                     1,
                 ],
             )
@@ -375,9 +375,8 @@ fn real_istft_matches_host_reference() {
 
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
-        let mut processor =
-            RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
-        let actual = run_real_istft(&device, &queue, &mut processor, &samples, width, rows);
+        let mut stage = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+        let actual = run_real_istft(&device, &queue, &mut stage, &samples, width, rows);
 
         let one_sided = left + n_bins + right;
         let k = 2 * (one_sided - 1);
@@ -414,7 +413,7 @@ fn real_istft_preserves_state_across_calls() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+    let mut stage = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
     let mut overlap = zeros(k);
@@ -423,7 +422,7 @@ fn real_istft_preserves_state_across_calls() {
 
     for (part_index, &part) in parts.iter().enumerate() {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_real_istft(&device, &queue, &mut processor, call_samples, width, part);
+        let actual = run_real_istft(&device, &queue, &mut stage, call_samples, width, part);
         let (expected, new_carry, new_overlap) = reference_real_istft(
             &spectra[offset * width..(offset + part) * width],
             width,
@@ -470,7 +469,7 @@ fn real_istft_accumulates_a_remainder_across_short_calls() {
 
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+    let mut stage = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
     let mut overlap = zeros(k);
@@ -482,7 +481,7 @@ fn real_istft_accumulates_a_remainder_across_short_calls() {
         let actual = run_real_istft(
             &device,
             &queue,
-            &mut processor,
+            &mut stage,
             call_samples,
             width,
             rows_per_call,
@@ -531,9 +530,9 @@ fn real_stft_and_istft_reconstruct_real_samples() {
     // real -> one-sided spectra -> real, full band.
     let spectra = run_real_stft(&device, &queue, chunk, chunks, &samples);
     let bins = chunk / 2 + 1;
-    let mut processor = RealIstft::new(&device, 0, bins, 0, 0, chunk).unwrap();
+    let mut stage = RealIstft::new(&device, 0, bins, 0, 0, chunk).unwrap();
     let rows = 2 * chunks;
-    let output = run_real_istft(&device, &queue, &mut processor, &spectra, bins, rows);
+    let output = run_real_istft(&device, &queue, &mut stage, &spectra, bins, rows);
 
     // One chunk of delay: the first output chunk is the implicit silence
     // prefix, each later chunk is the previous input chunk, and the last input
@@ -577,10 +576,10 @@ fn real_istft_validates_configuration_and_slices() {
     let width = 16usize;
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
-    let mut processor = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
-    let chunks = processor.output_chunks(rows as u64);
-    let output_size = processor.output_size(rows as u64);
-    let scratch_size = processor.scratch_size(rows as u64);
+    let mut stage = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+    let chunks = stage.output_chunks(rows as u64);
+    let output_size = stage.output_size(rows as u64);
+    let scratch_size = stage.scratch_size(rows as u64);
 
     let input = storage_buffer(&device, (width * rows * 8) as u64, "input");
     // Extra room lets the wrong-shape case construct its typed slice.
@@ -598,7 +597,7 @@ fn real_istft_validates_configuration_and_slices() {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
-        processor.encode(&device, input, output, scratch, &mut encoder)
+        stage.encode(&device, input, output, scratch, &mut encoder)
     };
 
     let input_shape = [rows as u64, width as u64, 1];

@@ -20,7 +20,7 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
 fn run_istft(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut Istft,
+    stage: &mut Istft,
     spectra: &[f32],
     width: usize,
     rows: usize,
@@ -30,25 +30,25 @@ fn run_istft(
     let input = storage_buffer(device, (rows * width * 8) as u64, "input");
     queue.write_buffer(&input, 0, bytemuck::cast_slice(spectra));
 
-    let chunks = processor.output_chunks(rows as u64);
-    let output_size = processor.output_size(rows as u64);
+    let chunks = stage.output_chunks(rows as u64);
+    let output_size = stage.output_size(rows as u64);
     // A zero-size wgpu buffer is awkward; the shaped region is empty either way.
     let output = storage_buffer(device, output_size.max(8), "output");
-    let scratch_size = processor.scratch_size(rows as u64);
+    let scratch_size = stage.scratch_size(rows as u64);
     let scratch0 = storage_buffer(device, scratch_size, "scratch0");
     let scratch1 = storage_buffer(device, scratch_size, "scratch1");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("istft"),
     });
-    processor
+    stage
         .encode(
             device,
             TypedBufferSlice::new(input.slice(..), [rows as u64, width as u64, 1])
                 .expect("input shape"),
             TypedBufferSlice::new(
                 output.slice(..),
-                [chunks, u64::from(processor.output_chunk()), 1],
+                [chunks, u64::from(stage.output_chunk()), 1],
             )
             .expect("output shape"),
             [scratch0.slice(..), scratch1.slice(..)],
@@ -101,9 +101,8 @@ fn istft_matches_the_host_reference() {
 
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
-        let mut processor =
-            Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
-        let actual = run_istft(&device, &queue, &mut processor, &samples, width, rows);
+        let mut stage = Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+        let actual = run_istft(&device, &queue, &mut stage, &samples, width, rows);
 
         let k = left + n_bins + right;
         let (expected, _, _) = reference_istft(
@@ -138,7 +137,7 @@ fn istft_preserves_carry_and_overlap_across_calls() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+    let mut stage = Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
 
     let mut reference_carry: Vec<Complex<f64>> = Vec::new();
     let mut reference_overlap = zeros(k);
@@ -147,7 +146,7 @@ fn istft_preserves_carry_and_overlap_across_calls() {
 
     for (part_index, &part) in parts.iter().enumerate() {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_istft(&device, &queue, &mut processor, call_samples, width, part);
+        let actual = run_istft(&device, &queue, &mut stage, call_samples, width, part);
         let (expected, carry, overlap) = reference_istft(
             &spectra[offset * width..(offset + part) * width],
             width,
@@ -198,7 +197,7 @@ fn istft_accumulates_a_remainder_across_short_calls() {
 
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+    let mut stage = Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
 
     let mut carry: Vec<Complex<f64>> = Vec::new();
     let mut overlap = zeros(k);
@@ -210,7 +209,7 @@ fn istft_accumulates_a_remainder_across_short_calls() {
         let actual = run_istft(
             &device,
             &queue,
-            &mut processor,
+            &mut stage,
             call_samples,
             width,
             rows_per_call,
@@ -258,9 +257,9 @@ fn istft_reconstructs_a_full_band_stft() {
     let samples = f32_samples(chunks * chunk * 2);
 
     let spectra = stft_f32_output(&device, &queue, chunk, chunks, &samples);
-    let mut processor = Istft::new(&device, 0, chunk, 0, 0, chunk, 0.0).unwrap();
+    let mut stage = Istft::new(&device, 0, chunk, 0, 0, chunk, 0.0).unwrap();
     let rows = 2 * chunks;
-    let output = run_istft(&device, &queue, &mut processor, &spectra, chunk, rows);
+    let output = run_istft(&device, &queue, &mut stage, &spectra, chunk, rows);
 
     // One chunk of delay: the first output chunk is the implicit silence
     // prefix, each later chunk is the previous input chunk, and the last input
@@ -308,10 +307,10 @@ fn istft_validates_configuration_and_slices() {
     let width = 16usize;
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
-    let mut processor = Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
-    let chunks = processor.output_chunks(rows as u64);
-    let output_size = processor.output_size(rows as u64);
-    let scratch_size = processor.scratch_size(rows as u64);
+    let mut stage = Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+    let chunks = stage.output_chunks(rows as u64);
+    let output_size = stage.output_size(rows as u64);
+    let scratch_size = stage.scratch_size(rows as u64);
 
     let input = storage_buffer(&device, (width * rows * 8) as u64, "input");
     // Extra room lets the wrong-shape case construct its typed slice.
@@ -329,7 +328,7 @@ fn istft_validates_configuration_and_slices() {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
-        processor.encode(&device, input, output, scratch, &mut encoder)
+        stage.encode(&device, input, output, scratch, &mut encoder)
     };
 
     let input_shape = [rows as u64, width as u64, 1];
@@ -484,7 +483,7 @@ fn istft_applies_an_output_frequency_shift() {
 
     for (width, start, n_bins, left, right, output_chunk, rows, omega) in configs {
         let samples = f32_samples(rows * width * 2);
-        let mut processor = Istft::new(
+        let mut stage = Istft::new(
             &device,
             start,
             n_bins,
@@ -494,7 +493,7 @@ fn istft_applies_an_output_frequency_shift() {
             omega as f32,
         )
         .unwrap();
-        let actual = run_istft(&device, &queue, &mut processor, &samples, width, rows);
+        let actual = run_istft(&device, &queue, &mut stage, &samples, width, rows);
 
         let k = left + n_bins + right;
         let (expected, _, _) = reference_istft(
@@ -531,7 +530,7 @@ fn istft_shift_phase_continues_across_calls() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = Istft::new(
+    let mut stage = Istft::new(
         &device,
         start,
         n_bins,
@@ -546,7 +545,7 @@ fn istft_shift_phase_continues_across_calls() {
     let mut offset = 0usize;
     for &part in &parts {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_istft(&device, &queue, &mut processor, call_samples, width, part);
+        let actual = run_istft(&device, &queue, &mut stage, call_samples, width, part);
         combined.extend_from_slice(&actual);
         offset += part;
     }
@@ -597,7 +596,7 @@ fn istft_shift_batches_multiple_calls_in_one_submission() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = Istft::new(
+    let mut stage = Istft::new(
         &device,
         start,
         n_bins,
@@ -610,7 +609,7 @@ fn istft_shift_batches_multiple_calls_in_one_submission() {
 
     let input = storage_buffer(&device, (rows * width * 8) as u64, "input");
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
-    let scratch_size = processor.scratch_size(rows as u64);
+    let scratch_size = stage.scratch_size(rows as u64);
     let scratch0 = storage_buffer(&device, scratch_size, "scratch0");
     let scratch1 = storage_buffer(&device, scratch_size, "scratch1");
 
@@ -621,9 +620,9 @@ fn istft_shift_batches_multiple_calls_in_one_submission() {
     let mut outputs = Vec::new();
     let mut offset = 0usize;
     for &part in &parts {
-        let output_size = processor.output_size(part as u64);
+        let output_size = stage.output_size(part as u64);
         let output = storage_buffer(&device, output_size.max(4), "output");
-        processor
+        stage
             .encode(
                 &device,
                 TypedBufferSlice::new(
@@ -636,8 +635,8 @@ fn istft_shift_batches_multiple_calls_in_one_submission() {
                 TypedBufferSlice::new(
                     output.slice(..),
                     [
-                        processor.output_chunks(part as u64),
-                        processor.output_chunk() as u64,
+                        stage.output_chunks(part as u64),
+                        stage.output_chunk() as u64,
                         1,
                     ],
                 )

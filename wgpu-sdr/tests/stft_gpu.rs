@@ -505,7 +505,7 @@ fn stft_validates_slices() {
         "unexpected error: {shape_mismatch}"
     );
 
-    // A one-dimensional view has the wrong shape for the processor.
+    // A one-dimensional view has the wrong shape for the stage.
     let err = encode(
         TypedBufferSlice::new(input.slice(..), [chunk_bytes / 8, 1, 1]).unwrap(),
         TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),

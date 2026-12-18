@@ -1,5 +1,5 @@
 //! End-to-end tests for the row power-sum, FM / AM demodulator, and real gain
-//! processors.
+//! stages.
 //!
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.

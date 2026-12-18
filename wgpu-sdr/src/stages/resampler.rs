@@ -1,4 +1,4 @@
-//! Cubic resampler processors.
+//! Cubic resampler stages.
 //!
 //! [`Resampler`] and [`RealResampler`] resample a stream of complex or real
 //! `f32` samples at an arbitrary period. Each output sample is a Catmull-Rom
@@ -37,7 +37,7 @@
 //! # }
 //! ```
 //!
-//! `RealResampler` is the same processor for real `f32` samples.
+//! `RealResampler` is the same stage for real `f32` samples.
 //!
 //! # Streaming
 //!
@@ -46,7 +46,7 @@
 //! [`Resampler::output_len`] gives the number of samples the next call
 //! produces. Query it immediately before `encode`.
 //!
-//! The processor retains the `f64` position of the next output and the previous
+//! The stage retains the `f64` position of the next output and the previous
 //! three input samples. Outputs whose cubic window would extend past the
 //! available input are withheld until the next call supplies the missing
 //! samples. [`Resampler::flush`] emits those remaining outputs, treating the
@@ -279,7 +279,7 @@ impl Core {
 /// A streaming cubic resampler for complex `f32` samples.
 ///
 /// See the [module documentation](self) for the resampling definition and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct Resampler {
     core: Core,
@@ -355,7 +355,7 @@ impl Resampler {
 /// A streaming cubic resampler for real `f32` samples.
 ///
 /// See the [module documentation](self) for the resampling definition and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct RealResampler {
     core: Core,
@@ -655,8 +655,8 @@ mod tests {
     #[test]
     fn generated_shaders_validate() {
         for rate in [0.1f32, 0.5, 1.0, 1.3, 2.5, 100.0] {
-            crate::processors::shared::validate_wgsl(&resample_shader(true, rate));
-            crate::processors::shared::validate_wgsl(&resample_shader(false, rate));
+            crate::stages::shared::validate_wgsl(&resample_shader(true, rate));
+            crate::stages::shared::validate_wgsl(&resample_shader(false, rate));
         }
     }
 }

@@ -5,11 +5,11 @@ use std::fmt;
 /// Result alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Errors produced while constructing or encoding processors.
+/// Errors produced while constructing or encoding stages.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The processor was flushed and must be reset before accepting more input.
+    /// The stage was flushed and must be reset before accepting more input.
     StreamFinished,
 
     /// The requested chunk size is not a power of two, or is smaller than the
@@ -37,11 +37,11 @@ pub enum Error {
         rows: u64,
     },
 
-    /// The processor requires multiple distinct scratch buffers, but two of
+    /// The stage requires multiple distinct scratch buffers, but two of
     /// the supplied slices refer to the same GPU buffer.
     ScratchBuffersAlias,
 
-    /// A processor configuration parameter is invalid.
+    /// A stage configuration parameter is invalid.
     InvalidParameter {
         /// Parameter name.
         name: &'static str,
@@ -49,7 +49,7 @@ pub enum Error {
         reason: &'static str,
     },
 
-    /// The device cannot run the processor's fixed compute workgroup size.
+    /// The device cannot run the stage's fixed compute workgroup size.
     InvalidWorkgroupSize {
         /// The rejected size.
         workgroup_size: u32,
@@ -183,7 +183,7 @@ impl fmt::Display for Error {
                 maximum,
             } => write!(
                 f,
-                "device supports at most {maximum} workgroup invocations, but the processor \
+                "device supports at most {maximum} workgroup invocations, but the stage \
                  requires {workgroup_size}"
             ),
             Error::ChunkTooLarge {

@@ -19,11 +19,11 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
 fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let mut processor = Spectrogram::<f32>::new(device, chunk).expect("new");
+    let mut stage = Spectrogram::<f32>::new(device, chunk).expect("new");
     check_spectrogram(
         device,
         queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -34,11 +34,11 @@ fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: us
 fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = i8_samples(chunks * chunk * 2);
     let stream = stream_i8(&samples);
-    let mut processor = Spectrogram::<i8>::new(device, chunk).expect("new");
+    let mut stage = Spectrogram::<i8>::new(device, chunk).expect("new");
     check_spectrogram(
         device,
         queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -56,21 +56,21 @@ fn i16_case(
     let samples = i16_samples(chunks * chunk * 2);
     let normalized = normalized_f32(&samples, full_scale);
 
-    let mut i16_processor = Spectrogram::<i16>::new(device, chunk, full_scale).expect("new");
+    let mut i16_stage = Spectrogram::<i16>::new(device, chunk, full_scale).expect("new");
     let actual = spectrogram_output(
         device,
         queue,
-        &mut i16_processor,
+        &mut i16_stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
     );
 
-    let mut f32_processor = Spectrogram::<f32>::new(device, chunk).expect("new");
+    let mut f32_stage = Spectrogram::<f32>::new(device, chunk).expect("new");
     let expected = spectrogram_output(
         device,
         queue,
-        &mut f32_processor,
+        &mut f32_stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&normalized),
@@ -143,24 +143,24 @@ fn spectrogram_i16_pipelines_match_f32() {
     let full_scale = 2048.0f32;
 
     let pipelines = Spectrogram::<i16>::pipelines(&device, chunk, full_scale).expect("pipelines");
-    let mut i16_processor =
+    let mut i16_stage =
         Spectrogram::<i16>::with_pipelines(&device, chunk, &pipelines).expect("with_pipelines");
     let samples = i16_samples(chunks * chunk * 2);
     let actual = spectrogram_output(
         &device,
         &queue,
-        &mut i16_processor,
+        &mut i16_stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
     );
 
     let normalized = normalized_f32(&samples, full_scale);
-    let mut f32_processor = Spectrogram::<f32>::new(&device, chunk).expect("new");
+    let mut f32_stage = Spectrogram::<f32>::new(&device, chunk).expect("new");
     let expected = spectrogram_output(
         &device,
         &queue,
-        &mut f32_processor,
+        &mut f32_stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&normalized),
@@ -197,11 +197,11 @@ fn spectrogram_uses_and_preserves_overlap_state_across_calls() {
 
     let f32_samples = f32_samples(chunks * chunk * 2);
     let f32_stream = stream_f32(&f32_samples);
-    let mut f32_processor = Spectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut f32_stage = Spectrogram::<f32>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &mut f32_processor,
+        &mut f32_stage,
         bytemuck::cast_slice(&f32_samples).to_vec(),
         &f32_stream,
         (chunk, chunks, split),
@@ -209,11 +209,11 @@ fn spectrogram_uses_and_preserves_overlap_state_across_calls() {
 
     let i8_samples = i8_samples(chunks * chunk * 2);
     let i8_stream = stream_i8(&i8_samples);
-    let mut i8_processor = Spectrogram::<i8>::new(&device, chunk).unwrap();
+    let mut i8_stage = Spectrogram::<i8>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &mut i8_processor,
+        &mut i8_stage,
         bytemuck::cast_slice(&i8_samples).to_vec(),
         &i8_stream,
         (chunk, chunks, split),
@@ -223,7 +223,7 @@ fn spectrogram_uses_and_preserves_overlap_state_across_calls() {
 fn state_continuation<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut Spectrogram<T>,
+    stage: &mut Spectrogram<T>,
     all_bytes: Vec<u8>,
     stream: &[(f64, f64)],
     dims: (usize, usize, usize),
@@ -231,18 +231,17 @@ fn state_continuation<T>(
     Complex<T>: TypedElement,
 {
     let (chunk, chunks, split) = dims;
-    let chunk_bytes = processor.chunk_bytes();
+    let chunk_bytes = stage.chunk_bytes();
     let input = storage_buffer(device, all_bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &all_bytes);
 
     let mut part = |start: usize, count: usize| {
-        let output = storage_buffer(device, processor.output_size(count as u64), "part output");
-        let scratch =
-            spectrogram_scratch(device, processor.scratch_size(count as u64), "part scratch");
+        let output = storage_buffer(device, stage.output_size(count as u64), "part output");
+        let scratch = spectrogram_scratch(device, stage.scratch_size(count as u64), "part scratch");
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("spectrogram part"),
         });
-        processor
+        stage
             .encode(
                 device,
                 TypedBufferSlice::new(
@@ -285,15 +284,15 @@ fn spectrogram_reset_state_starts_a_new_stream() {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
 
-    let mut processor = Spectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut stage = Spectrogram::<f32>::new(&device, chunk).unwrap();
     let input = storage_buffer(
         &device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
         "input",
     );
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
-    let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
-    let scratch = spectrogram_scratch(&device, processor.scratch_size(chunks as u64), "scratch");
+    let output = storage_buffer(&device, stage.output_size(chunks as u64), "output");
+    let scratch = spectrogram_scratch(&device, stage.scratch_size(chunks as u64), "scratch");
 
     // Warm the overlap state with one run, then clear it and run again.
     for reset in [false, true] {
@@ -301,9 +300,9 @@ fn spectrogram_reset_state_starts_a_new_stream() {
             label: Some("spectrogram reset state"),
         });
         if reset {
-            processor.reset_state(&mut encoder);
+            stage.reset_state(&mut encoder);
         }
-        processor
+        stage
             .encode(
                 &device,
                 TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
@@ -341,16 +340,16 @@ fn spectrogram_does_not_mutate_the_input() {
     let samples = i8_samples(chunks * chunk * 2);
     let bytes = bytemuck::cast_slice(&samples).to_vec();
 
-    let mut processor = Spectrogram::<i8>::new(&device, chunk).unwrap();
+    let mut stage = Spectrogram::<i8>::new(&device, chunk).unwrap();
     let input = storage_buffer(&device, bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &bytes);
-    let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
-    let scratch = spectrogram_scratch(&device, processor.scratch_size(chunks as u64), "scratch");
+    let output = storage_buffer(&device, stage.output_size(chunks as u64), "output");
+    let scratch = spectrogram_scratch(&device, stage.scratch_size(chunks as u64), "scratch");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("spectrogram input immutability"),
     });
-    processor
+    stage
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
@@ -398,10 +397,10 @@ fn spectrogram_validates_slices() {
             "unexpected pipelines error for full_scale {bad}: {error}"
         );
     }
-    let mut processor = Spectrogram::<f32>::new(&device, 64).unwrap();
-    let chunk_bytes = processor.chunk_bytes();
-    let output_size = processor.output_size(1);
-    let scratch_size = processor.scratch_size(1);
+    let mut stage = Spectrogram::<f32>::new(&device, 64).unwrap();
+    let chunk_bytes = stage.chunk_bytes();
+    let output_size = stage.output_size(1);
+    let scratch_size = stage.scratch_size(1);
 
     let input = storage_buffer(&device, chunk_bytes, "input");
     // Two extra bytes let the misalignment check use the same buffer.
@@ -417,7 +416,7 @@ fn spectrogram_validates_slices() {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
-        processor.encode(&device, input, output, scratch, &mut encoder)
+        stage.encode(&device, input, output, scratch, &mut encoder)
     };
 
     let shape_mismatch =
@@ -525,20 +524,20 @@ fn spectrogram_tone_power_is_in_the_expected_range() {
         samples.push(phase.sin() as f32);
     }
     let stream = stream_f32(&samples);
-    let mut processor = Spectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut stage = Spectrogram::<f32>::new(&device, chunk).unwrap();
     let input = storage_buffer(
         &device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
         "input",
     );
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
-    let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
-    let scratch = spectrogram_scratch(&device, processor.scratch_size(chunks as u64), "scratch");
+    let output = storage_buffer(&device, stage.output_size(chunks as u64), "output");
+    let scratch = spectrogram_scratch(&device, stage.scratch_size(chunks as u64), "scratch");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("spectrogram tone"),
     });
-    processor
+    stage
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),

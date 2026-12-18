@@ -10,7 +10,7 @@ processing it is built on:
 - Root `sdr` crate: the desktop app (`src/bin/main.rs` → `sdr-gui`), a headless
   frontend (`src/bin/headless.rs` → `sdr-headless`), the library, and
   integration tests.
-- `wgpu-sdr/`: a self-contained GPU DSP library (WGSL kernels + processors) with
+- `wgpu-sdr/`: a self-contained GPU DSP library (WGSL kernels + stages) with
   its own manifest, docs, tests, and licenses. The two crates are versioned and
   published independently; `sdr` depends on it by path.
 
@@ -256,7 +256,7 @@ DSP dependency. It has two layers:
   0: src, dst, twiddles, window, state. `fft.rs` plans Stockham radix-4/2
   transforms (one radix-2 stage when log2 is odd) and Bluestein for arbitrary
   lengths.
-- **Processors** (`wgpu-sdr/src/processors/`): the primary API. Each owns its
+- **Stages** (`wgpu-sdr/src/stages/`): the primary API. Each owns its
   pipelines, bind-group layouts, windows, twiddle tables, scratch
   requirements, and streaming state, and records work through `encode` into a
   caller-owned `CommandEncoder`.
@@ -265,23 +265,23 @@ The crate boundary: `wgpu-sdr` never creates a device, submits, or reads back;
 the `sdr` app owns devices/queues, buffer allocation, batching, and every
 submission. This is why the same code path works on native and wasm/WebGPU.
 
-Processor API contract (also in `wgpu-sdr/src/processors/mod.rs`):
+Stage API contract (also in `wgpu-sdr/src/stages/mod.rs`):
 
 - Constructors take `&Device` (and `&Queue` only for initial uploads), build
   everything input-independent, and return `Result`. Parameters are baked into
   shaders, so construction compiles them.
 - `encode(&mut self, device, input, output, scratch…, &mut CommandEncoder)`
   records only. Inputs are never mutated, so one input may feed several
-  processors. Scratch is uninitialized, dead after the call, and shareable
-  across processors; distinct scratch arguments to one call must be distinct
-  buffers. Run-to-run state is processor-owned, not an `encode` argument.
+  stages. Scratch is uninitialized, dead after the call, and shareable
+  across stages; distinct scratch arguments to one call must be distinct
+  buffers. Run-to-run state is stage-owned, not an `encode` argument.
 - `TypedBufferSlice` (`slice.rs`) carries the element type and a 3-D
   `[rows, columns, channels]` shape. Validation checks shape/size, `STORAGE`
   usage, `min_storage_buffer_offset_alignment`, and
   `max_storage_buffer_binding_size`, and rejects 32-bit addressing overflow.
-  Route new checks through `processors::shared::BindLimits::check` and
-  `processors::shared::bind_slice`.
-- One processor instance is one stream: interleaved calls continue its overlap
+  Route new checks through `stages::shared::BindLimits::check` and
+  `stages::shared::bind_slice`.
+- One stage instance is one stream: interleaved calls continue its overlap
   state; `reset_state(&mut self, encoder)` records a clear without submitting.
   `SpectrogramPipelines` shares compiled pipelines across independent streams,
   each with its own window/twiddle/overlap buffers. Query
@@ -301,7 +301,7 @@ the trailing half-chunk is retained in state. Bins are DC-centered
 Chunk sizes are powers of two (`Stft`/`Spectrogram` need at least 2;
 `RealStft` at least 4).
 
-The processor set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
+The stage set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
 `RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`,
 `AmDemodulator`, `RealGain`, and the FFT-free
 `RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
@@ -318,9 +318,9 @@ The processor set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
   `cargo test --doc -p wgpu-sdr`, `cargo doc --no-deps -p wgpu-sdr`
   (warning-free), and `cargo check --target wasm32-unknown-unknown` (required
   locally, not CI-enforced).
-- Documentation is part of every change. Processor rustdoc has a fixed
+- Documentation is part of every change. Stage rustdoc has a fixed
   overview / `# Example` / details / `# Buffer contract` order; the README
-  stays high-level (processor table, short examples, design notes). Public
+  stays high-level (stage table, short examples, design notes). Public
   items need docs. Doc examples are `no_run` but must compile; escape `|`
   inside Markdown tables. Tests cited in docs must match the actual test code.
 - Write docs and comments declaratively: describe what the code is and does

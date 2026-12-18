@@ -1,4 +1,4 @@
-//! Reassigned spectrogram processor.
+//! Reassigned spectrogram stage.
 //!
 //! [`ReassignedSpectrogram`] uses the same framing, overlap, windowing, and
 //! input normalization as [`Stft`](super::Stft), but computes two extra
@@ -16,19 +16,19 @@
 //! use wgpu_sdr::{ReassignedSpectrogram, TypedBufferSlice};
 //!
 //! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-//! let mut processor = ReassignedSpectrogram::<f32>::new(device, 1024)?;
-//! let chunks = input.size() / processor.chunk_bytes();
+//! let mut stage = ReassignedSpectrogram::<f32>::new(device, 1024)?;
+//! let chunks = input.size() / stage.chunk_bytes();
 //!
 //! let output = device.create_buffer(&wgpu::BufferDescriptor {
 //!     label: Some("reassigned output"),
-//!     size: processor.output_size(chunks),
+//!     size: stage.output_size(chunks),
 //!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
 //!     mapped_at_creation: false,
 //! });
 //! // Reassignment interleaves three FFTs, so it needs four distinct
 //! // spectrum-sized scratch buffers plus one cell-sized buffer.
-//! let spectrum_size = processor.scratch_size(chunks);
-//! let cell_size = processor.cell_scratch_size(chunks);
+//! let spectrum_size = stage.scratch_size(chunks);
+//! let cell_size = stage.cell_scratch_size(chunks);
 //! let scratch: Vec<wgpu::Buffer> = (0..5)
 //!     .map(|index| {
 //!         device.create_buffer(&wgpu::BufferDescriptor {
@@ -41,7 +41,7 @@
 //!     .collect();
 //!
 //! let mut encoder = device.create_command_encoder(&Default::default());
-//! processor.encode(
+//! stage.encode(
 //!     device,
 //!     TypedBufferSlice::new(input.slice(..), [chunks, 1024, 1])?,
 //!     TypedBufferSlice::new(output.slice(..), [2 * chunks, 1024, 4])?,
@@ -67,8 +67,8 @@
 //! # fn run_i16(device: &wgpu::Device) -> wgpu_sdr::Result<()> {
 //! // Complex i16 input occupies four bytes per sample and is divided by
 //! // `full_scale` before each transform.
-//! let processor = ReassignedSpectrogram::<i16>::new(device, 1024, 32768.0)?;
-//! assert_eq!(processor.chunk_bytes(), 1024 * 4);
+//! let stage = ReassignedSpectrogram::<i16>::new(device, 1024, 32768.0)?;
+//! assert_eq!(stage.chunk_bytes(), 1024 * 4);
 //! # Ok(())
 //! # }
 //! ```
@@ -87,7 +87,7 @@
 //! ```
 //!
 //! with the analytic window derivative
-//! `w'(n) = (pi / N) sin(2 pi n / N)`. For each pre-shift bin `k` the processor
+//! `w'(n) = (pi / N) sin(2 pi n / N)`. For each pre-shift bin `k` the stage
 //! produces one cell at the shifted bin `m = (k + N/2) mod N`, matching the
 //! STFT output layout:
 //!
@@ -290,7 +290,7 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 }
 "#;
 
-/// A reassigned spectrogram processor.
+/// A reassigned spectrogram stage.
 ///
 /// `T` is the input scalar type: `f32`, `i8`, or `i16`. Input buffers hold
 /// [`Complex<T>`] samples; output buffers hold four `f32` values per point. Use
@@ -301,7 +301,7 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 ///
 /// See the [module documentation](self) for the transform and point encodings,
 /// an example, and the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct ReassignedSpectrogram<T> {
     chunk_size: u32,
@@ -518,7 +518,7 @@ impl<T> ReassignedSpectrogram<T> {
 
     /// Record the reassigned spectrogram into `encoder`.
     ///
-    /// `input` is a typed slice of complex samples in the processor's input
+    /// `input` is a typed slice of complex samples in the stage's input
     /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
     /// `f32` values shaped `[2 * chunks, chunk_size, 4]`, four per point (see
     /// the [module documentation](self) for the point layout). `scratch`
@@ -542,7 +542,7 @@ impl<T> ReassignedSpectrogram<T> {
     /// dispatch's `y` dimension; split longer inputs into several calls.
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
-    /// `device` must be the device this processor was constructed with; it is
+    /// `device` must be the device this stage was constructed with; it is
     /// used only to create the per-call bind groups and is not retained.
     pub fn encode(
         &mut self,
@@ -903,7 +903,7 @@ impl<T> ReassignedSpectrogram<T> {
 }
 
 impl ReassignedSpectrogram<f32> {
-    /// Build a reassigned spectrogram processor for complex `f32` input.
+    /// Build a reassigned spectrogram stage for complex `f32` input.
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
@@ -912,7 +912,7 @@ impl ReassignedSpectrogram<f32> {
 }
 
 impl ReassignedSpectrogram<i8> {
-    /// Build a reassigned spectrogram processor for complex `i8` input.
+    /// Build a reassigned spectrogram stage for complex `i8` input.
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
@@ -921,7 +921,7 @@ impl ReassignedSpectrogram<i8> {
 }
 
 impl ReassignedSpectrogram<i16> {
-    /// Build a reassigned spectrogram processor for complex `i16` input.
+    /// Build a reassigned spectrogram stage for complex `i16` input.
     ///
     /// Each sample component is converted to `f32` and divided by `full_scale`.
     /// `full_scale` must be finite and greater than zero. `chunk_size` must be
@@ -1185,7 +1185,7 @@ mod tests {
 
             for (index, stage) in plan.stages().iter().enumerate() {
                 for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                    crate::processors::shared::validate_wgsl(&shared::stage_shader(
+                    crate::stages::shared::validate_wgsl(&shared::stage_shader(
                         chunk,
                         WORKGROUP_SIZE,
                         index,
@@ -1199,7 +1199,7 @@ mod tests {
             }
 
             for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                crate::processors::shared::validate_wgsl(&shared::stage_shader(
+                crate::stages::shared::validate_wgsl(&shared::stage_shader(
                     chunk,
                     WORKGROUP_SIZE,
                     count - 1,
@@ -1209,13 +1209,13 @@ mod tests {
                     REASSIGNED_STORE_DEFINITION,
                     "store_reassigned",
                 ));
-                crate::processors::shared::validate_wgsl(&shared::state_shader(
+                crate::stages::shared::validate_wgsl(&shared::state_shader(
                     chunk,
                     WORKGROUP_SIZE,
                     input,
                 ));
             }
-            crate::processors::shared::validate_wgsl(&confidence_shader(chunk));
+            crate::stages::shared::validate_wgsl(&confidence_shader(chunk));
         }
     }
 }

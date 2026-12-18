@@ -13,7 +13,7 @@ wgpu = "30"
 
 ## What's included
 
-| Processor | Turns | Into |
+| Stage | Turns | Into |
 |-----------|-------|------|
 | `Stft<T>` | complex `i8`, `i16`, or `f32` samples | overlapping, windowed, DC-centered spectra |
 | `Spectrogram<T>` | complex `i8`, `i16`, or `f32` samples | windowed power spectra |
@@ -30,11 +30,11 @@ wgpu = "30"
 | `AmDemodulator` | complex `f32` baseband | real magnitude samples |
 | `RealGain` | real `f32` samples | automatic gain control and DC-removed real `f32` |
 
-Complex input processors take `f32`, `i8` (two bytes per sample, divided by
+Complex input stages take `f32`, `i8` (two bytes per sample, divided by
 128), or `i16` (four bytes per sample, divided by a caller-supplied
 `full_scale` at construction).
 
-Each processor's module documentation contains an overview, a complete example,
+Each stage's module documentation contains an overview, a complete example,
 and its exact buffer contract. Run `cargo doc --open` to read it.
 
 Pipelines bake their parameters into the shader, so building one compiles.
@@ -46,7 +46,7 @@ reason: a configured instance can be reused across streams.
 
 ## Example: a spectrogram
 
-Processors record work into a command encoder that the caller submits. They
+Stages record work into a command encoder that the caller submits. They
 never submit, read back, or require a particular event-loop model.
 
 ```rust
@@ -92,9 +92,9 @@ fn spectrogram(
 }
 ```
 
-## Example: chaining processors
+## Example: chaining stages
 
-Inputs are never mutated, so one buffer can feed several processors. Scratch is
+Inputs are never mutated, so one buffer can feed several stages. Scratch is
 dead after a call and can be shared; here the real STFT's spectra feed a
 row-wise power sum in the same pass.
 
@@ -160,15 +160,15 @@ with `format!`: compile-time parameters and fused helper definitions let an
 operation be spliced directly into an FFT stage. This layer is public for
 advanced users but is not the primary API.
 
-**Processors** own the GPU resources for one operation: pipelines, bind-group
-layouts, windows, twiddle tables, and run-to-run streaming state. A processor is
+**Stages** own the GPU resources for one operation: pipelines, bind-group
+layouts, windows, twiddle tables, and run-to-run streaming state. A stage is
 constructed once with a `&wgpu::Device`, then `encode` validates the caller's
 slices and records dispatches into the caller's encoder.
 
 Buffers are described by `TypedBufferSlice`, which carries the element type and
-a three-dimensional shape, so the bytes a processor needs are checked before any
+a three-dimensional shape, so the bytes a stage needs are checked before any
 dispatch is recorded. Input and output buffers are caller-owned and reusable;
-per-stream state such as overlap history lives inside the processor, so
+per-stream state such as overlap history lives inside the stage, so
 consecutive calls continue a stream seamlessly. Query size helpers such as
 `output_size`, `output_len`, and `flush_len` immediately before each call.
 
@@ -187,7 +187,7 @@ cargo test
 Unit tests pin the FFT plan against [rustfft](https://github.com/ejmahler/RustFFT),
 an independent FFT implementation, and validate every generated
 WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
-Integration tests run the processors end to end on any available adapter,
+Integration tests run the stages end to end on any available adapter,
 including software rasterizers, and skip automatically when none is available.
 
 ## License

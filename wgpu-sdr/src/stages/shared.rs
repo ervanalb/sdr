@@ -1,7 +1,7 @@
-//! Building blocks shared by the processors.
+//! Building blocks shared by the stages.
 //!
 //! These are plain functions and small value types, not a trait hierarchy:
-//! each processor owns its own GPU resources and `encode` logic, but the
+//! each stage owns its own GPU resources and `encode` logic, but the
 //! FFT-stage rendering, overlap-state plumbing, window construction, and
 //! buffer validation are identical, so they live here once.
 
@@ -239,7 +239,7 @@ impl BindLimits {
     }
 }
 
-/// Device limits a processor needs at construction time.
+/// Device limits a stage needs at construction time.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DeviceLimits {
     /// Validation limits for caller buffer slices.
@@ -286,7 +286,7 @@ fn check_dispatch_limits(plan: &FftPlan, chunk_size: u32, maximum: u32) -> Resul
     Ok(state_workgroups)
 }
 
-/// Check the device's dispatch limits and return the limits processors store.
+/// Check the device's dispatch limits and return the limits stages store.
 pub(crate) fn device_limits(
     device: &wgpu::Device,
     plan: &FftPlan,
@@ -329,7 +329,7 @@ pub(crate) fn hann_window(chunk_size: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Device limits needed by processors that do not plan an FFT.
+/// Device limits needed by stages that do not plan an FFT.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KernelLimits {
     /// Validation limits for caller buffer slices.
@@ -339,7 +339,7 @@ pub(crate) struct KernelLimits {
 }
 
 /// Check the device's fixed workgroup size and return the limits a simple
-/// (non-FFT) processor stores.
+/// (non-FFT) stage stores.
 pub(crate) fn kernel_limits(device: &wgpu::Device) -> Result<KernelLimits> {
     let limits = device.limits();
     let max_workgroup_size = limits
@@ -795,7 +795,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 /// into the real overlap-state buffer.
 ///
 /// The source binding is the caller's real input slice and the state binding is
-/// the processor's persistent buffer. `frame_size` is the full real frame
+/// the stage's persistent buffer. `frame_size` is the full real frame
 /// length, so the half-chunk is `frame_size / 2` samples.
 pub(crate) fn real_state_shader(frame_size: u32, workgroup_size: u32) -> String {
     let half = frame_size / 2;

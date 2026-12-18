@@ -66,7 +66,7 @@ impl FftStage {
 
 /// A complete Stockham FFT plan for one power-of-two transform length.
 ///
-/// Plans are cheap to clone and are usually owned by a processor.
+/// Plans are cheap to clone and are usually owned by a stage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FftPlan {
     n: u32,
@@ -79,7 +79,7 @@ impl FftPlan {
     ///
     /// `n` must be a power of two and at least 2. (A one-point transform has
     /// no meaningful Stockham decomposition and no window of length one, so
-    /// processors reject it uniformly.)
+    /// stages reject it uniformly.)
     pub fn new(n: u32) -> Result<Self> {
         if n < 2 || !n.is_power_of_two() {
             return Err(Error::InvalidChunkSize {
@@ -160,7 +160,7 @@ impl FftDirection {
 /// length `m = next_power_of_two(2n - 1)`, which is evaluated with the
 /// in-house power-of-two Stockham FFT. The plan holds the pre- and post-chirp
 /// tables and the forward FFT of the convolution kernel; [`crate::kernels`]
-/// and processors turn those into GPU passes.
+/// and stages turn those into GPU passes.
 ///
 /// The [`FftDirection::Inverse`] plan computes the unnormalized inverse
 /// transform. That matches the forward STFT's `1 / chunk_size` scaling, so an

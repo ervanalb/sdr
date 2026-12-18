@@ -1,4 +1,4 @@
-//! End-to-end tests for the cubic resampler processors.
+//! End-to-end tests for the cubic resampler stages.
 //!
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
@@ -92,7 +92,7 @@ fn reference_real(stream: &[f64], rate: f64) -> Vec<f64> {
 fn run_complex(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut Resampler,
+    stage: &mut Resampler,
     samples: &[f32],
     parts: &[usize],
 ) -> Vec<f32> {
@@ -102,12 +102,12 @@ fn run_complex(
     let mut combined = Vec::new();
     let mut offset = 0usize;
     for &part in parts {
-        let output_len = processor.output_len(part as u64);
-        let output = storage_buffer(device, processor.output_size(part as u64).max(8), "output");
+        let output_len = stage.output_len(part as u64);
+        let output = storage_buffer(device, stage.output_size(part as u64).max(8), "output");
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("resampler"),
         });
-        processor
+        stage
             .encode(
                 device,
                 TypedBufferSlice::new(
@@ -126,12 +126,12 @@ fn run_complex(
         offset += part;
     }
 
-    let flush_len = processor.flush_len();
-    let output = storage_buffer(device, processor.flush_size().max(8), "flush");
+    let flush_len = stage.flush_len();
+    let output = storage_buffer(device, stage.flush_size().max(8), "flush");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("resampler flush"),
     });
-    processor
+    stage
         .flush(
             device,
             TypedBufferSlice::new(output.slice(..), [flush_len, 1, 1]).unwrap(),
@@ -147,7 +147,7 @@ fn run_complex(
 fn run_real(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut RealResampler,
+    stage: &mut RealResampler,
     samples: &[f32],
     parts: &[usize],
 ) -> Vec<f32> {
@@ -157,12 +157,12 @@ fn run_real(
     let mut combined = Vec::new();
     let mut offset = 0usize;
     for &part in parts {
-        let output_len = processor.output_len(part as u64);
-        let output = storage_buffer(device, processor.output_size(part as u64).max(4), "output");
+        let output_len = stage.output_len(part as u64);
+        let output = storage_buffer(device, stage.output_size(part as u64).max(4), "output");
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("real resampler"),
         });
-        processor
+        stage
             .encode(
                 device,
                 TypedBufferSlice::new(
@@ -180,12 +180,12 @@ fn run_real(
         offset += part;
     }
 
-    let flush_len = processor.flush_len();
-    let output = storage_buffer(device, processor.flush_size().max(4), "flush");
+    let flush_len = stage.flush_len();
+    let output = storage_buffer(device, stage.flush_size().max(4), "flush");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("real resampler flush"),
     });
-    processor
+    stage
         .flush(
             device,
             TypedBufferSlice::new(output.slice(..), [flush_len, 1, 1]).unwrap(),
@@ -209,8 +209,8 @@ fn complex_resampler_matches_reference() {
     let stream = stream_f32(&samples);
 
     for rate in [0.5f64, 0.999, 1.0, 1.3, 2.5, 100.0] {
-        let mut processor = Resampler::new(&device, rate).unwrap();
-        let actual = run_complex(&device, &queue, &mut processor, &samples, &parts);
+        let mut stage = Resampler::new(&device, rate).unwrap();
+        let actual = run_complex(&device, &queue, &mut stage, &samples, &parts);
         let expected = reference_complex(&stream, rate);
         assert_eq!(
             actual.len(),
@@ -238,8 +238,8 @@ fn real_resampler_matches_reference() {
     let samples = f32_samples(total);
 
     for rate in [0.5f64, 0.999, 1.0, 1.3, 2.5, 100.0] {
-        let mut processor = RealResampler::new(&device, rate).unwrap();
-        let actual = run_real(&device, &queue, &mut processor, &samples, &parts);
+        let mut stage = RealResampler::new(&device, rate).unwrap();
+        let actual = run_real(&device, &queue, &mut stage, &samples, &parts);
         let expected = reference_real(
             &samples
                 .iter()
@@ -265,13 +265,13 @@ fn resampler_flush_finishes_the_stream() {
     let input = storage_buffer(&device, (samples.len() * 4) as u64, "input");
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
 
-    let mut processor = Resampler::new(&device, 0.75).unwrap();
-    let output_len = processor.output_len(64);
-    let output = storage_buffer(&device, processor.output_size(64).max(8), "output");
+    let mut stage = Resampler::new(&device, 0.75).unwrap();
+    let output_len = stage.output_len(64);
+    let output = storage_buffer(&device, stage.output_size(64).max(8), "output");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("resampler"),
     });
-    processor
+    stage
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [64, 1, 1]).unwrap(),
@@ -281,12 +281,12 @@ fn resampler_flush_finishes_the_stream() {
         .unwrap();
     submit(&device, &queue, encoder);
 
-    let flush_len = processor.flush_len();
-    let flush = storage_buffer(&device, processor.flush_size().max(8), "flush");
+    let flush_len = stage.flush_len();
+    let flush = storage_buffer(&device, stage.flush_size().max(8), "flush");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("resampler flush"),
     });
-    processor
+    stage
         .flush(
             &device,
             TypedBufferSlice::new(flush.slice(..), [flush_len, 1, 1]).unwrap(),
@@ -299,11 +299,11 @@ fn resampler_flush_finishes_the_stream() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("resampler after flush"),
     });
-    let err = processor
+    let err = stage
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [64, 1, 1]).unwrap(),
-            TypedBufferSlice::new(output.slice(..), [processor.output_len(64), 1, 1]).unwrap(),
+            TypedBufferSlice::new(output.slice(..), [stage.output_len(64), 1, 1]).unwrap(),
             &mut encoder,
         )
         .unwrap_err();
@@ -312,9 +312,9 @@ fn resampler_flush_finishes_the_stream() {
         "unexpected error: {err}"
     );
 
-    processor.reset_state(&mut encoder);
-    let output_len = processor.output_len(64);
-    processor
+    stage.reset_state(&mut encoder);
+    let output_len = stage.output_len(64);
+    stage
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [64, 1, 1]).unwrap(),
@@ -338,13 +338,13 @@ fn resampler_validates_shapes_and_rate() {
         );
     }
 
-    let mut processor = Resampler::new(&device, 0.5).unwrap();
+    let mut stage = Resampler::new(&device, 0.5).unwrap();
     let input = storage_buffer(&device, 32 * 8, "input");
     let output = storage_buffer(&device, 32 * 8, "output");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("resampler shape validation"),
     });
-    let err = processor
+    let err = stage
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [16, 1, 1]).unwrap(),

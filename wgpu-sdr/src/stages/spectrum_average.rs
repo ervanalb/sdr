@@ -1,4 +1,4 @@
-//! Spectrum-averaging processor.
+//! Spectrum-averaging stage.
 //!
 //! [`SpectrumAverager`] collapses every fixed-size group of consecutive rows
 //! into one row by taking the arithmetic mean of each column:
@@ -53,8 +53,8 @@
 //! | input  | `[rows, width, 1]`           | `rows * width * 4` |
 //! | output | `[rows / group_size, width, 1]` | `rows * width * 4 / group_size` |
 //!
-//! The input is never modified, so it can feed other processors at the same
-//! time. The processor is stateless.
+//! The input is never modified, so it can feed other stages at the same
+//! time. The stage is stateless.
 
 use crate::error::{Error, Result};
 use crate::slice::TypedBufferSlice;
@@ -65,7 +65,7 @@ use super::shared::{self, F32_BYTES, WORKGROUP_SIZE};
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug, Clone)]
 pub struct SpectrumAverager {
     group_size: u32,
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn generated_shaders_validate() {
         for group_size in [1u32, 2, 3, 4, 8, 17, 64] {
-            crate::processors::shared::validate_wgsl(&average_shader(group_size));
+            crate::stages::shared::validate_wgsl(&average_shader(group_size));
         }
     }
 }

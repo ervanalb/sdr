@@ -1,4 +1,4 @@
-//! Real automatic gain control and DC removal processor.
+//! Real automatic gain control and DC removal stage.
 //!
 //! [`RealGain`] removes a tracked DC offset from a stream of real `f32`
 //! samples and scales the result with a tracked automatic gain. Both trackers
@@ -88,7 +88,7 @@ use super::shared::{self, F32_BYTES};
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct RealGain {
     /// Ping-pong state buffers, each holding `[dc, envelope]` as a `vec2`.
@@ -209,7 +209,7 @@ impl RealGain {
     /// device's maximum storage-buffer binding size.
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
-    /// `device` must be the device this processor was constructed with; it is
+    /// `device` must be the device this stage was constructed with; it is
     /// used only to create the per-call bind group.
     pub fn encode(
         &mut self,
@@ -349,7 +349,7 @@ mod tests {
             (1.0, 1.0, 1.0, 0.1),
             (1e7, 1e-4, 1e7, 1.0),
         ] {
-            crate::processors::shared::validate_wgsl(&gain_shader(
+            crate::stages::shared::validate_wgsl(&gain_shader(
                 time_constant_alpha(up),
                 time_constant_alpha(down),
                 time_constant_alpha(dc),

@@ -1,4 +1,4 @@
-//! Complex-sample power peak processor.
+//! Complex-sample power peak stage.
 //!
 //! [`IqPowerPeak`] reports one dB power value per row: the `rank`-th largest
 //! per-sample power among a fixed set of `set_size` complex samples. For
@@ -86,7 +86,7 @@
 //! | input  | `[r, set_size, 1]`       | `r * set_size * sample_bytes` |
 //! | output | `[r, 1, 1]`              | `r * 4`                    |
 //!
-//! The input is never modified. The processor is stateless.
+//! The input is never modified. The stage is stateless.
 
 use std::marker::PhantomData;
 
@@ -103,7 +103,7 @@ const MAX_RANK: usize = 8;
 /// Value stored in empty top-list slots; all sample powers are non-negative.
 const EMPTY_RANK_VALUE: f32 = -1.0;
 
-/// A complex-sample k-th largest power processor.
+/// A complex-sample k-th largest power stage.
 ///
 /// `T` is the input scalar type: `f32`, `i8`, or `i16`. Input buffers hold
 /// [`Complex<T>`] samples; output buffers hold one `f32` dB value per row. Use
@@ -113,7 +113,7 @@ const EMPTY_RANK_VALUE: f32 = -1.0;
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct IqPowerPeak<T> {
     set_size: u32,
@@ -308,7 +308,7 @@ impl<T> IqPowerPeak<T> {
 }
 
 impl IqPowerPeak<f32> {
-    /// Build a power peak processor for complex `f32` input.
+    /// Build a power peak stage for complex `f32` input.
     ///
     /// `set_size` is the number of samples per row and must be at least one.
     /// `rank` is one-based (`1` selects the largest power, `2` the
@@ -319,7 +319,7 @@ impl IqPowerPeak<f32> {
 }
 
 impl IqPowerPeak<i8> {
-    /// Build a power peak processor for complex `i8` input.
+    /// Build a power peak stage for complex `i8` input.
     ///
     /// Samples are divided by 128 and normalized to `[-1, 1)`. `set_size` is
     /// the number of samples per row and must be at least one. `rank` is
@@ -331,7 +331,7 @@ impl IqPowerPeak<i8> {
 }
 
 impl IqPowerPeak<i16> {
-    /// Build a power peak processor for complex `i16` input.
+    /// Build a power peak stage for complex `i16` input.
     ///
     /// Each sample component is converted to `f32` and divided by `full_scale`.
     /// `full_scale` must be finite and greater than zero. `set_size` is the
@@ -438,7 +438,7 @@ mod tests {
         let i16_input = shared::i16_input(2048.0).unwrap();
         for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
             for (set_size, rank) in [(1024u32, 2u32), (1024, 8), (1, 1), (7, 5)] {
-                crate::processors::shared::validate_wgsl(&peak_shader(set_size, rank, input));
+                crate::stages::shared::validate_wgsl(&peak_shader(set_size, rank, input));
             }
         }
     }

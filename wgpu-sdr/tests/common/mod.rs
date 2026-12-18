@@ -179,7 +179,7 @@ pub fn reference_stft(stream: &[(f64, f64)], chunk: usize) -> Vec<(f64, f64)> {
 ///
 /// `stream` is a complex interleaved `f64` stream. Each cell is
 /// `[power, time adjustment (samples), frequency adjustment (bins)]`, with the
-/// same framing and bin layout as the GPU processor.
+/// same framing and bin layout as the GPU stage.
 pub fn reference_reassigned(stream: &[(f64, f64)], chunk: usize) -> Vec<[f64; 3]> {
     use rustfft::FftPlanner;
     use rustfft::num_complex::Complex;
@@ -457,7 +457,7 @@ pub fn read_points(bytes: &[u8]) -> Vec<[f32; 4]> {
 pub fn check_reassigned<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut ReassignedSpectrogram<T>,
+    stage: &mut ReassignedSpectrogram<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
@@ -465,7 +465,7 @@ pub fn check_reassigned<T>(
 ) where
     Complex<T>: TypedElement,
 {
-    let chunk_bytes = processor.chunk_bytes();
+    let chunk_bytes = stage.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     assert_eq!(samples.len() as u64, input_size);
 
@@ -474,20 +474,20 @@ pub fn check_reassigned<T>(
 
     let output = storage_buffer(
         device,
-        processor.output_size(chunks as u64),
+        stage.output_size(chunks as u64),
         "reassigned output",
     );
     let scratch = reassigned_scratch(
         device,
-        processor.scratch_size(chunks as u64),
-        processor.cell_scratch_size(chunks as u64),
+        stage.scratch_size(chunks as u64),
+        stage.cell_scratch_size(chunks as u64),
         "reassigned scratch",
     );
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("reassigned"),
     });
-    processor
+    stage
         .encode(
             device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
@@ -557,7 +557,7 @@ pub fn assert_points_close(
 pub fn spectrogram_output<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut Spectrogram<T>,
+    stage: &mut Spectrogram<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
@@ -565,7 +565,7 @@ pub fn spectrogram_output<T>(
 where
     Complex<T>: TypedElement,
 {
-    let chunk_bytes = processor.chunk_bytes();
+    let chunk_bytes = stage.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     assert_eq!(samples.len() as u64, input_size);
 
@@ -574,19 +574,19 @@ where
 
     let output = storage_buffer(
         device,
-        processor.output_size(chunks as u64),
+        stage.output_size(chunks as u64),
         "spectrogram output",
     );
     let scratch = spectrogram_scratch(
         device,
-        processor.scratch_size(chunks as u64),
+        stage.scratch_size(chunks as u64),
         "spectrogram scratch",
     );
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("spectrogram"),
     });
-    processor
+    stage
         .encode(
             device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
@@ -611,7 +611,7 @@ where
 pub fn check_spectrogram<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut Spectrogram<T>,
+    stage: &mut Spectrogram<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
@@ -619,7 +619,7 @@ pub fn check_spectrogram<T>(
 ) where
     Complex<T>: TypedElement,
 {
-    let actual = spectrogram_output(device, queue, processor, chunk, chunks, samples);
+    let actual = spectrogram_output(device, queue, stage, chunk, chunks, samples);
     let reference = reference_spectrogram(stream, chunk);
     assert_eq!(actual.len(), reference.len());
     for (index, (&a, &r)) in actual.iter().zip(&reference).enumerate() {

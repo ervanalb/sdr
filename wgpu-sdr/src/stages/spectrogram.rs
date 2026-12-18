@@ -1,4 +1,4 @@
-//! Power spectrogram processor.
+//! Power spectrogram stage.
 //!
 //! [`Spectrogram`] turns a stream of complex samples into overlapping,
 //! windowed power spectra. Its framing, input normalization, overlap state,
@@ -162,7 +162,7 @@ fn store_power(frame: u32, index: u32, value: vec2<f32>) {
 /// The name of the power store function.
 const POWER_STORE_FN: &str = "store_power";
 
-/// A power spectrogram processor.
+/// A power spectrogram stage.
 ///
 /// `T` is the input scalar type: `f32`, `i8`, or `i16`. Input buffers hold
 /// [`Complex<T>`] samples; output buffers hold `f32` powers. Use
@@ -172,7 +172,7 @@ const POWER_STORE_FN: &str = "store_power";
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct Spectrogram<T> {
     chunk_size: u32,
@@ -345,7 +345,7 @@ impl<T> Spectrogram<T> {
         spectrum_bytes(input_chunks, u64::from(self.chunk_size))
     }
 
-    /// Bytes held in processor-owned buffers.
+    /// Bytes held in stage-owned buffers.
     ///
     /// This covers the Hann window, the FFT twiddle table, and the streaming
     /// overlap state. The count is fixed by the chunk size and does not grow
@@ -368,7 +368,7 @@ impl<T> Spectrogram<T> {
 
     /// Record the spectrogram into `encoder`.
     ///
-    /// `input` is a typed slice of complex samples in the processor's input
+    /// `input` is a typed slice of complex samples in the stage's input
     /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
     /// `f32` powers, shaped `[2 * chunks, chunk_size, 1]` (see the
     /// [module documentation](self) for the power definition). `scratch` holds
@@ -390,7 +390,7 @@ impl<T> Spectrogram<T> {
     /// dispatch's `y` dimension; split longer inputs into several calls.
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
-    /// `device` must be the device this processor was constructed with; it is
+    /// `device` must be the device this stage was constructed with; it is
     /// used only to create the per-call bind groups and is not retained.
     pub fn encode(
         &mut self,
@@ -566,7 +566,7 @@ impl<T> Spectrogram<T> {
 }
 
 impl Spectrogram<f32> {
-    /// Build a spectrogram processor for complex `f32` input.
+    /// Build a spectrogram stage for complex `f32` input.
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
@@ -596,7 +596,7 @@ impl Spectrogram<f32> {
 }
 
 impl Spectrogram<i8> {
-    /// Build a spectrogram processor for complex `i8` input.
+    /// Build a spectrogram stage for complex `i8` input.
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
@@ -623,7 +623,7 @@ impl Spectrogram<i8> {
 }
 
 impl Spectrogram<i16> {
-    /// Build a spectrogram processor for complex `i16` input.
+    /// Build a spectrogram stage for complex `i16` input.
     ///
     /// Each sample component is converted to `f32` and divided by `full_scale`.
     /// `full_scale` must be finite and greater than zero. `chunk_size` must be
@@ -682,7 +682,7 @@ mod tests {
 
             for (index, stage) in plan.stages().iter().enumerate() {
                 for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                    crate::processors::shared::validate_wgsl(&shared::stage_shader(
+                    crate::stages::shared::validate_wgsl(&shared::stage_shader(
                         chunk,
                         WORKGROUP_SIZE,
                         index,
@@ -695,7 +695,7 @@ mod tests {
                 }
             }
             for input in [shared::F32_INPUT, shared::I8_INPUT, i16_input] {
-                crate::processors::shared::validate_wgsl(&shared::state_shader(
+                crate::stages::shared::validate_wgsl(&shared::state_shader(
                     chunk,
                     WORKGROUP_SIZE,
                     input,
