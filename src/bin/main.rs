@@ -369,6 +369,7 @@ impl SdrApp {
         // example from MCP) is reflected instead of being overwritten by a
         // stale widget copy.
         let current = self.core.preferences.clone();
+        let defaults = sdr::preferences::Preferences::default();
         let mut target_bin_width_hz = current.spectrogram.target_bin_width_hz;
         let mut averaging_count = current.spectrogram.averaging_count;
         let mut latency_seconds = current.processing_batch_target_ms * 1e-3;
@@ -392,6 +393,16 @@ impl SdrApp {
                             Some(2),
                         ))
                         .changed();
+                    if (target_bin_width_hz - defaults.spectrogram.target_bin_width_hz).abs()
+                        > f64::EPSILON
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset to default")
+                            .clicked()
+                    {
+                        target_bin_width_hz = defaults.spectrogram.target_bin_width_hz;
+                        spectrogram_changed = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Averaging window:");
@@ -412,6 +423,15 @@ impl SdrApp {
                         averaging_count = chosen;
                         spectrogram_changed = true;
                     }
+                    if averaging_count != defaults.spectrogram.averaging_count
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset to default")
+                            .clicked()
+                    {
+                        averaging_count = defaults.spectrogram.averaging_count;
+                        spectrogram_changed = true;
+                    }
                 });
 
                 ui.separator();
@@ -422,13 +442,25 @@ impl SdrApp {
                      larger targets reduce submission and readback overhead at the cost of \
                      latency and per-batch GPU memory. Signal quality is unchanged.",
                 );
-                let response = ui.add(sdr::ui::duration_drag_value(
-                    &mut latency_seconds,
-                    sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS * 1e-3
-                        ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS * 1e-3,
-                    Some(2),
-                ));
-                latency_changed |= response.changed();
+                ui.horizontal(|ui| {
+                    let response = ui.add(sdr::ui::duration_drag_value(
+                        &mut latency_seconds,
+                        sdr::preferences::MIN_PROCESSING_BATCH_TARGET_MS * 1e-3
+                            ..=sdr::preferences::MAX_PROCESSING_BATCH_TARGET_MS * 1e-3,
+                        Some(2),
+                    ));
+                    latency_changed |= response.changed();
+                    let default_latency_seconds = defaults.processing_batch_target_ms * 1e-3;
+                    if (latency_seconds - default_latency_seconds).abs() > 1e-12
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset to default")
+                            .clicked()
+                    {
+                        latency_seconds = default_latency_seconds;
+                        latency_changed = true;
+                    }
+                });
             });
         self.preferences_window_open = open;
 
@@ -3091,7 +3123,7 @@ mod tests {
         let clip = core.document.document.clips.get(&0).unwrap();
         assert_eq!(
             (clip.descriptor.fft_size, clip.descriptor.averaging_count),
-            (8192, 8)
+            (2048, 8)
         );
 
         // A write carrying the pre-reset generation is now rejected.

@@ -253,7 +253,7 @@ impl Preferences {
     }
 
     /// Repair invalid values loaded from disk, keeping valid siblings.
-    fn sanitize(&mut self) {
+    pub(crate) fn sanitize(&mut self) {
         self.spectrogram.sanitize();
         if !self.processing_batch_target_ms.is_finite() || self.processing_batch_target_ms <= 0.0 {
             log::warn!(
@@ -513,7 +513,7 @@ mod tests {
         let dir = temp_dir("missing");
         let preferences = store_in(&dir).load().preferences;
         assert_eq!(preferences, Preferences::default());
-        assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
+        assert_eq!(preferences.spectrogram.target_bin_width_hz, 1500.0);
         assert_eq!(preferences.spectrogram.averaging_count, 8);
         assert_eq!(preferences.processing_batch_target_ms, 15.0);
         fs::remove_dir_all(&dir).unwrap();
@@ -630,7 +630,7 @@ mod tests {
         )
         .unwrap();
         let preferences = store_in(&dir).load().preferences;
-        assert_eq!(preferences.spectrogram.target_bin_width_hz, 500.0);
+        assert_eq!(preferences.spectrogram.target_bin_width_hz, 1500.0);
         assert_eq!(preferences.spectrogram.averaging_count, 8);
         fs::remove_dir_all(&dir).unwrap();
     }

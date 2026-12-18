@@ -1,16 +1,17 @@
-//! Persistent application state for connected hardware.
+//! Persistent application state for connected hardware and preferences.
 //!
-//! Hardware settings live in `state.json` under the user's config directory
-//! (`dirs::config_dir()/sdr/state.json`), beside `preferences.json`. The file
-//! remembers every radio that has been seen and its per-stream settings so the
-//! same configuration is restored when the radio is present at startup or
+//! Hardware settings and preferences live in `state.json` under the user's
+//! config directory (`dirs::config_dir()/sdr/state.json`), beside
+//! `preferences.json`. The file remembers every radio that has been seen and
+//! its per-stream settings, and mirrors the user's preferences so the two are
+//! saved together and restored when the radio is present at startup or
 //! reconnects later. It is never stored in `.sdr` documents.
 
 use crate::hardware::{
     GainParams, HardwareDeviceId, HardwareDeviceParams, HardwareDeviceRxStreamParams,
     HardwareDeviceTxStreamParams,
 };
-use crate::preferences::CONFIG_DIR_NAME;
+use crate::preferences::{CONFIG_DIR_NAME, Preferences};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,7 +19,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Version of the on-disk state schema written by this build.
-pub const CURRENT_VERSION: u32 = 1;
+pub const CURRENT_VERSION: u32 = 2;
 /// State file name, shared with preferences and channel plans under `sdr/`.
 pub const STATE_FILE_NAME: &str = "state.json";
 
@@ -161,6 +162,9 @@ pub struct HardwareState {
 pub struct State {
     pub version: u32,
     pub hardware: HardwareState,
+    /// Preferences mirrored alongside the hardware settings. Older state files
+    /// omit this and fall back to `preferences.json`.
+    pub preferences: Option<Preferences>,
 }
 
 impl Default for State {
@@ -168,6 +172,7 @@ impl Default for State {
         Self {
             version: CURRENT_VERSION,
             hardware: HardwareState::default(),
+            preferences: None,
         }
     }
 }
@@ -176,6 +181,20 @@ impl State {
     /// Repair invalid values loaded from disk, keeping valid siblings.
     fn sanitize(&mut self) {
         self.version = CURRENT_VERSION;
+        if let Some(preferences) = &mut self.preferences {
+            if preferences.version > crate::preferences::CURRENT_VERSION {
+                log::warn!(
+                    "preferences in state use unsupported version {} (supported {}); \
+                     ignoring the saved preferences",
+                    preferences.version,
+                    crate::preferences::CURRENT_VERSION
+                );
+                self.preferences = None;
+            } else {
+                preferences.version = crate::preferences::CURRENT_VERSION;
+                preferences.sanitize();
+            }
+        }
         for (device_id, device) in &mut self.hardware.devices {
             for (index, stream) in device.rx_streams.iter_mut().enumerate() {
                 if let Some(value) = stream.sample_rate
@@ -282,14 +301,14 @@ impl StateStore {
             Ok(data) => data,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 log::warn!(
-                    "state file {} not found; starting with no saved hardware",
+                    "state file {} not found; starting with no saved state",
                     self.path.display()
                 );
                 return defaults();
             }
             Err(error) => {
                 log::warn!(
-                    "could not read state file {}: {}; starting with no saved hardware",
+                    "could not read state file {}: {}; starting with no saved state",
                     self.path.display(),
                     error
                 );
@@ -304,7 +323,7 @@ impl StateStore {
             Ok(state) => state,
             Err(error) => {
                 log::warn!(
-                    "could not parse state file {}: {}; starting with no saved hardware",
+                    "could not parse state file {}: {}; starting with no saved state",
                     self.path.display(),
                     error
                 );
@@ -446,6 +465,14 @@ mod tests {
         State {
             version: CURRENT_VERSION,
             hardware: HardwareState { devices },
+            preferences: Some(Preferences {
+                version: crate::preferences::CURRENT_VERSION,
+                spectrogram: crate::preferences::SpectrogramPreferences {
+                    target_bin_width_hz: 250.0,
+                    averaging_count: 4,
+                },
+                processing_batch_target_ms: 30.0,
+            }),
         }
     }
 
@@ -478,6 +505,11 @@ mod tests {
             json["hardware"]["devices"]["driver=test,serial=42"]["rx_streams"][0]["sample_format"],
             "i16"
         );
+        assert_eq!(
+            json["preferences"]["spectrogram"]["target_bin_width_hz"],
+            250.0
+        );
+        assert_eq!(json["preferences"]["processing_batch_target_ms"], 30.0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
