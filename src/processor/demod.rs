@@ -6,21 +6,27 @@ use std::{
     },
 };
 
-use egui::{Align, Layout};
-use num_complex::Complex;
-use wgpu_sdr::{
+use crate::{
     AmDemodulator, FmDemodulator, Istft, RealGain, RealIstft, RealResampler, RealStft, RowPowerSum,
     Stft, TypedBufferSlice,
 };
+#[cfg(feature = "ui")]
+use egui::{Align, Layout};
+use num_complex::Complex;
 
 use crate::{
-    audio::{self, AudioBuffer, AudioOutput, FeedResult},
+    audio,
     batch::{IqFormat, fm_stft_fft_size},
     chunked_deque::ChunkedDeque,
     document::{ClipDescriptor, ClipId},
     fm_perf::{self, Counter, Field},
     id_factory::IdFactory,
-    processor::{BatchInput, Processor, ProcessorHistory, ProcessorUi},
+    processor::{BatchInput, Processor, ProcessorHistory},
+};
+#[cfg(feature = "ui")]
+use crate::{
+    audio::{AudioBuffer, AudioOutput, FeedResult},
+    processor::ProcessorUi,
     ui::{
         PlayState, StreamTransmissionResponse, TransmissionInspectorState, Viewport,
         stream_transmission_ui,
@@ -90,7 +96,7 @@ enum StftKind {
 }
 
 impl StftKind {
-    fn new(device: &wgpu::Device, chunk_size: usize, format: IqFormat) -> wgpu_sdr::Result<Self> {
+    fn new(device: &wgpu::Device, chunk_size: usize, format: IqFormat) -> crate::Result<Self> {
         Ok(match format {
             IqFormat::Cs8 => StftKind::I8(Stft::<i8>::new(device, chunk_size)?),
             IqFormat::Cs16 { .. } => {
@@ -126,7 +132,7 @@ impl StftKind {
         output: &wgpu::Buffer,
         scratch: wgpu::BufferSlice<'_>,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu_sdr::Result<()> {
+    ) -> crate::Result<()> {
         let frames = 2 * chunks;
         let output_bytes = frames * chunk_size * 8;
         match self {
@@ -343,7 +349,7 @@ impl Demodulator {
         output_bytes: u64,
         shape: [u64; 3],
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu_sdr::Result<()> {
+    ) -> crate::Result<()> {
         let input = TypedBufferSlice::new(input.slice(0..input_bytes), shape)?;
         let output = TypedBufferSlice::new(output.slice(0..output_bytes), shape)?;
         match self {
@@ -742,7 +748,7 @@ impl ChannelState {
         fft_size: u64,
         frames: u64,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu_sdr::Result<Option<ChannelEncoded>> {
+    ) -> crate::Result<Option<ChannelEncoded>> {
         let istft_rows = self.istft.output_chunks(frames);
         let istft_output_bytes = istft_rows * self.demod_chunk as u64 * 8;
         let encode_start = fm_perf::span();
@@ -1682,6 +1688,7 @@ impl std::fmt::Debug for DemodMessage {
 
 ///////////////////////////////////////////////////////////////////////////////
 
+#[cfg(feature = "ui")]
 pub struct DemodUi {
     kind: DemodKind,
     inspector_state: Option<TransmissionInspectorState>,
@@ -1695,6 +1702,7 @@ pub struct DemodUi {
     awaiting_new_history: bool,
 }
 
+#[cfg(feature = "ui")]
 impl DemodUi {
     pub fn new(kind: DemodKind) -> Self {
         DemodUi {
@@ -1745,6 +1753,7 @@ impl DemodUi {
     }
 }
 
+#[cfg(feature = "ui")]
 impl ProcessorUi for DemodUi {
     fn draw_clip(
         &mut self,
@@ -2450,6 +2459,7 @@ impl ProcessorHistory for DemodHistory {
             .retain(|_, transmission| transmission.prune_old_data(retain_time));
     }
 
+    #[cfg(feature = "ui")]
     fn new_ui(&self) -> Box<dyn ProcessorUi> {
         Box::new(DemodUi::new(self.kind))
     }
@@ -2639,12 +2649,15 @@ pub struct DemodTransmissionChunk {
 
 ///////////////////////////////////////////////////////////////////////////////
 
+#[cfg(feature = "ui")]
 const IQ_PLOT_MARGIN: f32 = 1.5;
+#[cfg(feature = "ui")]
 const AUDIO_LOOKAHEAD_DURATION: f64 = 0.2;
 
 /// Symmetric half-extent (including [`IQ_PLOT_MARGIN`]) that contains every IQ
 /// point. Non-finite samples are ignored; empty and all-zero input yields a
 /// small positive value so the plot bounds stay finite and non-degenerate.
+#[cfg(feature = "ui")]
 fn iq_plot_half_extent(iq_data: &[Complex<f32>]) -> f32 {
     let peak = iq_data
         .iter()
@@ -2663,10 +2676,12 @@ fn iq_plot_half_extent(iq_data: &[Complex<f32>]) -> f32 {
 /// indices even when the display stride skips points, so the bound comes from
 /// the sample count rather than the decimated point count. Empty input still
 /// yields a positive, non-degenerate range.
+#[cfg(feature = "ui")]
 fn audio_plot_x_max(num_audio_samples: usize) -> f64 {
     (num_audio_samples as f64).max(1.0)
 }
 
+#[cfg(feature = "ui")]
 struct Player {
     audio_output: AudioOutput,
     next_seq_num: isize,
@@ -2680,6 +2695,7 @@ mod tests {
     use std::sync::Weak;
     use std::sync::mpsc::channel;
 
+    #[cfg(feature = "ui")]
     #[test]
     fn iq_plot_half_extent_tracks_changing_magnitudes() {
         let small = [Complex::new(0.25, -0.5), Complex::new(0.1, 0.2)];
@@ -2697,6 +2713,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ui")]
     #[test]
     fn iq_plot_half_extent_is_safe_for_empty_zero_and_non_finite() {
         assert_eq!(iq_plot_half_extent(&[]), 1e-6);
@@ -2712,6 +2729,7 @@ mod tests {
         assert!(all_non_finite > 0.0);
     }
 
+    #[cfg(feature = "ui")]
     #[test]
     fn audio_plot_x_bound_covers_decimated_sample_indices() {
         let num_audio_samples = 960;

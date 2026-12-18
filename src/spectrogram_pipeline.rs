@@ -17,6 +17,7 @@
 //! Variable batches mean the number of whole display rows per batch varies;
 //! the partial row's spectra live in a small GPU carry buffer between batches.
 
+use crate::{RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, TypedBufferSlice};
 use crate::{
     batch::IqFormat,
     document::{ClipDescriptor, ClipId},
@@ -34,9 +35,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use wgpu::{Buffer, BufferUsages, Device, Queue};
-use wgpu_sdr::{
-    RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, TypedBufferSlice,
-};
 
 /// Display-row index corresponding to `start_index`, so a rebuilt clip keeps
 /// its original time range even after older chunks have expired.
@@ -300,7 +298,7 @@ impl SpectrogramKind {
         pipelines: &PipelineCache,
         chunk_size: usize,
         format: IqFormat,
-    ) -> wgpu_sdr::Result<SpectrogramKind> {
+    ) -> crate::Result<SpectrogramKind> {
         Ok(match format {
             IqFormat::Cs8 => SpectrogramKind::I8(Spectrogram::<i8>::with_pipelines(
                 device,
@@ -345,7 +343,7 @@ impl SpectrogramKind {
         output: &Buffer,
         scratch: [wgpu::BufferSlice<'_>; 2],
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu_sdr::Result<()> {
+    ) -> crate::Result<()> {
         let frames = 2 * chunks;
         let output_bytes = frames * chunk_size * F32_BYTES;
         match self {

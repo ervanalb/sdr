@@ -14,6 +14,7 @@
 //! samples outside the retained time range and spectral bins outside the source
 //! FFT band are zero-filled.
 
+use crate::{Istft, Stft, TypedBufferSlice};
 use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
@@ -24,7 +25,6 @@ use crate::{
 use num_complex::Complex;
 use std::fmt;
 use wgpu::BufferUsages;
-use wgpu_sdr::{Istft, Stft, TypedBufferSlice};
 
 /// Output storage format for a converted clip.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -13,6 +13,9 @@ use crate::{
             DemodHistory, DemodProcessor, DemodulatorSpec, GainParameters,
         },
     },
+};
+#[cfg(feature = "ui")]
+use crate::{
     ui::{duration_drag_value, frequency_drag_value},
     ui_glyphs,
 };
@@ -63,6 +66,7 @@ impl AmProcessorParameters {
         (processor, Box::new(history))
     }
 
+    #[cfg(feature = "ui")]
     pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
 

@@ -847,13 +847,13 @@ mod tests {
         // headless idling (including live captures) must leave the counter
         // untouched. This is the headless-binary counterpart to the core's
         // `tick_does_not_compute_spectrograms` test.
-        let before = sdr::document_graphics::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
+        let before = sdr::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
         let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
         let start = core.prev_time;
         for i in 1..=20 {
             core.tick_at(start + chrono::Duration::milliseconds(20 * i));
         }
-        let after = sdr::document_graphics::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
+        let after = sdr::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
         assert_eq!(before, after, "headless idle must not touch graphics");
     }
 

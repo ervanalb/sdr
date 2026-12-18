@@ -1,6 +1,6 @@
 //! Headless spectrogram PNG rendering for a clip.
 //!
-//! The renderer feeds raw retained IQ chunks through wgpu-sdr's
+//! The renderer feeds raw retained IQ chunks through the GPU DSP stages'
 //! [`Spectrogram`] and [`SpectrumAverager`] with the clip's baked `fft_size`
 //! and `averaging_count`, matching the live pipeline's transforms. Offline
 //! export batches whole display rows for simplicity; the live pipeline uses
@@ -25,10 +25,10 @@ use crate::spectrogram_config::{
     ADAPTIVE_QUANTILE_BINS, F32_BYTES, MIN_FFT_SIZE, batch_grouping,
 };
 use crate::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB};
+use crate::{Spectrogram, SpectrumAverager, TypedBufferSlice};
 use num_complex::Complex;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use wgpu_sdr::{Spectrogram, SpectrumAverager, TypedBufferSlice};
 
 /// Default output width in pixels when a request omits one.
 pub const DEFAULT_WIDTH: u32 = 1024;

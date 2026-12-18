@@ -2,11 +2,15 @@ use crate::id_factory::IdFactory;
 use chrono::{DateTime, Utc};
 use log::{info, warn};
 use num_complex::Complex;
+#[cfg(feature = "hardware")]
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "hardware")]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
+#[cfg(feature = "hardware")]
 use std::thread::{JoinHandle, spawn};
+#[cfg(feature = "hardware")]
 use std::{mem, thread};
 
 const STREAM_MESSAGE_CAPACITY: usize = 1024;
@@ -21,8 +25,10 @@ const SHUTDOWN_POLLING_PERIOD: f64 = 0.01;
 /// Stream worker threads cannot reach `Hardware` directly (and must not block
 /// on it), so they publish failures here. `Hardware::update` drains the slot
 /// into `last_error`, which frontends report through `hardware_state_json`.
+#[cfg(feature = "hardware")]
 type ErrorSink = Arc<Mutex<Option<String>>>;
 
+#[cfg(feature = "hardware")]
 fn report_error(sink: &ErrorSink, message: impl Into<String>) {
     let message = message.into();
     warn!("{message}");
@@ -106,6 +112,7 @@ impl IqSampleFormat {
         }
     }
 
+    #[cfg(feature = "hardware")]
     pub fn soapy_format(self) -> soapysdr::Format {
         match self {
             IqSampleFormat::I8 => soapysdr::Format::CS8,
@@ -114,6 +121,7 @@ impl IqSampleFormat {
         }
     }
 
+    #[cfg(feature = "hardware")]
     pub fn from_soapy_format(format: soapysdr::Format) -> Option<Self> {
         match format {
             soapysdr::Format::CS8 => Some(IqSampleFormat::I8),
@@ -192,12 +200,14 @@ impl std::fmt::Debug for RawIqSamples {
     }
 }
 
+#[cfg(feature = "hardware")]
 enum RxStream {
     CS8(soapysdr::RxStream<Complex<i8>>),
     CS16(soapysdr::RxStream<Complex<i16>>),
     CF32(soapysdr::RxStream<Complex<f32>>),
 }
 
+#[cfg(feature = "hardware")]
 impl RxStream {
     fn activate(&mut self, time_ns: Option<i64>) -> Result<(), soapysdr::Error> {
         match self {
@@ -388,6 +398,7 @@ pub trait SignalSource {
     }
 }
 
+#[cfg(feature = "hardware")]
 pub struct Hardware {
     devices: HashMap<HardwareDeviceId, HardwareDevice>,
     receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
@@ -398,6 +409,7 @@ pub struct Hardware {
     error_sink: ErrorSink,
 }
 
+#[cfg(feature = "hardware")]
 impl Hardware {
     pub fn new() -> Self {
         let (receive_stream_sender, receive_stream_receiver) =
@@ -534,6 +546,7 @@ impl Hardware {
     }
 }
 
+#[cfg(feature = "hardware")]
 impl SignalSource for Hardware {
     fn update(&mut self, params: &mut HardwareParams) -> HardwareResult {
         Hardware::update(self, params)
@@ -821,6 +834,7 @@ impl SignalSource for SyntheticSource {
     fn shutdown(self: Box<Self>) {}
 }
 
+#[cfg(feature = "hardware")]
 struct HardwareDevice {
     device_id: HardwareDeviceId,
     args: soapysdr::Args,
@@ -830,12 +844,14 @@ struct HardwareDevice {
     error_sink: ErrorSink,
 }
 
+#[cfg(feature = "hardware")]
 enum HardwareState<T> {
     Inactive,
     Active(T),
     ShuttingDown(T),
 }
 
+#[cfg(feature = "hardware")]
 impl<T> HardwareState<T> {
     fn shutdown(&mut self) {
         let Self::Active(val) = mem::replace(self, HardwareState::Inactive) else {
@@ -851,11 +867,13 @@ impl<T> HardwareState<T> {
     }
 }
 
+#[cfg(feature = "hardware")]
 struct ActiveHardwareDevice {
     rx_streams: Vec<HardwareDeviceRxStream>,
     tx_streams: Vec<HardwareDeviceTxStream>,
 }
 
+#[cfg(feature = "hardware")]
 impl HardwareDevice {
     fn new(
         device_id: HardwareDeviceId,
@@ -1010,11 +1028,13 @@ impl HardwareDevice {
     }
 }
 
+#[cfg(feature = "hardware")]
 struct ActiveHardwareDeviceRxStream {
     join_handle: JoinHandle<()>,
     control_sender: SyncSender<HardwareDeviceRxStreamControlMessage>,
 }
 
+#[cfg(feature = "hardware")]
 enum HardwareDeviceRxStreamControlMessage {
     SetSampleRate(f64),
     SetFrequency(f64),
@@ -1028,11 +1048,13 @@ enum HardwareDeviceRxStreamControlMessage {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(feature = "hardware")]
 struct HardwareGain {
     value: f64,
     range: soapysdr::Range,
 }
 
+#[cfg(feature = "hardware")]
 struct HardwareDeviceRxStream {
     device_id: HardwareDeviceId,
     stream_index: usize,
@@ -1061,6 +1083,7 @@ struct HardwareDeviceRxStream {
     error_sink: ErrorSink,
 }
 
+#[cfg(feature = "hardware")]
 impl HardwareDeviceRxStream {
     fn new(
         device_id: HardwareDeviceId,
@@ -1743,11 +1766,13 @@ impl HardwareDeviceRxStream {
     }
 }
 
+#[cfg(feature = "hardware")]
 struct HardwareDeviceTxStream {
     _stream_index: usize,
     _device: soapysdr::Device,
 }
 
+#[cfg(feature = "hardware")]
 impl HardwareDeviceTxStream {
     fn new(stream_index: usize, device: soapysdr::Device) -> Self {
         Self {
@@ -1758,6 +1783,7 @@ impl HardwareDeviceTxStream {
     fn update(&mut self, _params: &mut HardwareDeviceTxStreamParams) {}
 }
 
+#[cfg(feature = "hardware")]
 enum ReceiveStreamOutputMessage {
     NewStream {
         stream_id: StreamId,
@@ -1772,6 +1798,7 @@ enum ReceiveStreamOutputMessage {
 
 // HELPER FUNCTIONS //
 
+#[cfg(feature = "hardware")]
 fn compute_range_min_max(ranges: &[soapysdr::Range]) -> Option<(f64, f64)> {
     if ranges.is_empty() {
         return None;
@@ -1787,6 +1814,7 @@ fn compute_range_min_max(ranges: &[soapysdr::Range]) -> Option<(f64, f64)> {
     Some((min, max))
 }
 
+#[cfg(feature = "hardware")]
 fn snap_to_range(range: &soapysdr::Range, mut value: f64) -> f64 {
     // Snap to the nearest discrete step if stepsize is non-zero
     if range.step > 0.0 {
@@ -1799,6 +1827,7 @@ fn snap_to_range(range: &soapysdr::Range, mut value: f64) -> f64 {
     value.clamp(range.minimum, range.maximum)
 }
 
+#[cfg(feature = "hardware")]
 fn snap_to_ranges(ranges: &[soapysdr::Range], value: f64) -> f64 {
     if ranges.is_empty() {
         return value;
@@ -1826,7 +1855,7 @@ fn snap_to_ranges(ranges: &[soapysdr::Range], value: f64) -> f64 {
     snap_to_range(closest_range, value)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hardware"))]
 mod tests {
     use super::*;
 

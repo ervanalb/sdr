@@ -4,16 +4,15 @@ use std::sync::mpsc::{Sender, channel};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    processor::{
-        Processor, ProcessorHistory, ProcessorKind as DemodKind,
-        demod::{
-            DEFAULT_SQUELCH_DB, DEFAULT_SQUELCH_HYSTERESIS_DB, DemodChannelParameters,
-            DemodHistory, DemodMessage, DemodProcessor, DemodulatorSpec,
-        },
+use crate::processor::{
+    Processor, ProcessorHistory, ProcessorKind as DemodKind,
+    demod::{
+        DEFAULT_SQUELCH_DB, DEFAULT_SQUELCH_HYSTERESIS_DB, DemodChannelParameters, DemodHistory,
+        DemodMessage, DemodProcessor, DemodulatorSpec,
     },
-    ui::frequency_drag_value,
 };
+#[cfg(feature = "ui")]
+use crate::ui::frequency_drag_value;
 
 pub use super::demod::DemodMessage as FmMessage;
 
@@ -67,6 +66,7 @@ impl FmProcessorParameters {
         ))
     }
 
+    #[cfg(feature = "ui")]
     pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
 
