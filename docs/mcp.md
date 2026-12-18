@@ -88,8 +88,9 @@ The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
 Canvas selection is GUI view state. `selection_get` returns the current sorted
 clip IDs and a selection revision (empty in headless). The mutating selection
 tools are GUI-only and fail with `unavailable` in headless; the GUI-only
-`canvas_clip_box_bounds` and `canvas_clip_box_select` tools fail the same way,
-while `convert_dialog_get_state` is read-only and remains available.
+`canvas_clip_box_bounds`, `canvas_clip_box_select`, and
+`clip_edit_dialog_get_state` tools fail the same way, while `convert_dialog_get_state`
+and `clip_region_get` are read-only and remain available.
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -97,8 +98,10 @@ while `convert_dialog_get_state` is read-only and remains available.
 | `selection_set` | `clip_ids`, `generation?` | Replaces the selection; returns `clip_ids` and `selection_revision`. |
 | `canvas_box_select` | `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners), `additive?` | Updates the selection with the same box-selection predicate as the canvas. A vertical-only drag ignores time, a horizontal-only drag ignores frequency; dragging down-and-right selects only fully enclosed clips, other directions select touching clips. Returns `clip_ids`, `time_range`, `frequency_range`, and `fully_inside`. |
 | `canvas_clip_box_bounds` | `clip_id`, `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners) | Computes the conversion-dialog bounds for a within-clip box drag. A vertical-only drag returns `time_range: null`; a horizontal-only drag returns `frequency_range: null`. |
-| `canvas_clip_box_select` | `clip_id`, `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners) | Applies a within-clip box drag and opens the GUI conversion dialog prefilled with the resulting bounds; an axis-only drag uses the clip's edge for the missing axis. Returns the same bounds plus `dialog_open_requested`. |
+| `canvas_clip_box_select` | `clip_id`, `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners) | Applies a within-clip box drag and persists the resulting selection region on the clip; an axis-only drag uses the clip's edge for the missing axis. Returns the same bounds plus `region_set`. The region is drawn draggable on the canvas and pre-fills the clip's Convert, Zero, and Noise dialogs. |
+| `clip_region_get` | none | `{ regions: [{ clip_id, time_start, time_end, frequency_low, frequency_high }] }` for the clips that have a persisted selection region. |
 | `convert_dialog_get_state` | none | `{ open, clip_id?, time_start?, time_end?, frequency_low?, frequency_high?, stft_size?, datatype?, full_scale?, keep_original?, error?, dialogs }`. Top-level fields mirror the first open dialog (by clip id) for compatibility; `dialogs` lists every open conversion dialog with those fields. Open dialogs always report concrete numeric time and frequency bounds; clearing a bound field restores the corresponding clip edge. |
+| `clip_edit_dialog_get_state` | none | `{ open, kind?, clip_id?, time_start?, time_end?, frequency_low?, frequency_high?, stft_size?, error?, dialogs }` for the GUI Zero/Noise in-place edit dialogs. `kind` is `zero` or `noise`; `dialogs` lists every open edit dialog. GUI only. |
 
 ### Document
 
@@ -119,6 +122,8 @@ while `convert_dialog_get_state` is read-only and remains available.
 | `document_set_clip_name` | `clip_id`, `name`, `generation?` | `{ clip_id, name, generation }`. |
 | `document_move_clips` | `clip_ids`, `time_delta?`, `frequency_delta?`, `generation?` | `{ moved, clips, generation }`. Moves every named clip by the same delta; active recording clips are refused. |
 | `document_convert_clip` | `clip_id`, `time_range?` (`[start?, end?]`, each entry or the whole range may be `null`), `frequency_range?` (`[low?, high?]`, same nullable bounds), `stft_size?` (power of two, defaults to the clip FFT size), `datatype?` (`i8`/`i16`/`f32`, default `f32`), `full_scale?` (for `i16`, default 32768; 2048 for 12-bit, 512 for 10-bit), `keep_original?` (default true), `generation?` | Creates a converted clip on top of the selected time/frequency range and returns `{ clip_id, clip, generation, keep_original, deleted_original, conversion }`. Conversion runs an STFT, selects the requested bins and time frames, and inverse-STFTs the selected band; the new clip's center frequency is the selected bin center, its sample rate is the selected bandwidth, and its time bounds snap to the STFT hop. Time/frequency bounds omitted or null extend to the clip edges; bounds may extend beyond the clip, and samples outside the retained time range or spectral bins outside the source band are zero-filled. `conversion` reports the STFT size, bin count/width, snapped ranges, output center frequency/sample rate, format, and full scale. |
+| `document_zero_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Replaces the selected time/frequency region of the clip in place with zeros using a full-band STFT and returns `{ clip_id, clip, generation, edit }`. The clip descriptor, duration, chunk layout, and sample format are unchanged; the edit metadata reports kind, STFT size, bin count/width, and snapped time/frequency ranges. Active recording clips are refused. |
+| `document_noise_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Same as `document_zero_clip_region`, but fills the selected region with white noise. |
 | `document_get_processors` | none | `generation`, `processors`. |
 | `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator or AM Demodulator and defaults to FM Demodulator. |
 
@@ -208,9 +213,10 @@ picker).
 | Loop toggle | transport bar | none | Gap: no `playback_set_loop`; bounded jobs do not loop. |
 | Clip click / shift-click / ctrl-click select | canvas | `selection_get`, `selection_set` | Covered |
 | Canvas box-select drag (time/frequency rectangle, axis-only, enclosure/touch directions) | canvas | `canvas_box_select` | Covered through the same document-space predicate; the GUI gesture itself is view input. |
-| Within-clip box-select drag opens prefilled conversion dialog | canvas | `canvas_clip_box_bounds`, `canvas_clip_box_select`, `convert_dialog_get_state` | Covered for both the computed bounds (axis-only rules included) and opening/inspecting the prefilled dialog; `document_convert_clip` performs the conversion. |
-| Drag conversion dialog boundary or corner on canvas | canvas | `convert_dialog_get_state`, `document_convert_clip` | Covered for dialog bounds/state; the drag gesture itself is view input, and `document_convert_clip` accepts arbitrary bounds including ranges beyond the clip. |
-| Right-click clip > Convert... | canvas | `document_convert_clip` | Covered with explicit bounds/format/full_scale/keep-original arguments. |
+| Within-clip box-select drag persists a selection region on release | canvas | `canvas_clip_box_bounds`, `canvas_clip_box_select`, `clip_region_get` | Covered for the computed bounds (axis-only rules included), persistence, and use as dialog defaults; the drag gesture itself is view input. |
+| Drag selection-region boundary or corner on canvas | canvas | `clip_region_get`, `convert_dialog_get_state`, `clip_edit_dialog_get_state` | Covered for persisted region and dialog bounds; the drag gesture itself is view input. |
+| Right-click clip > Convert... | canvas | `document_convert_clip` | Covered with explicit bounds/format/full_scale/keep-original arguments; the GUI dialog pre-fills from the clip's persisted region. |
+| Right-click clip > Zero... / Noise... | canvas | `document_zero_clip_region`, `document_noise_clip_region`, `clip_edit_dialog_get_state` | Covered for in-place region edits and dialog state; the GUI dialogs pre-fill from the clip's persisted region. |
 | Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
 | Right-click canvas or clip > channel preset entry (creates a processor) | `src/ui/canvas.rs` | none | Gap: channel plans create an FM/AM processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. |
 | Clip head drag (move together with selection) | canvas | `document_move_clips` | Covered as a document edit; GUI drag uses the same time/frequency deltas and keeps relative offsets across the selection. |

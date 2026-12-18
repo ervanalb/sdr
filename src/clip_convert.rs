@@ -81,6 +81,49 @@ pub struct ConvertPrefill {
     pub frequency_high: Option<f64>,
 }
 
+/// In-place region replacement mode for a clip.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipEditKind {
+    Zero,
+    Noise,
+}
+
+impl ClipEditKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClipEditKind::Zero => "zero",
+            ClipEditKind::Noise => "noise",
+        }
+    }
+}
+
+/// Parameters for one in-place clip region edit. `None` bounds extend to the
+/// clip edges. The selected time/frequency region is edited through a
+/// full-band STFT using `fft_size`; the clip's descriptor and chunk layout do
+/// not change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipEditRequest {
+    pub time_start: Option<f64>,
+    pub time_end: Option<f64>,
+    pub frequency_low: Option<f64>,
+    pub frequency_high: Option<f64>,
+    pub fft_size: usize,
+}
+
+/// Metadata describing a completed in-place region edit.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ClipEditMetadata {
+    pub kind: ClipEditKind,
+    pub fft_size: usize,
+    pub bin_count: usize,
+    pub bin_width_hz: f64,
+    pub time_range: [f64; 2],
+    pub frequency_range: [f64; 2],
+}
+
 /// Metadata describing the completed conversion and its snapped bounds.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ConvertMetadata {
@@ -690,6 +733,495 @@ pub fn convert_clip(
         full_scale: output_format.full_scale(),
     };
     Ok((converted, metadata))
+}
+
+/// Target time-domain RMS amplitude for generated white noise.
+const EDIT_NOISE_RMS: f32 = 0.2;
+
+/// Resolve the valid STFT bins and snapped frequency range selected by an
+/// edit request's frequency bounds.
+fn edit_frequency_bin_range(
+    descriptor: &ClipDescriptor,
+    fft_size: usize,
+    request: &ClipEditRequest,
+) -> Result<(usize, usize, f64, f64), ConvertError> {
+    let sample_rate = descriptor.sample_rate;
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return Err(ConvertError::InvalidSettings(format!(
+            "clip sample rate {sample_rate} is not positive"
+        )));
+    }
+    for (name, value) in [
+        ("frequency_low", request.frequency_low),
+        ("frequency_high", request.frequency_high),
+    ] {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            return Err(ConvertError::InvalidSettings(format!(
+                "{name} must be finite"
+            )));
+        }
+    }
+    let band_min = descriptor.freq_min();
+    let band_max = descriptor.freq_max();
+    if !(band_max > band_min) {
+        return Err(ConvertError::InvalidSettings(
+            "clip band is not increasing".to_string(),
+        ));
+    }
+    let f_low = request.frequency_low.unwrap_or(band_min);
+    let f_high = request.frequency_high.unwrap_or(band_max);
+    if !(f_high > f_low) {
+        return Err(ConvertError::InvalidSettings(format!(
+            "frequency range {f_low}..{f_high} must be increasing"
+        )));
+    }
+    let bin_width = sample_rate / fft_size as f64;
+    let half_bins = fft_size as f64 / 2.0;
+    let first_bin_f = ((f_low - descriptor.frequency) / bin_width + half_bins).ceil();
+    let last_bin_f = ((f_high - descriptor.frequency) / bin_width + half_bins).floor();
+    let bin_limit = 9.0e15;
+    if !first_bin_f.is_finite()
+        || !last_bin_f.is_finite()
+        || first_bin_f.abs() > bin_limit
+        || last_bin_f.abs() > bin_limit
+    {
+        return Err(ConvertError::InvalidSettings(
+            "frequency range cannot be mapped to STFT bins".to_string(),
+        ));
+    }
+    let max_valid_bin = fft_size as i64 - 1;
+    let (first_bin, last_bin) = if first_bin_f <= last_bin_f {
+        (first_bin_f as i64, last_bin_f as i64)
+    } else {
+        let midpoint = 0.5 * (f_low + f_high);
+        let bin = ((midpoint - descriptor.frequency) / bin_width + half_bins).round();
+        if !bin.is_finite() || bin.abs() > bin_limit {
+            return Err(ConvertError::InvalidSettings(
+                "frequency range cannot be mapped to STFT bins".to_string(),
+            ));
+        }
+        (bin as i64, bin as i64)
+    };
+    if last_bin < 0 || first_bin > max_valid_bin {
+        return Err(ConvertError::InvalidSettings(
+            "frequency range does not overlap the clip band".to_string(),
+        ));
+    }
+    let first_bin = first_bin.max(0) as usize;
+    let last_bin = last_bin.min(max_valid_bin) as usize;
+    let actual_low =
+        descriptor.frequency + (first_bin as f64 - half_bins) * bin_width - 0.5 * bin_width;
+    let actual_high =
+        descriptor.frequency + (last_bin as f64 - half_bins) * bin_width + 0.5 * bin_width;
+    Ok((first_bin, last_bin, actual_low, actual_high))
+}
+
+struct EditRng(u64);
+
+impl EditRng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_signed(&mut self) -> f32 {
+        let value = (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32;
+        value * 2.0 - 1.0
+    }
+}
+
+fn overwrite_raw_samples(
+    samples: &RawIqSamples,
+    start: usize,
+    values: &[Complex<f32>],
+) -> RawIqSamples {
+    match samples {
+        RawIqSamples::CF32(data) => {
+            let mut out = data.to_vec();
+            let take = values.len().min(out.len().saturating_sub(start));
+            out[start..start + take].copy_from_slice(&values[..take]);
+            RawIqSamples::CF32(out.into_boxed_slice())
+        }
+        RawIqSamples::CS8(data) => {
+            let mut out = data.to_vec();
+            let take = values.len().min(out.len().saturating_sub(start));
+            for (index, value) in values[..take].iter().enumerate() {
+                let convert = |component: f32| {
+                    if component.is_finite() {
+                        (component * 128.0).round().clamp(-128.0, 127.0) as i8
+                    } else {
+                        0
+                    }
+                };
+                out[start + index] = Complex::new(convert(value.re), convert(value.im));
+            }
+            RawIqSamples::CS8(out.into_boxed_slice())
+        }
+        RawIqSamples::CS16 {
+            samples: data,
+            full_scale,
+        } => {
+            let scale = f64::from(*full_scale);
+            let mut out = data.to_vec();
+            let take = values.len().min(out.len().saturating_sub(start));
+            for (index, value) in values[..take].iter().enumerate() {
+                let convert = |component: f32| {
+                    if component.is_finite() {
+                        (f64::from(component) * scale)
+                            .round()
+                            .clamp(-32768.0, 32767.0) as i16
+                    } else {
+                        0
+                    }
+                };
+                out[start + index] = Complex::new(convert(value.re), convert(value.im));
+            }
+            RawIqSamples::cs16(out.into_boxed_slice(), *full_scale)
+        }
+    }
+}
+
+/// Write synthesized samples into `clip`'s existing chunks at `sample_base`
+/// (relative to the clip's reference time), clamping to the retained range and
+/// converting to each chunk's own storage format.
+fn overwrite_clip_samples(clip: &mut Clip, sample_base: i128, values: &[Complex<f32>]) {
+    if values.is_empty() {
+        return;
+    }
+    let chunk_size = clip.descriptor.chunk_size as i128;
+    if chunk_size <= 0 {
+        return;
+    }
+    let retained_start = clip.chunks.start_index() as i128 * chunk_size;
+    let retained_end = clip.chunks.end_index() as i128 * chunk_size;
+    let write_start = sample_base.max(retained_start);
+    let write_end = (sample_base + values.len() as i128).min(retained_end);
+    if write_start >= write_end {
+        return;
+    }
+    let mut position = write_start;
+    while position < write_end {
+        let chunk_index = position.div_euclid(chunk_size) as isize;
+        let chunk_start = chunk_index as i128 * chunk_size;
+        let intra = (position - chunk_start) as usize;
+        let span = (chunk_start + chunk_size - position)
+            .min(write_end - position)
+            .max(0) as usize;
+        let src_start = (position - sample_base) as usize;
+        let src_end = (src_start + span).min(values.len());
+        if src_end > src_start
+            && let Some(existing) = clip.chunks.get(chunk_index)
+        {
+            let updated =
+                overwrite_raw_samples(existing.as_ref(), intra, &values[src_start..src_end]);
+            clip.chunks.set(chunk_index, Chunk::new(updated));
+        }
+        position += span.max(1) as i128;
+    }
+}
+
+/// Replace a selected time-frequency region of `clip` in place with either
+/// zeros or white noise.
+///
+/// The clip is processed with a full-band STFT over the requested time span,
+/// selected frames and bins are replaced in the spectrum, and the full-band
+/// inverse STFT is written back into the clip's existing chunks. Samples
+/// outside the snapped selected time range and bins outside the selected band
+/// keep their original values, and the clip descriptor is unchanged.
+pub fn edit_clip_region(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    clip: &Clip,
+    request: &ClipEditRequest,
+    kind: ClipEditKind,
+    seed: u64,
+) -> Result<(Clip, ClipEditMetadata), ConvertError> {
+    let plan = plan_conversion(
+        clip,
+        &ConvertRequest {
+            time_start: request.time_start,
+            time_end: request.time_end,
+            frequency_low: None,
+            frequency_high: None,
+            fft_size: request.fft_size,
+            output_format: ConvertOutputFormat::F32,
+        },
+    )?;
+    let input_format = plan.input_format;
+    for chunk in clip.chunks.iter() {
+        if IqFormat::of(chunk.as_ref()) != input_format {
+            return Err(ConvertError::InvalidSettings(
+                "clip combines different IQ sample formats".to_string(),
+            ));
+        }
+    }
+    let (first_bin, last_bin, actual_low, actual_high) =
+        edit_frequency_bin_range(&clip.descriptor, plan.fft_size, request)?;
+    let bin_count = last_bin - first_bin + 1;
+
+    let fft_size = plan.fft_size;
+    let hop_samples = (fft_size / 2) as i128;
+    let new_chunk_size = plan.new_chunk_size;
+    let stream_start_sample = plan.stream_start_sample;
+    let start_chunk = plan.start_chunk;
+    let end_chunk = plan.end_chunk;
+    let output_chunks_needed = plan.output_chunks_needed;
+    let stft_input_chunks = plan.stft_input_chunks;
+    let chunk_size = clip.descriptor.chunk_size as i128;
+    let retained_start = clip.chunks.start_index() as i128 * chunk_size;
+    let retained_end = clip.chunks.end_index() as i128 * chunk_size;
+    let sel_start = stream_start_sample + (i128::from(start_chunk) - 2) * hop_samples;
+    let sel_end = stream_start_sample + (i128::from(end_chunk) - 2) * hop_samples;
+    if sel_start >= retained_end || sel_end <= retained_start {
+        return Err(ConvertError::InvalidSettings(
+            "time range does not overlap the clip".to_string(),
+        ));
+    }
+
+    let mut stft = match input_format {
+        IqFormat::Cs8 => Stft::<i8>::new(device, fft_size)
+            .map(StftKind::I8)
+            .map_err(|error| ConvertError::Gpu(error.to_string()))?,
+        IqFormat::F32 => Stft::<f32>::new(device, fft_size)
+            .map(StftKind::F32)
+            .map_err(|error| ConvertError::Gpu(error.to_string()))?,
+        IqFormat::Cs16 { .. } => Stft::<i16>::new(device, fft_size, input_format.full_scale())
+            .map(StftKind::I16)
+            .map_err(|error| ConvertError::Gpu(error.to_string()))?,
+    };
+    let mut istft = Istft::new(device, 0, fft_size, 0, 0, fft_size, 0.0)
+        .map_err(|error| ConvertError::Gpu(error.to_string()))?;
+
+    let mut batch_chunks = 32usize.min(stft_input_chunks.max(1));
+    let buffer_cap = 32u64 * 1024 * 1024;
+    loop {
+        let rows = (2 * batch_chunks) as u64;
+        let spectrum_bytes = rows * fft_size as u64 * 8;
+        let istft_scratch = istft.scratch_size(rows);
+        let istft_output = batch_chunks as u64 * fft_size as u64 * 8;
+        let input_bytes =
+            batch_chunks as u64 * fft_size as u64 * input_format.bytes_per_sample() as u64;
+        let too_large = spectrum_bytes > buffer_cap
+            || istft_scratch > buffer_cap
+            || istft_output > buffer_cap
+            || input_bytes > buffer_cap
+            || rows > 65_535;
+        if !too_large || batch_chunks == 1 {
+            break;
+        }
+        batch_chunks /= 2;
+    }
+    let batch_chunks = batch_chunks.max(1);
+    let max_rows = 2 * batch_chunks;
+
+    let input_bytes_max =
+        batch_chunks as u64 * fft_size as u64 * input_format.bytes_per_sample() as u64;
+    let input_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Clip edit input"),
+        size: input_bytes_max.max(4),
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let spectrum_bytes_max = max_rows as u64 * fft_size as u64 * 8;
+    let stft_output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Clip edit STFT output"),
+        size: spectrum_bytes_max.max(4),
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let stft_scratch_bytes = stft.scratch_size(batch_chunks as u64);
+    let stft_scratch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Clip edit STFT scratch"),
+        size: stft_scratch_bytes.max(4),
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let istft_scratch_bytes = istft.scratch_size(max_rows as u64);
+    let istft_scratch: [wgpu::Buffer; 2] = std::array::from_fn(|index| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(if index == 0 {
+                "Clip edit ISTFT scratch 0"
+            } else {
+                "Clip edit ISTFT scratch 1"
+            }),
+            size: istft_scratch_bytes.max(4),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    });
+    let max_output_bytes = batch_chunks as u64 * fft_size as u64 * 8;
+    let istft_output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Clip edit ISTFT output"),
+        size: max_output_bytes.max(4),
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let staging_bytes = spectrum_bytes_max.max(max_output_bytes).max(4);
+    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Clip edit readback"),
+        size: staging_bytes,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let noise_amplitude = (3.0 * EDIT_NOISE_RMS * EDIT_NOISE_RMS / (4.0 * bin_count as f32)).sqrt();
+    let mut rng = EditRng::new(seed);
+    let mut edited = clip.clone();
+    let mut produced_chunks = 0usize;
+    let mut input_chunk_position = 0usize;
+    let mut current_output_chunk = 0usize;
+
+    while input_chunk_position < stft_input_chunks {
+        let batch = batch_chunks.min(stft_input_chunks - input_chunk_position);
+        let rows = 2 * batch;
+        let sample_count = batch * fft_size;
+        let start_sample = stream_start_sample
+            + i128::from(input_chunk_position as i64) * i128::from(fft_size as i64);
+        let mut input_bytes = vec![0u8; sample_count * input_format.bytes_per_sample()];
+        fill_clip_bytes(
+            clip,
+            input_format,
+            start_sample,
+            sample_count,
+            &mut input_bytes,
+        )?;
+        queue.write_buffer(&input_buffer, 0, &input_bytes);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clip edit forward batch"),
+        });
+        let spectrum_bytes = rows as u64 * fft_size as u64 * 8;
+        encode_forward(
+            &mut stft,
+            device,
+            input_buffer.slice(0..input_bytes.len() as u64),
+            &stft_output_buffer,
+            stft_scratch_buffer.slice(..),
+            batch as u64,
+            fft_size as u64,
+            &mut encoder,
+        )?;
+        encoder.copy_buffer_to_buffer(&stft_output_buffer, 0, &staging_buffer, 0, spectrum_bytes);
+        queue.submit([encoder.finish()]);
+
+        let mut spectrum = read_staging(device, &staging_buffer, spectrum_bytes)?;
+        let first_frame_row = 2 * input_chunk_position as i64;
+        for local_row in 0..rows {
+            let global_row = first_frame_row + local_row as i64;
+            let chunk_k = global_row.div_euclid(2);
+            let window_start = if global_row.rem_euclid(2) == 0 {
+                stream_start_sample + i128::from(chunk_k) * i128::from(fft_size as i64)
+                    - hop_samples
+            } else {
+                stream_start_sample + i128::from(chunk_k) * i128::from(fft_size as i64)
+            };
+            let window_end = window_start + i128::from(fft_size as i64);
+            if !(window_start < sel_end && window_end > sel_start) {
+                continue;
+            }
+            for bin in first_bin..=last_bin {
+                let offset = (local_row * fft_size + bin) * 8;
+                match kind {
+                    ClipEditKind::Zero => {
+                        spectrum[offset..offset + 8].fill(0);
+                    }
+                    ClipEditKind::Noise => {
+                        let re = rng.next_signed() * noise_amplitude;
+                        let im = rng.next_signed() * noise_amplitude;
+                        spectrum[offset..offset + 4].copy_from_slice(&re.to_le_bytes());
+                        spectrum[offset + 4..offset + 8].copy_from_slice(&im.to_le_bytes());
+                    }
+                }
+            }
+        }
+        queue.write_buffer(&stft_output_buffer, 0, &spectrum);
+        drop(spectrum);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clip edit inverse batch"),
+        });
+        let batch_output_bytes = batch as u64 * fft_size as u64 * 8;
+        istft
+            .encode(
+                device,
+                TypedBufferSlice::<Complex<f32>>::new(
+                    stft_output_buffer.slice(0..spectrum_bytes),
+                    [rows as u64, fft_size as u64, 1],
+                )
+                .map_err(|error| ConvertError::Gpu(error.to_string()))?,
+                TypedBufferSlice::<Complex<f32>>::new(
+                    istft_output_buffer.slice(0..batch_output_bytes),
+                    [batch as u64, fft_size as u64, 1],
+                )
+                .map_err(|error| ConvertError::Gpu(error.to_string()))?,
+                [
+                    istft_scratch[0].slice(..istft_scratch_bytes.max(1)),
+                    istft_scratch[1].slice(..istft_scratch_bytes.max(1)),
+                ],
+                &mut encoder,
+            )
+            .map_err(|error| ConvertError::Gpu(error.to_string()))?;
+        encoder.copy_buffer_to_buffer(
+            &istft_output_buffer,
+            0,
+            &staging_buffer,
+            0,
+            batch_output_bytes,
+        );
+        queue.submit([encoder.finish()]);
+
+        let mapped = read_staging(device, &staging_buffer, batch_output_bytes)?;
+        let samples = bytemuck_cast_f32(&mapped);
+        for local_chunk in 0..batch {
+            let output_row = current_output_chunk + local_chunk;
+            let base = output_chunk_base(local_chunk, fft_size);
+            let half_a = output_row * 2;
+            let half_b = half_a + 1;
+            for (half_index, offset) in [(half_a, base), (half_b, base + new_chunk_size)] {
+                if half_index >= start_chunk as usize && half_index < end_chunk as usize {
+                    let slice = &samples[offset..offset + new_chunk_size];
+                    let sample_base = stream_start_sample + (half_index as i128 - 2) * hop_samples;
+                    overwrite_clip_samples(&mut edited, sample_base, slice);
+                    produced_chunks += 1;
+                }
+            }
+        }
+        current_output_chunk += batch;
+        input_chunk_position += batch;
+    }
+
+    if produced_chunks != output_chunks_needed {
+        return Err(ConvertError::Gpu(format!(
+            "region edit produced {produced_chunks} chunks, expected {output_chunks_needed}"
+        )));
+    }
+
+    let metadata = ClipEditMetadata {
+        kind,
+        fft_size,
+        bin_count,
+        bin_width_hz: plan.bin_width,
+        time_range: [
+            plan.reference_time + start_chunk as f64 * plan.hop_time,
+            plan.reference_time + end_chunk as f64 * plan.hop_time,
+        ],
+        frequency_range: [actual_low, actual_high],
+    };
+    Ok((edited, metadata))
 }
 
 enum StftKind {
@@ -1471,5 +2003,103 @@ mod tests {
             .map(|sample| sample.norm())
             .fold(0.0f32, f32::max);
         assert!(max < 1e-4, "outside band not zero: {max}");
+    }
+
+    fn tone_amplitude(samples: &[Complex<f32>], sample_rate: f64, frequency: f64) -> f32 {
+        let trim = 64.min(samples.len() / 4);
+        let interior = &samples[trim..samples.len() - trim];
+        let mut sum = Complex::new(0.0f64, 0.0f64);
+        for (index, sample) in interior.iter().enumerate() {
+            let n = (index + trim) as f64;
+            let phase = std::f64::consts::TAU * frequency * n / sample_rate;
+            let sample = Complex::new(f64::from(sample.re), f64::from(sample.im));
+            sum += sample * Complex::from_polar(1.0, -phase);
+        }
+        (sum.norm() / interior.len() as f64) as f32
+    }
+
+    #[test]
+    fn edit_clip_region_zero_masks_selected_band() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping clip zero-region test");
+            return;
+        };
+        let sample_rate = 1024.0;
+        let clip = multi_tone_clip(sample_rate, 8, 256, &[(64.0, 0.25), (-128.0, 0.25)]);
+        let before = decode_f32(&clip);
+        assert!((tone_amplitude(&before, sample_rate, 64.0) - 0.25).abs() < 0.05);
+        assert!((tone_amplitude(&before, sample_rate, -128.0) - 0.25).abs() < 0.05);
+
+        let request = ClipEditRequest {
+            time_start: None,
+            time_end: None,
+            frequency_low: Some(100e6 + 40.0),
+            frequency_high: Some(100e6 + 88.0),
+            fft_size: 64,
+        };
+        let (edited, metadata) =
+            edit_clip_region(&device, &queue, &clip, &request, ClipEditKind::Zero, 7).unwrap();
+        assert_eq!(metadata.kind, ClipEditKind::Zero);
+        assert_eq!(metadata.bin_count, 3);
+        assert_eq!(metadata.frequency_range, [100e6 + 40.0, 100e6 + 88.0]);
+        assert_eq!(edited.descriptor, clip.descriptor);
+        assert_eq!(edited.chunks.len(), clip.chunks.len());
+        let after = decode_f32(&edited);
+        assert_eq!(after.len(), before.len());
+        let selected = tone_amplitude(&after, sample_rate, 64.0);
+        let other = tone_amplitude(&after, sample_rate, -128.0);
+        assert!(
+            selected < 0.03,
+            "selected tone remained at amplitude {selected}"
+        );
+        assert!(
+            (other - 0.25).abs() < 0.05,
+            "unselected tone changed to amplitude {other}"
+        );
+    }
+
+    #[test]
+    fn edit_clip_region_noise_fills_only_selected_time_range() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping clip noise-region test");
+            return;
+        };
+        let sample_rate = 1024.0;
+        let clip = multi_tone_clip(sample_rate, 8, 256, &[]);
+        let request = ClipEditRequest {
+            time_start: Some(0.5),
+            time_end: Some(1.0),
+            frequency_low: None,
+            frequency_high: None,
+            fft_size: 64,
+        };
+        let (edited, metadata) =
+            edit_clip_region(&device, &queue, &clip, &request, ClipEditKind::Noise, 12345).unwrap();
+        assert_eq!(metadata.kind, ClipEditKind::Noise);
+        assert_eq!(metadata.bin_count, 64);
+        assert_eq!(edited.descriptor, clip.descriptor);
+        assert_eq!(edited.chunks.len(), clip.chunks.len());
+        let samples = decode_f32(&edited);
+        assert_eq!(samples.len(), 8 * 256);
+
+        // Outside the snapped selected range the zero clip stays exactly zero.
+        let leading = &samples[..128];
+        let trailing = &samples[6 * 256..];
+        let outside_max = leading
+            .iter()
+            .chain(trailing)
+            .map(|sample| sample.norm())
+            .fold(0.0f32, f32::max);
+        assert!(outside_max == 0.0, "outside samples changed: {outside_max}");
+
+        let interior = &samples[640..896];
+        let rms = (interior.iter().map(|sample| sample.norm_sqr()).sum::<f32>()
+            / interior.len() as f32)
+            .sqrt();
+        assert!(
+            (rms - EDIT_NOISE_RMS).abs() < 0.07,
+            "noise region rms {rms} is not near {}",
+            EDIT_NOISE_RMS
+        );
     }
 }

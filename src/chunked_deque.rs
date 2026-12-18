@@ -114,6 +114,20 @@ impl<T> ChunkedDeque<T> {
         Some(self.chunks[chunk_idx][offset].as_ref().unwrap())
     }
 
+    /// Replace the value at an existing index, returning the previous value.
+    /// Returns `None` when `index` is outside the deque.
+    pub fn set(&mut self, index: isize, value: T) -> Option<T>
+    where
+        T: Clone,
+    {
+        if index < self.start_index || index >= self.end_index {
+            return None;
+        }
+        let (chunk_idx, offset) = self.index_to_chunk_and_offset(index);
+        let chunk = Arc::make_mut(&mut self.chunks[chunk_idx]);
+        chunk[offset].replace(value)
+    }
+
     pub fn push_back(&mut self, value: T)
     where
         T: Clone,

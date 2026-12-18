@@ -3,7 +3,7 @@
 use eframe::egui;
 use sdr::band_info::BandsInfo;
 use sdr::channel_plan::ChannelPlanCatalog;
-use sdr::clip_convert::{ConvertOutputFormat, ConvertPrefill, plan_conversion};
+use sdr::clip_convert::{ClipEditKind, ConvertOutputFormat, ConvertPrefill, plan_conversion};
 use sdr::core::{
     AppMode, Core, CoreCommand, CoreHandle, CoreJob, DocumentEditIntent, HardwareEditIntent,
     HardwareStreamPatch, PendingLoopAction, PlaybackAction, PlaybackState, drain_commands,
@@ -72,6 +72,17 @@ struct ConvertDialogState {
     error: Option<String>,
 }
 
+struct ClipEditDialogState {
+    clip_id: ClipId,
+    kind: ClipEditKind,
+    time_start: f64,
+    time_end: f64,
+    frequency_low: f64,
+    frequency_high: f64,
+    stft_size: usize,
+    error: Option<String>,
+}
+
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
@@ -129,6 +140,8 @@ struct SdrApp {
     clip_settings_windows: BTreeMap<ClipId, ClipSettingsWindowState>,
     /// Open per-clip conversion dialogs keyed by clip id.
     convert_dialogs: BTreeMap<ClipId, ConvertDialogState>,
+    /// Open per-clip Zero/Noise dialogs keyed by clip id and edit kind.
+    clip_edit_dialogs: BTreeMap<(ClipId, ClipEditKind), ClipEditDialogState>,
     /// Core selection revision last applied to `document_graphics.selected`.
     seen_selection_revision: u64,
     document_switch_error: Option<String>,
@@ -274,6 +287,7 @@ impl SdrApp {
             preferences_window_open: false,
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
+            clip_edit_dialogs: BTreeMap::new(),
             seen_selection_revision: 0,
             document_switch_error: None,
         }
@@ -294,6 +308,7 @@ impl SdrApp {
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_windows,
             &mut self.convert_dialogs,
+            &mut self.clip_edit_dialogs,
             &mut self.document_switch_error,
         );
     }
@@ -310,6 +325,7 @@ impl SdrApp {
             &mut self.loop_confirmation_pending,
             &mut self.clip_settings_windows,
             &mut self.convert_dialogs,
+            &mut self.clip_edit_dialogs,
             &mut self.document_switch_error,
         )
     }
@@ -684,6 +700,29 @@ impl SdrApp {
         }
     }
 
+    fn store_region_bounds(
+        &mut self,
+        clip_id: ClipId,
+        time_start: f64,
+        time_end: f64,
+        frequency_low: f64,
+        frequency_high: f64,
+    ) {
+        if time_start.is_finite()
+            && time_end.is_finite()
+            && frequency_low.is_finite()
+            && frequency_high.is_finite()
+        {
+            self.core.set_clip_region(ConvertPrefill {
+                clip_id,
+                time_start: Some(time_start),
+                time_end: Some(time_end),
+                frequency_low: Some(frequency_low),
+                frequency_high: Some(frequency_high),
+            });
+        }
+    }
+
     fn open_convert_dialog(&mut self, prefill: ConvertPrefill) {
         let Some(clip) = self.core.document.document.clips.get(&prefill.clip_id) else {
             return;
@@ -691,18 +730,62 @@ impl SdrApp {
         let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
             clip_time_frequency_bounds(clip);
         let stft_size = clip.descriptor.fft_size.max(4);
+        let time_start = prefill.time_start.unwrap_or(clip_time_start);
+        let time_end = prefill.time_end.unwrap_or(clip_time_end);
+        let frequency_low = prefill.frequency_low.unwrap_or(clip_freq_min);
+        let frequency_high = prefill.frequency_high.unwrap_or(clip_freq_max);
+        self.store_region_bounds(
+            prefill.clip_id,
+            time_start,
+            time_end,
+            frequency_low,
+            frequency_high,
+        );
         self.convert_dialogs.insert(
             prefill.clip_id,
             ConvertDialogState {
                 clip_id: prefill.clip_id,
-                time_start: prefill.time_start.unwrap_or(clip_time_start),
-                time_end: prefill.time_end.unwrap_or(clip_time_end),
-                frequency_low: prefill.frequency_low.unwrap_or(clip_freq_min),
-                frequency_high: prefill.frequency_high.unwrap_or(clip_freq_max),
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
                 stft_size,
                 datatype: ConvertDatatype::F32,
                 full_scale: 32768.0,
                 keep_original: true,
+                error: None,
+            },
+        );
+    }
+
+    fn open_clip_edit_dialog(&mut self, kind: ClipEditKind, prefill: ConvertPrefill) {
+        let Some(clip) = self.core.document.document.clips.get(&prefill.clip_id) else {
+            return;
+        };
+        let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
+            clip_time_frequency_bounds(clip);
+        let stft_size = clip.descriptor.fft_size.max(4);
+        let time_start = prefill.time_start.unwrap_or(clip_time_start);
+        let time_end = prefill.time_end.unwrap_or(clip_time_end);
+        let frequency_low = prefill.frequency_low.unwrap_or(clip_freq_min);
+        let frequency_high = prefill.frequency_high.unwrap_or(clip_freq_max);
+        self.store_region_bounds(
+            prefill.clip_id,
+            time_start,
+            time_end,
+            frequency_low,
+            frequency_high,
+        );
+        self.clip_edit_dialogs.insert(
+            (prefill.clip_id, kind),
+            ClipEditDialogState {
+                clip_id: prefill.clip_id,
+                kind,
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
+                stft_size,
                 error: None,
             },
         );
@@ -741,6 +824,12 @@ impl SdrApp {
             let mut submit = false;
             let mut cancel = false;
             let offset = 20.0 * index as f32;
+            let original_bounds = (
+                dialog.time_start,
+                dialog.time_end,
+                dialog.frequency_low,
+                dialog.frequency_high,
+            );
             egui::Window::new(format!("Convert clip: {clip_name}"))
                 .id(egui::Id::unique((
                     "convert_dialog_window",
@@ -898,6 +987,22 @@ impl SdrApp {
                         }
                     });
                 });
+            if original_bounds
+                != (
+                    dialog.time_start,
+                    dialog.time_end,
+                    dialog.frequency_low,
+                    dialog.frequency_high,
+                )
+            {
+                self.store_region_bounds(
+                    dialog.clip_id,
+                    dialog.time_start,
+                    dialog.time_end,
+                    dialog.frequency_low,
+                    dialog.frequency_high,
+                );
+            }
             if !open || cancel {
                 continue;
             }
@@ -939,6 +1044,193 @@ impl SdrApp {
                     dialog.error = Some(format!("Conversion failed: {error:?}"));
                     self.convert_dialogs.insert(clip_id, dialog);
                 }
+            }
+        }
+    }
+
+    /// Show floating Zero and Noise dialogs. They share the conversion
+    /// dialog's region and STFT controls but edit the clip's data in place
+    /// and close when their clip is gone.
+    fn clip_edit_dialog_windows(
+        &mut self,
+        ctx: &egui::Context,
+        max_storage_buffer_binding_size: u64,
+    ) {
+        let keys: Vec<(ClipId, ClipEditKind)> = self.clip_edit_dialogs.keys().copied().collect();
+        let center = ctx.content_rect().center();
+        let document_epoch = self.core.document_epoch;
+        for (index, key) in keys.into_iter().enumerate() {
+            let Some(mut dialog) = self.clip_edit_dialogs.remove(&key) else {
+                continue;
+            };
+            let Some(clip) = self
+                .core
+                .document
+                .document
+                .clips
+                .get(&dialog.clip_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let clip_name = clip.descriptor.name.clone();
+            let sample_rate = clip.descriptor.sample_rate;
+            let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
+                clip_time_frequency_bounds(&clip);
+            let mut open = true;
+            let mut submit = false;
+            let mut cancel = false;
+            let offset = 20.0 * index as f32;
+            let original_bounds = (
+                dialog.time_start,
+                dialog.time_end,
+                dialog.frequency_low,
+                dialog.frequency_high,
+            );
+            let action_label = match dialog.kind {
+                ClipEditKind::Zero => "Zero",
+                ClipEditKind::Noise => "Noise",
+            };
+            let description = match dialog.kind {
+                ClipEditKind::Zero => {
+                    "Replace the selected time/frequency region in this clip with zeros."
+                }
+                ClipEditKind::Noise => {
+                    "Replace the selected time/frequency region in this clip with white noise."
+                }
+            };
+            let window_id = match dialog.kind {
+                ClipEditKind::Zero => "zero_clip_dialog_window",
+                ClipEditKind::Noise => "noise_clip_dialog_window",
+            };
+            let stft_combo_id = match dialog.kind {
+                ClipEditKind::Zero => "zero_clip_stft_size",
+                ClipEditKind::Noise => "noise_clip_stft_size",
+            };
+            egui::Window::new(format!("{action_label} clip region: {clip_name}"))
+                .id(egui::Id::unique((
+                    window_id,
+                    document_epoch,
+                    dialog.clip_id,
+                )))
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .default_pos(center - egui::vec2(190.0, 150.0) + egui::vec2(offset, offset))
+                .show(ctx, |ui| {
+                    ui.label(description);
+                    ui.add_space(4.0);
+                    ui.label("Time range:");
+                    ui.horizontal(|ui| {
+                        ui.label("Start");
+                        ui.add(sdr::ui::defaulting_time_drag_value(
+                            &mut dialog.time_start,
+                            -1.0e9..=1.0e9,
+                            None,
+                            clip_time_start,
+                        ));
+                        ui.label("End");
+                        ui.add(sdr::ui::defaulting_time_drag_value(
+                            &mut dialog.time_end,
+                            -1.0e9..=1.0e9,
+                            None,
+                            clip_time_end,
+                        ));
+                    });
+                    ui.label("Frequency range:");
+                    ui.horizontal(|ui| {
+                        ui.label("Low");
+                        ui.add(sdr::ui::defaulting_frequency_drag_value(
+                            &mut dialog.frequency_low,
+                            0.0..=1.0e12,
+                            None,
+                            clip_freq_min,
+                        ));
+                        ui.label("High");
+                        ui.add(sdr::ui::defaulting_frequency_drag_value(
+                            &mut dialog.frequency_high,
+                            0.0..=1.0e12,
+                            None,
+                            clip_freq_max,
+                        ));
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("STFT size:");
+                        let mut options = sdr::spectrogram_config::fft_size_options(
+                            max_storage_buffer_binding_size,
+                        );
+                        if !options.contains(&dialog.stft_size) {
+                            options.push(dialog.stft_size);
+                            options.sort_unstable();
+                        }
+                        egui::ComboBox::from_id_salt((
+                            stft_combo_id,
+                            document_epoch,
+                            dialog.clip_id,
+                        ))
+                        .selected_text(convert_stft_option_label(sample_rate, dialog.stft_size))
+                        .show_ui(ui, |ui| {
+                            for size in options {
+                                ui.selectable_value(
+                                    &mut dialog.stft_size,
+                                    size,
+                                    convert_stft_option_label(sample_rate, size),
+                                );
+                            }
+                        });
+                    });
+                    ui.label("Edits the clip in place; its format and duration stay unchanged.");
+                    if let Some(error) = &dialog.error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(action_label).clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if original_bounds
+                != (
+                    dialog.time_start,
+                    dialog.time_end,
+                    dialog.frequency_low,
+                    dialog.frequency_high,
+                )
+            {
+                self.store_region_bounds(
+                    dialog.clip_id,
+                    dialog.time_start,
+                    dialog.time_end,
+                    dialog.frequency_low,
+                    dialog.frequency_high,
+                );
+            }
+            if !open || cancel {
+                continue;
+            }
+            if !submit {
+                self.clip_edit_dialogs.insert(key, dialog);
+                continue;
+            }
+            let command = CoreCommand::DocumentEditClipRegion {
+                clip_id: dialog.clip_id,
+                kind: dialog.kind,
+                time_start: Some(dialog.time_start),
+                time_end: Some(dialog.time_end),
+                frequency_low: Some(dialog.frequency_low),
+                frequency_high: Some(dialog.frequency_high),
+                stft_size: Some(dialog.stft_size),
+                seed: None,
+                generation: None,
+            };
+            if let Err(error) = self.core.execute(command) {
+                dialog.error = Some(format!("{action_label} failed: {error:?}"));
+                self.clip_edit_dialogs.insert(key, dialog);
             }
         }
     }
@@ -1425,9 +1717,6 @@ impl eframe::App for SdrApp {
         // document; reset GUI state before drawing this frame's new document.
         self.pump_document_commands();
         let dt = self.core.tick();
-        if let Some(prefill) = self.core.take_pending_convert_dialog() {
-            self.open_convert_dialog(prefill);
-        }
 
         if self.core.shutdown_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2023,6 +2312,7 @@ impl eframe::App for SdrApp {
         });
 
         let mut pending_convert = None;
+        let mut pending_clip_edit = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
             let mut scroll_to_playhead = false;
@@ -2217,18 +2507,11 @@ impl eframe::App for SdrApp {
                 channels,
                 clip_settings_windows,
                 convert_dialogs,
+                clip_edit_dialogs,
                 ..
             } = self;
-            let convert_regions: Vec<ConvertPrefill> = convert_dialogs
-                .values()
-                .map(|dialog| ConvertPrefill {
-                    clip_id: dialog.clip_id,
-                    time_start: Some(dialog.time_start),
-                    time_end: Some(dialog.time_end),
-                    frequency_low: Some(dialog.frequency_low),
-                    frequency_high: Some(dialog.frequency_high),
-                })
-                .collect();
+            let convert_regions: Vec<ConvertPrefill> =
+                core.clip_regions.values().copied().collect();
             let canvas_output = {
                 let Core {
                     viewport,
@@ -2283,6 +2566,7 @@ impl eframe::App for SdrApp {
                     .or_insert_with(ClipSettingsWindowState::default);
             }
             for update in &canvas_output.convert_region_updates {
+                core.set_clip_region(*update);
                 if let Some(dialog) = convert_dialogs.get_mut(&update.clip_id) {
                     if let Some(value) = update.time_start {
                         dialog.time_start = value;
@@ -2297,14 +2581,71 @@ impl eframe::App for SdrApp {
                         dialog.frequency_high = value;
                     }
                 }
+                for dialog in clip_edit_dialogs.values_mut() {
+                    if dialog.clip_id != update.clip_id {
+                        continue;
+                    }
+                    if let Some(value) = update.time_start {
+                        dialog.time_start = value;
+                    }
+                    if let Some(value) = update.time_end {
+                        dialog.time_end = value;
+                    }
+                    if let Some(value) = update.frequency_low {
+                        dialog.frequency_low = value;
+                    }
+                    if let Some(value) = update.frequency_high {
+                        dialog.frequency_high = value;
+                    }
+                }
+            }
+            if let Some(region) = canvas_output.committed_region {
+                core.set_clip_region(region);
+                if let Some(dialog) = convert_dialogs.get_mut(&region.clip_id) {
+                    if let Some(value) = region.time_start {
+                        dialog.time_start = value;
+                    }
+                    if let Some(value) = region.time_end {
+                        dialog.time_end = value;
+                    }
+                    if let Some(value) = region.frequency_low {
+                        dialog.frequency_low = value;
+                    }
+                    if let Some(value) = region.frequency_high {
+                        dialog.frequency_high = value;
+                    }
+                }
+                for dialog in clip_edit_dialogs.values_mut() {
+                    if dialog.clip_id != region.clip_id {
+                        continue;
+                    }
+                    if let Some(value) = region.time_start {
+                        dialog.time_start = value;
+                    }
+                    if let Some(value) = region.time_end {
+                        dialog.time_end = value;
+                    }
+                    if let Some(value) = region.frequency_low {
+                        dialog.frequency_low = value;
+                    }
+                    if let Some(value) = region.frequency_high {
+                        dialog.frequency_high = value;
+                    }
+                }
             }
             if let Some(prefill) = canvas_output.open_convert {
                 pending_convert = Some(prefill);
+            }
+            if let Some(open) = canvas_output.open_clip_edit {
+                pending_clip_edit = Some(open);
             }
         });
 
         if let Some(prefill) = pending_convert {
             self.open_convert_dialog(prefill);
+        }
+        if let Some((kind, prefill)) = pending_clip_edit {
+            self.open_clip_edit_dialog(kind, prefill);
         }
 
         // The clip settings windows belong to the canvas; show them after the
@@ -2315,6 +2656,7 @@ impl eframe::App for SdrApp {
             .max_storage_buffer_binding_size;
         self.clip_settings_windows(&ctx, max_storage_buffer_binding_size);
         self.convert_dialog_windows(&ctx, max_storage_buffer_binding_size);
+        self.clip_edit_dialog_windows(&ctx, max_storage_buffer_binding_size);
 
         // Document switch refusal modal
         if let Some(message) = self.document_switch_error.clone() {
@@ -2422,6 +2764,25 @@ impl eframe::App for SdrApp {
             }
             state
         };
+        self.core.clip_edit_dialog_state = if self.clip_edit_dialogs.is_empty() {
+            serde_json::json!({ "open": false, "dialogs": [] })
+        } else {
+            let dialogs: Vec<_> = self
+                .clip_edit_dialogs
+                .values()
+                .map(clip_edit_dialog_json)
+                .collect();
+            let first = self
+                .clip_edit_dialogs
+                .values()
+                .next()
+                .expect("checked non-empty above");
+            let mut state = clip_edit_dialog_json(first);
+            if let Some(object) = state.as_object_mut() {
+                object.insert("dialogs".to_string(), serde_json::Value::Array(dialogs));
+            }
+            state
+        };
         reconcile_clipboard_output(&ctx, &mut self.core);
     }
 }
@@ -2443,6 +2804,21 @@ fn convert_dialog_json(dialog: &ConvertDialogState) -> serde_json::Value {
     })
 }
 
+/// JSON snapshot of one GUI in-place clip edit dialog for MCP inspection.
+fn clip_edit_dialog_json(dialog: &ClipEditDialogState) -> serde_json::Value {
+    serde_json::json!({
+        "open": true,
+        "kind": dialog.kind.as_str(),
+        "clip_id": dialog.clip_id,
+        "time_start": dialog.time_start,
+        "time_end": dialog.time_end,
+        "frequency_low": dialog.frequency_low,
+        "frequency_high": dialog.frequency_high,
+        "stft_size": dialog.stft_size,
+        "error": dialog.error,
+    })
+}
+
 /// Clear GUI state that is scoped to the active document. Kept as a free
 /// function so the reset can be exercised without constructing the full app.
 fn reset_gui_document_state(
@@ -2451,6 +2827,7 @@ fn reset_gui_document_state(
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_windows: &mut BTreeMap<ClipId, ClipSettingsWindowState>,
     convert_dialogs: &mut BTreeMap<ClipId, ConvertDialogState>,
+    clip_edit_dialogs: &mut BTreeMap<(ClipId, ClipEditKind), ClipEditDialogState>,
     document_switch_error: &mut Option<String>,
 ) {
     document_graphics.reset_document_state();
@@ -2458,6 +2835,7 @@ fn reset_gui_document_state(
     *loop_confirmation_pending = None;
     clip_settings_windows.clear();
     convert_dialogs.clear();
+    clip_edit_dialogs.clear();
     *document_switch_error = None;
 }
 
@@ -2475,6 +2853,7 @@ fn sync_document_epoch(
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
     clip_settings_windows: &mut BTreeMap<ClipId, ClipSettingsWindowState>,
     convert_dialogs: &mut BTreeMap<ClipId, ConvertDialogState>,
+    clip_edit_dialogs: &mut BTreeMap<(ClipId, ClipEditKind), ClipEditDialogState>,
     document_switch_error: &mut Option<String>,
 ) -> bool {
     if *seen_document_epoch == document_epoch {
@@ -2487,6 +2866,7 @@ fn sync_document_epoch(
         loop_confirmation_pending,
         clip_settings_windows,
         convert_dialogs,
+        clip_edit_dialogs,
         document_switch_error,
     );
     true
@@ -2541,6 +2921,7 @@ mod tests {
             },
         )]);
         let mut convert_dialogs = BTreeMap::new();
+        let mut clip_edit_dialogs = BTreeMap::new();
         let mut document_switch_error = Some("old switch error".to_string());
 
         let mut seen_document_epoch = seen_epoch;
@@ -2552,6 +2933,7 @@ mod tests {
             &mut loop_confirmation,
             &mut clip_settings_windows,
             &mut convert_dialogs,
+            &mut clip_edit_dialogs,
             &mut document_switch_error,
         ));
         assert_eq!(seen_document_epoch, core.document_epoch);
@@ -2572,6 +2954,7 @@ mod tests {
             &mut loop_confirmation,
             &mut clip_settings_windows,
             &mut convert_dialogs,
+            &mut clip_edit_dialogs,
             &mut document_switch_error,
         ));
 
@@ -2597,6 +2980,7 @@ mod tests {
             preferences_window_open: false,
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
+            clip_edit_dialogs: BTreeMap::new(),
             seen_selection_revision: 0,
             document_switch_error: None,
         }

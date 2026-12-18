@@ -20,6 +20,7 @@
 //! making the core `Send` (the playback state uses `Rc`).
 
 use crate::analysis::{Analysis, AnalysisError};
+use crate::clip_convert::{ClipEditKind, ClipEditRequest, ConvertPrefill};
 use crate::clipboard::{self, ClipClipboard};
 use crate::document::{
     ActiveDocument, ClipId, Document, ProcessorId, RecordingId, RecordingUpdateError,
@@ -204,8 +205,9 @@ pub enum CoreCommand {
         end_time: f64,
         end_frequency: f64,
     },
-    /// Apply a within-clip box drag and request that the GUI open the
-    /// conversion dialog prefilled with its bounds.
+    /// Apply a within-clip box drag and persist the resulting region for the
+    /// clip. The region pre-fills Convert, Zero, and Noise and is drawn and
+    /// draggable on the canvas.
     CanvasClipBoxSelect {
         clip_id: ClipId,
         start_time: f64,
@@ -213,8 +215,12 @@ pub enum CoreCommand {
         end_time: f64,
         end_frequency: f64,
     },
+    /// Report the persisted per-clip selection regions.
+    ClipRegionGet,
     /// Report the GUI conversion dialog state.
     ConvertDialogGetState,
+    /// Report the GUI in-place clip edit dialog state.
+    ClipEditDialogGetState,
     /// Start playback from the playhead (or `start_time`). Refused while a
     /// transport action is already active.
     PlaybackStart {
@@ -310,6 +316,19 @@ pub enum CoreCommand {
         output_format: Option<crate::clip_convert::ConvertOutputFormat>,
         full_scale: Option<f64>,
         keep_original: bool,
+        generation: Option<u64>,
+    },
+    /// Replace a selected time/frequency region of a clip in place with zeros
+    /// or white noise. The clip's descriptor and storage format are unchanged.
+    DocumentEditClipRegion {
+        clip_id: ClipId,
+        kind: ClipEditKind,
+        time_start: Option<f64>,
+        time_end: Option<f64>,
+        frequency_low: Option<f64>,
+        frequency_high: Option<f64>,
+        stft_size: Option<usize>,
+        seed: Option<u64>,
         generation: Option<u64>,
     },
     DocumentGetProcessors,
@@ -563,10 +582,15 @@ pub struct Core {
     /// Bumped whenever an MCP command changes `selected_clips`; the GUI
     /// applies the selection when it sees a new revision.
     pub selection_revision: u64,
-    /// GUI conversion dialog request set by MCP and consumed by the GUI.
-    pending_convert_dialog: Option<crate::clip_convert::ConvertPrefill>,
+    /// Persistent per-clip box-selection regions in document coordinates.
+    /// Used for overlays and as the default bounds for Convert, Zero, and
+    /// Noise dialogs.
+    pub clip_regions: BTreeMap<ClipId, ConvertPrefill>,
     /// GUI conversion dialog snapshot mirrored here for MCP inspection.
     pub convert_dialog_state: Value,
+    /// GUI in-place clip edit dialog snapshot mirrored here for MCP
+    /// inspection.
+    pub clip_edit_dialog_state: Value,
     /// Monotonic counter bumped only when the document is replaced (new or
     /// open). Clip and processor ids restart at 0/1 per document, so frontends
     /// use this to detect a replacement and reset per-document UI state.
@@ -676,8 +700,9 @@ impl Core {
             generation: 0,
             selected_clips: BTreeSet::new(),
             selection_revision: 0,
-            pending_convert_dialog: None,
-            convert_dialog_state: json!({ "open": false }),
+            clip_regions: BTreeMap::new(),
+            convert_dialog_state: json!({ "open": false, "dialogs": [] }),
+            clip_edit_dialog_state: json!({ "open": false, "dialogs": [] }),
             document_epoch: 0,
             shutdown_requested: false,
             last_hardware_error: None,
@@ -784,6 +809,8 @@ impl Core {
             // startup tries the radio again.
             self.sync_and_persist_state(false);
         }
+        self.clip_regions
+            .retain(|clip_id, _| self.document.document.clips.contains_key(clip_id));
 
         if let Some(meter) = &mut self.receive_meter {
             meter.poll(dt);
@@ -1375,6 +1402,8 @@ impl Core {
         self.agent_transport = false;
         self.transport_token = self.transport_token.wrapping_add(1);
         self.last_stopped_recording = None;
+        // Regions are document-scoped and clip IDs restart per document.
+        self.clip_regions.clear();
         // A replaced document also gets a fresh analysis worker.
         self.last_analysis_error = None;
         self.document_epoch = self.document_epoch.wrapping_add(1);
@@ -1603,7 +1632,9 @@ impl Core {
                 end_time,
                 end_frequency,
             ),
+            CoreCommand::ClipRegionGet => Ok(self.clip_regions_json()),
             CoreCommand::ConvertDialogGetState => self.convert_dialog_get_state(),
+            CoreCommand::ClipEditDialogGetState => self.clip_edit_dialog_get_state(),
             CoreCommand::RecordingStart => self.start_recording_command(),
             CoreCommand::RecordingStop {
                 name,
@@ -1931,6 +1962,84 @@ impl Core {
                     "conversion": metadata,
                 }))
             }
+            CoreCommand::DocumentEditClipRegion {
+                clip_id,
+                kind,
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
+                stft_size,
+                seed,
+                generation,
+            } => {
+                self.check_generation(generation)?;
+                let clip = self
+                    .document
+                    .document
+                    .clips
+                    .get(&clip_id)
+                    .cloned()
+                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                if self.document.active_clips.contains(&clip_id) {
+                    return Err(CoreError::invalid(format!(
+                        "clip {clip_id} is still recording"
+                    )));
+                }
+                let request = ClipEditRequest {
+                    time_start,
+                    time_end,
+                    frequency_low,
+                    frequency_high,
+                    fft_size: stft_size.unwrap_or(clip.descriptor.fft_size),
+                };
+                let seed = seed.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_nanos() as u64)
+                        .unwrap_or(0)
+                });
+                let (edited, metadata) = {
+                    let analysis =
+                        self.analysis
+                            .as_ref()
+                            .ok_or_else(|| CoreError::Unavailable {
+                                message: "clip region editing requires a GPU device".to_string(),
+                            })?;
+                    crate::clip_convert::edit_clip_region(
+                        analysis.device(),
+                        analysis.queue(),
+                        clip.as_ref(),
+                        &request,
+                        kind,
+                        seed,
+                    )
+                    .map_err(|error| CoreError::invalid(error.to_string()))?
+                };
+                let before = self.document.document.clone();
+                if let Some(slot) = self.document.document.clips.get_mut(&clip_id) {
+                    *slot = std::sync::Arc::new(edited.clone());
+                }
+                self.record_document_change(before);
+                if let Some(analysis) = &mut self.analysis {
+                    analysis.invalidate("clip region edit");
+                }
+                let clip_value = clip_json(
+                    clip_id,
+                    self.document
+                        .document
+                        .clips
+                        .get(&clip_id)
+                        .expect("edited clip stored"),
+                    false,
+                );
+                Ok(json!({
+                    "clip_id": clip_id,
+                    "clip": clip_value,
+                    "generation": self.generation,
+                    "edit": metadata,
+                }))
+            }
             CoreCommand::DocumentGetProcessors => Ok(json!({
                 "generation": self.generation,
                 "processors": self.processors_json(),
@@ -2154,25 +2263,46 @@ impl Core {
         let time_max = time_a.max(time_b);
         let freq_min = freq_a.min(freq_b);
         let freq_max = freq_a.max(freq_b);
-        let prefill = crate::clip_convert::ConvertPrefill {
+        let prefill = ConvertPrefill {
             clip_id,
             time_start: Some(time_range.map_or(time_min, |range| range.0)),
             time_end: Some(time_range.map_or(time_max, |range| range.1)),
             frequency_low: Some(frequency_range.map_or(freq_min, |range| range.0)),
             frequency_high: Some(frequency_range.map_or(freq_max, |range| range.1)),
         };
-        self.pending_convert_dialog = Some(prefill);
+        self.clip_regions.insert(clip_id, prefill);
         Ok(json!({
             "clip_id": clip_id,
             "time_range": optional_range_json(time_range),
             "frequency_range": optional_range_json(frequency_range),
-            "dialog_open_requested": true,
+            "region_set": true,
         }))
     }
 
-    /// Take a pending conversion-dialog request set by MCP.
-    pub fn take_pending_convert_dialog(&mut self) -> Option<crate::clip_convert::ConvertPrefill> {
-        self.pending_convert_dialog.take()
+    /// Store a clip's persistent selection region. Regions for clips that are
+    /// not in the document are ignored.
+    pub fn set_clip_region(&mut self, region: ConvertPrefill) {
+        if self.document.document.clips.contains_key(&region.clip_id) {
+            self.clip_regions.insert(region.clip_id, region);
+        }
+    }
+
+    fn clip_regions_json(&self) -> Value {
+        let regions: Vec<Value> = self
+            .clip_regions
+            .iter()
+            .filter(|(clip_id, _)| self.document.document.clips.contains_key(clip_id))
+            .map(|(clip_id, region)| {
+                json!({
+                    "clip_id": clip_id,
+                    "time_start": region.time_start,
+                    "time_end": region.time_end,
+                    "frequency_low": region.frequency_low,
+                    "frequency_high": region.frequency_high,
+                })
+            })
+            .collect();
+        json!({ "regions": regions })
     }
 
     fn convert_dialog_get_state(&self) -> CoreReply {
@@ -2182,6 +2312,15 @@ impl Core {
             });
         }
         Ok(self.convert_dialog_state.clone())
+    }
+
+    fn clip_edit_dialog_get_state(&self) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "the clip edit dialog is only available in the GUI".to_string(),
+            });
+        }
+        Ok(self.clip_edit_dialog_state.clone())
     }
 
     fn viewport_json(&self) -> Value {
@@ -2317,6 +2456,7 @@ impl Core {
                 | CoreCommand::DocumentSetClipName { .. }
                 | CoreCommand::DocumentMoveClips { .. }
                 | CoreCommand::DocumentConvertClip { .. }
+                | CoreCommand::DocumentEditClipRegion { .. }
                 | CoreCommand::DocumentSetProcessor { .. }
                 | CoreCommand::PreferencesSet { .. }
                 | CoreCommand::SpectrogramRenderPng { .. }
@@ -4743,7 +4883,7 @@ mod tests {
             let error = core.execute(command).unwrap_err();
             assert!(matches!(error, CoreError::Unavailable { .. }));
         }
-        assert!(core.take_pending_convert_dialog().is_none());
+        assert!(core.clip_regions.is_empty());
     }
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
