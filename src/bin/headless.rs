@@ -9,6 +9,7 @@ use sdr::core::{AppMode, Core, CoreCommand, CoreHandle, drain_commands};
 use sdr::hardware::{Hardware, SignalSource, SyntheticSource};
 use sdr::preferences::PreferencesStore;
 use sdr::spectrogram_render::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
+use sdr::state::StateStore;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -507,11 +508,19 @@ fn run() -> Result<(), String> {
         Box::new(Hardware::new())
     };
 
+    // The synthetic source is a deterministic stand-in for tests and offline
+    // runs; only a real hardware source reads and writes the hardware state.
+    let state_store = if options.synthetic {
+        None
+    } else {
+        StateStore::system()
+    };
     let mut core = Core::new(
         AppMode::Headless,
         Some(source),
         analysis,
         PreferencesStore::system(),
+        state_store,
     );
     if let Some(error) = analysis_error {
         // Keep the process running (hardware, document, and MCP still work)
@@ -789,6 +798,7 @@ mod tests {
             AppMode::Headless,
             Some(Box::new(SyntheticSource::realtime())),
             Some(sdr::analysis::Analysis::new(device, queue)),
+            None,
             None,
         );
         // Record and save exactly as the one-shot CLI path does.

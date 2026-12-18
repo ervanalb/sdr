@@ -28,6 +28,7 @@ pub mod spectrogram_config;
 pub mod spectrogram_levels;
 pub mod spectrogram_pipeline;
 pub mod spectrogram_render;
+pub mod state;
 pub mod ui;
 pub mod ui_glyphs;
 pub mod waterfall_renderer;

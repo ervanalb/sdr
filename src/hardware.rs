@@ -71,6 +71,7 @@ use serde::{Deserialize, Serialize};
 
 /// Complex IQ sample formats supported by the application and GPU pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum IqSampleFormat {
     I8,
     I16,
