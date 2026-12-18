@@ -111,12 +111,15 @@ pub struct CanvasOutput {
     pub hardware_edits: Vec<HardwareEditIntent>,
     /// The host should delete the canvas's selected inactive clips.
     pub delete_selected_clips: bool,
-    /// The user asked to open the clip spectrogram settings overlay.
-    pub open_clip_settings: bool,
+    /// The user asked to open the spectrogram settings window for this clip.
+    pub open_clip_settings: Option<ClipId>,
     /// A context menu asked the host to cut, copy, or paste clips.
     pub clipboard_action: Option<ClipboardAction>,
     /// The user asked to open the clip conversion dialog with these bounds.
     pub open_convert: Option<ConvertPrefill>,
+    /// Conversion dialog bounds changed by dragging a region boundary on the
+    /// canvas.
+    pub convert_region_updates: Vec<ConvertPrefill>,
     /// Figure size in pixels, used by the core to resolve viewport center and
     /// span in document units.
     pub figure_size: egui::Vec2,
@@ -553,6 +556,280 @@ fn box_selection_from_drag(
     )
 }
 
+/// Resolve an open conversion dialog's document-space bounds. Unset or
+/// non-finite endpoints fall back to the corresponding clip edge.
+fn convert_region_bounds(
+    region: &ConvertPrefill,
+    document: &ActiveDocument,
+) -> Option<(f64, f64, f64, f64)> {
+    let clip = document.document.clips.get(&region.clip_id)?;
+    let descriptor = &clip.descriptor;
+    let time_a = descriptor.time(clip.chunks.start_index() as f64);
+    let time_b = descriptor.time(clip.chunks.end_index() as f64);
+    let freq_a = descriptor.freq_min();
+    let freq_b = descriptor.freq_max();
+    if !time_a.is_finite() || !time_b.is_finite() || !freq_a.is_finite() || !freq_b.is_finite() {
+        return None;
+    }
+    let time_min = time_a.min(time_b);
+    let time_max = time_a.max(time_b);
+    let freq_min = freq_a.min(freq_b);
+    let freq_max = freq_a.max(freq_b);
+    let resolve = |value: Option<f64>, fallback: f64| {
+        value.filter(|value| value.is_finite()).unwrap_or(fallback)
+    };
+    Some((
+        resolve(region.time_start, time_min),
+        resolve(region.time_end, time_max),
+        resolve(region.frequency_low, freq_min),
+        resolve(region.frequency_high, freq_max),
+    ))
+}
+
+/// Screen-space rectangle for an open conversion dialog, clipped to the
+/// figure. Unset bounds span the corresponding clip edge; non-finite or
+/// reversed bounds are tolerated.
+fn convert_region_rect(
+    region: &ConvertPrefill,
+    document: &ActiveDocument,
+    viewport: &Viewport,
+    figure_rect: egui::Rect,
+) -> Option<egui::Rect> {
+    let (time_start, time_end, frequency_low, frequency_high) =
+        convert_region_bounds(region, document)?;
+    let (t0, t1) = (time_start.min(time_end), time_start.max(time_end));
+    let (f0, f1) = (
+        frequency_low.min(frequency_high),
+        frequency_low.max(frequency_high),
+    );
+    if !(t1 > t0) || !(f1 > f0) {
+        return None;
+    }
+    let x0 = figure_rect.left() + viewport.screen_space_x(t0);
+    let x1 = figure_rect.left() + viewport.screen_space_x(t1);
+    let y0 = figure_rect.top() + viewport.screen_space_y(f1);
+    let y1 = figure_rect.top() + viewport.screen_space_y(f0);
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(x0.min(x1), y0.min(y1)),
+        egui::pos2(x0.max(x1), y0.max(y1)),
+    )
+    .intersect(figure_rect);
+    rect.is_positive().then_some(rect)
+}
+
+/// Pointer distance in pixels from a conversion region edge that grabs it.
+const CONVERT_REGION_HANDLE_TOLERANCE: f32 = 6.0;
+/// Pointer distance in pixels from a conversion region corner that grabs it.
+const CONVERT_REGION_CORNER_TOLERANCE: f32 = 8.0;
+
+/// Screen-space corners of an open conversion region.
+#[derive(Clone, Copy, Debug)]
+struct ConvertRegionGeometry {
+    x_start: f32,
+    x_end: f32,
+    y_low: f32,
+    y_high: f32,
+}
+
+impl ConvertRegionGeometry {
+    fn new(
+        time_start: f64,
+        time_end: f64,
+        frequency_low: f64,
+        frequency_high: f64,
+        viewport: &Viewport,
+        figure_rect: egui::Rect,
+    ) -> Self {
+        Self {
+            x_start: figure_rect.left() + viewport.screen_space_x(time_start),
+            x_end: figure_rect.left() + viewport.screen_space_x(time_end),
+            y_low: figure_rect.top() + viewport.screen_space_y(frequency_low),
+            y_high: figure_rect.top() + viewport.screen_space_y(frequency_high),
+        }
+    }
+}
+
+/// A draggable boundary or corner of an open conversion region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConvertRegionHandle {
+    TimeStart,
+    TimeEnd,
+    FrequencyLow,
+    FrequencyHigh,
+    TimeStartFrequencyHigh,
+    TimeEndFrequencyHigh,
+    TimeStartFrequencyLow,
+    TimeEndFrequencyLow,
+}
+
+impl ConvertRegionHandle {
+    /// Edges before corners, so corners are registered later and take
+    /// pointer priority where they overlap edges.
+    const ALL: [Self; 8] = [
+        Self::TimeStart,
+        Self::TimeEnd,
+        Self::FrequencyLow,
+        Self::FrequencyHigh,
+        Self::TimeStartFrequencyHigh,
+        Self::TimeEndFrequencyHigh,
+        Self::TimeStartFrequencyLow,
+        Self::TimeEndFrequencyLow,
+    ];
+
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            Self::TimeStart | Self::TimeEnd => egui::CursorIcon::ResizeHorizontal,
+            Self::FrequencyLow | Self::FrequencyHigh => egui::CursorIcon::ResizeVertical,
+            Self::TimeStartFrequencyHigh | Self::TimeEndFrequencyLow => {
+                egui::CursorIcon::ResizeNwSe
+            }
+            Self::TimeEndFrequencyHigh | Self::TimeStartFrequencyLow => {
+                egui::CursorIcon::ResizeNeSw
+            }
+        }
+    }
+
+    fn drags_time_start(self) -> bool {
+        matches!(
+            self,
+            Self::TimeStart | Self::TimeStartFrequencyHigh | Self::TimeStartFrequencyLow
+        )
+    }
+
+    fn drags_time_end(self) -> bool {
+        matches!(
+            self,
+            Self::TimeEnd | Self::TimeEndFrequencyHigh | Self::TimeEndFrequencyLow
+        )
+    }
+
+    fn drags_frequency_low(self) -> bool {
+        matches!(
+            self,
+            Self::FrequencyLow | Self::TimeStartFrequencyLow | Self::TimeEndFrequencyLow
+        )
+    }
+
+    fn drags_frequency_high(self) -> bool {
+        matches!(
+            self,
+            Self::FrequencyHigh | Self::TimeStartFrequencyHigh | Self::TimeEndFrequencyHigh
+        )
+    }
+
+    fn rect(self, geometry: &ConvertRegionGeometry, figure_rect: egui::Rect) -> Option<egui::Rect> {
+        let edge = CONVERT_REGION_HANDLE_TOLERANCE;
+        let corner = CONVERT_REGION_CORNER_TOLERANCE;
+        let x_left = geometry.x_start.min(geometry.x_end);
+        let x_right = geometry.x_start.max(geometry.x_end);
+        let y_top = geometry.y_high.min(geometry.y_low);
+        let y_bottom = geometry.y_high.max(geometry.y_low);
+        let corner_rect = |x: f32, y: f32| {
+            egui::Rect::from_min_max(
+                egui::pos2(x - corner, y - corner),
+                egui::pos2(x + corner, y + corner),
+            )
+        };
+        let rect = match self {
+            Self::TimeStart => egui::Rect::from_min_max(
+                egui::pos2(geometry.x_start - edge, y_top),
+                egui::pos2(geometry.x_start + edge, y_bottom),
+            ),
+            Self::TimeEnd => egui::Rect::from_min_max(
+                egui::pos2(geometry.x_end - edge, y_top),
+                egui::pos2(geometry.x_end + edge, y_bottom),
+            ),
+            Self::FrequencyLow => egui::Rect::from_min_max(
+                egui::pos2(x_left, geometry.y_low - edge),
+                egui::pos2(x_right, geometry.y_low + edge),
+            ),
+            Self::FrequencyHigh => egui::Rect::from_min_max(
+                egui::pos2(x_left, geometry.y_high - edge),
+                egui::pos2(x_right, geometry.y_high + edge),
+            ),
+            Self::TimeStartFrequencyHigh => corner_rect(geometry.x_start, geometry.y_high),
+            Self::TimeEndFrequencyHigh => corner_rect(geometry.x_end, geometry.y_high),
+            Self::TimeStartFrequencyLow => corner_rect(geometry.x_start, geometry.y_low),
+            Self::TimeEndFrequencyLow => corner_rect(geometry.x_end, geometry.y_low),
+        };
+        let rect = rect.intersect(figure_rect);
+        rect.is_positive().then_some(rect)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_convert_region_handle_drag(
+    handle: ConvertRegionHandle,
+    pointer: egui::Pos2,
+    viewport: &Viewport,
+    figure_rect: egui::Rect,
+    time_start: &mut f64,
+    time_end: &mut f64,
+    frequency_low: &mut f64,
+    frequency_high: &mut f64,
+) -> bool {
+    let mut changed = false;
+    if handle.drags_time_start() || handle.drags_time_end() {
+        let time = viewport
+            .canvas_x(pointer.x - figure_rect.left())
+            .clamp(-1.0e9, 1.0e9);
+        if handle.drags_time_start() {
+            let new_value = time.min(*time_end);
+            if *time_start != new_value {
+                *time_start = new_value;
+                changed = true;
+            }
+        } else {
+            let new_value = time.max(*time_start);
+            if *time_end != new_value {
+                *time_end = new_value;
+                changed = true;
+            }
+        }
+    }
+    if handle.drags_frequency_low() || handle.drags_frequency_high() {
+        let frequency = viewport
+            .canvas_y(pointer.y - figure_rect.top())
+            .clamp(0.0, 1.0e12);
+        if handle.drags_frequency_low() {
+            let new_value = frequency.min(*frequency_high);
+            if *frequency_low != new_value {
+                *frequency_low = new_value;
+                changed = true;
+            }
+        } else {
+            let new_value = frequency.max(*frequency_low);
+            if *frequency_high != new_value {
+                *frequency_high = new_value;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn paint_box_overlay(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    show_left_right: bool,
+    show_top_bottom: bool,
+) {
+    painter.rect_filled(
+        rect,
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(120, 180, 255, 32),
+    );
+    let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 200, 255));
+    if show_top_bottom {
+        painter.hline(rect.left()..=rect.right(), rect.top(), stroke);
+        painter.hline(rect.left()..=rect.right(), rect.bottom(), stroke);
+    }
+    if show_left_right {
+        painter.vline(rect.left(), rect.top()..=rect.bottom(), stroke);
+        painter.vline(rect.right(), rect.top()..=rect.bottom(), stroke);
+    }
+}
+
 /// Convert a within-clip box drag into conversion dialog bounds. A drag
 /// narrower than the axis threshold yields a frequency-only or time-only
 /// selection with the other pair of bounds unset.
@@ -592,12 +869,16 @@ fn clip_box_convert_prefill(
         viewport.scale_x.abs(),
         viewport.scale_y.abs(),
     )?;
+    let time_min = clip_time_start.min(clip_time_end);
+    let time_max = clip_time_start.max(clip_time_end);
+    let freq_min = clip_freq_min.min(clip_freq_max);
+    let freq_max = clip_freq_min.max(clip_freq_max);
     Some(ConvertPrefill {
         clip_id,
-        time_start: time_range.map(|range| range.0),
-        time_end: time_range.map(|range| range.1),
-        frequency_low: frequency_range.map(|range| range.0),
-        frequency_high: frequency_range.map(|range| range.1),
+        time_start: Some(time_range.map_or(time_min, |range| range.0)),
+        time_end: Some(time_range.map_or(time_max, |range| range.1)),
+        frequency_low: Some(frequency_range.map_or(freq_min, |range| range.0)),
+        frequency_high: Some(frequency_range.map_or(freq_max, |range| range.1)),
     })
 }
 
@@ -1000,7 +1281,7 @@ fn clip_context_menu(
     channels: &ChannelPlanCatalog,
     frequency: Option<f64>,
     document_edits: &mut Vec<DocumentEditIntent>,
-    open_clip_settings: &mut bool,
+    open_clip_settings: &mut Option<ClipId>,
     open_convert: &mut Option<ConvertPrefill>,
     clipboard_has_clips: bool,
     clipboard_action: &mut Option<ClipboardAction>,
@@ -1030,7 +1311,7 @@ fn clip_context_menu(
         ui.close();
     }
     if ui.button("Spectrogram settings...").clicked() {
-        *open_clip_settings = true;
+        *open_clip_settings = Some(clip_id);
         ui.close();
     }
     ui.separator();
@@ -1251,13 +1532,16 @@ pub fn ui(
     document_epoch: u64,
     clipboard_has_clips: bool,
     continuous_start_time: Option<f64>,
+    convert_regions: &[ConvertPrefill],
 ) -> CanvasOutput {
     let mut document_edits = Vec::new();
     let mut hardware_edits = Vec::new();
     let mut delete_selected_clips = false;
-    let mut open_clip_settings = false;
+    let mut open_clip_settings: Option<ClipId> = None;
     let mut clipboard_action = None;
     let mut open_convert: Option<ConvertPrefill> = None;
+    let mut convert_region_updates: Vec<ConvertPrefill> = Vec::new();
+    let mut convert_regions: Vec<ConvertPrefill> = convert_regions.to_vec();
     let mut box_overlay: Option<BoxOverlay> = None;
     let highest_freq = bands_info.highest_freq;
 
@@ -2543,6 +2827,69 @@ pub fn ui(
         document_edits.push(edit);
     }
 
+    // Conversion-region boundaries are registered after the clips so their
+    // edges and corners take pointer priority and own dragging.
+    for region_index in 0..convert_regions.len() {
+        let (mut time_start, mut time_end, mut frequency_low, mut frequency_high) = {
+            let region = &convert_regions[region_index];
+            let Some(bounds) = convert_region_bounds(region, document) else {
+                continue;
+            };
+            bounds
+        };
+        let geometry = ConvertRegionGeometry::new(
+            time_start,
+            time_end,
+            frequency_low,
+            frequency_high,
+            viewport,
+            figure_rect,
+        );
+        let handle_scope = ui.scope_id().with((
+            "convert_region_handle",
+            document_epoch,
+            convert_regions[region_index].clip_id,
+        ));
+        let mut changed = false;
+        for handle in ConvertRegionHandle::ALL {
+            let Some(rect) = handle.rect(&geometry, figure_rect) else {
+                continue;
+            };
+            let response = ui.interact(
+                rect,
+                handle_scope.with(handle as u8),
+                egui::Sense::click_and_drag(),
+            );
+            if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
+                ui.ctx().set_cursor_icon(handle.cursor());
+            }
+            if response.dragged_by(egui::PointerButton::Primary)
+                && let Some(pointer) = response
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            {
+                changed |= apply_convert_region_handle_drag(
+                    handle,
+                    pointer,
+                    viewport,
+                    figure_rect,
+                    &mut time_start,
+                    &mut time_end,
+                    &mut frequency_low,
+                    &mut frequency_high,
+                );
+            }
+        }
+        if changed {
+            let region = &mut convert_regions[region_index];
+            region.time_start = Some(time_start);
+            region.time_end = Some(time_end);
+            region.frequency_low = Some(frequency_low);
+            region.frequency_high = Some(frequency_high);
+            convert_region_updates.push(*region);
+        }
+    }
+
     // Canvas background box select: primary drag on the figure background.
     let primary_down_canvas = ui.input(|i| i.pointer.primary_down());
     if !playback_enabled && !drag_popup_consumed_pointer {
@@ -2601,22 +2948,18 @@ pub fn ui(
             .insert_temp(canvas_box_select_id, canvas_box_select.clone());
     });
 
+    let overlay_painter = ui.painter().with_clip_rect(ui_rect);
     if let Some(overlay) = box_overlay {
-        let rect = overlay.rect;
-        let overlay_painter = ui.painter().with_clip_rect(ui_rect);
-        overlay_painter.rect_filled(
-            rect,
-            0.0,
-            egui::Color32::from_rgba_unmultiplied(120, 180, 255, 32),
+        paint_box_overlay(
+            &overlay_painter,
+            overlay.rect,
+            overlay.show_left_right,
+            overlay.show_top_bottom,
         );
-        let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 200, 255));
-        if overlay.show_top_bottom {
-            overlay_painter.hline(rect.left()..=rect.right(), rect.top(), stroke);
-            overlay_painter.hline(rect.left()..=rect.right(), rect.bottom(), stroke);
-        }
-        if overlay.show_left_right {
-            overlay_painter.vline(rect.left(), rect.top()..=rect.bottom(), stroke);
-            overlay_painter.vline(rect.right(), rect.top()..=rect.bottom(), stroke);
+    }
+    for region in &convert_regions {
+        if let Some(rect) = convert_region_rect(region, document, viewport, figure_rect) {
+            paint_box_overlay(&overlay_painter, rect, true, true);
         }
     }
 
@@ -2774,6 +3117,7 @@ pub fn ui(
         open_clip_settings,
         clipboard_action,
         open_convert,
+        convert_region_updates,
         figure_size,
     }
 }

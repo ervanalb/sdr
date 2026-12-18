@@ -134,7 +134,9 @@ enum BatchPeek {
 struct BatchStream {
     quantum_samples: usize,
     cadence: BatchCadence,
-    input_buffer: Buffer,
+    /// Upload buffer for one batch; `None` while the stream is idle or
+    /// finished so no GPU allocation is retained.
+    input_buffer: Option<Buffer>,
     input_capacity_samples: u64,
     format: Option<IqFormat>,
     /// Samples fetched from the document but not yet emitted in a batch.
@@ -172,7 +174,7 @@ impl BatchStream {
         let quantum_samples = quantum_samples.max(1);
         let cadence = BatchCadence::new(target_ms, descriptor.sample_rate, quantum_samples);
         let input_capacity_samples = cadence.max_batch_samples().max(1);
-        let input_buffer = create_input_buffer(device, input_capacity_samples);
+        let input_buffer = Some(create_input_buffer(device, input_capacity_samples));
         let start_index = clip.chunks.start_index();
         let (clip_start, clip_end) = clip_sample_bounds(clip);
         let start_sample = start_sample.clamp(clip_start, clip_end);
@@ -230,18 +232,26 @@ impl BatchStream {
     }
 
     fn ensure_input_capacity(&mut self, device: &Device, samples: u64) {
-        if samples <= self.input_capacity_samples {
+        if self.input_buffer.is_some() && samples <= self.input_capacity_samples {
             return;
         }
         self.input_capacity_samples = samples;
-        self.input_buffer = create_input_buffer(device, samples);
+        self.input_buffer = Some(create_input_buffer(device, samples));
+    }
+
+    fn release_working_buffers(&mut self) {
+        self.input_buffer = None;
+        self.input_capacity_samples = 0;
+        self.pending_raw = Vec::new();
     }
 
     fn set_target_ms(&mut self, target_ms: f64, device: &Device) -> bool {
         if !self.cadence.set_target_ms(target_ms) {
             return false;
         }
-        self.ensure_input_capacity(device, self.cadence.max_batch_samples());
+        if self.input_buffer.is_some() {
+            self.ensure_input_capacity(device, self.cadence.max_batch_samples());
+        }
         true
     }
 
@@ -358,7 +368,11 @@ impl BatchStream {
         let byte_len = (plan.samples as usize)
             .saturating_mul(format.bytes_per_sample())
             .min(self.pending_raw.len());
-        upload_bytes(queue, &self.input_buffer, &self.pending_raw[..byte_len]);
+        let buffer = self
+            .input_buffer
+            .as_ref()
+            .expect("input buffer allocated by ensure_input_capacity");
+        upload_bytes(queue, buffer, &self.pending_raw[..byte_len]);
         Ok(format)
     }
 
@@ -611,6 +625,13 @@ impl SpectrogramClipPipeline {
         }
         store.publish(self.clip_id, view);
     }
+
+    /// Mark the stream finished and release its working buffers.
+    fn finish(&mut self) {
+        self.stream.finished = true;
+        self.stream.release_working_buffers();
+        self.spectrogram.release_working_buffers();
+    }
 }
 
 fn create_input_buffer(device: &Device, samples: u64) -> Buffer {
@@ -853,6 +874,11 @@ impl ProcessorPipelineEngine {
         if process_replays(device, queue, processors, clips, document, should_stop) {
             return true;
         }
+        for pipeline in clips.values_mut() {
+            if pipeline.stream.finished && pipeline.replay_pending.is_empty() {
+                pipeline.stream.release_working_buffers();
+            }
+        }
 
         loop {
             if should_stop() {
@@ -900,6 +926,7 @@ impl ProcessorPipelineEngine {
                             entry.processor.end_clip(clip_id);
                         }
                     }
+                    pipeline.stream.release_working_buffers();
                 }
             }
             let Some((_, clip_id, plan)) = best else {
@@ -919,7 +946,19 @@ impl ProcessorPipelineEngine {
             {
                 log::error!("clip {clip_id} processor batch: {error}");
                 pipeline.stream.error.get_or_insert(error);
-                pipeline.stream.finished = true;
+                if !pipeline.stream.finished {
+                    pipeline.stream.finished = true;
+                    for processor_id in &pipeline.fm_processors {
+                        if pipeline.ended_processors.contains(processor_id) {
+                            continue;
+                        }
+                        pipeline.ended_processors.insert(*processor_id);
+                        if let Some(entry) = processors.get_mut(processor_id) {
+                            entry.processor.end_clip(clip_id);
+                        }
+                    }
+                }
+                pipeline.stream.release_working_buffers();
             } else {
                 pipeline.stream.drain_batch(&plan);
             }
@@ -1126,7 +1165,7 @@ impl SpectrogramEngine {
                     if pipeline.stream.finished {
                         continue;
                     }
-                    pipeline.stream.finished = true;
+                    pipeline.finish();
                     if let Some(clip) = document.clips.get(&clip_id) {
                         pipeline.publish(store, clip);
                     }
@@ -1147,7 +1186,7 @@ impl SpectrogramEngine {
             if let Err(error) = execute_spectrogram_batch(device, queue, pipeline, &plan) {
                 log::error!("clip {clip_id} spectrogram batch: {error}");
                 pipeline.stream.error.get_or_insert(error);
-                pipeline.stream.finished = true;
+                pipeline.finish();
             } else {
                 pipeline.stream.drain_batch(&plan);
             }
@@ -1205,7 +1244,11 @@ fn execute_processor_batch(
         return Ok(());
     }
     let batch = BatchInput {
-        buffer: &pipeline.stream.input_buffer,
+        buffer: pipeline
+            .stream
+            .input_buffer
+            .as_ref()
+            .expect("input buffer allocated by upload_batch"),
         format,
         samples: plan.samples,
         start_time: plan.start_time,
@@ -1238,7 +1281,11 @@ fn execute_spectrogram_batch(
     let format = stream.upload_batch(device, queue, plan)?;
     let chunks = plan.samples / stream.quantum_samples as u64;
     let submission = if chunks > 0 {
-        spectrogram.process_batch(&stream.input_buffer, format, chunks as usize)
+        let buffer = stream
+            .input_buffer
+            .as_ref()
+            .expect("input buffer allocated by upload_batch");
+        spectrogram.process_batch(buffer, format, chunks as usize)
     } else {
         None
     };
@@ -1386,18 +1433,23 @@ fn process_replays(
                 {
                     let pipeline = clips.get_mut(&clip_id).unwrap();
                     pipeline.stream.ensure_input_capacity(device, samples);
-                    upload_bytes(
-                        queue,
-                        &pipeline.stream.input_buffer,
-                        &bytes[byte_start..byte_end],
-                    );
+                    let buffer = pipeline
+                        .stream
+                        .input_buffer
+                        .as_ref()
+                        .expect("input buffer allocated by ensure_input_capacity");
+                    upload_bytes(queue, buffer, &bytes[byte_start..byte_end]);
                 }
                 let start_sample = range_start + offset_samples as i128;
                 let start_time = reference_time + start_sample as f64 / sample_rate;
                 {
                     let pipeline = clips.get_mut(&clip_id).unwrap();
                     let batch = BatchInput {
-                        buffer: &pipeline.stream.input_buffer,
+                        buffer: pipeline
+                            .stream
+                            .input_buffer
+                            .as_ref()
+                            .expect("input buffer allocated by ensure_input_capacity"),
                         format,
                         samples,
                         start_time,
@@ -1439,6 +1491,11 @@ fn process_replays(
                     entry.processor.end_clip(clip_id);
                 }
             }
+        }
+        if let Some(pipeline) = clips.get_mut(&clip_id)
+            && pipeline.stream.finished
+        {
+            pipeline.stream.release_working_buffers();
         }
     }
     false
@@ -1632,12 +1689,17 @@ mod tests {
         let pipeline = engine.clips.get(&1).expect("processor clip pipeline");
         assert_eq!(pipeline.stream.quantum_samples, 8);
         assert_eq!(pipeline.stream.processed_samples, 1024);
+        assert!(pipeline.stream.finished);
+        assert!(pipeline.stream.input_buffer.is_none());
         let spectrogram_pipeline = spectrogram_engine
             .clips
             .get(&1)
             .expect("spectrogram clip pipeline");
         assert_eq!(spectrogram_pipeline.stream.quantum_samples, 128);
         assert_eq!(spectrogram_pipeline.stream.processed_samples, 1024);
+        assert!(spectrogram_pipeline.stream.finished);
+        assert!(spectrogram_pipeline.stream.input_buffer.is_none());
+        assert!(!spectrogram_pipeline.spectrogram.working_buffers_allocated());
 
         let snapshot = store.snapshot();
         let graphics = snapshot.get(&1).expect("published spectrogram view");

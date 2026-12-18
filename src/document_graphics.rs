@@ -160,16 +160,12 @@ impl DocumentGraphics {
         (memory, bytes_per_second)
     }
 
-    pub fn selection_memory_usage(&self) -> (ClipMemory, u64) {
-        let mut memory = ClipMemory::default();
-        let mut bytes_per_second = 0u64;
-        for clip_id in &self.selected {
-            if let Some(clip) = self.clips.get(clip_id) {
-                memory = memory.saturating_add(clip.memory_usage());
-                bytes_per_second = bytes_per_second.saturating_add(clip.steady_bytes_per_second());
-            }
-        }
-        (memory, bytes_per_second)
+    /// Counted spectrogram memory for one clip, or zero before its pipeline
+    /// publishes a view.
+    pub fn clip_memory_usage(&self, clip_id: ClipId) -> ClipMemory {
+        self.clips
+            .get(&clip_id)
+            .map_or_default(|clip| clip.memory_usage())
     }
 }
 

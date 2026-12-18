@@ -25,16 +25,19 @@
 //!
 //! # Semantics
 //!
-//! Each input row is clamped to `[db_floor, db_ceiling]`. When both state
-//! values are finite and `min <= max`, the state moves toward the new pair by
-//! `alpha`; otherwise the pair replaces the state. A high value less than one
-//! dB above the low value is raised to `low + 1.0`. Rows are processed in
-//! submission order by a single invocation, so the arithmetic order matches a
-//! sequential CPU implementation.
+//! Each input row is clamped to `[db_floor, db_ceiling]`. Rows whose high
+//! quantile lies in the lowest histogram bin carry no signal (for example
+//! zero-padded samples outside a clip's retained time range) and leave the
+//! state unchanged, so silent padding cannot drag the display levels to the
+//! floor. When both state values are finite and `min <= max`, the state moves
+//! toward the new pair by `alpha`; otherwise the pair replaces the state. A
+//! high value less than one dB above the low value is raised to `low + 1.0`.
+//! Rows are processed in submission order by a single invocation, so the
+//! arithmetic order matches a sequential CPU implementation.
 
 use wgpu::{Buffer, BufferUsages, Device};
 
-use crate::spectrogram_config::{F32_BYTES, LEVEL_BUFFER_BYTES};
+use crate::spectrogram_config::{ADAPTIVE_QUANTILE_BINS, F32_BYTES, LEVEL_BUFFER_BYTES};
 
 /// Rendered low level before any row has been processed.
 pub const DEFAULT_MIN_DB: f32 = -100.0;
@@ -209,6 +212,7 @@ struct Levels {{
 const ALPHA: f32 = {alpha:?};
 const DB_FLOOR: f32 = {db_floor:?};
 const DB_CEILING: f32 = {db_ceiling:?};
+const EMPTY_ROW_CEILING: f32 = {empty_row_ceiling:?};
 const DEFAULT_MIN: f32 = {default_min:?};
 const DEFAULT_MAX: f32 = {default_max:?};
 
@@ -227,6 +231,9 @@ fn main() {{
     for (var row = 0u; row < rows; row = row + 1u) {{
         let new_min = clamp_db(quantiles[row * 2u]);
         let new_max = clamp_db(quantiles[row * 2u + 1u]);
+        if (new_max <= EMPTY_ROW_CEILING) {{
+            continue;
+        }}
         if (min_db == min_db && max_db == max_db && min_db <= max_db) {{
             min_db = min_db + ALPHA * (new_min - min_db);
             max_db = max_db + ALPHA * (new_max - max_db);
@@ -248,6 +255,7 @@ fn main() {{
         alpha = alpha,
         db_floor = db_floor,
         db_ceiling = db_ceiling,
+        empty_row_ceiling = db_floor + (db_ceiling - db_floor) / ADAPTIVE_QUANTILE_BINS as f32,
         default_min = DEFAULT_MIN_DB,
         default_max = DEFAULT_MAX_DB,
     )
@@ -285,5 +293,80 @@ mod tests {
         ] {
             validate(&level_shader(alpha, floor, ceiling));
         }
+    }
+    #[test]
+    fn empty_rows_leave_adaptive_levels_unchanged() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let pipeline = SpectrogramLevelsPipeline::new(
+            &device,
+            0.5,
+            crate::spectrogram_config::ADAPTIVE_DB_FLOOR,
+            crate::spectrogram_config::ADAPTIVE_DB_CEILING,
+        );
+        let levels = SpectrogramLevels::with_pipeline(&device, &pipeline);
+        // Row 0 and row 2 are pure zero regions (quantiles in the floor bin);
+        // row 1 is the active signal. Empty rows must not drag the state.
+        let quantiles_data: [f32; 6] = [
+            -138.90625, -138.90625, -100.0, -10.0, -138.90625, -138.90625,
+        ];
+        let quantiles = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test quantiles"),
+            size: std::mem::size_of_val(&quantiles_data) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&quantiles, 0, bytemuck::cast_slice(&quantiles_data));
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test levels readback"),
+            size: LEVEL_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        levels.encode(&device, &quantiles, 3, &mut encoder);
+        encoder.copy_buffer_to_buffer(levels.buffer(), 0, &readback, 0, LEVEL_BUFFER_BYTES);
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        receiver.recv().expect("map result").expect("map");
+        let data = slice.get_mapped_range().expect("mapped range");
+        let values: &[f32] = bytemuck::cast_slice(&data);
+        assert_eq!(values.len(), 4);
+        assert!((values[0] - -100.0).abs() < 1e-3, "state min {}", values[0]);
+        assert!((values[1] - -10.0).abs() < 1e-3, "state max {}", values[1]);
+        assert!(
+            (values[2] - -100.0).abs() < 1e-3,
+            "display min {}",
+            values[2]
+        );
+        assert!(
+            (values[3] - -10.0).abs() < 1e-3,
+            "display max {}",
+            values[3]
+        );
+        drop(data);
+        readback.unmap();
+    }
+
+    fn gpu() -> Option<(Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr spectrogram levels test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
     }
 }
