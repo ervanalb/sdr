@@ -10,7 +10,9 @@
 //! Both time and frequency bounds are optional on either side. A missing bound
 //! means the corresponding clip edge. The selected bins and frames resolve the
 //! bounds at the STFT resolution (`sample_rate / fft_size` in frequency and
-//! `fft_size / (2 * sample_rate)` in time).
+//! `fft_size / (2 * sample_rate)` in time). Bounds may extend beyond the clip:
+//! samples outside the retained time range and spectral bins outside the source
+//! FFT band are zero-filled.
 
 use crate::{
     batch::IqFormat,
@@ -45,6 +47,15 @@ impl ConvertOutputFormat {
         match self {
             ConvertOutputFormat::I16 { full_scale } => Some(f64::from(full_scale)),
             _ => None,
+        }
+    }
+
+    /// Storage bytes per complex sample in the converted clip.
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            ConvertOutputFormat::I8 => 2,
+            ConvertOutputFormat::I16 { .. } => 4,
+            ConvertOutputFormat::F32 => 8,
         }
     }
 }
@@ -86,6 +97,284 @@ pub struct ConvertMetadata {
     pub full_scale: Option<f64>,
 }
 
+/// Geometry and storage layout of a conversion resolved from a clip and
+/// request's bounds and STFT size.
+///
+/// Output chunk layout depends only on the source clip and request geometry,
+/// not on the output datatype, so this also estimates the converted clip size
+/// before GPU work runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConvertPlan {
+    pub input_format: IqFormat,
+    pub fft_size: usize,
+    pub bin_width: f64,
+    pub bin_count: usize,
+    pub input_start_bin: usize,
+    pub input_bin_count: usize,
+    pub synthesis_len: usize,
+    pub left_pad: usize,
+    pub right_pad: usize,
+    pub new_chunk_size: usize,
+    pub new_sample_rate: f64,
+    pub new_center_frequency: f64,
+    pub actual_low_frequency: f64,
+    pub actual_high_frequency: f64,
+    pub hop_time: f64,
+    pub reference_time: f64,
+    pub stream_start_sample: i128,
+    pub start_chunk: i64,
+    pub end_chunk: i64,
+    pub output_chunks_needed: usize,
+    pub stft_input_chunks: usize,
+}
+
+impl ConvertPlan {
+    /// Payload bytes the converted clip will occupy in `output_format`.
+    pub fn output_bytes(&self, output_format: ConvertOutputFormat) -> u64 {
+        (self.output_chunks_needed as u64)
+            .saturating_mul(self.new_chunk_size as u64)
+            .saturating_mul(output_format.bytes_per_sample() as u64)
+    }
+}
+
+/// Resolve the STFT bin selection, synthesis length, and output chunk layout
+/// for converting `clip` with `request`'s bounds and STFT size.
+pub fn plan_conversion(clip: &Clip, request: &ConvertRequest) -> Result<ConvertPlan, ConvertError> {
+    /// Upper bound on a converted band width, keeping synthesis planning and
+    /// GPU buffer allocation bounded for extreme requests.
+    const MAX_CONVERT_BAND_BINS: usize = 1 << 20;
+
+    let descriptor = &clip.descriptor;
+    let sample_rate = descriptor.sample_rate;
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return Err(ConvertError::InvalidSettings(format!(
+            "clip sample rate {sample_rate} is not positive"
+        )));
+    }
+    let fft_size = request.fft_size;
+    if fft_size < MIN_FFT_SIZE || !fft_size.is_power_of_two() {
+        return Err(ConvertError::InvalidSettings(format!(
+            "STFT size {fft_size} must be a power of two at least {MIN_FFT_SIZE}"
+        )));
+    }
+
+    let start_index = clip.chunks.start_index();
+    let end_index = clip.chunks.end_index();
+    let chunk_size = descriptor.chunk_size;
+    if chunk_size == 0 || end_index <= start_index {
+        return Err(ConvertError::EmptyClip);
+    }
+    let first_chunk = clip
+        .chunks
+        .get(start_index)
+        .ok_or(ConvertError::EmptyClip)?;
+    let input_format = IqFormat::of(first_chunk.as_ref());
+    if input_format.full_scale() <= 0.0 || !input_format.full_scale().is_finite() {
+        return Err(ConvertError::InvalidSettings(
+            "clip sample full_scale must be finite and positive".to_string(),
+        ));
+    }
+
+    let retained_start_time = descriptor.time(start_index as f64);
+    let retained_end_time = descriptor.time(end_index as f64);
+    for (name, value) in [
+        ("time_start", request.time_start),
+        ("time_end", request.time_end),
+        ("frequency_low", request.frequency_low),
+        ("frequency_high", request.frequency_high),
+    ] {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            return Err(ConvertError::InvalidSettings(format!(
+                "{name} must be finite"
+            )));
+        }
+    }
+    let t_lo = request.time_start.unwrap_or(retained_start_time);
+    let t_hi = request.time_end.unwrap_or(retained_end_time);
+    if !(t_hi > t_lo) {
+        return Err(ConvertError::InvalidSettings(format!(
+            "time range {t_lo}..{t_hi} must be increasing"
+        )));
+    }
+
+    let band_min = descriptor.freq_min();
+    let band_max = descriptor.freq_max();
+    if !(band_max > band_min) {
+        return Err(ConvertError::InvalidSettings(
+            "clip band is not increasing".to_string(),
+        ));
+    }
+    let f_low = request.frequency_low.unwrap_or(band_min);
+    let f_high = request.frequency_high.unwrap_or(band_max);
+    if !(f_high > f_low) {
+        return Err(ConvertError::InvalidSettings(format!(
+            "frequency range {f_low}..{f_high} must be increasing"
+        )));
+    }
+
+    let bin_width = sample_rate / fft_size as f64;
+    let half_bins = fft_size as f64 / 2.0;
+    let first_bin_f = ((f_low - descriptor.frequency) / bin_width + half_bins).ceil();
+    let last_bin_f = ((f_high - descriptor.frequency) / bin_width + half_bins).floor();
+    // Keep float-to-int conversion well inside the exactly representable range
+    // and reject bands too wide to synthesize.
+    let bin_limit = 9.0e15;
+    if !first_bin_f.is_finite()
+        || !last_bin_f.is_finite()
+        || first_bin_f.abs() > bin_limit
+        || last_bin_f.abs() > bin_limit
+    {
+        return Err(ConvertError::InvalidSettings(
+            "frequency range cannot be mapped to STFT bins".to_string(),
+        ));
+    }
+    let max_valid_bin = fft_size as i64 - 1;
+    let first_bin_limit = if f_low >= band_min { 0 } else { i64::MIN };
+    let last_bin_limit = if f_high <= band_max {
+        max_valid_bin
+    } else {
+        i64::MAX
+    };
+    let (first_bin, last_bin) = if first_bin_f <= last_bin_f {
+        (
+            (first_bin_f as i64).max(first_bin_limit),
+            (last_bin_f as i64).min(last_bin_limit),
+        )
+    } else {
+        // A range narrower than one bin still selects the bin containing its
+        // midpoint.
+        let midpoint = 0.5 * (f_low + f_high);
+        let bin = ((midpoint - descriptor.frequency) / bin_width + half_bins).round();
+        if !bin.is_finite() || bin.abs() > bin_limit {
+            return Err(ConvertError::InvalidSettings(
+                "frequency range cannot be mapped to STFT bins".to_string(),
+            ));
+        }
+        let bin = (bin as i64).clamp(first_bin_limit, last_bin_limit);
+        (bin, bin)
+    };
+    let bin_count_i64 = last_bin
+        .checked_sub(first_bin)
+        .and_then(|count| count.checked_add(1))
+        .ok_or_else(|| {
+            ConvertError::InvalidSettings("frequency range selects too many STFT bins".to_string())
+        })?;
+    let bin_count = usize::try_from(bin_count_i64).map_err(|_| {
+        ConvertError::InvalidSettings("frequency range selects too many STFT bins".to_string())
+    })?;
+    if bin_count == 0 || bin_count > MAX_CONVERT_BAND_BINS {
+        return Err(ConvertError::InvalidSettings(format!(
+            "frequency range selects {bin_count} STFT bins; at most \
+             {MAX_CONVERT_BAND_BINS} are supported"
+        )));
+    }
+
+    // The inverse transform length K must be even. An odd bin count adds one
+    // zero guard bin on the low-frequency side, keeping DC on the middle
+    // selected bin.
+    let guard = usize::from(!bin_count.is_multiple_of(2));
+    let synthesis_len = bin_count + guard;
+    let new_chunk_size = synthesis_len / 2;
+    let dc_input_bin = first_bin + (synthesis_len / 2) as i64 - guard as i64;
+    let new_sample_rate = sample_rate * synthesis_len as f64 / fft_size as f64;
+    if !new_sample_rate.is_finite() || new_sample_rate <= 0.0 {
+        return Err(ConvertError::InvalidSettings(
+            "converted sample rate is not positive".to_string(),
+        ));
+    }
+    let new_center_frequency =
+        descriptor.frequency + (dc_input_bin as f64 - fft_size as f64 / 2.0) * bin_width;
+    let actual_low_frequency = new_center_frequency - 0.5 * new_sample_rate;
+    let actual_high_frequency = new_center_frequency + 0.5 * new_sample_rate;
+
+    // Only bins inside the source FFT band hold data; requested bins outside
+    // it become zero padding around the selected input bins.
+    let valid_first = first_bin.max(0);
+    let valid_last = last_bin.min(max_valid_bin);
+    let (input_start_bin, input_bin_count, left_pad, right_pad) = if valid_first <= valid_last {
+        let input_start_bin = valid_first as usize;
+        let input_bin_count = (valid_last - valid_first + 1) as usize;
+        let left_pad = guard + (valid_first - first_bin) as usize;
+        let right_pad = synthesis_len - left_pad - input_bin_count;
+        (input_start_bin, input_bin_count, left_pad, right_pad)
+    } else {
+        // The requested band lies entirely outside the source FFT band.
+        (0, 0, 0, synthesis_len)
+    };
+
+    // Time grid of the STFT frames and of the converted clip's chunks.
+    let hop_samples = (fft_size / 2) as i64;
+    let hop_time = hop_samples as f64 / sample_rate;
+    // Pick an even global start frame at least two frames before the requested
+    // start so the first needed frames have full overlap context. Even parity
+    // matches Istft's odd-row phase correction. Negative frames before the
+    // retained clip are zero-filled.
+    let u = (t_lo - retained_start_time) / hop_time;
+    if !u.is_finite() || u.abs() > 9.0e15 {
+        return Err(ConvertError::InvalidSettings(
+            "time range cannot be mapped to STFT frames".to_string(),
+        ));
+    }
+    let mut g0 = u.floor() as i64;
+    if g0.rem_euclid(2) != 0 {
+        g0 -= 1;
+    }
+    g0 -= 2;
+    let g0 = g0 - g0.rem_euclid(2);
+
+    let reference_time = retained_start_time + (g0 - 2) as f64 * hop_time;
+    let retained_start_sample = start_index as i128 * chunk_size as i128;
+    let stream_start_sample = retained_start_sample + i128::from(g0) * i128::from(hop_samples);
+
+    let start_chunk_f = ((t_lo - reference_time) / hop_time).ceil();
+    let end_chunk_f = ((t_hi - reference_time) / hop_time).ceil();
+    if !start_chunk_f.is_finite()
+        || !end_chunk_f.is_finite()
+        || start_chunk_f.abs() > 9.0e15
+        || end_chunk_f.abs() > 9.0e15
+    {
+        return Err(ConvertError::InvalidSettings(
+            "time range cannot be mapped to STFT frames".to_string(),
+        ));
+    }
+    let start_chunk = (start_chunk_f as i64).max(0);
+    let mut end_chunk = end_chunk_f as i64;
+    if end_chunk <= start_chunk {
+        end_chunk = start_chunk + 1;
+    }
+    let output_chunks_needed = (end_chunk - start_chunk) as usize;
+    // Istft emits one K-sample output row per pair of STFT rows. Each output
+    // row spans two hop-grid chunks.
+    let istft_rows_needed = (end_chunk as usize).div_ceil(2) * 2;
+    let stft_input_chunks = istft_rows_needed / 2;
+
+    Ok(ConvertPlan {
+        input_format,
+        fft_size,
+        bin_width,
+        bin_count,
+        input_start_bin,
+        input_bin_count,
+        synthesis_len,
+        left_pad,
+        right_pad,
+        new_chunk_size,
+        new_sample_rate,
+        new_center_frequency,
+        actual_low_frequency,
+        actual_high_frequency,
+        hop_time,
+        reference_time,
+        stream_start_sample,
+        start_chunk,
+        end_chunk,
+        output_chunks_needed,
+        stft_input_chunks,
+    })
+}
+
 /// Errors raised while converting a clip.
 #[derive(Debug)]
 pub enum ConvertError {
@@ -117,36 +406,8 @@ pub fn convert_clip(
     spectrogram_targets: SpectrogramTargets,
     max_storage_binding_size: u64,
 ) -> Result<(Clip, ConvertMetadata), ConvertError> {
-    let descriptor = &clip.descriptor;
-    let sample_rate = descriptor.sample_rate;
-    if !sample_rate.is_finite() || sample_rate <= 0.0 {
-        return Err(ConvertError::InvalidSettings(format!(
-            "clip sample rate {sample_rate} is not positive"
-        )));
-    }
-    let fft_size = request.fft_size;
-    if fft_size < MIN_FFT_SIZE || !fft_size.is_power_of_two() {
-        return Err(ConvertError::InvalidSettings(format!(
-            "STFT size {fft_size} must be a power of two at least {MIN_FFT_SIZE}"
-        )));
-    }
-
-    let start_index = clip.chunks.start_index();
-    let end_index = clip.chunks.end_index();
-    let chunk_size = descriptor.chunk_size;
-    if chunk_size == 0 || end_index <= start_index {
-        return Err(ConvertError::EmptyClip);
-    }
-    let first_chunk = clip
-        .chunks
-        .get(start_index)
-        .ok_or(ConvertError::EmptyClip)?;
-    let input_format = IqFormat::of(first_chunk.as_ref());
-    if input_format.full_scale() <= 0.0 || !input_format.full_scale().is_finite() {
-        return Err(ConvertError::InvalidSettings(
-            "clip sample full_scale must be finite and positive".to_string(),
-        ));
-    }
+    let plan = plan_conversion(clip, request)?;
+    let input_format = plan.input_format;
     // Validate every retained chunk uses the same storage format before any
     // GPU work.
     for chunk in clip.chunks.iter() {
@@ -166,120 +427,26 @@ pub fn convert_clip(
         _ => {}
     }
 
-    let retained_start_time = descriptor.time(start_index as f64);
-    let retained_end_time = descriptor.time(end_index as f64);
-    for (name, value) in [
-        ("time_start", request.time_start),
-        ("time_end", request.time_end),
-        ("frequency_low", request.frequency_low),
-        ("frequency_high", request.frequency_high),
-    ] {
-        if let Some(value) = value
-            && !value.is_finite()
-        {
-            return Err(ConvertError::InvalidSettings(format!(
-                "{name} must be finite"
-            )));
-        }
-    }
-    if let (Some(start), Some(end)) = (request.time_start, request.time_end)
-        && end <= start
-    {
-        return Err(ConvertError::InvalidSettings(format!(
-            "time range {start}..{end} must be increasing"
-        )));
-    }
-    let t_lo = request
-        .time_start
-        .unwrap_or(retained_start_time)
-        .clamp(retained_start_time, retained_end_time);
-    let t_hi = request
-        .time_end
-        .unwrap_or(retained_end_time)
-        .clamp(retained_start_time, retained_end_time);
-    if !(t_hi > t_lo) {
-        return Err(ConvertError::InvalidSettings(
-            "time range does not overlap the retained clip range".to_string(),
-        ));
-    }
-
-    let band_min = descriptor.freq_min();
-    let band_max = descriptor.freq_max();
-    if !(band_max > band_min) {
-        return Err(ConvertError::InvalidSettings(
-            "clip band is not increasing".to_string(),
-        ));
-    }
-    if let (Some(low), Some(high)) = (request.frequency_low, request.frequency_high)
-        && high <= low
-    {
-        return Err(ConvertError::InvalidSettings(format!(
-            "frequency range {low}..{high} must be increasing"
-        )));
-    }
-    let f_low = request.frequency_low.unwrap_or(band_min);
-    let f_high = request.frequency_high.unwrap_or(band_max);
-    let epsilon = (band_max - band_min) * 1e-9;
-    if f_low < band_min - epsilon || f_high > band_max + epsilon {
-        return Err(ConvertError::InvalidSettings(format!(
-            "frequency range {f_low}..{f_high} lies outside the clip band \
-             {band_min}..{band_max}"
-        )));
-    }
-    let f_low = f_low.max(band_min);
-    let f_high = f_high.min(band_max);
-    if !(f_high > f_low) {
-        return Err(ConvertError::InvalidSettings(
-            "frequency range is empty after clamping to the clip band".to_string(),
-        ));
-    }
-
-    let bin_width = sample_rate / fft_size as f64;
-    let half_bins = fft_size as f64 / 2.0;
-    let first_bin_f = ((f_low - descriptor.frequency) / bin_width + half_bins).ceil();
-    let last_bin_f = ((f_high - descriptor.frequency) / bin_width + half_bins).floor();
-    let max_bin = fft_size as i64 - 1;
-    let (first_bin, last_bin) = if first_bin_f <= last_bin_f {
-        (
-            (first_bin_f as i64).clamp(0, max_bin),
-            (last_bin_f as i64).clamp(0, max_bin),
-        )
-    } else {
-        // A range narrower than one bin still selects the bin containing its
-        // midpoint.
-        let midpoint = 0.5 * (f_low + f_high);
-        let bin = (((midpoint - descriptor.frequency) / bin_width + half_bins).round() as i64)
-            .clamp(0, max_bin);
-        (bin, bin)
-    };
-    if last_bin < first_bin {
-        return Err(ConvertError::InvalidSettings(
-            "frequency range selects no STFT bins".to_string(),
-        ));
-    }
-    let start_bin = first_bin as usize;
-    let n_bins = (last_bin - first_bin + 1) as usize;
-
-    // The inverse transform length K must be even. An odd bin count adds one
-    // zero guard bin on the low-frequency side, keeping DC on the middle
-    // selected bin.
-    let (synthesis_len, left_pad, right_pad) = if n_bins.is_multiple_of(2) {
-        (n_bins, 0usize, 0usize)
-    } else {
-        (n_bins + 1, 1usize, 0usize)
-    };
-    let new_chunk_size = synthesis_len / 2;
-    let dc_input_bin = start_bin + synthesis_len / 2 - left_pad;
-    let new_sample_rate = sample_rate * synthesis_len as f64 / fft_size as f64;
-    if !new_sample_rate.is_finite() || new_sample_rate <= 0.0 {
-        return Err(ConvertError::InvalidSettings(
-            "converted sample rate is not positive".to_string(),
-        ));
-    }
-    let new_center_frequency =
-        descriptor.frequency + (dc_input_bin as f64 - fft_size as f64 / 2.0) * bin_width;
-    let actual_low_frequency = new_center_frequency - 0.5 * new_sample_rate;
-    let actual_high_frequency = new_center_frequency + 0.5 * new_sample_rate;
+    let fft_size = plan.fft_size;
+    let bin_width = plan.bin_width;
+    let start_bin = plan.input_start_bin;
+    let input_bin_count = plan.input_bin_count;
+    let bin_count = plan.bin_count;
+    let synthesis_len = plan.synthesis_len;
+    let left_pad = plan.left_pad;
+    let right_pad = plan.right_pad;
+    let new_chunk_size = plan.new_chunk_size;
+    let new_sample_rate = plan.new_sample_rate;
+    let new_center_frequency = plan.new_center_frequency;
+    let actual_low_frequency = plan.actual_low_frequency;
+    let actual_high_frequency = plan.actual_high_frequency;
+    let hop_time = plan.hop_time;
+    let reference_time = plan.reference_time;
+    let stream_start_sample = plan.stream_start_sample;
+    let start_chunk = plan.start_chunk;
+    let end_chunk = plan.end_chunk;
+    let output_chunks_needed = plan.output_chunks_needed;
+    let stft_input_chunks = plan.stft_input_chunks;
 
     let (fft_size_new, averaging_count) = resolve_for_device(
         &spectrogram_targets,
@@ -291,37 +458,6 @@ pub fn convert_clip(
             "cannot resolve spectrogram settings for converted sample rate: {error}"
         ))
     })?;
-
-    // Time grid of the STFT frames and of the converted clip's chunks.
-    let hop_samples = (fft_size / 2) as i64;
-    let hop_time = hop_samples as f64 / sample_rate;
-    // Pick an even global start frame at least two frames before the requested
-    // start so the first needed frames have full overlap context. Even parity
-    // matches Istft's odd-row phase correction.
-    let u = (t_lo - retained_start_time) / hop_time;
-    let mut g0 = u.floor() as i64;
-    if g0.rem_euclid(2) != 0 {
-        g0 -= 1;
-    }
-    g0 -= 2;
-    let g0 = g0.max(0);
-    let g0 = g0 - g0.rem_euclid(2);
-
-    let reference_time = retained_start_time + (g0 - 2) as f64 * hop_time;
-    let retained_start_sample = start_index as i128 * chunk_size as i128;
-    let stream_start_sample = retained_start_sample + i128::from(g0) * i128::from(hop_samples);
-
-    let start_chunk = ((t_lo - reference_time) / hop_time).ceil() as i64;
-    let start_chunk = start_chunk.max(0);
-    let mut end_chunk = ((t_hi - reference_time) / hop_time).ceil() as i64;
-    if end_chunk <= start_chunk {
-        end_chunk = start_chunk + 1;
-    }
-    let output_chunks_needed = (end_chunk - start_chunk) as usize;
-    // Istft emits one K-sample output row per pair of STFT rows. Each output
-    // row spans two hop-grid chunks.
-    let istft_rows_needed = (end_chunk as usize).div_ceil(2) * 2;
-    let stft_input_chunks = istft_rows_needed / 2;
 
     // Build the processing pipeline on the input format.
     let stft_result = match input_format {
@@ -339,7 +475,7 @@ pub fn convert_clip(
     let mut istft = Istft::new(
         device,
         start_bin,
-        n_bins,
+        input_bin_count,
         left_pad,
         right_pad,
         synthesis_len,
@@ -539,7 +675,7 @@ pub fn convert_clip(
     };
     let metadata = ConvertMetadata {
         fft_size,
-        bin_count: n_bins,
+        bin_count,
         bin_width_hz: bin_width,
         time_range: [
             reference_time + start_chunk as f64 * hop_time,
@@ -1212,8 +1348,9 @@ mod tests {
             ),
             Err(ConvertError::InvalidSettings(_))
         ));
-        let out_of_band = ConvertRequest {
-            frequency_low: Some(90e6),
+        let reversed_range = ConvertRequest {
+            frequency_low: Some(100e6 + 200.0),
+            frequency_high: Some(100e6 + 100.0),
             ..request
         };
         assert!(matches!(
@@ -1222,11 +1359,117 @@ mod tests {
                 &queue,
                 &cs16_clip,
                 "bad".into(),
-                &out_of_band,
+                &reversed_range,
                 default_targets(),
                 128 * 1024 * 1024,
             ),
             Err(ConvertError::InvalidSettings(_))
         ));
+    }
+    #[test]
+    fn convert_time_range_beyond_clip_is_zero_filled() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let sample_rate = 1024.0;
+        let clip = multi_tone_clip(sample_rate, 4, 1024, &[(64.0, 0.25)]);
+        let request = ConvertRequest {
+            time_start: Some(-1.0),
+            time_end: Some(5.0),
+            frequency_low: None,
+            frequency_high: None,
+            fft_size: 64,
+            output_format: ConvertOutputFormat::F32,
+        };
+        let (converted, metadata) = convert_clip(
+            &device,
+            &queue,
+            &clip,
+            "padded".into(),
+            &request,
+            default_targets(),
+            128 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(metadata.time_range, [-1.0, 5.0]);
+        let samples = decode_f32(&converted);
+        assert_eq!(samples.len(), 6 * 1024);
+        let leading = &samples[64..1024 - 64];
+        let trailing = &samples[5 * 1024 + 64..6 * 1024 - 64];
+        let outside_max = leading
+            .iter()
+            .chain(trailing)
+            .map(|sample| sample.norm())
+            .fold(0.0f32, f32::max);
+        assert!(
+            outside_max < 1e-3,
+            "outside samples not zero: {outside_max}"
+        );
+        let interior = &samples[2 * 1024..3 * 1024];
+        let rms = (interior.iter().map(|sample| sample.norm_sqr()).sum::<f32>()
+            / interior.len() as f32)
+            .sqrt();
+        assert!((rms - 0.25).abs() < 0.03, "interior rms {rms}");
+    }
+
+    #[test]
+    fn convert_frequency_range_beyond_band_pads_spectrum() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let sample_rate = 1024.0;
+        let clip = multi_tone_clip(sample_rate, 2, 1024, &[(64.0, 0.25)]);
+        let request = ConvertRequest {
+            time_start: None,
+            time_end: None,
+            frequency_low: Some(100e6 - 1024.0),
+            frequency_high: Some(100e6 + 1008.0),
+            fft_size: 64,
+            output_format: ConvertOutputFormat::F32,
+        };
+        let (converted, metadata) = convert_clip(
+            &device,
+            &queue,
+            &clip,
+            "padded".into(),
+            &request,
+            default_targets(),
+            128 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(metadata.bin_count, 128);
+        assert!((metadata.sample_rate - 2048.0).abs() < 1e-9);
+        assert!((metadata.frequency_range[0] - (100e6 - 1024.0)).abs() < 1e-6);
+        assert!((metadata.frequency_range[1] - (100e6 + 1024.0)).abs() < 1e-6);
+        let samples = decode_f32(&converted);
+        let interior = &samples[256..samples.len() - 256];
+        let rms = (interior.iter().map(|sample| sample.norm_sqr()).sum::<f32>()
+            / interior.len() as f32)
+            .sqrt();
+        assert!((rms - 0.25).abs() < 0.03, "padded band rms {rms}");
+
+        let outside = ConvertRequest {
+            time_start: None,
+            time_end: None,
+            frequency_low: Some(100e6 + 2000.0),
+            frequency_high: Some(100e6 + 3000.0),
+            fft_size: 64,
+            output_format: ConvertOutputFormat::F32,
+        };
+        let (outside_clip, _) = convert_clip(
+            &device,
+            &queue,
+            &clip,
+            "outside".into(),
+            &outside,
+            default_targets(),
+            128 * 1024 * 1024,
+        )
+        .unwrap();
+        let max = decode_f32(&outside_clip)
+            .iter()
+            .map(|sample| sample.norm())
+            .fold(0.0f32, f32::max);
+        assert!(max < 1e-4, "outside band not zero: {max}");
     }
 }

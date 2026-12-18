@@ -320,6 +320,82 @@ impl egui::Widget for OptionalValueWidget<'_> {
     }
 }
 
+/// A signed, unit-aware time entry widget for a value stored in seconds.
+///
+/// Deleting all text resets the value to `default`. Typed input accepts the
+/// same signed durations as [`duration_delta_drag_value`], and the drag step
+/// tracks the displayed unit.
+pub fn defaulting_time_drag_value<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    default: f64,
+) -> egui::DragValue<'a> {
+    let speed = duration_drag_step(*value, sig_figs);
+    build_defaulting_value_drag(
+        value,
+        range,
+        sig_figs,
+        speed,
+        default,
+        format_duration_drag_value,
+        parse_duration,
+    )
+}
+
+/// A unit-aware frequency entry widget for a value stored in Hz.
+///
+/// Deleting all text resets the value to `default`. Typed input accepts the
+/// same unit suffixes as [`frequency_drag_value`], and the drag step tracks
+/// the displayed unit.
+pub fn defaulting_frequency_drag_value<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    default: f64,
+) -> egui::DragValue<'a> {
+    let speed = frequency_drag_step(*value, sig_figs);
+    build_defaulting_value_drag(
+        value,
+        range,
+        sig_figs,
+        speed,
+        default,
+        format_frequency_drag_value,
+        parse_frequency,
+    )
+}
+
+fn build_defaulting_value_drag<'a>(
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    sig_figs: Option<u8>,
+    speed: f64,
+    default: f64,
+    format: fn(f64, Option<u8>) -> String,
+    parse: fn(&str) -> Option<f64>,
+) -> egui::DragValue<'a> {
+    let min = *range.start();
+    let max = *range.end();
+    let default = round_for_sig_figs(default, sig_figs).clamp(min, max);
+    egui::DragValue::from_get_set(move |new_value| {
+        if let Some(new_value) = new_value {
+            *value = round_for_sig_figs(new_value, sig_figs).clamp(min, max);
+        }
+        *value
+    })
+    .range(range)
+    .speed(speed)
+    .max_decimals(3)
+    .custom_formatter(move |value, _| format(value, sig_figs))
+    .custom_parser(move |text| {
+        if text.trim().is_empty() {
+            return Some(default);
+        }
+        Some(round_for_sig_figs(parse(text)?, sig_figs))
+    })
+}
+
 /// A signed, unit-aware duration delta widget for a value stored in seconds.
 ///
 /// The displayed unit switches between milliseconds and seconds; typed input

@@ -23,7 +23,7 @@ use crate::{
     spectrogram_config::{
         ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE,
         ADAPTIVE_LEVEL_SMOOTHING_TIME_CONSTANT_SECONDS, ADAPTIVE_LOW_QUANTILE, ClipMemory,
-        F32_BYTES, LEVEL_BUFFER_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT, TILE_POWER_BYTES,
+        F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT, TILE_POWER_BYTES,
         steady_bytes_per_second, tile_bytes,
     },
     spectrogram_levels::{SpectrogramLevels, SpectrogramLevelsPipeline},
@@ -100,6 +100,14 @@ impl ClipGraphics {
     /// Number of waterfall tile buffers currently allocated.
     pub fn allocated_segments(&self) -> u64 {
         self.segments.len() as u64
+    }
+
+    /// Unique display rows covered by the allocated tile segments.
+    pub fn retained_rows(&self) -> u64 {
+        let (Some(first), Some(last)) = (self.segments.front(), self.segments.back()) else {
+            return 0;
+        };
+        (last.first_row + last.valid_rows as u64).saturating_sub(first.first_row)
     }
 
     /// Counted GPU memory for this clip.
@@ -419,8 +427,8 @@ pub(crate) struct SpectrogramPipeline {
     end_index: isize,
     rebuild_progress: Option<(u64, u64)>,
     error: Option<String>,
-    /// Number of GPU buffers currently counted as working memory.
-    working_bytes: u64,
+    /// Whether the batch working buffers are currently allocated.
+    buffers_allocated: bool,
 }
 
 impl SpectrogramPipeline {
@@ -519,7 +527,7 @@ impl SpectrogramPipeline {
             end_index: start_index,
             rebuild_progress: None,
             error: None,
-            working_bytes: 0,
+            buffers_allocated: false,
         };
         pipeline.resize_buffers();
         pipeline
@@ -541,9 +549,9 @@ impl SpectrogramPipeline {
         let averaged_bytes = max_groups as u64 * row_bytes;
         let quantiles_bytes = max_groups as u64 * QUANTILE_VALUES_PER_GROUP * F32_BYTES;
 
-        let size_changed = max_spec_chunks != self.max_spec_chunks
-            || self.max_groups != max_groups
-            || self.working_bytes == 0;
+        let size_changed = !self.buffers_allocated
+            || max_spec_chunks != self.max_spec_chunks
+            || self.max_groups != max_groups;
         if !size_changed && self.max_batch_samples <= max_spec_chunks as u64 * fft {
             return;
         }
@@ -603,12 +611,58 @@ impl SpectrogramPipeline {
             self.queue.submit([encoder.finish()]);
         }
 
-        self.working_bytes = spectrum_bytes
-            + 2 * scratch_bytes
-            + combined_bytes
-            + carry_bytes
-            + averaged_bytes
-            + quantiles_bytes;
+        self.buffers_allocated = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn working_buffers_allocated(&self) -> bool {
+        self.buffers_allocated
+    }
+
+    /// Drop the per-batch working buffers and processor state now that no
+    /// more samples will be processed for this clip.
+    pub(crate) fn release_working_buffers(&mut self) {
+        if !self.buffers_allocated && self.spectrogram.is_none() {
+            return;
+        }
+        let device = self.device.clone();
+        self.spectrum_output = buffer_with_usage(
+            &device,
+            "Waterfall Spectrum Buffer",
+            4,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        );
+        self.scratch = std::array::from_fn(|index| {
+            storage_buffer(&device, &format!("Waterfall Scratch {index}"), 4)
+        });
+        self.combined = buffer_with_usage(
+            &device,
+            "Waterfall Combined Spectra Buffer",
+            4,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        );
+        self.carry = buffer_with_usage(
+            &device,
+            "Waterfall Spectra Carry Buffer",
+            4,
+            BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        );
+        self.averaged = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Waterfall Averaged Buffer"),
+            size: 4,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.quantiles_output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Waterfall Quantiles Buffer"),
+            size: 4,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.spectrogram = None;
+        self.format = None;
+        self.carry_rows = 0;
+        self.buffers_allocated = false;
     }
 
     pub(crate) fn set_max_batch_samples(&mut self, max_batch_samples: u64) {
@@ -616,7 +670,9 @@ impl SpectrogramPipeline {
             return;
         }
         self.max_batch_samples = max_batch_samples.max(1);
-        self.resize_buffers();
+        if self.buffers_allocated {
+            self.resize_buffers();
+        }
     }
 
     pub(crate) fn set_span(&mut self, start_index: isize, end_index: isize) {
@@ -662,7 +718,6 @@ impl SpectrogramPipeline {
     pub(crate) fn view(&self) -> ClipGraphics {
         let tile = tile_bytes(self.fft_size);
         let tile_bytes_total = self.segments.len() as u64 * tile;
-        let working = self.working_bytes + LEVEL_BUFFER_BYTES;
         ClipGraphics {
             descriptor: self.descriptor.clone(),
             start_index: self.start_index,
@@ -673,7 +728,6 @@ impl SpectrogramPipeline {
             levels_buffer: self.levels.buffer().clone(),
             memory: ClipMemory {
                 tile_bytes: tile_bytes_total,
-                working_bytes: working,
                 processor_internal_bytes: self.internal_processor_bytes(),
             },
             rebuild_progress: self.rebuild_progress,
@@ -715,6 +769,9 @@ impl SpectrogramPipeline {
                 }
             }
             _ => {}
+        }
+        if !self.buffers_allocated {
+            self.resize_buffers();
         }
 
         let width = self.fft_size as u64;
@@ -921,7 +978,7 @@ impl SpectrogramPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spectrogram_config::working_buffer_bytes;
+    use crate::spectrogram_config::LEVEL_BUFFER_BYTES;
 
     fn descriptor() -> ClipDescriptor {
         ClipDescriptor {
@@ -955,13 +1012,14 @@ mod tests {
             5 * 65_536,
         );
         assert_eq!(pipeline.max_spec_chunks, 40);
-        // The view reports at least the configured working buffers.
         let view = pipeline.view();
         assert_eq!(view.fft_size, 8192);
         assert_eq!(view.allocated_segments(), 0);
-        // Configuration memory helper remains a lower-bound estimate, not a
-        // duplicate allocation of the processor stream's input buffer.
-        assert!(working_buffer_bytes(8192, 2) > 0);
+        assert!(pipeline.buffers_allocated);
+        let mut pipeline = pipeline;
+        pipeline.release_working_buffers();
+        assert!(!pipeline.buffers_allocated);
+        assert!(pipeline.spectrogram.is_none());
     }
 
     #[test]

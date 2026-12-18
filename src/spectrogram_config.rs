@@ -217,27 +217,24 @@ pub fn max_fft_size_for_device(max_storage_buffer_binding_size: u64) -> usize {
     size as usize
 }
 
-/// GPU memory allocated for one clip's spectrogram, split by accounting
+/// GPU memory retained for one clip's spectrogram, split by accounting
 /// category.
 ///
-/// Basis: the storage buffers the spectrogram pipeline allocates (waterfall
-/// tiles plus spectrum, two scratch, combined, carry, averaged, quantile
-/// output, and adaptive level buffers) and the buffers internal to the
-/// wgpu-sdr `Spectrogram` processor (window, twiddle table, and overlap state)
-/// when it exists.
+/// Basis: the allocated waterfall tile buffers plus the state buffers
+/// internal to the wgpu-sdr `Spectrogram` processor (window, twiddle table,
+/// and overlap state) while that processor exists. Batch working buffers are
+/// transient and are omitted.
 ///
-/// Excluded: pipelines, bind groups, shader modules, textures, the CPU-side
-/// sample queue and readback vector, the waterfall renderer, and every other
-/// GPU resource in the application. The value is therefore a lower bound on
-/// total process GPU memory.
+/// Excluded: pipelines, bind groups, shader modules, textures, transient batch
+/// working buffers, the CPU-side sample queue and readback vector, the
+/// waterfall renderer, and every other GPU resource in the application. The
+/// value is therefore a lower bound on total process GPU memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClipMemory {
     /// Allocated waterfall tile buffers, including unused rows in the current
     /// partial tile and any allocated-but-expired padding.
     pub tile_bytes: u64,
-    /// Per-clip working buffers used while encoding each batch.
-    pub working_bytes: u64,
-    /// Buffers owned by the wgpu-sdr spectrogram processor.
+    /// Buffers owned by the wgpu-sdr spectrogram processor while it exists.
     pub processor_internal_bytes: u64,
 }
 
@@ -245,7 +242,6 @@ impl ClipMemory {
     /// Sum of every counted category.
     pub fn total_bytes(self) -> u64 {
         self.tile_bytes
-            .saturating_add(self.working_bytes)
             .saturating_add(self.processor_internal_bytes)
     }
 
@@ -253,7 +249,6 @@ impl ClipMemory {
     pub fn saturating_add(self, other: ClipMemory) -> ClipMemory {
         ClipMemory {
             tile_bytes: self.tile_bytes.saturating_add(other.tile_bytes),
-            working_bytes: self.working_bytes.saturating_add(other.working_bytes),
             processor_internal_bytes: self
                 .processor_internal_bytes
                 .saturating_add(other.processor_internal_bytes),
@@ -268,54 +263,15 @@ pub fn tile_bytes(fft_size: usize) -> u64 {
         .saturating_mul(TILE_POWER_BYTES)
 }
 
-/// Estimated per-clip working buffer bytes for one
-/// `(fft_size, averaging_count)` using the row-aligned offline/calibration
-/// batch shape: input (`batch_fft_chunks * fft * complex`), spectrum output
-/// (`spectra_per_batch * fft * f32`), two scratch buffers
-/// (`spectra_per_batch * fft * complex` each), averaged rows
-/// (`groups_per_batch * fft * f32`), the quantile output
-/// (`groups_per_batch * 2 * f32`), and the GPU-resident level buffer
-/// ([`LEVEL_BUFFER_BYTES`]). The live pipeline's actual working set is
-/// reported by its published clip views.
-pub fn working_buffer_bytes(fft_size: usize, averaging_count: usize) -> u64 {
-    let (batch_fft_chunks, spectra_per_batch, groups_per_batch) =
-        batch_grouping(averaging_count.max(1));
-    let fft = fft_size as u64;
-    let input = (batch_fft_chunks as u64)
-        .saturating_mul(fft)
-        .saturating_mul(COMPLEX_F32_BYTES);
-    let spectrum = (spectra_per_batch as u64)
-        .saturating_mul(fft)
-        .saturating_mul(F32_BYTES);
-    let scratch = 2u64
-        .saturating_mul(spectra_per_batch as u64)
-        .saturating_mul(fft)
-        .saturating_mul(COMPLEX_F32_BYTES);
-    let averaged = (groups_per_batch as u64)
-        .saturating_mul(fft)
-        .saturating_mul(F32_BYTES);
-    let quantiles = (groups_per_batch as u64)
-        .saturating_mul(QUANTILE_VALUES_PER_GROUP)
-        .saturating_mul(F32_BYTES);
-    input
-        .saturating_add(spectrum)
-        .saturating_add(scratch)
-        .saturating_add(averaged)
-        .saturating_add(quantiles)
-        .saturating_add(LEVEL_BUFFER_BYTES)
-}
-
-/// Assemble a [`ClipMemory`] from a clip's settings, the number of currently
+/// Assemble a [`ClipMemory`] from a clip's FFT size, the number of currently
 /// allocated tile buffers, and the processor's own reported buffer bytes.
 pub fn clip_memory(
     fft_size: usize,
-    averaging_count: usize,
     allocated_segments: u64,
     processor_internal_bytes: u64,
 ) -> ClipMemory {
     ClipMemory {
         tile_bytes: allocated_segments.saturating_mul(tile_bytes(fft_size)),
-        working_bytes: working_buffer_bytes(fft_size, averaging_count),
         processor_internal_bytes,
     }
 }
@@ -341,12 +297,11 @@ pub fn steady_bytes_per_second(sample_rate: f64, averaging_count: usize) -> u64 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpectrogramMemoryDelta {
     /// Change in allocated waterfall tile bytes, estimated from the current
-    /// allocated segment count. Retained rows halve when the averaging count
-    /// doubles and are independent of the FFT size, so the segment count is
-    /// scaled by `current_averaging / candidate_averaging`.
+    /// allocated segment count and retained row count. Retained display rows
+    /// scale by `current_fft * current_averaging / (candidate_fft *
+    /// candidate_averaging)`, so retained tile bytes are largely independent
+    /// of FFT size at a fixed averaging count.
     pub tile_bytes: i64,
-    /// Change in fixed per-clip working-buffer bytes.
-    pub working_bytes: i64,
     /// Change in retained-row bytes per second.
     pub steady_bytes_per_second: i64,
 }
@@ -354,7 +309,7 @@ pub struct SpectrogramMemoryDelta {
 impl SpectrogramMemoryDelta {
     /// Whether the candidate allocation equals the current one.
     pub fn is_zero(self) -> bool {
-        self.tile_bytes == 0 && self.working_bytes == 0 && self.steady_bytes_per_second == 0
+        self.tile_bytes == 0 && self.steady_bytes_per_second == 0
     }
 }
 
@@ -362,24 +317,32 @@ fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// Estimated segment count after a rebuild: retained rows scale inversely with
-/// the averaging count, and each tile holds [`SEGMENT_HEIGHT`] rows.
+/// Estimated segment count after a rebuild: the same retained time span
+/// produces `current_fft * current_averaging / (candidate_fft *
+/// candidate_averaging)` as many display rows, and each tile holds
+/// [`SEGMENT_HEIGHT`] rows.
 fn estimated_segments(
-    allocated_segments: u64,
+    retained_rows: u64,
+    current_fft_size: usize,
     current_averaging_count: usize,
+    candidate_fft_size: usize,
     candidate_averaging_count: usize,
 ) -> u64 {
-    if allocated_segments == 0 || candidate_averaging_count == 0 {
+    if retained_rows == 0 || candidate_fft_size == 0 || candidate_averaging_count == 0 {
         return 0;
     }
-    let scaled = allocated_segments as f64 * current_averaging_count.max(1) as f64
-        / candidate_averaging_count as f64;
-    scaled.ceil() as u64
+    let current = current_fft_size.max(1) as u128 * current_averaging_count.max(1) as u128;
+    let candidate = candidate_fft_size as u128 * candidate_averaging_count as u128;
+    let numerator = retained_rows as u128 * current;
+    let denominator = candidate * SEGMENT_HEIGHT as u128;
+    let segments = numerator.div_ceil(denominator);
+    u64::try_from(segments).unwrap_or(u64::MAX)
 }
 
-/// Change in allocated tile, working-buffer, and row-rate memory for a
-/// candidate `(fft_size, averaging_count)` at `sample_rate`, given the current
-/// allocated segment count. Negative means the change frees memory.
+/// Change in allocated tile and row-rate memory for a candidate
+/// `(fft_size, averaging_count)` at `sample_rate`, given the current allocated
+/// segment count and retained display row count. Negative means the change
+/// frees memory.
 ///
 /// Tile bytes are an estimate: a rebuild recreates tiles from the retained
 /// chunks, so the post-change count can differ by one boundary tile.
@@ -390,25 +353,19 @@ pub fn memory_delta(
     candidate_averaging_count: usize,
     sample_rate: f64,
     allocated_segments: u64,
+    retained_rows: u64,
 ) -> SpectrogramMemoryDelta {
     let current_tiles = to_i64(allocated_segments.saturating_mul(tile_bytes(current_fft_size)));
     let candidate_tiles = to_i64(
         estimated_segments(
-            allocated_segments,
+            retained_rows,
+            current_fft_size,
             current_averaging_count,
+            candidate_fft_size,
             candidate_averaging_count,
         )
         .saturating_mul(tile_bytes(candidate_fft_size)),
     );
-    let current_working = to_i64(working_buffer_bytes(
-        current_fft_size,
-        current_averaging_count,
-    ));
-    let candidate_working = to_i64(working_buffer_bytes(
-        candidate_fft_size,
-        candidate_averaging_count,
-    ));
-
     let current_rate = to_i64(steady_bytes_per_second(
         sample_rate,
         current_averaging_count,
@@ -419,7 +376,6 @@ pub fn memory_delta(
     ));
     SpectrogramMemoryDelta {
         tile_bytes: candidate_tiles.saturating_sub(current_tiles),
-        working_bytes: candidate_working.saturating_sub(current_working),
         steady_bytes_per_second: candidate_rate.saturating_sub(current_rate),
     }
 }
@@ -763,71 +719,82 @@ mod tests {
     }
 
     #[test]
-    fn working_buffers_match_clip_graphics_allocation() {
-        // Averaging 8 gives 4 FFT chunks, 8 spectra, and 1 row per batch.
-        let expected = 4 * 8192 * COMPLEX_F32_BYTES
-            + 8 * 8192 * F32_BYTES
-            + 2 * 8 * 8192 * COMPLEX_F32_BYTES
-            + 8192 * F32_BYTES
-            + QUANTILE_VALUES_PER_GROUP * F32_BYTES
-            + LEVEL_BUFFER_BYTES;
-        assert_eq!(working_buffer_bytes(8192, 8), expected);
+    fn clip_memory_counts_full_tiles() {
         // The tile is allocated at full SEGMENT_HEIGHT regardless of valid
         // rows, so an empty clip has no tile bytes while a partial tile counts
         // as full.
-        assert_eq!(clip_memory(8192, 8, 0, 0).tile_bytes, 0);
+        assert_eq!(clip_memory(8192, 0, 0).tile_bytes, 0);
         assert_eq!(
-            clip_memory(8192, 8, 1, 0).tile_bytes,
+            clip_memory(8192, 1, 0).tile_bytes,
             SEGMENT_HEIGHT as u64 * 8192 * TILE_POWER_BYTES
         );
     }
 
+    fn retained_rows_for_segments(segments: u64) -> u64 {
+        if segments == 0 {
+            0
+        } else {
+            segments * (SEGMENT_HEIGHT as u64 - 1) + 1
+        }
+    }
+
     #[test]
     fn memory_delta_tracks_fft_and_averaging_changes() {
-        // Doubling the FFT size doubles every allocated tile and grows the
-        // working set, but leaves the steady-state row rate unchanged.
-        let fft_delta = memory_delta(8192, 8, 16384, 8, 2.4e6, 2);
-        assert_eq!(
-            fft_delta.tile_bytes,
-            2 * (tile_bytes(16384) as i64 - tile_bytes(8192) as i64)
-        );
-        assert_eq!(
-            fft_delta.working_bytes,
-            working_buffer_bytes(16384, 8) as i64 - working_buffer_bytes(8192, 8) as i64
-        );
+        // Doubling the FFT size halves the row count and doubles each row, so
+        // retained tile bytes stay the same at a fixed averaging count.
+        let fft_delta = memory_delta(8192, 8, 16384, 8, 2.4e6, 2, retained_rows_for_segments(2));
+        assert_eq!(fft_delta.tile_bytes, 0);
         assert_eq!(fft_delta.steady_bytes_per_second, 0);
-        assert!(fft_delta.working_bytes > 0);
 
         // Doubling the averaging count halves both the retained tiles and the
-        // row rate, and grows the working set.
-        let averaging_delta = memory_delta(8192, 8, 8192, 16, 2.4e6, 4);
+        // row rate.
+        let averaging_delta =
+            memory_delta(8192, 8, 8192, 16, 2.4e6, 4, retained_rows_for_segments(4));
         assert_eq!(averaging_delta.tile_bytes, -(2 * tile_bytes(8192) as i64));
-        assert_eq!(averaging_delta.working_bytes, 1_572_864);
         assert_eq!(averaging_delta.steady_bytes_per_second, -1_200_000);
         assert!(!averaging_delta.is_zero());
 
         // Reverting a change gives the negated delta.
-        let revert = memory_delta(16384, 8, 8192, 8, 2.4e6, 2);
+        let revert = memory_delta(16384, 8, 8192, 8, 2.4e6, 2, retained_rows_for_segments(2));
         assert_eq!(revert.tile_bytes, -fft_delta.tile_bytes);
-        assert_eq!(revert.working_bytes, -fft_delta.working_bytes);
         assert_eq!(revert.steady_bytes_per_second, 0);
-        assert!(memory_delta(8192, 8, 8192, 8, 2.4e6, 4).is_zero());
-        assert!(memory_delta(8192, 8, 8192, 16, 2.4e6, 0).tile_bytes == 0);
+        assert!(memory_delta(8192, 8, 8192, 8, 2.4e6, 4, retained_rows_for_segments(4)).is_zero());
+        assert_eq!(memory_delta(8192, 8, 8192, 16, 2.4e6, 0, 0).tile_bytes, 0);
+    }
+
+    #[test]
+    fn memory_delta_is_reversible_across_large_fft_changes() {
+        // Two large tiles partially fill the retained span at FFT 65536;
+        // switching down to 1024 packs the same span into 100 tiles.
+        let down = memory_delta(65536, 8, 1024, 8, 2.4e6, 2, 400);
+        assert_eq!(
+            down.tile_bytes,
+            100 * tile_bytes(1024) as i64 - 2 * tile_bytes(65536) as i64
+        );
+        let up = memory_delta(
+            1024,
+            8,
+            65536,
+            8,
+            2.4e6,
+            100,
+            retained_rows_for_segments(100),
+        );
+        assert_eq!(up.tile_bytes, -down.tile_bytes);
     }
 
     #[test]
     fn expired_segments_reduce_reported_tile_memory() {
-        let full = clip_memory(8192, 8, 4, 512);
-        let expired = clip_memory(8192, 8, 2, 512);
+        let full = clip_memory(8192, 4, 512);
+        let expired = clip_memory(8192, 2, 512);
         assert_eq!(
             full.tile_bytes - expired.tile_bytes,
             2 * SEGMENT_HEIGHT as u64 * 8192 * TILE_POWER_BYTES
         );
-        assert_eq!(full.working_bytes, expired.working_bytes);
         assert_eq!(full.processor_internal_bytes, 512);
         assert_eq!(
             full.total_bytes(),
-            full.tile_bytes + full.working_bytes + full.processor_internal_bytes
+            full.tile_bytes + full.processor_internal_bytes
         );
     }
 

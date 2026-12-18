@@ -1,4 +1,5 @@
 use crate::{
+    batch::IqFormat,
     chunked_deque::ChunkedDeque,
     hardware::{HardwareResult, RawIqSamples, StreamId},
     id_factory::IdFactory,
@@ -63,6 +64,13 @@ pub struct Clip {
     pub chunks: ChunkedDeque<Chunk>,
 }
 
+impl Clip {
+    /// Payload bytes of the clip's retained IQ samples.
+    pub fn storage_bytes(&self) -> u64 {
+        self.chunks.iter().map(Chunk::storage_bytes).sum()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Chunk(Arc<RawIqSamples>);
 
@@ -73,6 +81,18 @@ impl Chunk {
 
     pub fn as_ref(&self) -> &RawIqSamples {
         &self.0
+    }
+
+    /// Identity of the shared sample allocation, used to deduplicate
+    /// copy-on-write snapshots.
+    pub(crate) fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Payload bytes of this chunk's IQ samples.
+    pub(crate) fn storage_bytes(&self) -> u64 {
+        let samples = self.as_ref();
+        samples.len() as u64 * IqFormat::of(samples).bytes_per_sample() as u64
     }
 }
 

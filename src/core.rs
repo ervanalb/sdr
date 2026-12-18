@@ -597,6 +597,8 @@ pub struct Core {
     last_stopped_recording: Option<(RecordingId, Vec<ClipId>)>,
     /// Whole-document undo/redo stack.
     pub history: DocumentHistory,
+    /// Cached `(generation, history revision, history memory bytes)`.
+    history_memory_cache: std::cell::Cell<Option<(u64, u64, u64)>>,
     /// Session clipboard shared by the GUI and MCP paths.
     pub clipboard: ClipClipboard,
 }
@@ -670,6 +672,7 @@ impl Core {
             agent_transport: false,
             last_stopped_recording: None,
             history: DocumentHistory::new(),
+            history_memory_cache: std::cell::Cell::new(None),
             clipboard: ClipClipboard::new(),
         }
     }
@@ -956,6 +959,26 @@ impl Core {
         };
         self.install_document_snapshot(previous);
         Ok(true)
+    }
+
+    /// Payload bytes held only by the undo/redo stack, excluding sample chunks
+    /// referenced by the live document.
+    pub fn history_memory_bytes(&self) -> u64 {
+        let key = (self.generation, self.history.revision());
+        if let Some((generation, revision, bytes)) = self.history_memory_cache.get()
+            && (generation, revision) == key
+        {
+            return bytes;
+        }
+        let bytes = self.history.memory_bytes(&self.document.document);
+        self.history_memory_cache.set(Some((key.0, key.1, bytes)));
+        bytes
+    }
+
+    /// Discard every undo and redo snapshot. The live document is unchanged.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_memory_cache.set(None);
     }
 
     /// Redo the most recently undone document edit. Returns whether anything
@@ -2004,12 +2027,27 @@ impl Core {
             end_time,
             end_frequency,
         )?;
+        let clip = self
+            .document
+            .document
+            .clips
+            .get(&clip_id)
+            .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+        let descriptor = &clip.descriptor;
+        let time_a = descriptor.time(clip.chunks.start_index() as f64);
+        let time_b = descriptor.time(clip.chunks.end_index() as f64);
+        let freq_a = descriptor.freq_min();
+        let freq_b = descriptor.freq_max();
+        let time_min = time_a.min(time_b);
+        let time_max = time_a.max(time_b);
+        let freq_min = freq_a.min(freq_b);
+        let freq_max = freq_a.max(freq_b);
         let prefill = crate::clip_convert::ConvertPrefill {
             clip_id,
-            time_start: time_range.map(|range| range.0),
-            time_end: time_range.map(|range| range.1),
-            frequency_low: frequency_range.map(|range| range.0),
-            frequency_high: frequency_range.map(|range| range.1),
+            time_start: Some(time_range.map_or(time_min, |range| range.0)),
+            time_end: Some(time_range.map_or(time_max, |range| range.1)),
+            frequency_low: Some(frequency_range.map_or(freq_min, |range| range.0)),
+            frequency_high: Some(frequency_range.map_or(freq_max, |range| range.1)),
         };
         self.pending_convert_dialog = Some(prefill);
         Ok(json!({

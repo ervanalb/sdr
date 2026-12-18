@@ -1839,7 +1839,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "canvas_clip_box_select",
-            "description": "Apply a within-clip box-selection drag and open the GUI conversion dialog prefilled with its bounds. GUI only.",
+            "description": "Apply a within-clip box-selection drag and open the GUI conversion dialog prefilled with its bounds; an axis-only drag uses the clip edge for the missing axis. GUI only.",
             "inputSchema": schema_object(
                 json!({
                     "clip_id": u64_property("Clip to select within."),
@@ -1859,7 +1859,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "convert_dialog_get_state",
-            "description": "Return the GUI conversion dialog state, including open flag, clip, prefilled bounds, STFT size, datatype, full scale, and keep-original choice. GUI only.",
+            "description": "Return the GUI conversion dialog state, including open flag, clip, concrete time and frequency bounds, STFT size, datatype, full scale, and keep-original choice. Top-level fields mirror the first open dialog; dialogs lists every open dialog. GUI only.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
@@ -2125,7 +2125,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "document_convert_clip",
-            "description": "Convert a clip using an STFT and selected time/frequency bounds, creating a new clip placed over the selected time and frequency range. Omit a bound or pass null for an unbounded side. Optionally deletes the original clip.",
+            "description": "Convert a clip using an STFT and selected time/frequency bounds, creating a new clip placed over the selected time and frequency range. Omit a bound or pass null for an unbounded side; bounds may extend beyond the clip and are zero-filled. Optionally deletes the original clip.",
             "inputSchema": schema_object(
                 json!({
                     "clip_id": u64_property("Document-scoped clip ID to convert."),

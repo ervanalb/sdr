@@ -762,7 +762,12 @@ fn adaptive_db_range(stored: &[Vec<f32>]) -> (f32, f32) {
     let span = ADAPTIVE_DB_CEILING - ADAPTIVE_DB_FLOOR;
     let mut total = 0u64;
     for row in stored {
+        // Zero-power bins are silent padding or empty bands; excluding them
+        // keeps padded time ranges from pulling the display floor down.
         for &power in row {
+            if power <= 0.0 {
+                continue;
+            }
             let db = 10.0 * power.max(1e-30).log10();
             let normalized = ((db - ADAPTIVE_DB_FLOOR) / span).clamp(0.0, 0.999_999_94);
             let bin = (normalized * ADAPTIVE_QUANTILE_BINS as f32) as usize;
@@ -1382,6 +1387,15 @@ mod tests {
         let stored = vec![vec![1e-10, 1e-6, 1e-3, 1.0]];
         let (min, max) = adaptive_db_range(&stored);
         assert!(min >= ADAPTIVE_DB_FLOOR && max <= ADAPTIVE_DB_CEILING);
+        assert!(max > min);
+    }
+
+    #[test]
+    fn adaptive_range_ignores_zero_padding() {
+        let mut padded = vec![vec![0.0; 100]];
+        padded.push(vec![1e-10, 1e-6, 1e-3, 1.0]);
+        let (min, max) = adaptive_db_range(&padded);
+        assert!(min > -120.0, "zero padding dragged min to {min}");
         assert!(max > min);
     }
 
