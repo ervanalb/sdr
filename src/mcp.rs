@@ -688,7 +688,9 @@ fn is_read_only_tool(name: &str) -> bool {
             | "viewport_get"
             | "selection_get"
             | "canvas_clip_box_bounds"
+            | "clip_region_get"
             | "convert_dialog_get_state"
+            | "clip_edit_dialog_get_state"
             | "document_get_state"
             | "document_list_clips"
             | "document_get_clip"
@@ -1338,7 +1340,9 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             end_time: required_f64(arguments, "end_time")?,
             end_frequency: required_f64(arguments, "end_frequency")?,
         },
+        "clip_region_get" => CoreCommand::ClipRegionGet,
         "convert_dialog_get_state" => CoreCommand::ConvertDialogGetState,
+        "clip_edit_dialog_get_state" => CoreCommand::ClipEditDialogGetState,
         "document_new" => CoreCommand::DocumentNew,
         "document_open" => CoreCommand::DocumentOpen {
             path: PathBuf::from(required_str(arguments, "path")?),
@@ -1399,6 +1403,26 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 output_format,
                 full_scale: optional_f64(arguments, "full_scale")?,
                 keep_original: optional_bool(arguments, "keep_original")?.unwrap_or(true),
+                generation: optional_u64(arguments, "generation")?,
+            }
+        }
+        "document_zero_clip_region" | "document_noise_clip_region" => {
+            let (time_start, time_end) = optional_nullable_pair_f64(arguments, "time_range")?;
+            let (frequency_low, frequency_high) =
+                optional_nullable_pair_f64(arguments, "frequency_range")?;
+            CoreCommand::DocumentEditClipRegion {
+                clip_id: required_usize(arguments, "clip_id")?,
+                kind: if name == "document_zero_clip_region" {
+                    crate::clip_convert::ClipEditKind::Zero
+                } else {
+                    crate::clip_convert::ClipEditKind::Noise
+                },
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
+                stft_size: optional_usize(arguments, "stft_size")?,
+                seed: None,
                 generation: optional_u64(arguments, "generation")?,
             }
         }
@@ -1839,7 +1863,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "canvas_clip_box_select",
-            "description": "Apply a within-clip box-selection drag and open the GUI conversion dialog prefilled with its bounds; an axis-only drag uses the clip edge for the missing axis. GUI only.",
+            "description": "Apply a within-clip box-selection drag and persist the resulting selection region on the clip; an axis-only drag uses the clip edge for the missing axis. The region is used by the clip Convert, Zero, and Noise dialogs and is drawn draggable on the canvas. GUI only.",
             "inputSchema": schema_object(
                 json!({
                     "clip_id": u64_property("Clip to select within."),
@@ -1858,8 +1882,18 @@ pub fn tools() -> Value {
             ),
         },
         {
+            "name": "clip_region_get",
+            "description": "Return the persisted per-clip selection regions used by the Convert, Zero, and Noise dialogs.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
             "name": "convert_dialog_get_state",
             "description": "Return the GUI conversion dialog state, including open flag, clip, concrete time and frequency bounds, STFT size, datatype, full scale, and keep-original choice. Top-level fields mirror the first open dialog; dialogs lists every open dialog. GUI only.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "clip_edit_dialog_get_state",
+            "description": "Return the GUI Zero/Noise in-place edit dialog state, including open flag, kind, clip, concrete time and frequency bounds, STFT size, and error. Top-level fields mirror the first open dialog; dialogs lists every open dialog. GUI only.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
@@ -2168,6 +2202,66 @@ pub fn tools() -> Value {
             ),
         },
         {
+            "name": "document_zero_clip_region",
+            "description": "Replace the selected time/frequency region of a clip in place with zeros using a full-band STFT. Omit a bound or pass null for a clip edge; the clip's descriptor, duration, and storage format are unchanged.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_id": u64_property("Document-scoped clip ID to edit."),
+                    "time_range": {
+                        "type": ["array", "null"],
+                        "items": { "type": ["number", "null"] },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [start, end] document seconds; either bound or the whole range may be null.",
+                    },
+                    "frequency_range": {
+                        "type": ["array", "null"],
+                        "items": { "type": ["number", "null"] },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [low, high] frequency bounds in Hz; either bound or the whole range may be null.",
+                    },
+                    "stft_size": {
+                        "type": "integer",
+                        "minimum": 4,
+                        "description": "Power-of-two STFT size affecting time and frequency bound resolution; defaults to the clip's FFT size.",
+                    },
+                    "generation": u64_property("Generation the client read; omitted means current."),
+                }),
+                json!(["clip_id"]),
+            ),
+        },
+        {
+            "name": "document_noise_clip_region",
+            "description": "Replace the selected time/frequency region of a clip in place with white noise using a full-band STFT. Omit a bound or pass null for a clip edge; the clip's descriptor, duration, and storage format are unchanged.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_id": u64_property("Document-scoped clip ID to edit."),
+                    "time_range": {
+                        "type": ["array", "null"],
+                        "items": { "type": ["number", "null"] },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [start, end] document seconds; either bound or the whole range may be null.",
+                    },
+                    "frequency_range": {
+                        "type": ["array", "null"],
+                        "items": { "type": ["number", "null"] },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [low, high] frequency bounds in Hz; either bound or the whole range may be null.",
+                    },
+                    "stft_size": {
+                        "type": "integer",
+                        "minimum": 4,
+                        "description": "Power-of-two STFT size affecting time and frequency bound resolution; defaults to the clip's FFT size.",
+                    },
+                    "generation": u64_property("Generation the client read; omitted means current."),
+                }),
+                json!(["clip_id"]),
+            ),
+        },
+        {
             "name": "document_get_processors",
             "description": "List document processors with the document generation.",
             "inputSchema": schema_object(json!({}), json!([])),
@@ -2296,7 +2390,9 @@ mod tests {
             "canvas_box_select",
             "canvas_clip_box_bounds",
             "canvas_clip_box_select",
+            "clip_region_get",
             "convert_dialog_get_state",
+            "clip_edit_dialog_get_state",
             "record_for",
             "play_for",
             "processor_wait_until_idle",
@@ -2317,6 +2413,8 @@ mod tests {
             "document_set_clip_name",
             "document_move_clips",
             "document_convert_clip",
+            "document_zero_clip_region",
+            "document_noise_clip_region",
             "document_get_processors",
             "document_set_processor",
             "preferences_get",
@@ -2350,7 +2448,11 @@ mod tests {
             "selection_get",
             "canvas_clip_box_bounds",
             "canvas_clip_box_select",
+            "clip_region_get",
             "convert_dialog_get_state",
+            "clip_edit_dialog_get_state",
+            "document_zero_clip_region",
+            "document_noise_clip_region",
         ] {
             assert!(listed.contains(&required), "missing tool {required}");
         }
@@ -2381,7 +2483,9 @@ mod tests {
             "viewport_get",
             "selection_get",
             "canvas_clip_box_bounds",
+            "clip_region_get",
             "convert_dialog_get_state",
+            "clip_edit_dialog_get_state",
             "document_get_state",
             "document_list_clips",
             "document_get_clip",

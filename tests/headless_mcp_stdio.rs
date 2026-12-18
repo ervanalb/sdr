@@ -36,7 +36,9 @@ const TOOLS: &[&str] = &[
     "canvas_box_select",
     "canvas_clip_box_bounds",
     "canvas_clip_box_select",
+    "clip_region_get",
     "convert_dialog_get_state",
+    "clip_edit_dialog_get_state",
     "record_for",
     "play_for",
     "processor_wait_until_idle",
@@ -58,6 +60,8 @@ const TOOLS: &[&str] = &[
     "document_set_clip_name",
     "document_move_clips",
     "document_convert_clip",
+    "document_zero_clip_region",
+    "document_noise_clip_region",
     "document_get_processors",
     "document_set_processor",
     "preferences_get",
@@ -608,6 +612,40 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
             );
         }
 
+        // Zero and Noise edit the clip's data in place without changing its
+        // descriptor or storage format.
+        let zeroed = headless.call(
+            "document_zero_clip_region",
+            json!({ "clip_id": clip_id, "stft_size": 64 }),
+            LONG,
+        );
+        assert_eq!(zeroed["isError"], false, "zero region: {zeroed}");
+        let zero_result = &zeroed["structuredContent"];
+        assert_eq!(zero_result["edit"]["kind"], "zero");
+        assert_eq!(zero_result["edit"]["fft_size"], 64);
+        assert_eq!(zero_result["edit"]["bin_count"], 64);
+        assert_eq!(zero_result["clip"]["sample_format"], "i16");
+        assert_eq!(zero_result["clip"]["full_scale"], 2048.0);
+        assert_eq!(zero_result["clip"]["sample_rate"], 2_400_000.0);
+        let noised = headless.call(
+            "document_noise_clip_region",
+            json!({
+                "clip_id": clip_id,
+                "frequency_range": [99_900_000.0, 100_100_000.0],
+                "stft_size": 64,
+            }),
+            LONG,
+        );
+        assert_eq!(noised["isError"], false, "noise region: {noised}");
+        let noise_result = &noised["structuredContent"];
+        assert_eq!(noise_result["edit"]["kind"], "noise");
+        assert_eq!(noise_result["clip"]["sample_format"], "i16");
+        assert_eq!(noise_result["clip"]["full_scale"], 2048.0);
+        assert_ne!(
+            noise_result["generation"], zero_result["generation"],
+            "each in-place edit advances the document generation"
+        );
+
         // Converting with keep_original=false deletes the source clip.
         let converted_again = headless.call(
             "document_convert_clip",
@@ -641,16 +679,19 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
             "source clip not deleted: {ids:?}"
         );
     } else {
-        let unavailable = headless.call(
+        for tool in [
             "document_convert_clip",
-            json!({ "clip_id": clip_id, "stft_size": 64 }),
-            LONG,
-        );
-        assert_eq!(unavailable["isError"], true);
-        assert_eq!(
-            unavailable["structuredContent"]["error"]["code"],
-            "unavailable"
-        );
+            "document_zero_clip_region",
+            "document_noise_clip_region",
+        ] {
+            let unavailable =
+                headless.call(tool, json!({ "clip_id": clip_id, "stft_size": 64 }), LONG);
+            assert_eq!(unavailable["isError"], true, "{tool}: {unavailable}");
+            assert_eq!(
+                unavailable["structuredContent"]["error"]["code"],
+                "unavailable"
+            );
+        }
     }
 
     headless.shutdown();

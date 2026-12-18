@@ -5,7 +5,7 @@ use crate::box_select::{
     clips_in_box_selection,
 };
 use crate::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
-use crate::clip_convert::ConvertPrefill;
+use crate::clip_convert::{ClipEditKind, ConvertPrefill};
 use crate::document::{ActiveDocument, ClipDescriptor, ClipId};
 use crate::document_graphics::DocumentGraphics;
 use crate::format::{
@@ -117,8 +117,13 @@ pub struct CanvasOutput {
     pub clipboard_action: Option<ClipboardAction>,
     /// The user asked to open the clip conversion dialog with these bounds.
     pub open_convert: Option<ConvertPrefill>,
-    /// Conversion dialog bounds changed by dragging a region boundary on the
-    /// canvas.
+    /// The user asked to open an in-place clip edit dialog (Zero or Noise)
+    /// with these bounds.
+    pub open_clip_edit: Option<(ClipEditKind, ConvertPrefill)>,
+    /// A within-clip box drag was committed by releasing the pointer; this
+    /// becomes the clip's persistent selection region.
+    pub committed_region: Option<ConvertPrefill>,
+    /// Selection-region bounds changed by dragging a boundary on the canvas.
     pub convert_region_updates: Vec<ConvertPrefill>,
     /// Figure size in pixels, used by the core to resolve viewport center and
     /// span in document units.
@@ -1283,6 +1288,8 @@ fn clip_context_menu(
     document_edits: &mut Vec<DocumentEditIntent>,
     open_clip_settings: &mut Option<ClipId>,
     open_convert: &mut Option<ConvertPrefill>,
+    open_clip_edit: &mut Option<(ClipEditKind, ConvertPrefill)>,
+    region: Option<ConvertPrefill>,
     clipboard_has_clips: bool,
     clipboard_action: &mut Option<ClipboardAction>,
     continuous_start_time: Option<f64>,
@@ -1303,11 +1310,20 @@ fn clip_context_menu(
         ui.close();
     }
     ui.separator();
+    let prefill = region.unwrap_or(ConvertPrefill {
+        clip_id,
+        ..Default::default()
+    });
     if ui.button("Convert...").clicked() {
-        *open_convert = Some(ConvertPrefill {
-            clip_id,
-            ..Default::default()
-        });
+        *open_convert = Some(prefill);
+        ui.close();
+    }
+    if ui.button("Zero...").clicked() {
+        *open_clip_edit = Some((ClipEditKind::Zero, prefill));
+        ui.close();
+    }
+    if ui.button("Noise...").clicked() {
+        *open_clip_edit = Some((ClipEditKind::Noise, prefill));
         ui.close();
     }
     if ui.button("Spectrogram settings...").clicked() {
@@ -1540,6 +1556,8 @@ pub fn ui(
     let mut open_clip_settings: Option<ClipId> = None;
     let mut clipboard_action = None;
     let mut open_convert: Option<ConvertPrefill> = None;
+    let mut open_clip_edit: Option<(ClipEditKind, ConvertPrefill)> = None;
+    let mut committed_region: Option<ConvertPrefill> = None;
     let mut convert_region_updates: Vec<ConvertPrefill> = Vec::new();
     let mut convert_regions: Vec<ConvertPrefill> = convert_regions.to_vec();
     let mut box_overlay: Option<BoxOverlay> = None;
@@ -2421,6 +2439,11 @@ pub fn ui(
                         &mut document_edits,
                         &mut open_clip_settings,
                         &mut open_convert,
+                        &mut open_clip_edit,
+                        convert_regions
+                            .iter()
+                            .find(|region| region.clip_id == clip_id)
+                            .copied(),
                         clipboard_has_clips,
                         &mut clipboard_action,
                         continuous_start_time,
@@ -2521,6 +2544,11 @@ pub fn ui(
                     &mut document_edits,
                     &mut open_clip_settings,
                     &mut open_convert,
+                    &mut open_clip_edit,
+                    convert_regions
+                        .iter()
+                        .find(|region| region.clip_id == clip_id)
+                        .copied(),
                     clipboard_has_clips,
                     &mut clipboard_action,
                     continuous_start_time,
@@ -2539,6 +2567,11 @@ pub fn ui(
                         &mut document_edits,
                         &mut open_clip_settings,
                         &mut open_convert,
+                        &mut open_clip_edit,
+                        convert_regions
+                            .iter()
+                            .find(|region| region.clip_id == clip_id)
+                            .copied(),
                         clipboard_has_clips,
                         &mut clipboard_action,
                         continuous_start_time,
@@ -2562,9 +2595,9 @@ pub fn ui(
                 )
             };
 
-            // Box-select within a clip body opens the conversion dialog with
-            // the dragged time/frequency bounds. Dragging the head bar still
-            // moves clips; head-bar widgets register above the body.
+            // Box-select within a clip body commits a persistent time/frequency
+            // region on release. Dragging the head bar still moves clips;
+            // head-bar widgets register above the body.
             let clip_box_state_id = ui.scope_id().with("clip_box_select");
             let mut clip_box_state: Option<ClipBoxSelectState> = ui.ctx().memory_mut(|m| {
                 let stored = m
@@ -2619,7 +2652,7 @@ pub fn ui(
                         viewport,
                         figure_rect,
                     ) {
-                        open_convert = Some(prefill);
+                        committed_region = Some(prefill);
                     }
                     clip_box_state = None;
                 }
@@ -3117,6 +3150,8 @@ pub fn ui(
         open_clip_settings,
         clipboard_action,
         open_convert,
+        open_clip_edit,
+        committed_region,
         convert_region_updates,
         figure_size,
     }
