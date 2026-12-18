@@ -65,12 +65,13 @@ explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
 | `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `active?` | Validated hardware state. All values are checked before any field changes. RX stream state includes the selected `sample_format`, `full_scale`, `native_sample_format`, `native_full_scale`, and `available_sample_formats`; the native format is marked so clients can label it as "(native)". |
 | `hardware_set_active` | `device_id?`, `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
 
-Hardware settings for known radios are persisted in `state.json` beside
-`preferences.json` in the user config directory and restored when a radio is
+Hardware settings for known radios and the user's preferences are persisted in
+`state.json` beside `preferences.json` in the user config directory and
+restored at startup; hardware settings are restored when a radio is
 enumerated at startup or reconnects. The file records each device's active
 flag and per-stream active state, frequency, sample rate, bandwidth, gains,
-sample format, and full scale; the synthetic headless source does not read or
-write it.
+sample format, and full scale, along with the mirrored preferences; the
+synthetic headless source does not read or write the hardware state.
 
 ### Viewport
 

@@ -510,14 +510,16 @@ mod legacy_v1 {
         /// spectrogram settings the v1 renderer would have derived from their
         /// chunk size and sample rate; processors start empty.
         pub fn into_document(self) -> crate::document::Document {
-            let targets = SpectrogramTargets::default();
+            // Version 1 documents predate configurable targets: the old
+            // renderer always targeted a 500 Hz bin width.
+            const LEGACY_V1_TARGET_BIN_WIDTH: f64 = 500.0;
             let clips = self
                 .document
                 .clips
                 .into_iter()
                 .map(|(clip_id, clip)| {
                     let fft_size =
-                        resolve_fft_size(clip.descriptor.sample_rate, targets.target_bin_width);
+                        resolve_fft_size(clip.descriptor.sample_rate, LEGACY_V1_TARGET_BIN_WIDTH);
                     let hop = fft_size as f64 / 2.0;
                     let averaging_count =
                         ((clip.descriptor.chunk_size as f64 / hop).round() as usize).max(1);
@@ -1645,7 +1647,7 @@ mod tests {
         record_one_clip(&mut document, 2.4e6, limit).unwrap();
 
         let descriptor = only_clip(&document);
-        assert_eq!(descriptor.fft_size, 8192);
+        assert_eq!(descriptor.fft_size, 2048);
         assert_eq!(descriptor.averaging_count, 8);
     }
 
@@ -2017,13 +2019,13 @@ mod tests {
                 .unwrap()
         );
 
-        // The default targets for 2.4 MSPS are 8192 bins and 8 spectra.
+        // The default targets for 2.4 MSPS are 2048 bins and 8 spectra.
         assert!(
             document
                 .reset_selected_spectrogram_settings(&selection, u64::MAX)
                 .unwrap()
         );
-        assert_eq!(settings(&document, 0), (8192, 8));
+        assert_eq!(settings(&document, 0), (2048, 8));
         assert!(
             !document
                 .reset_selected_spectrogram_settings(&selection, u64::MAX)

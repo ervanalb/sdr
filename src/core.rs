@@ -641,17 +641,23 @@ impl Core {
         preferences_store: Option<PreferencesStore>,
         state_store: Option<StateStore>,
     ) -> Core {
-        let preferences = match &preferences_store {
-            Some(store) => store.load().preferences,
-            None => {
-                log::warn!("no config directory available; using default preferences");
-                Preferences::default()
-            }
-        };
-        let state = match &state_store {
+        let mut state = match &state_store {
             Some(store) => store.load().state,
             None => State::default(),
         };
+        // State mirrors preferences alongside hardware settings; fall back to
+        // preferences.json for older state files that have no preferences.
+        let preferences = match state.preferences.clone() {
+            Some(preferences) => preferences,
+            None => match &preferences_store {
+                Some(store) => store.load().preferences,
+                None => {
+                    log::warn!("no config directory available; using default preferences");
+                    Preferences::default()
+                }
+            },
+        };
+        state.preferences = Some(preferences.clone());
         let mut hardware_params = HardwareParams::default();
         for (device_id, saved) in &state.hardware.devices {
             hardware_params
@@ -1314,10 +1320,12 @@ impl Core {
         }
         if self.sync_hardware_state(authoritative_device_active) {
             self.persist_state();
+            self.persist_preferences();
         }
     }
 
-    pub fn persist_state(&self) {
+    pub fn persist_state(&mut self) {
+        self.state.preferences = Some(self.preferences.clone());
         let Some(store) = &self.state_store else {
             return;
         };
@@ -1350,6 +1358,7 @@ impl Core {
         self.preferences = preferences;
         self.apply_preferences_to_document();
         self.persist_preferences();
+        self.persist_state();
         Ok(preferences_json(&self.preferences))
     }
 
@@ -3853,6 +3862,7 @@ mod tests {
                     },
                 )]),
             },
+            preferences: None,
         };
         store.save(&saved).unwrap();
 
@@ -3997,6 +4007,7 @@ mod tests {
                     },
                 )]),
             },
+            preferences: None,
         };
         store.save(&saved).unwrap();
 
@@ -4011,6 +4022,81 @@ mod tests {
         assert_eq!(device.rx_streams[0].frequency, Some(95_000_000.0));
         assert_eq!(device.rx_streams[0].sample_rate, Some(1_500_000.0));
         assert!(device.rx_streams[0].active);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preferences_are_saved_with_hardware_state_and_restored() {
+        use crate::preferences::{PREFERENCES_FILE_NAME, PreferencesStore};
+        use crate::state::{STATE_FILE_NAME, StateStore};
+
+        let dir = temp_document_dir("state-preferences");
+        let state_store = StateStore::at(dir.join(STATE_FILE_NAME));
+        let preferences_path = dir.join(PREFERENCES_FILE_NAME);
+        let preferences_store = PreferencesStore::at(&preferences_path);
+
+        let mut core = Core::new(
+            AppMode::Headless,
+            Some(Box::new(SyntheticSource::new(256))),
+            None,
+            Some(preferences_store.clone()),
+            Some(state_store.clone()),
+        );
+        core.tick();
+        core.execute(CoreCommand::PreferencesSet {
+            target_bin_width_hz: Some(250.0),
+            averaging_count: Some(4),
+            processing_batch_target_ms: Some(30.0),
+        })
+        .unwrap();
+
+        let persisted = state_store
+            .load()
+            .state
+            .preferences
+            .expect("preferences are mirrored into state");
+        assert_eq!(persisted.spectrogram.target_bin_width_hz, 250.0);
+        assert_eq!(persisted.spectrogram.averaging_count, 4);
+        assert_eq!(persisted.processing_batch_target_ms, 30.0);
+        assert!(preferences_path.exists());
+
+        // A hardware edit saves the current preferences alongside it.
+        core.execute(CoreCommand::HardwareConfigure {
+            device_id: None,
+            stream_index: Some(0),
+            frequency: Some(120_000_000.0),
+            sample_rate: None,
+            bandwidth: None,
+            gains: None,
+            sample_format: None,
+            full_scale: None,
+            active: None,
+        })
+        .unwrap();
+        let persisted = state_store
+            .load()
+            .state
+            .preferences
+            .expect("hardware save retains preferences");
+        assert_eq!(persisted.spectrogram.target_bin_width_hz, 250.0);
+        core.shutdown();
+
+        // State restores preferences even when preferences.json is missing.
+        std::fs::remove_file(&preferences_path).unwrap();
+        let restored = Core::new(
+            AppMode::Headless,
+            Some(Box::new(SyntheticSource::new(256))),
+            None,
+            Some(preferences_store),
+            Some(state_store),
+        );
+        assert_eq!(restored.preferences.spectrogram.target_bin_width_hz, 250.0);
+        assert_eq!(restored.preferences.spectrogram.averaging_count, 4);
+        assert_eq!(restored.preferences.processing_batch_target_ms, 30.0);
+        assert_eq!(
+            restored.document.spectrogram_targets.target_bin_width,
+            250.0
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

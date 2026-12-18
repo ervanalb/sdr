@@ -6,7 +6,7 @@
 use std::fmt;
 
 /// Default target bin width in Hz.
-pub const DEFAULT_TARGET_BIN_WIDTH: f64 = 500.0;
+pub const DEFAULT_TARGET_BIN_WIDTH: f64 = 1500.0;
 /// Default averaging count (frames per display row).
 pub const DEFAULT_AVERAGING_COUNT: usize = 8;
 
@@ -591,9 +591,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_targets_are_500_hz_and_8_frames() {
+    fn default_targets_are_1500_hz_and_8_frames() {
         let targets = SpectrogramTargets::default();
-        assert_eq!(targets.target_bin_width, 500.0);
+        assert_eq!(targets.target_bin_width, 1500.0);
         assert_eq!(targets.averaging_count, 8);
         assert_eq!(retained_row_mb_per_s_per_msps(8), 1.0);
     }
@@ -634,8 +634,8 @@ mod tests {
     #[test]
     fn targets_resolve_both_values_at_a_sample_rate() {
         let targets = SpectrogramTargets::default();
-        assert_eq!(targets.resolve(2.4e6), (8192, 8));
-        assert_eq!(targets.resolve(48_000.0), (128, 8));
+        assert_eq!(targets.resolve(2.4e6), (2048, 8));
+        assert_eq!(targets.resolve(48_000.0), (32, 8));
     }
 
     #[test]
@@ -864,8 +864,8 @@ mod tests {
     fn device_resolution_preserves_normal_values() {
         let targets = SpectrogramTargets::default();
         let limit = 128 * 1024 * 1024;
-        assert_eq!(resolve_for_device(&targets, 2.4e6, limit), Ok((8192, 8)));
-        assert_eq!(resolve_for_device(&targets, 48_000.0, limit), Ok((128, 8)));
+        assert_eq!(resolve_for_device(&targets, 2.4e6, limit), Ok((2048, 8)));
+        assert_eq!(resolve_for_device(&targets, 48_000.0, limit), Ok((32, 8)));
     }
 
     #[test]
