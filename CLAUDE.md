@@ -4,19 +4,39 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-A Cargo workspace for a software-defined-radio application and the GPU signal
-processing it is built on:
+A single Cargo crate (`sdr`) combining a software-defined-radio application and
+its GPU signal-processing library:
 
-- Root `sdr` crate: the desktop app (`src/bin/main.rs` → `sdr-gui`), a headless
-  frontend (`src/bin/headless.rs` → `sdr-headless`), the library, and
-  integration tests.
-- `wgpu-sdr/`: a self-contained GPU DSP library (WGSL kernels + stages) with
-  its own manifest, docs, tests, and licenses. The two crates are versioned and
-  published independently; `sdr` depends on it by path.
+- `src/` library: application modules (`core`, `document`, `analysis`,
+  `processor`, `ui`, `mcp`, `hardware`, `spectrogram_*`, `preferences`,
+  `state`) plus the GPU DSP modules (`stages/`, `kernels.rs`, `fft.rs`,
+  `slice.rs`, `error.rs`).
+- Binaries: `src/bin/main.rs` → `sdr-gui`, `src/bin/headless.rs` →
+  `sdr-headless`, and the `fm_bench` development helper (`src/bin/fm_bench.rs`).
+- Integration tests live in `tests/`, including the GPU DSP tests moved from
+  the former `wgpu-sdr` crate.
+- `docs/gpu-dsp.md` documents the GPU DSP stages; `docs/mcp.md` is the
+  checked-in source of truth for the MCP tool surface. `README.md` covers the
+  layout, feature flags, and licenses (`LICENSE-APACHE` and `LICENSE-MIT`).
 
-The workspace shares one root `target/` and one `Cargo.lock`. Do not add a
-nested lockfile. `README.md` covers the layout and licenses; `docs/mcp.md` is
-the checked-in source of truth for the MCP tool surface.
+Feature flags (default: `app`, `ui`, `mcp`, `hardware`, `cli`):
+
+- `app` — application library engine (documents, analysis, processors,
+  spectrogram pipeline, preferences, state, hardware trait/synthetic source);
+  no UI, MCP, SoapySDR, audio output, or binary runtime support.
+- `ui` — desktop UI modules/widgets and GUI dependencies; implies `app` and
+  `audio`.
+- `audio` — `cpal` audio playback output; implies `app`.
+- `mcp` — MCP stdio server and tool surface; implies `app`.
+- `hardware` — SoapySDR-backed radio source; implies `app`.
+- `cli` — native binary runtime deps (logging, pollster, signal handling);
+  implies `app`.
+
+The GPU DSP stages and kernels are always compiled; `--no-default-features`
+builds the lightweight GPU DSP library (matching the former `wgpu-sdr` crate,
+including wasm), `--no-default-features --features app` adds the application
+engine without UI or MCP. The application binaries declare the features they
+need in `Cargo.toml` (`required-features`).
 
 ## How work is done in this repository
 
@@ -25,8 +45,9 @@ the checked-in source of truth for the MCP tool surface.
 - One ticket per branch, named `ticket/<id>-<slug>`, branched from `main` and
   merged back with a merge commit (see `git log --first-parent`). Keep a
   worktree to one coherent ticket; do not mix unrelated changes.
-- Run `cargo fmt --all`, `cargo check --workspace`, and the relevant tests
-  before committing. Stage only the change's files; never commit `target/`,
+- Run `cargo fmt --all`, `cargo check --all-targets`, and the relevant tests
+  before committing; also check `cargo check --lib --no-default-features` after
+  feature-gated changes. Stage only the change's files; never commit `target/`,
   `old/`, captures, or rendered output.
 - Do not write tests for UI changes. Update existing tests that no longer
   compile or encode superseded behavior, but do not add new coverage for
@@ -52,18 +73,19 @@ the checked-in source of truth for the MCP tool surface.
 ## Commands
 
 ```console
-cargo check --workspace
-cargo test --workspace
+cargo check --all-targets
+cargo test
 cargo fmt --all --check
-cargo clippy --workspace --all-targets
+cargo clippy --all-targets
 
-cargo test -p sdr
-cargo test -p wgpu-sdr
-cargo test -p sdr --test headless_mcp_stdio
-cargo test -p sdr document_format::v1_empty_fixture_loads   # single test
-cargo test -p wgpu-sdr stft_complex_f32_all_chunk_sizes      # single GPU test
-cargo test --doc -p wgpu-sdr
-cargo doc --no-deps -p wgpu-sdr
+cargo check --lib --no-default-features
+cargo check --lib --no-default-features --features app
+cargo test --lib --no-default-features
+cargo test --test headless_mcp_stdio
+cargo test --lib document_format::v1_empty_fixture_loads   # single test
+cargo test --test stft_gpu stft_complex_f32_all_chunk_sizes # single GPU test
+cargo test --doc
+cargo doc --no-deps
 
 cargo run --bin sdr-gui
 cargo run --bin sdr-headless -- --source synthetic --mcp stdio
@@ -74,7 +96,7 @@ Build requirements (see `.github/workflows/ci.yml`): `pkg-config`, `clang`,
 ALSA (`libasound2-dev`), SoapySDR (`libsoapysdr-dev`), plus Wayland/X11
 development headers. A real radio is not needed; tests use `SyntheticSource`.
 
-GPU integration tests obtain an adapter through `wgpu-sdr/tests/common/mod.rs`
+GPU integration tests obtain an adapter through `tests/common/mod.rs`
 and silently skip when none is available (including in CI, which has no GPU).
 A skip is not a pass for new GPU behavior, but keep the suite runnable
 headless. `[profile.dev] opt-level = 3` makes debug builds comparatively heavy.
@@ -172,7 +194,7 @@ replay the retained span rather than re-running the whole clip.
 
 ### Spectrogram and GUI rendering
 
-`Viewport` (`src/ui/mod.rs`) is the single source of truth for time/frequency
+`Viewport` (`src/viewport.rs`, re-exported from `src/ui/mod.rs`) is the single source of truth for time/frequency
 geometry (X = time, Y = negated frequency); all canvas, overlay, and tile
 geometry is in figure-local pixels.
 
@@ -184,7 +206,7 @@ geometry is in figure-local pixels.
   released before replacements are allocated so memory accounting sees one
   tile set.
 - Live clip pipeline (`src/spectrogram_pipeline.rs`, driven by
-  `SpectrogramEngine` in `src/clip_pipeline.rs`): `wgpu_sdr::Spectrogram` →
+  `SpectrogramEngine` in `src/clip_pipeline.rs`): `Spectrogram` (from `src/stages`) →
   `SpectrumAverager` → `RowQuantiles` → app-specific `SpectrogramLevels`, then
   averaged rows are copied into per-clip tile segment buffers. Tiles hold 256
   rows and must fit `max_storage_buffer_binding_size`; a new tile's first row
@@ -230,8 +252,8 @@ window/eframe; under `--mcp stdio`, human-readable output goes to stderr.
   v2 byte output is asserted deterministic) and `tests/headless_mcp_stdio.rs`
   (spawns the real `sdr-headless` binary against `--source synthetic`, isolates
   `XDG_CONFIG_HOME`, asserts the exact tool list, then opens/renders/records).
-- GPU integration tests are in `wgpu-sdr/tests/` and skip without an adapter;
-  see the `wgpu-sdr` section below.
+- GPU integration tests are in `tests/` and skip without an adapter; see the
+  GPU DSP section below.
 - Tracked fixtures are `testing/fixtures/v1_empty.sdr` and
   `testing/fixtures/v1_one_cs8_clip.sdr`, loaded with `include_bytes!`. Large
   `.raw`/`.sdr`/`.png`/`.wav` captures and notebook output in `testing/` are
@@ -243,29 +265,32 @@ window/eframe; under `--mcp stdio`, human-readable output goes to stderr.
   editing it requires a rebuild and does not affect `sdr-headless`.
 - `.gitignore` covers `/target`, `/old` (scratch history), and `.claude`.
 
-## wgpu-sdr
+## GPU DSP stages
 
-A self-contained, unsafe-free GPU DSP crate (`#![forbid(unsafe_code)]`,
-`missing_docs` and `missing_debug_implementations` warnings) with no external
-DSP dependency. It has two layers:
+The GPU DSP code in `src/stages/` (re-exported from the crate root) and the
+supporting `src/kernels.rs`, `src/fft.rs`, `src/slice.rs`, and `src/error.rs`
+modules are an unsafe-free, dependency-light layer with no external DSP
+dependency. They always compile, including in `--no-default-features` library
+builds. It has two layers:
 
-- **Kernels** (`wgpu-sdr/src/kernels.rs`): WGSL source assembled with
+- **Kernels** (`src/kernels.rs`): WGSL source assembled with
   `format!`. `IoFusion` splices custom input/output fragments into a stage;
   `StageOptions` bakes chunk size, workgroup size, and stage parameter into the
   shader as constants, so stages need no uniforms. Bindings are fixed at group
   0: src, dst, twiddles, window, state. `fft.rs` plans Stockham radix-4/2
   transforms (one radix-2 stage when log2 is odd) and Bluestein for arbitrary
   lengths.
-- **Stages** (`wgpu-sdr/src/stages/`): the primary API. Each owns its
-  pipelines, bind-group layouts, windows, twiddle tables, scratch
-  requirements, and streaming state, and records work through `encode` into a
-  caller-owned `CommandEncoder`.
+- **Stages** (`src/stages/`): the primary GPU API. Each owns its pipelines,
+  bind-group layouts, windows, twiddle tables, scratch requirements, and
+  streaming state, and records work through `encode` into a caller-owned
+  `CommandEncoder`.
 
-The crate boundary: `wgpu-sdr` never creates a device, submits, or reads back;
-the `sdr` app owns devices/queues, buffer allocation, batching, and every
-submission. This is why the same code path works on native and wasm/WebGPU.
+The stage boundary: stages never create a device, submit, or read back; the
+application (`core`, `analysis`, headless/GUI) owns devices/queues, buffer
+allocation, batching, and every submission. This is why the same code path
+works on native and wasm/WebGPU.
 
-Stage API contract (also in `wgpu-sdr/src/stages/mod.rs`):
+Stage API contract (also in `src/stages/mod.rs`):
 
 - Constructors take `&Device` (and `&Queue` only for initial uploads), build
   everything input-independent, and return `Result`. Parameters are baked into
@@ -306,18 +331,18 @@ The stage set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
 `AmDemodulator`, `RealGain`, and the FFT-free
 `RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
 
-### wgpu-sdr testing and docs
+### GPU DSP testing and docs
 
-- `cargo test -p wgpu-sdr` runs unit tests (FFT plans vs `rustfft`, every
-  generated WGSL module validated with `naga`) plus GPU integration tests that
-  compare against host references over chunk-size sweeps and skip when no
-  adapter exists. CI has no GPU, so that part passes vacuously there; a skip
-  is not a pass for new GPU behavior.
-- Before finishing a `wgpu-sdr` change: `cargo fmt --all`,
-  `cargo check --all-targets`, `cargo test -p wgpu-sdr`,
-  `cargo test --doc -p wgpu-sdr`, `cargo doc --no-deps -p wgpu-sdr`
-  (warning-free), and `cargo check --target wasm32-unknown-unknown` (required
-  locally, not CI-enforced).
+- The GPU DSP unit tests (FFT plans vs `rustfft`, every generated WGSL module
+  validated with `naga`) run with `cargo test --lib`; the GPU integration tests
+  in `tests/*_gpu.rs` compare against host references over chunk-size sweeps
+  and skip when no adapter exists. CI has no GPU, so that part passes
+  vacuously there; a skip is not a pass for new GPU behavior.
+- Before finishing a GPU DSP change: `cargo fmt --all`,
+  `cargo check --all-targets`, `cargo test`,
+  `cargo test --doc`, `cargo doc --no-deps` (warning-free), and
+  `cargo check --target wasm32-unknown-unknown --lib --no-default-features`
+  (required locally, not CI-enforced).
 - Documentation is part of every change. Stage rustdoc has a fixed
   overview / `# Example` / details / `# Buffer contract` order; the README
   stays high-level (stage table, short examples, design notes). Public

@@ -1,14 +1,17 @@
-# wgpu-sdr
+# GPU DSP stages
 
 GPU-accelerated signal processing for software-defined radio, built on
 [wgpu](https://wgpu.rs) and WGSL compute shaders. The same code targets native
 Vulkan/Metal/DX12/OpenGL and the browser through WebGPU, with no DSP
 dependencies: the FFT planning and shaders live in this crate.
 
-```toml
-[dependencies]
-wgpu-sdr = "0.1"
-wgpu = "30"
+The DSP stages live in the `sdr` crate at `sdr::stages` (with kernels, FFT
+planning, and slices under `sdr::kernels`, `sdr::fft`, and `sdr::slice`). The
+stage API is always available, including in a lightweight library build with
+default features disabled:
+
+```console
+cargo build --lib --no-default-features
 ```
 
 ## What's included
@@ -50,13 +53,13 @@ Stages record work into a command encoder that the caller submits. They
 never submit, read back, or require a particular event-loop model.
 
 ```rust
-use wgpu_sdr::{Spectrogram, TypedBufferSlice};
+use sdr::{Spectrogram, TypedBufferSlice};
 
 fn spectrogram(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     samples: wgpu::Buffer,
-) -> wgpu_sdr::Result<()> {
+) -> sdr::Result<()> {
     let mut spectrogram = Spectrogram::<f32>::new(device, 1024)?;
     let chunks = samples.size() / spectrogram.chunk_bytes();
 
@@ -99,13 +102,13 @@ dead after a call and can be shared; here the real STFT's spectra feed a
 row-wise power sum in the same pass.
 
 ```rust
-use wgpu_sdr::{RealStft, RowPowerSum, TypedBufferSlice};
+use sdr::{RealStft, RowPowerSum, TypedBufferSlice};
 
 fn spectral_power(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     samples: wgpu::Buffer,
-) -> wgpu_sdr::Result<()> {
+) -> sdr::Result<()> {
     let mut stft = RealStft::new(device, 1024)?;
     let mut power = RowPowerSum::new(device)?;
 
@@ -155,7 +158,7 @@ fn spectral_power(
 
 The crate has two layers.
 
-**Templated compute kernels** (`wgpu_sdr::kernels`) are WGSL source assembled
+**Templated compute kernels** (`sdr::kernels`) are WGSL source assembled
 with `format!`: compile-time parameters and fused helper definitions let an
 operation be spliced directly into an FFT stage. This layer is public for
 advanced users but is not the primary API.

@@ -33,7 +33,7 @@ use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
 use crate::spectrogram_config::retained_row_mb_per_s_per_msps;
 use crate::state::{DeviceState, State, StateStore};
-use crate::ui::Viewport;
+use crate::viewport::Viewport;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -4181,12 +4181,10 @@ mod tests {
             action: PlaybackAction::Play,
         });
 
-        let calls_before =
-            crate::document_graphics::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
+        let calls_before = crate::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
         let start = core.prev_time;
         core.tick_at(start + chrono::Duration::milliseconds(1));
-        let calls_after =
-            crate::document_graphics::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
+        let calls_after = crate::SPECTROGRAM_PROCESS_CALLS.load(Ordering::Relaxed);
 
         assert_eq!(
             core.document.document.clips[&0].chunks.start_index(),
@@ -4201,15 +4199,13 @@ mod tests {
 
     #[test]
     fn tick_does_not_compute_spectrograms() {
-        let before = crate::document_graphics::SPECTROGRAM_PROCESS_CALLS
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let before = crate::SPECTROGRAM_PROCESS_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(128))));
         let start = core.prev_time;
         for i in 1..=10 {
             core.tick_at(start + chrono::Duration::milliseconds(i));
         }
-        let after = crate::document_graphics::SPECTROGRAM_PROCESS_CALLS
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let after = crate::SPECTROGRAM_PROCESS_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(before, after, "the core tick must never touch graphics");
     }
 

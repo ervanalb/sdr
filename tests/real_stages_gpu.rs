@@ -11,7 +11,7 @@ use sdr::{Complex, Error, RealIstft, RealStft, TypedBufferSlice};
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();
     if gpu.is_none() {
-        eprintln!("wgpu-sdr tests: no wgpu adapter available, skipping GPU tests");
+        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
     }
     gpu
 }

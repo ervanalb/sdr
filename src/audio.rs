@@ -1,19 +1,25 @@
+#[cfg(feature = "audio")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(feature = "audio")]
 use std::fmt;
+#[cfg(feature = "audio")]
+use std::sync::Mutex;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
 pub const SAMPLE_RATE: f64 = 48000.;
 
 /// Failure to open an audio output stream.
+#[cfg(feature = "audio")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioInitError {
     /// The host reported no default output device.
     NoOutputDevice,
 }
 
+#[cfg(feature = "audio")]
 impl fmt::Display for AudioInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -22,6 +28,7 @@ impl fmt::Display for AudioInitError {
     }
 }
 
+#[cfg(feature = "audio")]
 impl std::error::Error for AudioInitError {}
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +131,7 @@ fn service_output(
     }
 }
 
+#[cfg(feature = "audio")]
 pub struct AudioOutput {
     to_audio_thread: Sender<AudioBuffer>,
     from_audio_thread: Receiver<AudioResponse>,
@@ -138,6 +146,7 @@ pub struct AudioOutput {
     stream_error: Arc<Mutex<Option<String>>>,
 }
 
+#[cfg(feature = "audio")]
 impl Drop for AudioOutput {
     fn drop(&mut self) {
         // Stop the audio callback first. Dropping the stream blocks until the
@@ -147,6 +156,7 @@ impl Drop for AudioOutput {
     }
 }
 
+#[cfg(feature = "audio")]
 impl AudioOutput {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         // Setup cpal
@@ -341,6 +351,7 @@ mod tests {
         assert_eq!(out_data, [0.25; 4]);
     }
 
+    #[cfg(feature = "audio")]
     #[test]
     fn feed_reports_a_disconnected_output() {
         let (to_audio_tx, to_audio_rx) = mpsc::channel::<AudioBuffer>();
@@ -362,6 +373,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(feature = "audio")]
     #[test]
     fn feed_stops_playback_after_a_stream_error() {
         // A cpal stream error (for example the output device disappearing) is
@@ -388,6 +400,7 @@ mod tests {
         assert!(to_audio_rx.try_recv().is_err());
     }
 
+    #[cfg(feature = "audio")]
     #[test]
     fn missing_output_device_is_a_recoverable_error() {
         let result = AudioOutput::with_device(None);

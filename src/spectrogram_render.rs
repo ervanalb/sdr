@@ -1,6 +1,6 @@
 //! Headless spectrogram PNG rendering for a clip.
 //!
-//! The renderer feeds raw retained IQ chunks through wgpu-sdr's
+//! The renderer feeds raw retained IQ chunks through the GPU DSP stages'
 //! [`Spectrogram`] and [`SpectrumAverager`] with the clip's baked `fft_size`
 //! and `averaging_count`, matching the live pipeline's transforms. Offline
 //! export batches whole display rows for simplicity; the live pipeline uses

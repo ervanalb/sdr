@@ -8,11 +8,7 @@ use crate::{
 use egui::Rect;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Test instrumentation counting `DocumentGraphics::process` calls. Core and
-/// headless tests use it to prove document ticks do no graphics work.
-pub static SPECTROGRAM_PROCESS_CALLS: AtomicU64 = AtomicU64::new(0);
+use std::sync::atomic::Ordering;
 
 /// Per-clip rebuild progress (retained source chunks encoded versus total).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +84,7 @@ impl DocumentGraphics {
     /// Spectrogram compute happens on the analysis worker on its own batch
     /// cadence; this only reads shared views.
     pub fn process(&mut self, document: &Document) {
-        SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
+        crate::SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
         if let Some(store) = &self.store {
             self.clips = store.snapshot();
             self.last_error = self

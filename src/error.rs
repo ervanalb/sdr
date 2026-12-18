@@ -1,4 +1,4 @@
-//! Error types for `wgpu-sdr`.
+//! Error types for the GPU DSP stages and kernels.
 
 use std::fmt;
 

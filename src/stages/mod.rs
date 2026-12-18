@@ -10,7 +10,7 @@
 //!
 //! A stage owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
-//! run-to-run state. It is the primary API of `wgpu-sdr`.
+//! run-to-run state. It is the primary API of the `sdr` crate.
 //!
 //! # Included stages
 //!

@@ -4,10 +4,11 @@ pub mod fm;
 use am::AmProcessorParameters;
 use fm::FmProcessorParameters;
 
+#[cfg(feature = "ui")]
+use crate::viewport::Viewport;
 use crate::{
     batch::IqFormat,
     document::{ClipDescriptor, ClipId},
-    ui::Viewport,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -141,6 +142,7 @@ impl SpecificProcessorParameters {
     }
 
     /// Draw the per-type setup controls, returning whether any value changed.
+    #[cfg(feature = "ui")]
     pub fn draw_setup(&mut self, ui: &mut egui::Ui) -> bool {
         match self {
             SpecificProcessorParameters::Fm(p) => p.draw_setup(ui),
@@ -291,6 +293,7 @@ pub trait ProcessorHistory {
     fn expire(&mut self, retain_time: f64);
 
     /// Create a new UI instance for this processor type
+    #[cfg(feature = "ui")]
     fn new_ui(&self) -> Box<dyn ProcessorUi>;
 
     /// Get a human-readable name for this processor type
@@ -300,6 +303,7 @@ pub trait ProcessorHistory {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
+#[cfg(feature = "ui")]
 pub trait ProcessorUi {
     /// Draw UI for a given clip onto the canvas
     fn draw_clip(

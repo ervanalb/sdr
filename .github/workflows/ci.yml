@@ -33,13 +33,16 @@ jobs:
           workspaces: ". -> target"
 
       - name: Check
-        run: cargo check --workspace
+        run: cargo check --all-targets
+
+      - name: Check lightweight library
+        run: cargo check --lib --no-default-features
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test
 
       - name: Format
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --all-targets
