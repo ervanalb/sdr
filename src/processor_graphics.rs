@@ -1134,7 +1134,13 @@ mod tests {
             eprintln!("no GPU adapter, skipping processor add UI test");
             return;
         };
-        let mut core = Core::new(AppMode::Gui, None, Some(Analysis::new(device, queue)), None);
+        let mut core = Core::new(
+            AppMode::Gui,
+            None,
+            Some(Analysis::new(device, queue)),
+            None,
+            None,
+        );
         let mut graphics = ProcessorGraphics::new();
         let ctx = egui::Context::default();
 
@@ -1163,7 +1169,13 @@ mod tests {
             eprintln!("no GPU adapter, skipping processor rename UI test");
             return;
         };
-        let mut core = Core::new(AppMode::Gui, None, Some(Analysis::new(device, queue)), None);
+        let mut core = Core::new(
+            AppMode::Gui,
+            None,
+            Some(Analysis::new(device, queue)),
+            None,
+            None,
+        );
         let processor_id = core.add_processor(
             (SpecificProcessorParameters::available_types()[0].1)(),
             None,

@@ -15,6 +15,7 @@ use sdr::preferences::PreferencesStore;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
 use sdr::spectrogram_config::SpectrogramMemoryDelta;
+use sdr::state::StateStore;
 use sdr::ui_glyphs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -238,6 +239,7 @@ impl SdrApp {
                 Some(spectrogram_store.clone()),
             )),
             PreferencesStore::system(),
+            StateStore::system(),
         );
 
         // `sdr-gui --mcp stdio` serves MCP on the same live session. The

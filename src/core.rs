@@ -31,10 +31,12 @@ use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
 use crate::spectrogram_config::retained_row_mb_per_s_per_msps;
+use crate::state::{DeviceState, State, StateStore};
 use crate::ui::Viewport;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -547,6 +549,10 @@ pub struct Core {
     viewport_canvas_size: Option<(f32, f32)>,
     pub preferences: Preferences,
     pub preferences_store: Option<PreferencesStore>,
+    /// Persisted hardware settings for known radios, restored when a device
+    /// is present and kept in sync as live settings change.
+    pub state: State,
+    pub state_store: Option<StateStore>,
     pub prev_time: DateTime<Utc>,
     /// Monotonic revision of document structure (clips and processors). MCP
     /// writes pass the generation they read; a mismatch is `stale_document`.
@@ -609,6 +615,7 @@ impl Core {
         source: Option<Box<dyn SignalSource>>,
         analysis: Option<Analysis>,
         preferences_store: Option<PreferencesStore>,
+        state_store: Option<StateStore>,
     ) -> Core {
         let preferences = match &preferences_store {
             Some(store) => store.load().preferences,
@@ -617,6 +624,16 @@ impl Core {
                 Preferences::default()
             }
         };
+        let state = match &state_store {
+            Some(store) => store.load().state,
+            None => State::default(),
+        };
+        let mut hardware_params = HardwareParams::default();
+        for (device_id, saved) in &state.hardware.devices {
+            hardware_params
+                .devices
+                .insert(device_id.clone(), saved.to_params());
+        }
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = preferences.spectrogram_targets();
         crate::batch::set_processing_batch_target_ms(
@@ -643,7 +660,7 @@ impl Core {
         Core {
             mode,
             source,
-            hardware_params: HardwareParams::default(),
+            hardware_params,
             document,
             analysis,
             playback_state: None,
@@ -653,6 +670,8 @@ impl Core {
             viewport_canvas_size: None,
             preferences,
             preferences_store,
+            state,
+            state_store,
             prev_time: Utc::now(),
             generation: 0,
             selected_clips: BTreeSet::new(),
@@ -680,7 +699,7 @@ impl Core {
     /// A core with no GPU device, used by unit tests that only exercise the
     /// document/tick/MCP paths.
     pub fn without_gpu(source: Option<Box<dyn SignalSource>>) -> Core {
-        Core::new(AppMode::Headless, source, None, None)
+        Core::new(AppMode::Headless, source, None, None, None)
     }
 
     pub fn tick(&mut self) -> f64 {
@@ -706,6 +725,10 @@ impl Core {
         }
 
         let mut active_stream_ids: Option<BTreeSet<StreamId>> = None;
+        let tracks_state = self.state_store.is_some();
+        if tracks_state {
+            self.seed_hardware_params_from_state();
+        }
         if let Some(source) = &mut self.source {
             let hardware_results = source.update(&mut self.hardware_params);
             self.last_hardware_error = source.last_error();
@@ -754,6 +777,12 @@ impl Core {
                     self.playhead += dt;
                 }
             }
+        }
+        if tracks_state {
+            // A hardware open failure turns the live device inactive for the
+            // rest of the session; keep the saved intent active so the next
+            // startup tries the radio again.
+            self.sync_and_persist_state(false);
         }
 
         if let Some(meter) = &mut self.receive_meter {
@@ -1191,6 +1220,85 @@ impl Core {
         }
     }
 
+    /// Ensure saved stream settings are present in live params before the
+    /// source updates, so a newly enumerated or reactivated device opens with
+    /// them instead of defaults.
+    fn seed_hardware_params_from_state(&mut self) {
+        for (device_id, saved) in &self.state.hardware.devices {
+            match self.hardware_params.devices.entry(device_id.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(saved.to_params());
+                }
+                Entry::Occupied(mut entry) => {
+                    let device = entry.get_mut();
+                    if device.rx_streams.is_empty() && !saved.rx_streams.is_empty() {
+                        device.rx_streams = saved.to_params().rx_streams;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merge live hardware settings into the persisted state, keeping saved
+    /// stream settings when an inactive device temporarily reports no
+    /// streams and retaining devices that are not currently connected.
+    ///
+    /// `authoritative_device_active` is true for explicit user/MCP commands,
+    /// where `active` is an intentional choice. Ticks pass false so a failed
+    /// hardware activation does not erase a saved active intent.
+    fn sync_hardware_state(&mut self, authoritative_device_active: bool) -> bool {
+        let updates: Vec<(String, DeviceState)> = self
+            .hardware_params
+            .devices
+            .iter()
+            .map(|(device_id, params)| {
+                let mut saved = DeviceState::from_params(params);
+                if let Some(previous) = self.state.hardware.devices.get(device_id) {
+                    if !authoritative_device_active && previous.active && !saved.active {
+                        saved.active = true;
+                    }
+                    if saved.rx_streams.is_empty() {
+                        saved.rx_streams = previous.rx_streams.clone();
+                    } else if !params.active {
+                        // Shutting a device down forces every live stream
+                        // inactive; remember the per-stream choices so
+                        // reactivating the device restores them.
+                        for (live, prior) in saved.rx_streams.iter_mut().zip(&previous.rx_streams) {
+                            live.active = prior.active;
+                        }
+                    }
+                }
+                (device_id.clone(), saved)
+            })
+            .collect();
+        let mut changed = false;
+        for (device_id, saved) in updates {
+            if self.state.hardware.devices.get(&device_id) != Some(&saved) {
+                self.state.hardware.devices.insert(device_id, saved);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn sync_and_persist_state(&mut self, authoritative_device_active: bool) {
+        if self.state_store.is_none() {
+            return;
+        }
+        if self.sync_hardware_state(authoritative_device_active) {
+            self.persist_state();
+        }
+    }
+
+    pub fn persist_state(&self) {
+        let Some(store) = &self.state_store else {
+            return;
+        };
+        if let Err(error) = store.save(&self.state) {
+            log::warn!("failed to save state: {}", error);
+        }
+    }
+
     /// Validate, normalize, apply, and persist a complete preferences update.
     ///
     /// Spectrogram values are validated, the processing batch target must be
@@ -1374,9 +1482,13 @@ impl Core {
         !self.agent_transport
     }
 
-    /// Stop capture, save preferences, and signal callers to exit.
+    /// Stop capture, save preferences and hardware state, and signal callers to exit.
     pub fn shutdown(&mut self) {
         self.persist_preferences();
+        if self.state_store.is_some() {
+            self.sync_hardware_state(false);
+            self.persist_state();
+        }
         if let Some(source) = self.source.take() {
             source.shutdown();
         }
@@ -2656,6 +2768,7 @@ impl Core {
                 }
             }
         }
+        self.sync_and_persist_state(true);
 
         Ok(self.hardware_state_json())
     }
@@ -2691,6 +2804,7 @@ impl Core {
                 }
             }
         }
+        self.sync_and_persist_state(true);
         Ok(self.hardware_state_json())
     }
 
@@ -3575,6 +3689,192 @@ mod tests {
     }
 
     #[test]
+    fn state_file_restores_hardware_settings_on_startup() {
+        use crate::state::{DeviceState, HardwareState, RxStreamState, State, StateStore};
+
+        let dir = temp_document_dir("state-restore");
+        let store = StateStore::at(dir.join(crate::state::STATE_FILE_NAME));
+        let saved = State {
+            version: crate::state::CURRENT_VERSION,
+            hardware: HardwareState {
+                devices: BTreeMap::from([(
+                    SyntheticSource::DEVICE_ID.to_string(),
+                    DeviceState {
+                        active: true,
+                        rx_streams: vec![RxStreamState {
+                            active: true,
+                            sample_rate: Some(1_200_000.0),
+                            frequency: Some(101_500_000.0),
+                            bandwidth: Some(1_000_000.0),
+                            gains: BTreeMap::from([("LNA".to_string(), 25.0)]),
+                            sample_format: Some(IqSampleFormat::F32),
+                            full_scale: Some(1.0),
+                        }],
+                    },
+                )]),
+            },
+        };
+        store.save(&saved).unwrap();
+
+        let mut core = Core::new(
+            AppMode::Headless,
+            Some(Box::new(SyntheticSource::new(256))),
+            None,
+            None,
+            Some(store.clone()),
+        );
+        core.tick();
+
+        let state = core.hardware_state_json();
+        let stream = &state["devices"][0]["rx_streams"][0];
+        assert_eq!(stream["frequency"], 101_500_000.0);
+        assert_eq!(stream["sample_rate"], 1_200_000.0);
+        assert_eq!(stream["bandwidth"], 1_000_000.0);
+        assert_eq!(stream["sample_format"], "f32");
+        assert_eq!(stream["gains"]["LNA"]["value"], 25.0);
+        assert_eq!(state["devices"][0]["active"], true);
+
+        assert_eq!(core.last_active_streams.len(), 1);
+        assert_eq!(core.last_active_streams[0].1.frequency, 101_500_000.0);
+        assert_eq!(core.last_active_streams[0].1.sample_rate, 1_200_000.0);
+
+        // The restored values remain the persisted state.
+        let reloaded = store.load().state;
+        assert_eq!(
+            reloaded.hardware.devices[SyntheticSource::DEVICE_ID],
+            saved.hardware.devices[SyntheticSource::DEVICE_ID]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hardware_changes_persist_and_the_next_session_restores_them() {
+        use crate::state::StateStore;
+
+        let dir = temp_document_dir("state-persist");
+        let store = StateStore::at(dir.join(crate::state::STATE_FILE_NAME));
+
+        let make_core = || {
+            Core::new(
+                AppMode::Headless,
+                Some(Box::new(SyntheticSource::new(256))),
+                None,
+                None,
+                Some(store.clone()),
+            )
+        };
+
+        let mut core = make_core();
+        core.tick();
+        assert!(store.path().exists(), "discovery must write the state file");
+
+        core.execute(CoreCommand::HardwareConfigure {
+            device_id: None,
+            stream_index: Some(0),
+            frequency: Some(120_000_000.0),
+            sample_rate: Some(2_000_000.0),
+            bandwidth: Some(1_500_000.0),
+            gains: Some(gain_map(&[("LNA", 33.0)])),
+            sample_format: None,
+            full_scale: None,
+            active: None,
+        })
+        .unwrap();
+
+        let persisted = store.load().state;
+        let stream = &persisted.hardware.devices[SyntheticSource::DEVICE_ID].rx_streams[0];
+        assert_eq!(stream.frequency, Some(120_000_000.0));
+        assert_eq!(stream.sample_rate, Some(2_000_000.0));
+        assert_eq!(stream.bandwidth, Some(1_500_000.0));
+        assert_eq!(stream.gains.get("LNA"), Some(&33.0));
+
+        // Deactivate the device; its stream settings stay remembered.
+        core.execute(CoreCommand::HardwareSetActive {
+            device_id: None,
+            stream_index: None,
+            active: false,
+        })
+        .unwrap();
+        core.tick();
+        assert!(core.last_active_streams.is_empty());
+        let persisted = store.load().state;
+        assert!(!persisted.hardware.devices[SyntheticSource::DEVICE_ID].active);
+        assert_eq!(
+            persisted.hardware.devices[SyntheticSource::DEVICE_ID].rx_streams[0].frequency,
+            Some(120_000_000.0)
+        );
+        core.shutdown();
+
+        // A fresh core with the same state file restores the inactive device
+        // and its settings, then opens with them when reactivated.
+        let mut restored = make_core();
+        restored.tick();
+        assert!(restored.last_active_streams.is_empty());
+        let state = restored.hardware_state_json();
+        assert_eq!(state["devices"][0]["active"], false);
+        assert_eq!(
+            state["devices"][0]["rx_streams"][0]["frequency"],
+            120_000_000.0
+        );
+
+        restored
+            .execute(CoreCommand::HardwareSetActive {
+                device_id: None,
+                stream_index: None,
+                active: true,
+            })
+            .unwrap();
+        restored.tick();
+        assert_eq!(restored.last_active_streams.len(), 1);
+        assert_eq!(restored.last_active_streams[0].1.frequency, 120_000_000.0);
+        assert_eq!(restored.last_active_streams[0].1.sample_rate, 2_000_000.0);
+        restored.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_stream_settings_are_reseeded_after_a_device_reports_no_streams() {
+        use crate::state::{DeviceState, HardwareState, RxStreamState, State, StateStore};
+
+        let dir = temp_document_dir("state-reseed");
+        let store = StateStore::at(dir.join(crate::state::STATE_FILE_NAME));
+        let saved = State {
+            version: crate::state::CURRENT_VERSION,
+            hardware: HardwareState {
+                devices: BTreeMap::from([(
+                    "radio".to_string(),
+                    DeviceState {
+                        active: false,
+                        rx_streams: vec![RxStreamState {
+                            active: true,
+                            sample_rate: Some(1_500_000.0),
+                            frequency: Some(95_000_000.0),
+                            bandwidth: Some(1_000_000.0),
+                            gains: BTreeMap::new(),
+                            sample_format: Some(IqSampleFormat::F32),
+                            full_scale: None,
+                        }],
+                    },
+                )]),
+            },
+        };
+        store.save(&saved).unwrap();
+
+        let mut core = Core::new(AppMode::Headless, None, None, None, Some(store));
+        // Hardware clears stream parameters while a device is inactive.
+        let device = core.hardware_params.devices.get_mut("radio").unwrap();
+        device.rx_streams.clear();
+        core.seed_hardware_params_from_state();
+
+        let device = &core.hardware_params.devices["radio"];
+        assert_eq!(device.rx_streams.len(), 1);
+        assert_eq!(device.rx_streams[0].frequency, Some(95_000_000.0));
+        assert_eq!(device.rx_streams[0].sample_rate, Some(1_500_000.0));
+        assert!(device.rx_streams[0].active);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn record_start_and_stop_return_clips_and_duration() {
         let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
         core.execute(CoreCommand::RecordingStart).unwrap();
@@ -4382,7 +4682,7 @@ mod tests {
 
     #[test]
     fn gui_mode_refuses_queued_mutations_during_a_transport_action() {
-        let mut core = Core::new(AppMode::Gui, None, None, None);
+        let mut core = Core::new(AppMode::Gui, None, None, None, None);
         core.execute(CoreCommand::PlaybackStart { start_time: None })
             .unwrap();
 
@@ -4476,6 +4776,7 @@ mod tests {
             AppMode::Headless,
             None,
             Some(Analysis::new(device, queue)),
+            None,
             None,
         );
         for (clip_id, reference_time) in [(1usize, 0.0), (2usize, 10.0)] {
@@ -4617,7 +4918,7 @@ mod tests {
 
     #[test]
     fn gui_transport_controls_refuse_to_join_an_agent_job() {
-        let mut core = Core::new(AppMode::Gui, None, None, None);
+        let mut core = Core::new(AppMode::Gui, None, None, None, None);
         core.execute(CoreCommand::PlaybackStart { start_time: None })
             .unwrap();
         assert!(core.agent_transport_active());
