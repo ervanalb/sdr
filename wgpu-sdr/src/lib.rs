@@ -49,8 +49,8 @@
 //!
 //! The code above only records GPU work. It has no CPU-side readback, so it is
 //! equally valid on native and on the web, where the caller drives submission
-//! from the browser event loop. See [`processors`] for the full set of
-//! processors; each has its own overview, example, and buffer contract.
+//! from the browser event loop. See [`stages`] for the full set of
+//! stages; each has its own overview, example, and buffer contract.
 //!
 //! # Layers
 //!
@@ -67,17 +67,19 @@
 //! and scale). Using `format!` keeps the placeholders compile-time checked
 //! and adds no dependencies; WGSL braces are doubled in the template literals.
 //!
-//! This layer is public so that advanced users and future processors can
+//! This layer is public so that advanced users and future stages can
 //! derive new kernels, but most users will not touch it directly.
 //!
-//! ## 2. Processors
+//! ## 2. Stages
 //!
-//! A *processor* owns the GPU resources for a high-level operation: windows,
+//! A *stage* owns the GPU resources for a high-level operation: windows,
 //! twiddle tables, persistent state, bind-group layouts, and compute
 //! pipelines. The constructor builds everything that does not depend on a
-//! particular input; [`processors`] documents the conventions.
+//! particular input; [`stages`] documents the conventions. (FFT plans are
+//! internally built from Stockham FFT stages; those kernel stages are
+//! implementation details inside a stage.)
 //!
-//! Processors follow a uniform shape:
+//! Stages follow a uniform shape:
 //!
 //! - a constructor taking the operation's configuration plus the `&Device`
 //!   (and `&Queue` only when uploading initial data requires it),
@@ -85,15 +87,15 @@
 //!   scratch buffer,
 //! - `encode(&mut self, device, input, output, scratch, &mut CommandEncoder)`,
 //!   which validates the buffer slices and records every dispatch into the
-//!   caller's encoder. Processors may take one or more scratch slices.
+//!   caller's encoder. Stages may take one or more scratch slices.
 //!
 //! `encode` never mutates the input, so the same input can feed several
-//! processors. Scratch memory is never assumed to be initialized and never
-//! holds meaningful data after a run, so unrelated processors may share it.
+//! stages. Scratch memory is never assumed to be initialized and never
+//! holds meaningful data after a run, so unrelated stages may share it.
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
-//! by the processor and is not part of the `encode` signature.
+//! by the stage and is not part of the `encode` signature.
 //!
-//! Fifteen processors are included. The complex [`Stft`], [`Spectrogram`],
+//! Fifteen stages are included. The complex [`Stft`], [`Spectrogram`],
 //! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering, input
 //! readers, and GPU plumbing. Complex input is accepted as `f32`, `i8`
 //! (normalized by dividing by 128), or `i16` (normalized by dividing by a
@@ -109,7 +111,7 @@
 //! [`RealStft`] and [`RealIstft`] are the real-signal counterparts: the
 //! former turns real samples into natural-order, one-sided complex spectra and
 //! the latter turns one-sided spectra back into real samples, both with
-//! half-length complex transforms while keeping the complex processors'
+//! half-length complex transforms while keeping the complex stages'
 //! framing and overlap behavior.
 //!
 //! [`Resampler`] and [`RealResampler`] change the sample rate of a complex or
@@ -120,7 +122,7 @@
 //! magnitude samples. [`RealGain`] applies first-order automatic gain control
 //! and DC removal to a real stream.
 //!
-//! Four FFT-free processors round out the set: [`RowPowerSum`] reduces each
+//! Four FFT-free stages round out the set: [`RowPowerSum`] reduces each
 //! row of a complex block to its total power, [`SpectrumAverager`] averages
 //! fixed groups of real rows into one row, [`RowQuantiles`] reports adaptive
 //! low and high dB levels for each row of a power spectrum, and [`IqPowerPeak`]
@@ -134,14 +136,14 @@
 pub mod error;
 pub mod fft;
 pub mod kernels;
-pub mod processors;
 pub mod slice;
+pub mod stages;
 
 pub use error::{Error, Result};
 pub use num_complex::Complex;
-pub use processors::{
+pub use slice::{TypedBufferSlice, TypedElement};
+pub use stages::{
     AmDemodulator, FmDemodulator, IqPowerPeak, Istft, RealGain, RealIstft, RealResampler, RealStft,
     ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines,
     SpectrumAverager, Stft,
 };
-pub use slice::{TypedBufferSlice, TypedElement};

@@ -1,4 +1,4 @@
-//! FM demodulator processor.
+//! FM demodulator stage.
 //!
 //! [`FmDemodulator`] converts a stream of complex `f32` baseband samples into
 //! real `f32` samples by differentiating the signal's phase:
@@ -20,7 +20,7 @@
 //! same shape; both are processed as plain raveled (row-major) data, so the
 //! shape is only a length contract.
 //!
-//! The processor keeps one scalar of state, `arg(x[n-1])`, so successive calls
+//! The stage keeps one scalar of state, `arg(x[n-1])`, so successive calls
 //! continue the stream seamlessly. It starts at zero, so the first output uses
 //! a previous phase of zero. Call [`FmDemodulator::reset_state`] to begin a
 //! new stream.
@@ -76,7 +76,7 @@ use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct FmDemodulator {
     /// Ping-pong buffers, each holding one `f32`: `arg(x[n-1])`.
@@ -202,7 +202,7 @@ impl FmDemodulator {
     /// device's maximum storage-buffer binding size.
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
-    /// `device` must be the device this processor was constructed with; it is
+    /// `device` must be the device this stage was constructed with; it is
     /// used only to create the per-call bind groups.
     pub fn encode(
         &mut self,
@@ -384,8 +384,8 @@ mod tests {
             (-0.25, 0.5),
             (1e-7, 1e7),
         ] {
-            crate::processors::shared::validate_wgsl(&demod_shader(omega_e, 1.0 / omega_max));
+            crate::stages::shared::validate_wgsl(&demod_shader(omega_e, 1.0 / omega_max));
         }
-        crate::processors::shared::validate_wgsl(STATE_SHADER);
+        crate::stages::shared::validate_wgsl(STATE_SHADER);
     }
 }

@@ -1,4 +1,4 @@
-//! End-to-end tests for the spectrum averager and row quantile processors.
+//! End-to-end tests for the spectrum averager and row quantile stages.
 //!
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.

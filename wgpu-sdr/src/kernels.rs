@@ -36,7 +36,7 @@
 //! assert!(source.contains("@workgroup_size(64, 1, 1)"));
 //! ```
 //!
-//! The processor layer is the primary API; reach for these kernels when you
+//! The stage layer is the primary API; reach for these kernels when you
 //! need to fuse a new operation into the FFT or to derive a new stage.
 
 use crate::fft::Radix;

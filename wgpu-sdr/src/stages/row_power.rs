@@ -1,4 +1,4 @@
-//! Row power-sum processor.
+//! Row power-sum stage.
 //!
 //! [`RowPowerSum`] collapses a two-dimensional block of complex `f32` samples
 //! to one real value per row: the sum of the per-sample power
@@ -6,7 +6,7 @@
 //!
 //! Input is a typed slice shaped `[rows, width, 1]` and output is a typed
 //! slice of `f32` shaped `[rows, 1, 1]`, so output element `r` is
-//! `sum_{c} |input[r, c]|^2`. The processor is stateless and keeps no scratch
+//! `sum_{c} |input[r, c]|^2`. The stage is stateless and keeps no scratch
 //! memory; it is a single dispatch with one workgroup per row.
 //!
 //! # Example
@@ -54,11 +54,11 @@ use crate::slice::TypedBufferSlice;
 
 use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
-/// A row-wise power-sum processor.
+/// A row-wise power-sum stage.
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct RowPowerSum {
     bind_group_layout: wgpu::BindGroupLayout,
@@ -68,7 +68,7 @@ pub struct RowPowerSum {
 }
 
 impl RowPowerSum {
-    /// Build a row power-sum processor.
+    /// Build a row power-sum stage.
     pub fn new(device: &wgpu::Device) -> Result<Self> {
         let limits = shared::kernel_limits(device)?;
 
@@ -255,6 +255,6 @@ mod tests {
 
     #[test]
     fn generated_shader_validates() {
-        crate::processors::shared::validate_wgsl(&power_shader());
+        crate::stages::shared::validate_wgsl(&power_shader());
     }
 }

@@ -1,4 +1,4 @@
-//! Real-input short-time Fourier transform processor.
+//! Real-input short-time Fourier transform stage.
 //!
 //! [`RealStft`] takes a stream of real `f32` samples, applies 50%-overlap
 //! framing, a periodic Hann window, and `1 / chunk_size` scaling, and emits the
@@ -53,7 +53,7 @@
 //! # Frames and streaming
 //!
 //! Framing and persistent overlap state are identical to [`Stft`](super::Stft):
-//! for `N` input chunks the processor emits `2 * N` frames, the first frame is
+//! for `N` input chunks the stage emits `2 * N` frames, the first frame is
 //! prefixed by silence, and the second half of the last chunk is kept for the
 //! next call. Call [`RealStft::reset_state`] to begin a new stream.
 //!
@@ -70,7 +70,7 @@
 //! The output holds complex `f32` samples. All underlying buffers need
 //! [`STORAGE`](wgpu::BufferUsages::STORAGE) usage. Scratch holds one packed
 //! half-spectrum per frame and is never read before being written, so it may be
-//! shared with other processors.
+//! shared with other stages.
 
 use num_complex::Complex;
 
@@ -81,11 +81,11 @@ use crate::slice::TypedBufferSlice;
 
 use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
-/// A real-input short-time Fourier transform processor.
+/// A real-input short-time Fourier transform stage.
 ///
 /// The input is real `f32`; the output is complex `f32`. See the
 /// [module documentation](self) for the transform and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct RealStft {
     /// Full real frame length `N`.
@@ -131,7 +131,7 @@ fn checked_chunk_size(chunk_size: usize) -> Result<u32> {
 }
 
 impl RealStft {
-    /// Build a real STFT processor.
+    /// Build a real STFT stage.
     ///
     /// `chunk_size` must be a power of two and at least 4.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
@@ -270,7 +270,7 @@ impl RealStft {
     ///
     /// The scratch buffer holds each frame's packed half-spectrum (the result
     /// of the length-`N / 2` FFT). It is always required and is never read
-    /// before being written, so it may be shared with other processors.
+    /// before being written, so it may be shared with other stages.
     pub fn scratch_size(&self, input_chunks: u64) -> u64 {
         input_chunks
             .saturating_mul(2)
@@ -548,11 +548,8 @@ mod tests {
     #[test]
     fn generated_shaders_validate() {
         for frame in [4u32, 8, 16, 32, 64, 128, 1024] {
-            crate::processors::shared::validate_wgsl(&postprocess_shader(frame));
-            crate::processors::shared::validate_wgsl(&shared::real_state_shader(
-                frame,
-                WORKGROUP_SIZE,
-            ));
+            crate::stages::shared::validate_wgsl(&postprocess_shader(frame));
+            crate::stages::shared::validate_wgsl(&shared::real_state_shader(frame, WORKGROUP_SIZE));
         }
     }
 

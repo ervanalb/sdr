@@ -32,12 +32,12 @@ impl TypedElement for f32 {
 /// A [`wgpu::BufferSlice`] of `T` with a three-dimensional shape.
 ///
 /// The shape is `[rows, columns, channels]`; the number of elements is the
-/// product of the three dimensions. Processors document the shape they
+/// product of the three dimensions. Stages document the shape they
 /// expect.
 ///
 /// Construction guarantees that the slice (and therefore its buffer) holds at
 /// least as many bytes as the shape requires; the shape defines the region the
-/// processor uses. Extra bytes at the end of the slice are ignored. Checking a
+/// stage uses. Extra bytes at the end of the slice are ignored. Checking a
 /// slice's shape is therefore sufficient to guarantee a compatible buffer
 /// length.
 ///

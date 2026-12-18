@@ -1,4 +1,4 @@
-//! Short-time Fourier transform processor.
+//! Short-time Fourier transform stage.
 //!
 //! [`Stft`] turns a stream of complex samples into overlapping, windowed,
 //! DC-centered spectra. It is generic over the input sample format: complex
@@ -82,7 +82,7 @@
 //!
 //! The transform processes the input in contiguous *chunks* of `chunk_size`
 //! samples. Chunks overlap by 50%, with the first frame implicitly prefixed by
-//! silence. For `N` input chunks the processor emits exactly `2 * N` output
+//! silence. For `N` input chunks the stage emits exactly `2 * N` output
 //! frames:
 //!
 //! ```text
@@ -95,7 +95,7 @@
 //! next part of the stream continues the overlap rather than restarting from
 //! silence. Call [`Stft::reset_state`] to begin a new stream.
 //!
-//! A processor instance tracks exactly one stream. Interleaving calls for
+//! A stage instance tracks exactly one stream. Interleaving calls for
 //! independent streams on one instance would mix their overlap state, so use
 //! one instance per stream.
 //!
@@ -142,7 +142,7 @@ use crate::slice::{TypedBufferSlice, TypedElement};
 
 use super::shared::{self, COMPLEX_F32_BYTES, InputKind, SHIFTED_STORE_DEFINITION, WORKGROUP_SIZE};
 
-/// A complex short-time Fourier transform processor.
+/// A complex short-time Fourier transform stage.
 ///
 /// `T` is the input scalar type: `f32`, `i8`, or `i16`. Input buffers hold
 /// [`Complex<T>`] samples; output buffers always hold `Complex<f32>`. Use
@@ -151,7 +151,7 @@ use super::shared::{self, COMPLEX_F32_BYTES, InputKind, SHIFTED_STORE_DEFINITION
 ///
 /// See the [module documentation](self) for the transform's definition, an
 /// example, and the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct Stft<T> {
     chunk_size: u32,
@@ -289,7 +289,7 @@ impl<T> Stft<T> {
     ///
     /// A single-stage plan (chunk sizes 2 and 4) needs no scratch and returns
     /// zero. Scratch is used only as inter-stage storage and never holds
-    /// meaningful data after a run, so it may be shared with other processors.
+    /// meaningful data after a run, so it may be shared with other stages.
     pub fn scratch_size(&self, input_chunks: u64) -> u64 {
         if self.stages.len() <= 1 {
             0
@@ -309,7 +309,7 @@ impl<T> Stft<T> {
 
     /// Record the STFT into `encoder`.
     ///
-    /// `input` is a typed slice of complex samples in the processor's input
+    /// `input` is a typed slice of complex samples in the stage's input
     /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
     /// complex `f32` samples, shaped `[2 * chunks, chunk_size, 1]` (see the
     /// [module documentation](self) for the frame layout). `scratch` is a raw
@@ -331,7 +331,7 @@ impl<T> Stft<T> {
     /// dispatch's `y` dimension; split longer inputs into several calls.
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
-    /// `device` must be the device this processor was constructed with; it is
+    /// `device` must be the device this stage was constructed with; it is
     /// used only to create the per-call bind groups and is not retained.
     pub fn encode(
         &mut self,
@@ -526,7 +526,7 @@ impl<T> Stft<T> {
 }
 
 impl Stft<f32> {
-    /// Build an STFT processor for complex `f32` input.
+    /// Build an STFT stage for complex `f32` input.
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
@@ -535,7 +535,7 @@ impl Stft<f32> {
 }
 
 impl Stft<i8> {
-    /// Build an STFT processor for complex `i8` input.
+    /// Build an STFT stage for complex `i8` input.
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
@@ -544,7 +544,7 @@ impl Stft<i8> {
 }
 
 impl Stft<i16> {
-    /// Build an STFT processor for complex `i16` input.
+    /// Build an STFT stage for complex `i16` input.
     ///
     /// Each sample component is converted to `f32` and divided by `full_scale`.
     /// `full_scale` must be finite and greater than zero. `chunk_size` must be
@@ -591,11 +591,11 @@ mod tests {
 
             for (index, stage) in plan.stages().iter().enumerate() {
                 for input in [shared::F32_INPUT, shared::I8_INPUT, i16_inputs[0]] {
-                    crate::processors::shared::validate_wgsl(&stft_stage(
+                    crate::stages::shared::validate_wgsl(&stft_stage(
                         chunk, index, count, stage, input,
                     ));
                 }
-                crate::processors::shared::validate_wgsl(&stft_stage(
+                crate::stages::shared::validate_wgsl(&stft_stage(
                     chunk,
                     index,
                     count,
@@ -604,13 +604,13 @@ mod tests {
                 ));
             }
             for input in [shared::F32_INPUT, shared::I8_INPUT, i16_inputs[0]] {
-                crate::processors::shared::validate_wgsl(&shared::state_shader(
+                crate::stages::shared::validate_wgsl(&shared::state_shader(
                     chunk,
                     WORKGROUP_SIZE,
                     input,
                 ));
             }
-            crate::processors::shared::validate_wgsl(&shared::state_shader(
+            crate::stages::shared::validate_wgsl(&shared::state_shader(
                 chunk,
                 WORKGROUP_SIZE,
                 i16_inputs[1],

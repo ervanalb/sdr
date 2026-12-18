@@ -1,4 +1,4 @@
-//! AM demodulator processor.
+//! AM demodulator stage.
 //!
 //! [`AmDemodulator`] converts a stream of complex `f32` baseband samples into
 //! real `f32` samples by taking the complex magnitude:
@@ -8,7 +8,7 @@
 //! ```
 //!
 //! Unlike an FM discriminator, magnitude demodulation does not differentiate
-//! phase, so the processor is stateless and every output depends only on its
+//! phase, so the stage is stateless and every output depends only on its
 //! matching input sample. Apply any desired amplitude scaling with a separate
 //! gain stage.
 //!
@@ -69,7 +69,7 @@ use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 ///
 /// See the [module documentation](self) for the definition, an example, and
 /// the buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct AmDemodulator {
     bind_layout: wgpu::BindGroupLayout,
@@ -130,7 +130,7 @@ impl AmDemodulator {
     /// device's maximum storage-buffer binding size.
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
-    /// `device` must be the device this processor was constructed with; it is
+    /// `device` must be the device this stage was constructed with; it is
     /// used only to create the per-call bind group.
     pub fn encode(
         &mut self,
@@ -250,6 +250,6 @@ mod tests {
 
     #[test]
     fn generated_shaders_validate() {
-        crate::processors::shared::validate_wgsl(&demod_shader());
+        crate::stages::shared::validate_wgsl(&demod_shader());
     }
 }

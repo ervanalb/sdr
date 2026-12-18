@@ -20,11 +20,11 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
 fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let mut processor = ReassignedSpectrogram::<f32>::new(device, chunk).expect("new");
+    let mut stage = ReassignedSpectrogram::<f32>::new(device, chunk).expect("new");
     check_reassigned(
         device,
         queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -35,11 +35,11 @@ fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: us
 fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = i8_samples(chunks * chunk * 2);
     let stream = stream_i8(&samples);
-    let mut processor = ReassignedSpectrogram::<i8>::new(device, chunk).expect("new");
+    let mut stage = ReassignedSpectrogram::<i8>::new(device, chunk).expect("new");
     check_reassigned(
         device,
         queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -56,11 +56,11 @@ fn i16_case(
 ) {
     let samples = i16_samples(chunks * chunk * 2);
     let stream = stream_i16(&samples, full_scale);
-    let mut processor = ReassignedSpectrogram::<i16>::new(device, chunk, full_scale).expect("new");
+    let mut stage = ReassignedSpectrogram::<i16>::new(device, chunk, full_scale).expect("new");
     check_reassigned(
         device,
         queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -72,7 +72,7 @@ fn i16_case(
 fn run<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut ReassignedSpectrogram<T>,
+    stage: &mut ReassignedSpectrogram<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
@@ -80,27 +80,27 @@ fn run<T>(
 where
     Complex<T>: TypedElement,
 {
-    let input_size = chunks as u64 * processor.chunk_bytes();
+    let input_size = chunks as u64 * stage.chunk_bytes();
     assert_eq!(samples.len() as u64, input_size);
     let input = storage_buffer(device, input_size, "input");
     queue.write_buffer(&input, 0, samples);
 
     let output = storage_buffer(
         device,
-        processor.output_size(chunks as u64),
+        stage.output_size(chunks as u64),
         "reassigned output",
     );
     let scratch = reassigned_scratch(
         device,
-        processor.scratch_size(chunks as u64),
-        processor.cell_scratch_size(chunks as u64),
+        stage.scratch_size(chunks as u64),
+        stage.cell_scratch_size(chunks as u64),
         "reassigned scratch",
     );
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("reassigned"),
     });
-    processor
+    stage
         .encode(
             device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
@@ -163,11 +163,11 @@ fn tone_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: u
         samples.push(phase.sin() as f32);
     }
 
-    let mut processor = ReassignedSpectrogram::<f32>::new(device, chunk).unwrap();
+    let mut stage = ReassignedSpectrogram::<f32>::new(device, chunk).unwrap();
     let points = run(
         device,
         queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -224,11 +224,11 @@ fn reassigned_uses_and_preserves_overlap_state_across_calls() {
 
     let f32_samples = f32_samples(chunks * chunk * 2);
     let f32_stream = stream_f32(&f32_samples);
-    let mut f32_processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut f32_stage = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &mut f32_processor,
+        &mut f32_stage,
         bytemuck::cast_slice(&f32_samples).to_vec(),
         &f32_stream,
         (chunk, chunks, split),
@@ -236,11 +236,11 @@ fn reassigned_uses_and_preserves_overlap_state_across_calls() {
 
     let i8_samples = i8_samples(chunks * chunk * 2);
     let i8_stream = stream_i8(&i8_samples);
-    let mut i8_processor = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
+    let mut i8_stage = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &mut i8_processor,
+        &mut i8_stage,
         bytemuck::cast_slice(&i8_samples).to_vec(),
         &i8_stream,
         (chunk, chunks, split),
@@ -250,7 +250,7 @@ fn reassigned_uses_and_preserves_overlap_state_across_calls() {
 fn state_continuation<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut ReassignedSpectrogram<T>,
+    stage: &mut ReassignedSpectrogram<T>,
     all_bytes: Vec<u8>,
     stream: &[(f64, f64)],
     dims: (usize, usize, usize),
@@ -258,22 +258,22 @@ fn state_continuation<T>(
     Complex<T>: TypedElement,
 {
     let (chunk, chunks, split) = dims;
-    let chunk_bytes = processor.chunk_bytes();
+    let chunk_bytes = stage.chunk_bytes();
     let input = storage_buffer(device, all_bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &all_bytes);
 
     let mut part = |start: usize, count: usize| {
-        let output = storage_buffer(device, processor.output_size(count as u64), "part output");
+        let output = storage_buffer(device, stage.output_size(count as u64), "part output");
         let scratch = reassigned_scratch(
             device,
-            processor.scratch_size(count as u64),
-            processor.cell_scratch_size(count as u64),
+            stage.scratch_size(count as u64),
+            stage.cell_scratch_size(count as u64),
             "part scratch",
         );
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("reassigned part"),
         });
-        processor
+        stage
             .encode(
                 device,
                 TypedBufferSlice::new(
@@ -385,18 +385,18 @@ fn reassigned_reset_state_starts_a_new_stream() {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
 
-    let mut processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut stage = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     let input = storage_buffer(
         &device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
         "input",
     );
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
-    let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
+    let output = storage_buffer(&device, stage.output_size(chunks as u64), "output");
     let scratch = reassigned_scratch(
         &device,
-        processor.scratch_size(chunks as u64),
-        processor.cell_scratch_size(chunks as u64),
+        stage.scratch_size(chunks as u64),
+        stage.cell_scratch_size(chunks as u64),
         "scratch",
     );
 
@@ -406,9 +406,9 @@ fn reassigned_reset_state_starts_a_new_stream() {
             label: Some("reassigned reset state"),
         });
         if reset {
-            processor.reset_state(&mut encoder);
+            stage.reset_state(&mut encoder);
         }
-        processor
+        stage
             .encode(
                 &device,
                 TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
@@ -439,21 +439,21 @@ fn reassigned_does_not_mutate_the_input() {
     let samples = i8_samples(chunks * chunk * 2);
     let bytes = bytemuck::cast_slice(&samples).to_vec();
 
-    let mut processor = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
+    let mut stage = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
     let input = storage_buffer(&device, bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &bytes);
-    let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
+    let output = storage_buffer(&device, stage.output_size(chunks as u64), "output");
     let scratch = reassigned_scratch(
         &device,
-        processor.scratch_size(chunks as u64),
-        processor.cell_scratch_size(chunks as u64),
+        stage.scratch_size(chunks as u64),
+        stage.cell_scratch_size(chunks as u64),
         "scratch",
     );
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("reassigned input immutability"),
     });
-    processor
+    stage
         .encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
@@ -490,11 +490,11 @@ fn reassigned_validates_slices() {
             "unexpected error for full_scale {bad}: {error}"
         );
     }
-    let mut processor = ReassignedSpectrogram::<f32>::new(&device, 64).unwrap();
-    let chunk_bytes = processor.chunk_bytes();
-    let output_size = processor.output_size(1);
-    let spectrum_size = processor.scratch_size(1);
-    let cell_size = processor.cell_scratch_size(1);
+    let mut stage = ReassignedSpectrogram::<f32>::new(&device, 64).unwrap();
+    let chunk_bytes = stage.chunk_bytes();
+    let output_size = stage.output_size(1);
+    let spectrum_size = stage.scratch_size(1);
+    let cell_size = stage.cell_scratch_size(1);
 
     let input = storage_buffer(&device, chunk_bytes, "input");
     // Two extra bytes let the misalignment check use the same buffer.
@@ -510,7 +510,7 @@ fn reassigned_validates_slices() {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
-        processor.encode(&device, input, output, scratch, &mut encoder)
+        stage.encode(&device, input, output, scratch, &mut encoder)
     };
 
     let shape_mismatch =
@@ -521,7 +521,7 @@ fn reassigned_validates_slices() {
         "unexpected error: {shape_mismatch}"
     );
 
-    // A one-dimensional view has the wrong shape for the processor.
+    // A one-dimensional view has the wrong shape for the stage.
     let err = encode(
         TypedBufferSlice::new(input.slice(..), [chunk_bytes / 8, 1, 1]).unwrap(),
         TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
@@ -653,11 +653,11 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
         let mut samples = vec![0.0f32; chunks * chunk * 2];
         samples[position * 2] = 1.0;
 
-        let mut processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+        let mut stage = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
         let points = run(
             &device,
             &queue,
-            &mut processor,
+            &mut stage,
             chunk,
             chunks,
             bytemuck::cast_slice(&samples),
@@ -679,7 +679,7 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
 }
 
 /// The power entry is defined to be the squared magnitude of the STFT output,
-/// so the two processors must agree on it.
+/// so the two stages must agree on it.
 #[test]
 fn reassigned_power_matches_stft() {
     let Some((device, queue)) = setup() else {
@@ -718,11 +718,11 @@ fn reassigned_power_matches_stft() {
 
     let spectra: Vec<f32> = bytemuck::cast_slice(&read(&device, &queue, &stft_output)).to_vec();
 
-    let mut processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut stage = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     let points = run(
         &device,
         &queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -758,11 +758,11 @@ fn reassigned_confidence_exceeds_base_rate_on_a_tone() {
         samples.push(phase.sin() as f32);
     }
 
-    let mut processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut stage = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     let points = run(
         &device,
         &queue,
-        &mut processor,
+        &mut stage,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),

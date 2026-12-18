@@ -1,4 +1,4 @@
-//! Real-output inverse STFT processor.
+//! Real-output inverse STFT stage.
 //!
 //! [`RealIstft`] turns one-sided complex spectra (typically the output of
 //! [`RealStft`](super::RealStft)) into real `f32` time samples: it selects a bin
@@ -110,10 +110,10 @@ use crate::slice::TypedBufferSlice;
 
 use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 
-/// A complex-to-real inverse STFT processor.
+/// A complex-to-real inverse STFT stage.
 ///
 /// See the [module documentation](self) for the transform and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct RealIstft {
     /// First bin after the selected range (`start_bin + n_bins`).
@@ -172,7 +172,7 @@ fn flips_odd_rows(start_bin: u32, left_pad: u32) -> bool {
 }
 
 impl RealIstft {
-    /// Build a real inverse STFT processor.
+    /// Build a real inverse STFT stage.
     ///
     /// `start_bin` and `n_bins` select a contiguous, non-wrapping range of
     /// bins from the input's one-sided, natural-order spectrum (`0` is DC).
@@ -459,7 +459,7 @@ impl RealIstft {
     /// [`encode`](Self::encode) takes two such buffers. Each holds one
     /// Bluestein working array of `padded_fft_length` complex samples per input
     /// row. Both are zero for zero rows and may be shared with other
-    /// processors.
+    /// stages.
     pub fn scratch_size(&self, input_rows: u64) -> u64 {
         input_rows
             .saturating_mul(u64::from(self.padded_fft_length))
@@ -1026,24 +1026,24 @@ mod tests {
             let plan = BluesteinPlan::new(half as usize, FftDirection::Inverse).unwrap();
             let padded = plan.m();
             let left = half / 2;
-            crate::processors::shared::validate_wgsl(&prepare_shader(
+            crate::stages::shared::validate_wgsl(&prepare_shader(
                 one_sided as u32,
                 padded,
                 left,
                 1,
                 3,
             ));
-            crate::processors::shared::validate_wgsl(&pack_shader(half, padded));
-            crate::processors::shared::validate_wgsl(&postprocess_shader(k, half, padded, false));
-            crate::processors::shared::validate_wgsl(&postprocess_shader(k, half, padded, true));
-            crate::processors::shared::validate_wgsl(&overlap_shader(k));
-            crate::processors::shared::validate_wgsl(&shared::bluestein_multiply_shader(
+            crate::stages::shared::validate_wgsl(&pack_shader(half, padded));
+            crate::stages::shared::validate_wgsl(&postprocess_shader(k, half, padded, false));
+            crate::stages::shared::validate_wgsl(&postprocess_shader(k, half, padded, true));
+            crate::stages::shared::validate_wgsl(&overlap_shader(k));
+            crate::stages::shared::validate_wgsl(&shared::bluestein_multiply_shader(
                 padded,
                 WORKGROUP_SIZE,
             ));
 
             for stage in plan.fft_plan().stages() {
-                crate::processors::shared::validate_wgsl(&crate::kernels::render_plain_stage(
+                crate::stages::shared::validate_wgsl(&crate::kernels::render_plain_stage(
                     stage.radix,
                     padded,
                     WORKGROUP_SIZE,

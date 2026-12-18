@@ -1,4 +1,4 @@
-//! Row quantile processor.
+//! Row quantile stage.
 //!
 //! [`RowQuantiles`] reduces each row of real `f32` power values to two
 //! adaptive display levels: the low and high quantiles of the row's power,
@@ -53,7 +53,7 @@
 //! | output | `[rows, 2, 1]`     | `rows * 2 * 4`     |
 //!
 //! Output element `0` of each row is the low quantile in dB; element `1` is
-//! the high quantile. The input is never modified. The processor is stateless.
+//! the high quantile. The input is never modified. The stage is stateless.
 
 use crate::error::{Error, Result};
 use crate::slice::TypedBufferSlice;
@@ -67,7 +67,7 @@ const BINS: u32 = WORKGROUP_SIZE;
 ///
 /// See the [module documentation](self) for the algorithm, an example, and the
 /// buffer contract, and the
-/// [processor conventions](crate::processors) for the shared API shape.
+/// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug, Clone)]
 pub struct RowQuantiles {
     low_quantile: f32,
@@ -396,7 +396,7 @@ mod tests {
             (0.0, 1.0, -120.0, 10.0),
             (0.25, 0.75, -200.0, -50.0),
         ] {
-            crate::processors::shared::validate_wgsl(&quantile_shader(low, high, floor, ceiling));
+            crate::stages::shared::validate_wgsl(&quantile_shader(low, high, floor, ceiling));
         }
     }
 }
