@@ -14,9 +14,8 @@ single crate.
     `sdr-headless`, and the `fm_bench.rs` development helper.
 - `docs/mcp.md` — the MCP tool reference and the GUI-to-tool coverage matrix.
 - `docs/gpu-dsp.md` — the GPU DSP stage API guide and examples.
-- `LICENSE-APACHE` and `LICENSE-MIT` — the dual licenses for the GPU DSP code,
-  developed in the separate
-  [`ervanalb/wgpu-sdr`](https://github.com/ervanalb/wgpu-sdr) repository.
+- `LICENSE-APACHE` and `LICENSE-MIT` — the crate's dual licenses, Apache-2.0 or
+  MIT at your option.
 
 ## Feature flags
 
