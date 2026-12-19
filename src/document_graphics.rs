@@ -357,7 +357,7 @@ fn head_bar_is_interactive(is_selected: bool, is_hovered: bool, is_being_dragged
 /// The head bar is a separate widget registered above the body, so while the
 /// pointer rests on the bar egui reports the bar as hovered and the body is
 /// no longer hovered. Feeding the bar's own hover back into the hover set
-/// keeps [`head_bar_is_interactive`] true on every frame instead of letting
+/// keeps `head_bar_is_interactive` true on every frame instead of letting
 /// the bar alternate between registered and unregistered.
 pub fn clip_keeps_hover(
     body_hovered: bool,
@@ -380,8 +380,8 @@ impl StaticResources {
     /// The GUI calls this once per frame so resources are released even when
     /// the document draws no waterfall callback at all (last clip deleted,
     /// File > New, or opening a document with no clips). Relying on
-    /// [`CallbackTrait::prepare`] alone left every previous canvas alive
-    /// because an empty document never creates a callback.
+    /// [`egui_wgpu::CallbackTrait::prepare`] alone left every previous canvas
+    /// alive because an empty document never creates a callback.
     pub fn begin_frame(&mut self, frame: u64) {
         self.instances
             .retain(|_, resources| canvas_still_used(resources.last_used_frame, frame));
