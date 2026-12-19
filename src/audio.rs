@@ -2,12 +2,11 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(feature = "audio")]
 use std::fmt;
+use std::sync::Arc;
 #[cfg(feature = "audio")]
 use std::sync::Mutex;
-use std::sync::{
-    Arc,
-    mpsc::{self, Receiver, Sender, TryRecvError},
-};
+#[cfg(any(feature = "audio", test))]
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 pub const SAMPLE_RATE: f64 = 48000.;
 
@@ -46,11 +45,13 @@ pub struct AudioBuffer {
 ///
 /// The data is shared with the transmission history, so starting a buffer is
 /// a refcount bump rather than a copy.
+#[cfg(any(feature = "audio", test))]
 struct PlaybackInput {
     data: Arc<[f32]>,
     pos: usize,
 }
 
+#[cfg(any(feature = "audio", test))]
 impl PlaybackInput {
     fn new() -> Self {
         Self {
@@ -79,6 +80,7 @@ impl PlaybackInput {
     }
 }
 
+#[cfg(any(feature = "audio", test))]
 enum AudioResponse {
     Played(isize),
     Underrun,
@@ -90,6 +92,7 @@ enum AudioResponse {
 /// rest of the callback and return instead of panicking on the audio thread.
 /// A disconnected response channel means the owner is gone, so reporting is
 /// skipped but already-queued audio is still played out.
+#[cfg(any(feature = "audio", test))]
 fn service_output(
     mut out_data: &mut [f32],
     in_data: &mut PlaybackInput,

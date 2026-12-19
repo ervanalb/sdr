@@ -60,7 +60,7 @@ required-features = ["app"]
 [[test]]
 name = "headless_mcp_stdio"
 path = "tests/headless_mcp_stdio.rs"
-required-features = ["mcp", "hardware"]
+required-features = ["mcp", "hardware", "cli"]
 
 [dependencies]
 soapysdr = { version = "0.4.5", optional = true }
@@ -88,13 +88,12 @@ egui_plot = { version = "0.39.0", optional = true }
 hound = { version = "3.5", optional = true }
 cpal = { version = "0.17", optional = true }
 dirs = { version = "5.0", optional = true }
-# Headless wgpu initialization uses a synchronous block_on; the cli feature
-# enables it for binaries as well as tests.
+# Synchronous block_on for GPU initialization in the native binaries.
 pollster = { version = "1.0", optional = true }
 # SIGINT/SIGTERM handling for headless clean shutdown. The `termination`
 # feature extends the default SIGINT handler to SIGTERM (and SIGHUP).
 ctrlc = { version = "3.5", features = ["termination"], optional = true }
-# PNG encoding for headless spectrogram renders; already present in Cargo.lock.
+# PNG encoding for headless spectrogram renders.
 png = { version = "0.18", optional = true }
 # Reading the system clipboard for Edit > Paste when a text field is focused.
 # The GUI's normal keyboard paste goes through egui-winit; this covers the menu.

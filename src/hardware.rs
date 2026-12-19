@@ -1,23 +1,35 @@
+#[cfg(feature = "hardware")]
 use crate::id_factory::IdFactory;
 use chrono::{DateTime, Utc};
+#[cfg(feature = "hardware")]
 use log::{info, warn};
 use num_complex::Complex;
 #[cfg(feature = "hardware")]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+#[cfg(feature = "hardware")]
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+#[cfg(feature = "hardware")]
+use std::sync::Mutex;
+#[cfg(feature = "hardware")]
+use std::sync::Weak;
 #[cfg(feature = "hardware")]
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, Weak};
 #[cfg(feature = "hardware")]
 use std::thread::{JoinHandle, spawn};
 #[cfg(feature = "hardware")]
 use std::{mem, thread};
 
+#[cfg(feature = "hardware")]
 const STREAM_MESSAGE_CAPACITY: usize = 1024;
+#[cfg(feature = "hardware")]
 const CONTROL_MESSAGE_CAPACITY: usize = 64;
+#[cfg(feature = "hardware")]
 const STREAM_READ_TIMEOUT: f64 = 1.;
 /// Period of one hardware capture chunk in seconds (200 chunks per second).
 pub const STREAM_CHUNK_PERIOD: f64 = 0.005;
+#[cfg(feature = "hardware")]
 const SHUTDOWN_POLLING_PERIOD: f64 = 0.01;
 
 /// Shared slot for the most recent hardware failure.
@@ -43,7 +55,9 @@ fn report_error(sink: &ErrorSink, message: impl Into<String>) {
 pub type StreamId = usize;
 pub type HardwareDeviceId = String;
 
+#[cfg(feature = "hardware")]
 type Canary = Arc<()>;
+#[cfg(feature = "hardware")]
 type WeakCanary = Weak<()>;
 
 // DESCRIPTORS //
