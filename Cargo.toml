@@ -3,6 +3,7 @@ name = "sdr"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+default-run = "sdr-gui"
 
 [features]
 default = ["app", "ui", "mcp", "hardware", "cli"]
@@ -49,6 +50,11 @@ path = "src/bin/headless.rs"
 required-features = ["mcp", "hardware", "cli"]
 
 [[bin]]
+name = "sdr-cli"
+path = "src/bin/cli.rs"
+required-features = ["hardware", "cli"]
+
+[[bin]]
 name = "fm_bench"
 path = "src/bin/fm_bench.rs"
 required-features = ["cli"]
@@ -62,6 +68,11 @@ required-features = ["app"]
 name = "headless_mcp_stdio"
 path = "tests/headless_mcp_stdio.rs"
 required-features = ["mcp", "hardware", "cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["hardware", "cli"]
 
 [dependencies]
 soapysdr = { version = "0.4.5", optional = true }

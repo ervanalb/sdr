@@ -1,9 +1,9 @@
 //! End-to-end MCP stdio tests for `sdr-headless`.
 //!
-//! Each test spawns the real binary with `--mcp stdio --source synthetic` and
-//! drives it over newline-delimited JSON-RPC. No radio hardware is needed; the
-//! PNG render and processor wait steps skip their success assertions when the
-//! host has no GPU adapter, but the server must still answer with a structured
+//! Each test spawns the real binary with `--source synthetic` and drives it
+//! over newline-delimited JSON-RPC. No radio hardware is needed; the PNG
+//! render and processor wait steps skip their success assertions when the host
+//! has no GPU adapter, but the server must still answer with a structured
 //! `unavailable` error rather than hanging.
 
 use serde_json::{Value, json};
@@ -97,7 +97,7 @@ impl Headless {
         // the developer's real configuration.
         let config_dir = unique_dir("config");
         let mut child = Command::new(env!("CARGO_BIN_EXE_sdr-headless"))
-            .args(["--mcp", "stdio", "--source", "synthetic"])
+            .args(["--source", "synthetic"])
             .env("XDG_CONFIG_HOME", &config_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

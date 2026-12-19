@@ -613,7 +613,8 @@ impl SyntheticSource {
     }
 
     /// A source whose chunks track wall-clock time. Used by the recording
-    /// duration tests and by `sdr-headless --source synthetic --record-seconds`.
+    /// duration tests and by `sdr-cli --source synthetic` when a `record-for`
+    /// command is present.
     pub fn realtime() -> Self {
         let chunk_size = (Self::SAMPLE_RATE * Self::REALTIME_CHUNK_PERIOD).round() as usize;
         Self::with_chunk_size(chunk_size, true)

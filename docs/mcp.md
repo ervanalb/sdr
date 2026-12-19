@@ -5,10 +5,11 @@ for how each GUI action is exposed to an agent. It accompanies tickets 0015
 (core/headless/basic tools), 0016 (jobs and time-based tools), 0017/0081
 (offscreen PNG rendering), and 0018 (coverage and stdio integration tests).
 
-Both `sdr-headless --mcp stdio` and `sdr-gui --mcp stdio` serve the same tools
-over newline-delimited JSON-RPC 2.0 on stdio. Headless mode has no window and
-does no spectrogram work while idle; spectrograms are computed only for an
-explicit `spectrogram_render_png` call (or by the GUI while it is drawing).
+`sdr-headless` (MCP over stdio on startup) and `sdr-gui --mcp stdio` serve the
+same tools over newline-delimited JSON-RPC 2.0 on stdio. Headless mode has no
+window and does no spectrogram work while idle; spectrograms are computed only
+for an explicit `spectrogram_render_png` call (or by the GUI while it is
+drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 
 ## Conventions
 
