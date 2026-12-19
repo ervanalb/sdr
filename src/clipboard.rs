@@ -185,13 +185,19 @@ mod tests {
         }
     }
 
-    fn clip(name: &str, reference_time: f64, seed: u64) -> Clip {
+    fn clip(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        name: &str,
+        reference_time: f64,
+        seed: u64,
+    ) -> Clip {
         let mut chunks = ChunkedDeque::new();
         let samples = (0..4)
             .map(|index| Complex::new((seed + index) as f32, 0.0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        chunks.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+        chunks.push_back(Chunk::upload(device, queue, &RawIqSamples::CF32(samples)));
         Clip {
             descriptor: descriptor(name, reference_time),
             chunks,
@@ -213,7 +219,14 @@ mod tests {
 
     #[test]
     fn copy_and_paste_allocates_new_ids_and_preserves_relative_timing() {
-        let mut document = document_with(&[clip("first", 1.0, 1), clip("second", 3.0, 2)]);
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping clipboard test");
+            return;
+        };
+        let mut document = document_with(&[
+            clip(&device, &queue, "first", 1.0, 1),
+            clip(&device, &queue, "second", 3.0, 2),
+        ]);
         let mut clipboard = ClipClipboard::new();
         let copied = clipboard.copy(&document.document, &BTreeSet::from([0, 1]));
         assert_eq!(copied, vec![0, 1]);
@@ -233,19 +246,27 @@ mod tests {
             "second"
         );
         // Chunk data is shared with the snapshot rather than duplicated.
-        assert!(std::ptr::eq(
-            document.document.clips[&0].chunks.get(0).unwrap().as_ref(),
+        assert_eq!(
+            document.document.clips[&0]
+                .chunks
+                .get(0)
+                .unwrap()
+                .allocation_id(),
             document.document.clips[&pasted[0]]
                 .chunks
                 .get(0)
                 .unwrap()
-                .as_ref()
-        ));
+                .allocation_id()
+        );
     }
 
     #[test]
     fn pasting_an_empty_clipboard_or_invalid_time_is_a_noop() {
-        let mut document = document_with(&[clip("first", 1.0, 1)]);
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping clipboard test");
+            return;
+        };
+        let mut document = document_with(&[clip(&device, &queue, "first", 1.0, 1)]);
         let clipboard = ClipClipboard::new();
         assert!(clipboard.paste(&mut document, 5.0).is_empty());
         assert_eq!(document.document.clips.len(), 1);
@@ -255,7 +276,11 @@ mod tests {
 
     #[test]
     fn copy_ignores_missing_ids_and_empty_copy_keeps_previous_payload() {
-        let document = document_with(&[clip("first", 1.0, 1)]);
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping clipboard test");
+            return;
+        };
+        let document = document_with(&[clip(&device, &queue, "first", 1.0, 1)]);
         let mut clipboard = ClipClipboard::new();
         assert!(
             clipboard
@@ -286,7 +311,14 @@ mod tests {
 
     #[test]
     fn cut_skips_active_clips_and_leaves_them_selected() {
-        let mut document = document_with(&[clip("active", 0.0, 1), clip("inactive", 5.0, 2)]);
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping clipboard test");
+            return;
+        };
+        let mut document = document_with(&[
+            clip(&device, &queue, "active", 0.0, 1),
+            clip(&device, &queue, "inactive", 5.0, 2),
+        ]);
         document.active_clips.insert(0);
         let mut clipboard = ClipClipboard::new();
         let mut selection = BTreeSet::from([0, 1]);
@@ -301,7 +333,11 @@ mod tests {
 
     #[test]
     fn cut_with_no_inactive_selection_is_a_noop() {
-        let mut document = document_with(&[clip("active", 0.0, 1)]);
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping clipboard test");
+            return;
+        };
+        let mut document = document_with(&[clip(&device, &queue, "active", 0.0, 1)]);
         document.active_clips.insert(0);
         let mut clipboard = ClipClipboard::new();
         let mut selection = BTreeSet::from([0]);

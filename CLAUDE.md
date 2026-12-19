@@ -165,7 +165,15 @@ unchanged clips.
 
 - Chunks live in `ChunkedDeque<Chunk>` (`src/chunked_deque.rs`): fixed 256-slot
   arrays addressed by logical `isize` indices. `ClipDescriptor.chunk_size`
-  (hardware samples per chunk) is unrelated to that internal 256.
+  (hardware samples per chunk) is unrelated to that internal 256. Each `Chunk`
+  wraps an `Arc` holding a wgpu storage buffer with native-format IQ samples;
+  clip samples are stored in VRAM exclusively. Hardware chunks are uploaded
+  once when captured, loaded documents are uploaded once per stored chunk, and
+  saving downloads each unique chunk once. All processing reads the buffers on
+  the GPU (batch assembly, conversion, in-place edits, meter, and PNG export
+  copy from them GPU-to-GPU); `src/gpu_ops.rs` holds the copy, format-
+  conversion, and spectrum-edit kernels. Runtime documents are converted to a
+  serializable mirror only at save/load boundaries.
 - Clip, processor, and recording IDs are document-scoped monotonic `usize` IDs;
   the document loader rejects IDs above 2^24. Hardware receive-stream IDs
   (`StreamId`) come from the hardware source. A recording is live based on an
@@ -190,6 +198,13 @@ constructor) comes from one macro table in `src/processor/mod.rs`. Instances
 are recreated when `specific_parameters`, `associated_clip`, `start_time`, or
 `end_time` change; name and enabled changes keep state. A disabled processor
 has no instance and never reports idle.
+
+Clip conversion and in-place Zero/Noise region edits (`src/clip_convert.rs`)
+run entirely on the GPU: input batches are copied from stored chunk buffers,
+the spectrum mask or output sample-format conversion is a GPU kernel, and
+results are written directly into new or copied chunk buffers without host
+readbacks. Analysis batch streams (`src/clip_pipeline.rs`) assemble each
+batch directly from the clip's GPU chunks.
 
 The demodulation chain (`src/processor/demod.rs`, configured by parameter
 types in `fm.rs` and `am.rs`) is STFT → per-channel work → ISTFT / resample.

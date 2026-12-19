@@ -41,6 +41,17 @@ fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
 
+fn gpu_available(config_dir: &PathBuf) -> bool {
+    let output = run_cli(&args(&["--source", "synthetic", "app-status"]), config_dir);
+    let Ok(lines) = String::from_utf8(output.stdout.clone()) else {
+        return false;
+    };
+    lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|value| value["analysis"]["status"] == "running")
+}
+
 #[test]
 fn commands_execute_in_argument_order() {
     let config_dir = unique_dir("order");
@@ -87,6 +98,11 @@ fn commands_execute_in_argument_order() {
 #[test]
 fn records_saves_and_lists_clips_in_order() {
     let config_dir = unique_dir("record");
+    if !gpu_available(&config_dir) {
+        eprintln!("no GPU adapter, skipping sdr-cli record test");
+        let _ = std::fs::remove_dir_all(&config_dir);
+        return;
+    }
     let document_path = config_dir.join("capture.sdr");
     let output = run_cli(
         &args(&[

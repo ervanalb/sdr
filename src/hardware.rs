@@ -146,7 +146,7 @@ impl IqSampleFormat {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum RawIqSamples {
     CS8(Box<[Complex<i8>]>),
     CF32(Box<[Complex<f32>]>),

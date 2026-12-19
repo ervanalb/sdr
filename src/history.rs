@@ -258,10 +258,16 @@ mod tests {
         use num_complex::Complex;
         use std::sync::Arc;
 
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping history memory test");
+            return;
+        };
         let make_chunk = |value: f32| {
-            Chunk::new(RawIqSamples::CF32(
-                vec![Complex::new(value, 0.0); 4].into_boxed_slice(),
-            ))
+            Chunk::upload(
+                &device,
+                &queue,
+                &RawIqSamples::CF32(vec![Complex::new(value, 0.0); 4].into_boxed_slice()),
+            )
         };
         let make_clip = |name: &str, chunks: &[Chunk]| {
             let mut deque = ChunkedDeque::new();

@@ -46,6 +46,8 @@ pub mod fm_perf;
 #[cfg(feature = "app")]
 pub mod format;
 #[cfg(feature = "app")]
+pub(crate) mod gpu_ops;
+#[cfg(feature = "app")]
 pub mod hardware;
 #[cfg(feature = "app")]
 pub mod history;
@@ -85,6 +87,31 @@ pub mod waterfall_renderer;
 #[cfg(feature = "app")]
 pub static SPECTROGRAM_PROCESS_CALLS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Shared test device for unit tests that need to upload clip chunks.
+#[cfg(all(test, feature = "app"))]
+pub(crate) mod test_gpu {
+    use std::sync::OnceLock;
+
+    pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        static GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+        GPU.get_or_init(|| {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("sdr unit test device"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .clone()
+    }
+}
 
 pub mod error;
 pub mod fft;

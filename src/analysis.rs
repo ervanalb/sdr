@@ -981,7 +981,7 @@ mod tests {
         Some((device, queue))
     }
 
-    fn test_document() -> Document {
+    fn test_document(device: &wgpu::Device, queue: &wgpu::Queue) -> Document {
         let descriptor = ClipDescriptor {
             name: "Clip".into(),
             frequency: 100e6,
@@ -998,9 +998,12 @@ mod tests {
                     let n = chunk_index * descriptor.chunk_size + index;
                     Complex::new(n as f32 * 0.01, 0.0)
                 })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            chunks.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+                .collect::<Vec<_>>();
+            chunks.push_back(Chunk::upload(
+                device,
+                queue,
+                &RawIqSamples::CF32(samples.into_boxed_slice()),
+            ));
         }
         let mut document = Document::new();
         document
@@ -1027,8 +1030,9 @@ mod tests {
             return;
         };
         let store = SpectrogramStore::new();
-        let mut analysis = Analysis::new_with_store(device, queue, Some(store.clone()));
-        let document = test_document();
+        let mut analysis =
+            Analysis::new_with_store(device.clone(), queue.clone(), Some(store.clone()));
+        let document = test_document(&device, &queue);
         analysis
             .process(&document, &BTreeSet::new(), 1)
             .expect("process");
@@ -1048,7 +1052,11 @@ mod tests {
     }
     #[test]
     fn clip_change_classification_isolates_owning_clip() {
-        let prev = test_document();
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping clip classification test");
+            return;
+        };
+        let prev = test_document(&device, &queue);
         let mut current = prev.clone();
         let clip = std::sync::Arc::make_mut(current.clips.get_mut(&1).unwrap());
         clip.descriptor.reference_time = 5.0;
@@ -1079,9 +1087,11 @@ mod tests {
         assert!(clips_requiring_spectrogram_rebuild(&prev, &expired).is_empty());
 
         let mut content_changed = prev.clone();
-        let changed_chunk = Chunk::new(RawIqSamples::CF32(
-            vec![Complex::new(1.0, 1.0); 256].into_boxed_slice(),
-        ));
+        let changed_chunk = Chunk::upload(
+            &device,
+            &queue,
+            &RawIqSamples::CF32(vec![Complex::new(1.0, 1.0); 256].into_boxed_slice()),
+        );
         let mut chunks = ChunkedDeque::starting_at(1);
         chunks.push_back(changed_chunk);
         for index in 2..4 {
@@ -1110,7 +1120,11 @@ mod tests {
 
     #[test]
     fn expiry_trim_does_not_invalidate_processing() {
-        let prev = test_document();
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping expiry classification test");
+            return;
+        };
+        let prev = test_document(&device, &queue);
         let mut expired = prev.clone();
         std::sync::Arc::make_mut(expired.clips.get_mut(&1).unwrap())
             .chunks
@@ -1123,11 +1137,17 @@ mod tests {
 
     #[test]
     fn discontinuous_chunk_changes_invalidate_processing() {
-        let prev = test_document();
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping discontinuous chunk test");
+            return;
+        };
+        let prev = test_document(&device, &queue);
 
-        let changed_chunk = Chunk::new(RawIqSamples::CF32(
-            vec![Complex::new(1.0, 1.0); 256].into_boxed_slice(),
-        ));
+        let changed_chunk = Chunk::upload(
+            &device,
+            &queue,
+            &RawIqSamples::CF32(vec![Complex::new(1.0, 1.0); 256].into_boxed_slice()),
+        );
         let mut chunks = ChunkedDeque::starting_at(1);
         chunks.push_back(changed_chunk);
         for index in 2..4 {

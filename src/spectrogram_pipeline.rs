@@ -1,10 +1,10 @@
 //! Streaming spectrogram pipeline.
 //!
 //! Spectrogram computation runs on its own cadence, separate from the clip's
-//! processor stream. Incoming samples are accumulated at the configured batch
-//! target (15 ms by default), quantized to whole spectrogram FFT chunks, and
-//! uploaded once per spectrogram batch to the spectrogram branch's own GPU
-//! input buffer.
+//! processor stream. Batches are assembled on the GPU from the clip's stored
+//! chunk buffers at the configured batch target (15 ms by default),
+//! quantized to whole spectrogram FFT chunks, into the spectrogram branch's
+//! own GPU input buffer.
 //!
 //! The spectrogram branch itself is a streaming pipeline:
 //!

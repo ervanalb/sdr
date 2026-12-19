@@ -1,18 +1,21 @@
 //! GPU-assisted receive-level metering.
 //!
-//! Received IQ chunks are uploaded to the GPU and reduced by
+//! Captured IQ chunks are uploaded once into GPU clip storage and reduce with
 //! [`crate::IqPowerPeak`] to a single dB power value per stream: the
 //! second-largest sample power in a 1024-sample window, a P99.9 estimate. The
-//! result is read back asynchronously, smoothed on the CPU with an asymmetric
-//! peak filter, and exposed per stream for the GUI's VU meter.
+//! meter copies the most recent samples on the GPU from the stored chunk
+//! buffers, reads the result back asynchronously, smooths it on the CPU with
+//! an asymmetric peak filter, and exposes it per stream for the GUI's VU
+//! meter.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::batch::IqFormat;
-use crate::hardware::{ReceiveStreamChunk, StreamId};
+use crate::document::{Chunk, GpuReceiveChunk};
+use crate::gpu_ops::GpuOps;
+use crate::hardware::StreamId;
 use crate::{IqPowerPeak, TypedBufferSlice};
-use num_complex::Complex;
 
 /// Number of samples in each GPU peak-analysis window.
 pub const METER_SET_SIZE: usize = 1024;
@@ -150,6 +153,7 @@ impl StreamMeter {
 pub struct ReceiveMeter {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    ops: GpuOps,
     cs8: IqPowerPeak<i8>,
     f32: IqPowerPeak<f32>,
     cs16: HashMap<u32, IqPowerPeak<i16>>,
@@ -164,6 +168,7 @@ impl ReceiveMeter {
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
+            ops: GpuOps::new(device),
             cs8,
             f32,
             cs16: HashMap::new(),
@@ -171,64 +176,63 @@ impl ReceiveMeter {
         })
     }
 
-    /// Upload and encode the received chunks for GPU peak analysis.
-    pub fn push_chunks(&mut self, chunks: &[ReceiveStreamChunk]) {
-        // Combine chunks per stream and format so a burst becomes one upload.
-        let mut groups: Vec<(StreamId, IqFormat, Vec<u8>)> = Vec::new();
-        for chunk in chunks {
-            let format = IqFormat::of(&chunk.chunk);
-            let bytes = IqFormat::bytes_of(&chunk.chunk);
-            if bytes.is_empty() {
+    /// Encode the received GPU chunks for peak analysis.
+    ///
+    /// The chunks have already been uploaded once into clip storage; the
+    /// meter copies the most recent samples into its fixed analyze window on
+    /// the GPU and runs [`IqPowerPeak`] directly.
+    pub fn push_chunks(&mut self, chunks: &[GpuReceiveChunk]) {
+        // Combine chunks per stream and format so a burst becomes one submit.
+        let mut groups: Vec<(StreamId, IqFormat, Vec<&Chunk>)> = Vec::new();
+        for item in chunks {
+            let chunk = &item.chunk;
+            if chunk.is_empty() {
                 continue;
             }
-            if let Some((_, _, group_bytes)) =
-                groups.iter_mut().find(|(stream_id, group_format, _)| {
-                    *stream_id == chunk.stream_id && *group_format == format
-                })
-            {
-                group_bytes.extend_from_slice(bytes);
+            let format = chunk.format();
+            if let Some((_, _, group)) = groups.iter_mut().find(|(stream_id, group_format, _)| {
+                *stream_id == item.stream_id && *group_format == format
+            }) {
+                group.push(chunk);
             } else {
-                groups.push((chunk.stream_id, format, bytes.to_vec()));
+                groups.push((item.stream_id, format, vec![chunk]));
             }
         }
-        for (stream_id, format, bytes) in groups {
-            self.submit_group(stream_id, format, &bytes);
+        for (stream_id, format, group) in groups {
+            self.submit_group(stream_id, format, &group);
         }
     }
 
-    fn submit_group(&mut self, stream_id: StreamId, format: IqFormat, raw: &[u8]) {
+    fn submit_group(&mut self, stream_id: StreamId, format: IqFormat, chunks: &[&Chunk]) {
         let sample_bytes = format.bytes_per_sample();
-        let mut samples = raw.len() / sample_bytes;
-        if format == IqFormat::Cs8 {
+        let mut total_samples: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        if format == IqFormat::Cs8 && total_samples % 2 == 1 {
             // The i8 processor binds whole 32-bit words; drop an odd trailing
             // sample if a source ever delivers one.
-            samples &= !1;
+            total_samples -= 1;
         }
-        if samples == 0 {
+        if total_samples == 0 {
             return;
         }
         let needed_bytes = METER_SET_SIZE * sample_bytes;
 
-        // The GPU analyzes one fixed-size window: the most recent samples, or
-        // zero-padded leading samples when fewer have arrived.
-        let mut upload = vec![0u8; needed_bytes];
-        if samples >= METER_SET_SIZE {
-            let start = (samples - METER_SET_SIZE) * sample_bytes;
-            upload.copy_from_slice(&raw[start..start + needed_bytes]);
-        } else {
-            let offset = needed_bytes - samples * sample_bytes;
-            upload[offset..].copy_from_slice(&raw[..samples * sample_bytes]);
-        }
-
-        let stream = self
-            .streams
+        let ReceiveMeter {
+            device,
+            queue,
+            ops,
+            cs8,
+            f32,
+            cs16,
+            streams,
+        } = self;
+        let stream = streams
             .entry(stream_id)
-            .or_insert_with(|| StreamMeter::new(&self.device, format));
+            .or_insert_with(|| StreamMeter::new(device, format));
         stream.format = format;
         stream.idle_seconds = 0.0;
 
         if stream.input_capacity < needed_bytes as u64 {
-            stream.input_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+            stream.input_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("receive meter input"),
                 size: needed_bytes as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -241,49 +245,74 @@ impl ReceiveMeter {
             .as_ref()
             .expect("input buffer created")
             .clone();
-        self.queue.write_buffer(&input_buffer, 0, &upload);
+        let staging = stream.staging_buffer(device);
 
-        let staging = stream.staging_buffer(&self.device);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("receive meter"),
-            });
+        let taken = total_samples.min(METER_SET_SIZE as u64);
+        let source_start = total_samples - taken;
+        let dest_start = METER_SET_SIZE as u64 - taken;
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("receive meter"),
+        });
+        encoder.clear_buffer(&input_buffer, 0, Some(needed_bytes as u64));
+        let mut chunk_start = 0u64;
+        let sample_bytes_u64 = sample_bytes as u64;
+        for chunk in chunks {
+            let chunk_samples = chunk.len() as u64;
+            let chunk_end = chunk_start + chunk_samples;
+            let overlap_start = source_start.max(chunk_start);
+            let overlap_end = (source_start + taken).min(chunk_end);
+            if overlap_start < overlap_end {
+                let src_byte = (overlap_start - chunk_start) * sample_bytes_u64;
+                let dst_byte = (dest_start + (overlap_start - source_start)) * sample_bytes_u64;
+                let byte_len = (overlap_end - overlap_start) * sample_bytes_u64;
+                if let Err(error) = ops.copy_bytes(
+                    &mut encoder,
+                    chunk.buffer(),
+                    src_byte,
+                    &input_buffer,
+                    dst_byte,
+                    byte_len,
+                ) {
+                    log::warn!("receive meter copy failed: {error}");
+                    stream.free_stagings.push(staging);
+                    return;
+                }
+            }
+            chunk_start = chunk_end;
+        }
+
         let shape = [1, METER_SET_SIZE as u64, 1];
         let output_shape = [1, 1, 1];
         let input_slice = input_buffer.slice(0..needed_bytes as u64);
         let output_slice = stream.output_buffer.slice(..);
         let encode_result = match format {
             IqFormat::Cs8 => {
-                let input = TypedBufferSlice::<Complex<i8>>::new(input_slice, shape);
+                let input = TypedBufferSlice::<crate::Complex<i8>>::new(input_slice, shape);
                 let output = TypedBufferSlice::<f32>::new(output_slice, output_shape);
                 match (input, output) {
-                    (Ok(input), Ok(output)) => {
-                        self.cs8.encode(&self.device, input, output, &mut encoder)
-                    }
+                    (Ok(input), Ok(output)) => cs8.encode(device, input, output, &mut encoder),
                     (Err(error), _) | (_, Err(error)) => Err(error),
                 }
             }
             IqFormat::F32 => {
-                let input = TypedBufferSlice::<Complex<f32>>::new(input_slice, shape);
+                let input = TypedBufferSlice::<crate::Complex<f32>>::new(input_slice, shape);
                 let output = TypedBufferSlice::<f32>::new(output_slice, output_shape);
                 match (input, output) {
-                    (Ok(input), Ok(output)) => {
-                        self.f32.encode(&self.device, input, output, &mut encoder)
-                    }
+                    (Ok(input), Ok(output)) => f32.encode(device, input, output, &mut encoder),
                     (Err(error), _) | (_, Err(error)) => Err(error),
                 }
             }
             IqFormat::Cs16 { full_scale_bits } => {
-                if !self.cs16.contains_key(&full_scale_bits) {
+                if !cs16.contains_key(&full_scale_bits) {
                     match IqPowerPeak::<i16>::new(
-                        &self.device,
+                        device,
                         METER_SET_SIZE,
                         METER_RANK,
                         f32::from_bits(full_scale_bits),
                     ) {
                         Ok(processor) => {
-                            self.cs16.insert(full_scale_bits, processor);
+                            cs16.insert(full_scale_bits, processor);
                         }
                         Err(error) => {
                             log::warn!("receive meter i16 encode failed: {error}");
@@ -292,14 +321,13 @@ impl ReceiveMeter {
                         }
                     }
                 }
-                let input = TypedBufferSlice::<Complex<i16>>::new(input_slice, shape);
+                let input = TypedBufferSlice::<crate::Complex<i16>>::new(input_slice, shape);
                 let output = TypedBufferSlice::<f32>::new(output_slice, output_shape);
                 match (input, output) {
-                    (Ok(input), Ok(output)) => self
-                        .cs16
+                    (Ok(input), Ok(output)) => cs16
                         .get_mut(&full_scale_bits)
                         .expect("processor inserted above")
-                        .encode(&self.device, input, output, &mut encoder),
+                        .encode(device, input, output, &mut encoder),
                     (Err(error), _) | (_, Err(error)) => Err(error),
                 }
             }
@@ -310,7 +338,7 @@ impl ReceiveMeter {
             return;
         }
         encoder.copy_buffer_to_buffer(&stream.output_buffer, 0, &staging, 0, OUTPUT_BYTES);
-        self.queue.submit([encoder.finish()]);
+        queue.submit([encoder.finish()]);
 
         let result = Arc::new(Mutex::new(None));
         let result_callback = Arc::clone(&result);
@@ -417,6 +445,7 @@ impl ReceiveMeter {
 mod tests {
     use super::*;
     use crate::hardware::RawIqSamples;
+    use num_complex::Complex;
 
     #[test]
     fn peak_filter_snaps_up_and_leaks_down() {
@@ -450,10 +479,14 @@ mod tests {
             return;
         };
         let mut meter = ReceiveMeter::new(&device, &queue).expect("meter");
-        let chunk = |amplitude: f32| ReceiveStreamChunk {
-            stream_id: 7,
-            time: chrono::Utc::now(),
-            chunk: RawIqSamples::CF32(vec![Complex::new(amplitude, 0.0); 4096].into_boxed_slice()),
+        let chunk = |amplitude: f32| {
+            GpuReceiveChunk::upload(
+                &device,
+                &queue,
+                7,
+                chrono::Utc::now(),
+                &RawIqSamples::CF32(vec![Complex::new(amplitude, 0.0); 4096].into_boxed_slice()),
+            )
         };
         meter.push_chunks(&[chunk(0.5)]);
         meter
