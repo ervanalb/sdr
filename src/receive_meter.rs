@@ -12,10 +12,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::batch::IqFormat;
+use crate::clip_gpu;
 use crate::document::{Chunk, GpuReceiveChunk};
-use crate::gpu_ops::GpuOps;
 use crate::hardware::StreamId;
-use crate::{IqPowerPeak, TypedBufferSlice};
+use crate::{ByteCopy, IqPowerPeak, TypedBufferSlice};
 
 /// Number of samples in each GPU peak-analysis window.
 pub const METER_SET_SIZE: usize = 1024;
@@ -153,7 +153,7 @@ impl StreamMeter {
 pub struct ReceiveMeter {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    ops: GpuOps,
+    copy: ByteCopy,
     cs8: IqPowerPeak<i8>,
     f32: IqPowerPeak<f32>,
     cs16: HashMap<u32, IqPowerPeak<i16>>,
@@ -168,7 +168,7 @@ impl ReceiveMeter {
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
-            ops: GpuOps::new(device),
+            copy: ByteCopy::new(device)?,
             cs8,
             f32,
             cs16: HashMap::new(),
@@ -219,7 +219,7 @@ impl ReceiveMeter {
         let ReceiveMeter {
             device,
             queue,
-            ops,
+            copy,
             cs8,
             f32,
             cs16,
@@ -266,7 +266,9 @@ impl ReceiveMeter {
                 let src_byte = (overlap_start - chunk_start) * sample_bytes_u64;
                 let dst_byte = (dest_start + (overlap_start - source_start)) * sample_bytes_u64;
                 let byte_len = (overlap_end - overlap_start) * sample_bytes_u64;
-                if let Err(error) = ops.copy_bytes(
+                if let Err(error) = clip_gpu::copy_bytes(
+                    copy,
+                    device,
                     &mut encoder,
                     chunk.buffer(),
                     src_byte,

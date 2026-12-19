@@ -31,6 +31,8 @@ pub mod chunked_deque;
 #[cfg(feature = "app")]
 pub mod clip_convert;
 #[cfg(feature = "app")]
+pub(crate) mod clip_gpu;
+#[cfg(feature = "app")]
 pub mod clip_pipeline;
 #[cfg(feature = "app")]
 pub mod clipboard;
@@ -45,8 +47,6 @@ pub mod document_graphics;
 pub mod fm_perf;
 #[cfg(feature = "app")]
 pub mod format;
-#[cfg(feature = "app")]
-pub(crate) mod gpu_ops;
 #[cfg(feature = "app")]
 pub mod hardware;
 #[cfg(feature = "app")]
@@ -123,7 +123,8 @@ pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use slice::{TypedBufferSlice, TypedElement};
 pub use stages::{
-    AmDemodulator, FmDemodulator, IqPowerPeak, Istft, RealGain, RealIstft, RealResampler, RealStft,
-    ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines,
-    SpectrumAverager, Stft,
+    AmDemodulator, ByteCopy, FmDemodulator, IqConvert, IqPowerPeak, Istft, RealGain, RealIstft,
+    RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles,
+    Spectrogram, SpectrogramPipelines, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind,
+    SpectrumRegionEdit, Stft,
 };

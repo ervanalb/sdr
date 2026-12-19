@@ -29,6 +29,11 @@ impl TypedElement for f32 {
     const BYTE_SIZE: u64 = core::mem::size_of::<f32>() as u64;
 }
 
+impl TypedElement for u8 {
+    /// One raw byte, used by byte-granular copy stages.
+    const BYTE_SIZE: u64 = 1;
+}
+
 /// A [`wgpu::BufferSlice`] of `T` with a three-dimensional shape.
 ///
 /// The shape is `[rows, columns, channels]`; the number of elements is the

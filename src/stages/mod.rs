@@ -4,7 +4,7 @@
 //! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
 //! [`RowQuantiles`], [`IqPowerPeak`], [`FmDemodulator`], [`AmDemodulator`],
-//! and [`RealGain`].
+//! [`RealGain`], [`ByteCopy`], [`IqConvert`], and [`SpectrumRegionEdit`].
 //! They share FFT stage rendering, input readers, buffer validation, and other
 //! low-level plumbing through the private helpers in this module.
 //!
@@ -94,8 +94,10 @@
 //! [`max_storage_buffer_binding_size`](wgpu::Limits::max_storage_buffer_binding_size).
 
 pub mod am;
+pub mod byte_copy;
 pub mod fm;
 pub mod gain;
+pub mod iq_convert;
 pub mod iq_power_peak;
 pub mod istft;
 pub mod real_istft;
@@ -107,11 +109,14 @@ pub mod row_quantiles;
 mod shared;
 pub mod spectrogram;
 pub mod spectrum_average;
+pub mod spectrum_edit;
 pub mod stft;
 
 pub use am::AmDemodulator;
+pub use byte_copy::ByteCopy;
 pub use fm::FmDemodulator;
 pub use gain::RealGain;
+pub use iq_convert::IqConvert;
 pub use iq_power_peak::IqPowerPeak;
 pub use istft::Istft;
 pub use real_istft::RealIstft;
@@ -122,4 +127,5 @@ pub use row_power::RowPowerSum;
 pub use row_quantiles::RowQuantiles;
 pub use spectrogram::{Spectrogram, SpectrogramPipelines};
 pub use spectrum_average::SpectrumAverager;
+pub use spectrum_edit::{SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit};
 pub use stft::Stft;

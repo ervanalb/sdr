@@ -21,12 +21,15 @@
 //! conversion, and scatter copies are encoded on the GPU without host
 //! readbacks.
 
-use crate::{Istft, Stft, TypedBufferSlice};
+use crate::{
+    ByteCopy, Istft, SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit, Stft,
+    TypedBufferSlice,
+};
 use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
+    clip_gpu::{ConvertStage, copy_bytes, copy_clip_samples},
     document::{Chunk, Clip, ClipDescriptor},
-    gpu_ops::{GpuOps, SpectrumRegionEdit, SpectrumRegionEditSpec, copy_clip_samples},
     spectrogram_config::{MIN_FFT_SIZE, SpectrogramTargets, resolve_for_device},
 };
 use num_complex::Complex;
@@ -624,7 +627,11 @@ pub fn convert_clip(
             mapped_at_creation: false,
         })
     });
-    let ops = GpuOps::new(device);
+    let mut copy = ByteCopy::new(device).map_err(|error| ConvertError::Gpu(error.to_string()))?;
+    let mut convert = (output_format != ConvertOutputFormat::F32)
+        .then(|| ConvertStage::new(device, output_iq_format))
+        .transpose()
+        .map_err(ConvertError::Gpu)?;
     let mut chunks = ChunkedDeque::starting_at(start_chunk as isize);
     let mut produced_chunks = 0usize;
     let mut input_chunk_position = 0usize;
@@ -642,7 +649,8 @@ pub fn convert_clip(
             label: Some("Clip convert batch"),
         });
         copy_clip_samples(
-            &ops,
+            &mut copy,
+            device,
             &mut encoder,
             clip,
             input_format,
@@ -688,14 +696,17 @@ pub fn convert_clip(
 
         let source_buffer = match &converted_buffer {
             Some(buffer) => {
-                ops.convert_samples(
-                    &mut encoder,
-                    &istft_output_buffer,
-                    batch_output_samples,
-                    output_iq_format,
-                    buffer,
-                )
-                .map_err(ConvertError::Gpu)?;
+                convert
+                    .as_mut()
+                    .expect("conversion stage built with converted buffer")
+                    .encode(
+                        device,
+                        &istft_output_buffer,
+                        batch_output_samples,
+                        buffer,
+                        &mut encoder,
+                    )
+                    .map_err(ConvertError::Gpu)?;
                 buffer
             }
             None => &istft_output_buffer,
@@ -723,7 +734,9 @@ pub fn convert_clip(
                     if padded > byte_len {
                         encoder.clear_buffer(&chunk_buffer, 0, Some(padded));
                     }
-                    ops.copy_bytes(
+                    copy_bytes(
+                        &mut copy,
+                        device,
                         &mut encoder,
                         source_buffer,
                         offset as u64 * output_bytes_per_sample,
@@ -957,7 +970,11 @@ pub fn edit_clip_region(
     };
     let mut istft = Istft::new(device, 0, fft_size, 0, 0, fft_size, 0.0)
         .map_err(|error| ConvertError::Gpu(error.to_string()))?;
-    let ops = GpuOps::new(device);
+    let mut copy = ByteCopy::new(device).map_err(|error| ConvertError::Gpu(error.to_string()))?;
+    let mut convert = (input_format != IqFormat::F32)
+        .then(|| ConvertStage::new(device, input_format))
+        .transpose()
+        .map_err(ConvertError::Gpu)?;
 
     let mut batch_chunks = 32usize.min(stft_input_chunks.max(1));
     let buffer_cap = 32u64 * 1024 * 1024;
@@ -996,6 +1013,12 @@ pub fn edit_clip_region(
         label: Some("Clip edit STFT output"),
         size: spectrum_bytes_max.max(4),
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let edited_spectrum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Clip edit spectrum"),
+        size: spectrum_bytes_max.max(4),
+        usage: BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
     let stft_scratch_bytes = stft.scratch_size(batch_chunks as u64);
@@ -1040,20 +1063,23 @@ pub fn edit_clip_region(
     });
 
     let noise_amplitude = (3.0 * EDIT_NOISE_RMS * EDIT_NOISE_RMS / (4.0 * bin_count as f32)).sqrt();
-    let edit = SpectrumRegionEdit::new(
+    let mut edit = SpectrumRegionEdit::new(
         device,
-        SpectrumRegionEditSpec {
+        SpectrumEditConfig {
             fft_size,
             row_start: row_start as u64,
             row_end: row_end as u64,
             first_bin,
             last_bin,
-            noise: kind == ClipEditKind::Noise,
-            amplitude: noise_amplitude,
+            kind: match kind {
+                ClipEditKind::Zero => SpectrumEditKind::Zero,
+                ClipEditKind::Noise => SpectrumEditKind::Noise,
+            },
+            noise_amplitude,
             seed: seed as u32,
         },
     )
-    .map_err(ConvertError::Gpu)?;
+    .map_err(|error| ConvertError::Gpu(error.to_string()))?;
 
     let mut edited = clip.clone();
     let mut edited_chunks: std::collections::HashMap<isize, Chunk> =
@@ -1106,7 +1132,8 @@ pub fn edit_clip_region(
             label: Some("Clip edit batch"),
         });
         copy_clip_samples(
-            &ops,
+            &mut copy,
+            device,
             &mut encoder,
             clip,
             input_format,
@@ -1125,24 +1152,30 @@ pub fn edit_clip_region(
             fft_size as u64,
             &mut encoder,
         )?;
-        let first_frame_row = 2 * input_chunk_position as i64;
-        edit.encode(
-            queue,
-            &mut encoder,
-            &stft_output_buffer,
-            rows as u64,
-            first_frame_row as u64,
-        )
-        .map_err(ConvertError::Gpu)?;
-
         let spectrum_bytes = rows as u64 * fft_size as u64 * 8;
+        edit.encode(
+            device,
+            TypedBufferSlice::<Complex<f32>>::new(
+                stft_output_buffer.slice(0..spectrum_bytes),
+                [rows as u64, fft_size as u64, 1],
+            )
+            .map_err(|error| ConvertError::Gpu(error.to_string()))?,
+            TypedBufferSlice::<Complex<f32>>::new(
+                edited_spectrum_buffer.slice(0..spectrum_bytes),
+                [rows as u64, fft_size as u64, 1],
+            )
+            .map_err(|error| ConvertError::Gpu(error.to_string()))?,
+            &mut encoder,
+        )
+        .map_err(|error| ConvertError::Gpu(error.to_string()))?;
+
         let batch_output_samples = batch as u64 * fft_size as u64;
         let batch_output_bytes = batch_output_samples * 8;
         istft
             .encode(
                 device,
                 TypedBufferSlice::<Complex<f32>>::new(
-                    stft_output_buffer.slice(0..spectrum_bytes),
+                    edited_spectrum_buffer.slice(0..spectrum_bytes),
                     [rows as u64, fft_size as u64, 1],
                 )
                 .map_err(|error| ConvertError::Gpu(error.to_string()))?,
@@ -1161,14 +1194,17 @@ pub fn edit_clip_region(
 
         let source_buffer = match &converted_buffer {
             Some(buffer) => {
-                ops.convert_samples(
-                    &mut encoder,
-                    &istft_output_buffer,
-                    batch_output_samples,
-                    input_format,
-                    buffer,
-                )
-                .map_err(ConvertError::Gpu)?;
+                convert
+                    .as_mut()
+                    .expect("conversion stage built with converted buffer")
+                    .encode(
+                        device,
+                        &istft_output_buffer,
+                        batch_output_samples,
+                        buffer,
+                        &mut encoder,
+                    )
+                    .map_err(ConvertError::Gpu)?;
                 buffer
             }
             None => &istft_output_buffer,
@@ -1210,7 +1246,9 @@ pub fn edit_clip_region(
                         let src_byte = (src_sample as u64) * input_bps;
                         let dst_byte = (dst_sample as u64) * input_bps;
                         let byte_len = ((overlap_end - overlap_start) as u64) * input_bps;
-                        ops.copy_bytes(
+                        copy_bytes(
+                            &mut copy,
+                            device,
                             &mut encoder,
                             source_buffer,
                             src_byte,

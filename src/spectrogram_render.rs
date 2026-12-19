@@ -19,14 +19,14 @@
 //! Text uses a small built-in 5x7 bitmap font so headless rendering needs no
 //! font crate.
 
+use crate::clip_gpu::copy_clip_samples;
 use crate::document::{Clip, ClipId};
-use crate::gpu_ops::{GpuOps, copy_clip_samples};
 use crate::spectrogram_config::{
     ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE, ADAPTIVE_LOW_QUANTILE,
     ADAPTIVE_QUANTILE_BINS, F32_BYTES, MIN_FFT_SIZE, batch_grouping,
 };
 use crate::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB};
-use crate::{Spectrogram, SpectrumAverager, TypedBufferSlice};
+use crate::{ByteCopy, Spectrogram, SpectrumAverager, TypedBufferSlice};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -210,7 +210,7 @@ pub fn render_clip_png(
         .ok_or(RenderError::EmptyClip)?;
     let format = first_chunk.format();
     let retained_start_sample = clip.chunks.start_index() as i128 * descriptor.chunk_size as i128;
-    let ops = GpuOps::new(device);
+    let mut copy = ByteCopy::new(device).map_err(|error| RenderError::Gpu(error.to_string()))?;
 
     let (batch_chunks, spectra_per_batch, groups_per_batch) = batch_grouping(averaging_count);
     let batch_chunks_u64 = batch_chunks as u64;
@@ -278,7 +278,8 @@ pub fn render_clip_png(
         });
         let prime_start = retained_start_sample + i128::from(first_sample) - fft_size as i128;
         copy_clip_samples(
-            &ops,
+            &mut copy,
+            device,
             &mut encoder,
             clip,
             format,
@@ -335,7 +336,8 @@ pub fn render_clip_png(
         });
         let batch_start = retained_start_sample + i128::from(batch_offset);
         copy_clip_samples(
-            &ops,
+            &mut copy,
+            device,
             &mut encoder,
             clip,
             format,
