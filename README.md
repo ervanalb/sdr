@@ -14,17 +14,15 @@ single crate.
     `sdr-headless`, and the `fm_bench.rs` development helper.
 - `docs/mcp.md` — the MCP tool reference and the GUI-to-tool coverage matrix.
 - `docs/gpu-dsp.md` — the GPU DSP stage API guide and examples.
-- `LICENSE-APACHE` and `LICENSE-MIT` — the dual licenses carried over from the
-  original `wgpu-sdr` crate, which was developed in the separate
-  [`ervanalb/wgpu-sdr`](https://github.com/ervanalb/wgpu-sdr) repository and is
-  now integrated here.
+- `LICENSE-APACHE` and `LICENSE-MIT` — the dual licenses for the GPU DSP code,
+  developed in the separate
+  [`ervanalb/wgpu-sdr`](https://github.com/ervanalb/wgpu-sdr) repository.
 
 ## Feature flags
 
 Default features (`app`, `ui`, `mcp`, `hardware`, `cli`) build the complete
 application and all binaries. The GPU DSP stages and kernels are always
-compiled; without `app` the crate is a lightweight GPU DSP library like the
-former `wgpu-sdr` crate:
+compiled; without `app` the crate is a lightweight GPU DSP library:
 
 - `app` — the application library engine: documents, analysis, processors,
   spectrogram pipeline, preferences, state, and the hardware trait/synthetic

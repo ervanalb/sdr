@@ -38,6 +38,9 @@ jobs:
       - name: Check lightweight library
         run: cargo check --lib --no-default-features
 
+      - name: Check application library without UI or MCP
+        run: cargo check --lib --no-default-features --features app
+
       - name: Test
         run: cargo test
 

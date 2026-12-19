@@ -13,8 +13,7 @@ its GPU signal-processing library:
   `slice.rs`, `error.rs`).
 - Binaries: `src/bin/main.rs` → `sdr-gui`, `src/bin/headless.rs` →
   `sdr-headless`, and the `fm_bench` development helper (`src/bin/fm_bench.rs`).
-- Integration tests live in `tests/`, including the GPU DSP tests moved from
-  the former `wgpu-sdr` crate.
+- Integration tests live in `tests/`, including the GPU DSP tests.
 - `docs/gpu-dsp.md` documents the GPU DSP stages; `docs/mcp.md` is the
   checked-in source of truth for the MCP tool surface. `README.md` covers the
   layout, feature flags, and licenses (`LICENSE-APACHE` and `LICENSE-MIT`).
@@ -33,10 +32,10 @@ Feature flags (default: `app`, `ui`, `mcp`, `hardware`, `cli`):
   implies `app`.
 
 The GPU DSP stages and kernels are always compiled; `--no-default-features`
-builds the lightweight GPU DSP library (matching the former `wgpu-sdr` crate,
-including wasm), `--no-default-features --features app` adds the application
-engine without UI or MCP. The application binaries declare the features they
-need in `Cargo.toml` (`required-features`).
+builds the lightweight GPU DSP library (including wasm),
+`--no-default-features --features app` adds the application engine without UI
+or MCP. The application binaries declare the features they need in
+`Cargo.toml` (`required-features`).
 
 ## How work is done in this repository
 
@@ -82,7 +81,7 @@ cargo check --lib --no-default-features
 cargo check --lib --no-default-features --features app
 cargo test --lib --no-default-features
 cargo test --test headless_mcp_stdio
-cargo test --lib document_format::v1_empty_fixture_loads   # single test
+cargo test --test document_format v1_empty_fixture_loads   # single test
 cargo test --test stft_gpu stft_complex_f32_all_chunk_sizes # single GPU test
 cargo test --doc
 cargo doc --no-deps
@@ -194,9 +193,9 @@ replay the retained span rather than re-running the whole clip.
 
 ### Spectrogram and GUI rendering
 
-`Viewport` (`src/viewport.rs`, re-exported from `src/ui/mod.rs`) is the single source of truth for time/frequency
-geometry (X = time, Y = negated frequency); all canvas, overlay, and tile
-geometry is in figure-local pixels.
+`Viewport` (`src/viewport.rs`, re-exported from `src/ui/mod.rs`) is the single
+source of truth for time/frequency geometry (X = time, Y = negated frequency);
+all canvas, overlay, and tile geometry is in figure-local pixels.
 
 - Each GUI frame calls `DocumentGraphics::process` (`src/document_graphics.rs`)
   to sync the GUI's view from the worker-published `SpectrogramStore`; it
@@ -344,10 +343,11 @@ The stage set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
   `cargo check --target wasm32-unknown-unknown --lib --no-default-features`
   (required locally, not CI-enforced).
 - Documentation is part of every change. Stage rustdoc has a fixed
-  overview / `# Example` / details / `# Buffer contract` order; the README
-  stays high-level (stage table, short examples, design notes). Public
-  items need docs. Doc examples are `no_run` but must compile; escape `|`
-  inside Markdown tables. Tests cited in docs must match the actual test code.
+  overview / `# Example` / details / `# Buffer contract` order; the GPU DSP
+  guide (`docs/gpu-dsp.md`) stays high-level (stage table, short examples,
+  design notes). Public items need docs. Doc examples are `no_run` but must
+  compile; escape `|` inside Markdown tables. Tests cited in docs must match
+  the actual test code.
 - Write docs and comments declaratively: describe what the code is and does
   now, not how it got there (no "previously"/"now uses" history). Apply the
   same style in the root crate.

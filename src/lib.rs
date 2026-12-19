@@ -4,9 +4,8 @@
 //!
 //! The application modules provide the document, analysis, processor,
 //! spectrogram, hardware, preferences, state, UI, and MCP layers. The always-
-//! available GPU DSP modules ([`stages`], [`kernels`], [`fft`], and [`slice`])
-//! expose the stage API at the crate root and mirror the former `wgpu-sdr`
-//! crate.
+//! available GPU DSP modules ([`stages`], [`kernels`], [`fft`], and
+//! [`slice`](mod@slice)) expose the stage API at the crate root.
 //!
 //! Feature flags control the heavier application parts: `app` (application
 //! engine), `ui` (desktop UI, implies `audio`), `audio` (audio playback),

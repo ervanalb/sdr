@@ -1541,7 +1541,7 @@ impl Core {
     ///
     /// Direct calls are human/frontend actions and bypass the GUI/MCP
     /// concurrency policy; commands submitted by external threads through
-    /// [`CoreHandle`] enter through [`Self::execute_queued`].
+    /// [`CoreHandle`] enter through `Self::execute_queued`.
     pub fn execute(&mut self, command: CoreCommand) -> CoreReply {
         match command {
             CoreCommand::AppStatus => Ok(self.app_status_json()),

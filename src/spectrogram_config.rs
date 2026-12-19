@@ -221,9 +221,9 @@ pub fn max_fft_size_for_device(max_storage_buffer_binding_size: u64) -> usize {
 /// category.
 ///
 /// Basis: the allocated waterfall tile buffers plus the state buffers
-/// internal to the `Spectrogram` stage (window, twiddle table,
-/// and overlap state) while that processor exists. Batch working buffers are
-/// transient and are omitted.
+/// internal to the `Spectrogram` stage (window, twiddle table, and overlap
+/// state) while the stage exists. Batch working buffers are transient and are
+/// omitted.
 ///
 /// Excluded: pipelines, bind groups, shader modules, textures, transient batch
 /// working buffers, the CPU-side sample queue and readback vector, the
