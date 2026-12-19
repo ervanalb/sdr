@@ -171,9 +171,11 @@ unchanged clips.
   once when captured, loaded documents are uploaded once per stored chunk, and
   saving downloads each unique chunk once. All processing reads the buffers on
   the GPU (batch assembly, conversion, in-place edits, meter, and PNG export
-  copy from them GPU-to-GPU); `src/gpu_ops.rs` holds the copy, format-
-  conversion, and spectrum-edit kernels. Runtime documents are converted to a
-  serializable mirror only at save/load boundaries.
+  copy from them GPU-to-GPU). The byte-copy, format-conversion, and
+  spectrum-region-edit stages are `ByteCopy`, `IqConvert`, and
+  `SpectrumRegionEdit` in `src/stages/`; `src/clip_gpu.rs` adapts clip chunks
+  to them. Runtime documents are converted to a serializable mirror only at
+  save/load boundaries.
 - Clip, processor, and recording IDs are document-scoped monotonic `usize` IDs;
   the document loader rejects IDs above 2^24. Hardware receive-stream IDs
   (`StreamId`) come from the hardware source. A recording is live based on an
@@ -355,8 +357,8 @@ Chunk sizes are powers of two (`Stft`/`Spectrogram` need at least 2;
 
 The stage set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
 `RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`,
-`AmDemodulator`, `RealGain`, and the FFT-free
-`RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
+`AmDemodulator`, `RealGain`, `ByteCopy`, `IqConvert`, `SpectrumRegionEdit`,
+and the FFT-free `RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
 
 ### GPU DSP testing and docs
 

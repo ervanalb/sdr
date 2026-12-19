@@ -305,7 +305,7 @@ impl BatchStream {
         &mut self,
         device: &Device,
         queue: &Queue,
-        ops: &crate::gpu_ops::GpuOps,
+        copy: &mut crate::ByteCopy,
         clip: &Clip,
         plan: &BatchPlan,
     ) -> Result<IqFormat, String> {
@@ -320,8 +320,9 @@ impl BatchStream {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Clip batch assembly"),
         });
-        crate::gpu_ops::copy_clip_samples(
-            ops,
+        crate::clip_gpu::copy_clip_samples(
+            copy,
+            device,
             &mut encoder,
             clip,
             format,
@@ -587,7 +588,7 @@ fn create_input_buffer(device: &Device, samples: u64) -> Buffer {
 pub struct ProcessorPipelineEngine {
     device: Device,
     queue: Queue,
-    ops: crate::gpu_ops::GpuOps,
+    copy: crate::ByteCopy,
     processors: BTreeMap<ProcessorInstanceId, WorkerProcessor>,
     clips: BTreeMap<ClipId, ProcessorClipPipeline>,
     target_ms: f64,
@@ -595,11 +596,11 @@ pub struct ProcessorPipelineEngine {
 
 impl ProcessorPipelineEngine {
     pub fn new(device: Device, queue: Queue) -> ProcessorPipelineEngine {
-        let ops = crate::gpu_ops::GpuOps::new(&device);
+        let copy = crate::ByteCopy::new(&device).expect("could not create byte copy stage");
         ProcessorPipelineEngine {
             device,
             queue,
-            ops,
+            copy,
             processors: BTreeMap::new(),
             clips: BTreeMap::new(),
             target_ms: crate::batch::processing_batch_target_ms(),
@@ -797,13 +798,21 @@ impl ProcessorPipelineEngine {
         let ProcessorPipelineEngine {
             device,
             queue,
-            ops,
+            copy,
             processors,
             clips,
             ..
         } = self;
 
-        if process_replays(device, queue, ops, processors, clips, document, should_stop) {
+        if process_replays(
+            device,
+            queue,
+            copy,
+            processors,
+            clips,
+            document,
+            should_stop,
+        ) {
             return true;
         }
         for pipeline in clips.values_mut() {
@@ -874,7 +883,7 @@ impl ProcessorPipelineEngine {
                 continue;
             };
             if let Err(error) =
-                execute_processor_batch(device, queue, ops, processors, pipeline, clip, &plan)
+                execute_processor_batch(device, queue, copy, processors, pipeline, clip, &plan)
             {
                 log::error!("clip {clip_id} processor batch: {error}");
                 pipeline.stream.error.get_or_insert(error);
@@ -922,7 +931,7 @@ impl ProcessorPipelineEngine {
 pub struct SpectrogramEngine {
     device: Device,
     queue: Queue,
-    ops: crate::gpu_ops::GpuOps,
+    copy: crate::ByteCopy,
     pipelines: Arc<PipelineCache>,
     store: SpectrogramStore,
     clips: BTreeMap<ClipId, SpectrogramClipPipeline>,
@@ -932,11 +941,11 @@ pub struct SpectrogramEngine {
 impl SpectrogramEngine {
     pub fn new(device: Device, queue: Queue, store: SpectrogramStore) -> SpectrogramEngine {
         store.clear();
-        let ops = crate::gpu_ops::GpuOps::new(&device);
+        let copy = crate::ByteCopy::new(&device).expect("could not create byte copy stage");
         SpectrogramEngine {
             device,
             queue,
-            ops,
+            copy,
             pipelines: Arc::new(PipelineCache::new()),
             store,
             clips: BTreeMap::new(),
@@ -1064,7 +1073,7 @@ impl SpectrogramEngine {
         let SpectrogramEngine {
             device,
             queue,
-            ops,
+            copy,
             store,
             clips,
             ..
@@ -1120,7 +1129,8 @@ impl SpectrogramEngine {
             let Some(pipeline) = clips.get_mut(&clip_id) else {
                 continue;
             };
-            if let Err(error) = execute_spectrogram_batch(device, queue, ops, pipeline, clip, &plan)
+            if let Err(error) =
+                execute_spectrogram_batch(device, queue, copy, pipeline, clip, &plan)
             {
                 log::error!("clip {clip_id} spectrogram batch: {error}");
                 pipeline.stream.error.get_or_insert(error);
@@ -1137,7 +1147,7 @@ impl SpectrogramEngine {
 fn execute_processor_batch(
     device: &Device,
     queue: &Queue,
-    ops: &crate::gpu_ops::GpuOps,
+    copy: &mut crate::ByteCopy,
     processors: &mut BTreeMap<ProcessorInstanceId, WorkerProcessor>,
     pipeline: &mut ProcessorClipPipeline,
     clip: &Clip,
@@ -1179,7 +1189,7 @@ fn execute_processor_batch(
     }
     let format = pipeline
         .stream
-        .assemble_batch(device, queue, ops, clip, plan)?;
+        .assemble_batch(device, queue, copy, clip, plan)?;
     let fm_chunks = plan.samples / pipeline.stream.quantum_samples as u64;
     if fm_chunks == 0 {
         return Ok(());
@@ -1211,7 +1221,7 @@ fn execute_processor_batch(
 fn execute_spectrogram_batch(
     device: &Device,
     queue: &Queue,
-    ops: &crate::gpu_ops::GpuOps,
+    copy: &mut crate::ByteCopy,
     pipeline: &mut SpectrogramClipPipeline,
     clip: &Clip,
     plan: &BatchPlan,
@@ -1221,7 +1231,7 @@ fn execute_spectrogram_batch(
         spectrogram,
         ..
     } = pipeline;
-    let format = stream.assemble_batch(device, queue, ops, clip, plan)?;
+    let format = stream.assemble_batch(device, queue, copy, clip, plan)?;
     let chunks = plan.samples / stream.quantum_samples as u64;
     let submission = if chunks > 0 {
         let buffer = stream
@@ -1246,7 +1256,7 @@ fn execute_spectrogram_batch(
 fn process_replays(
     device: &Device,
     queue: &Queue,
-    ops: &crate::gpu_ops::GpuOps,
+    copy: &mut crate::ByteCopy,
     processors: &mut BTreeMap<ProcessorInstanceId, WorkerProcessor>,
     clips: &mut BTreeMap<ClipId, ProcessorClipPipeline>,
     document: &Document,
@@ -1342,8 +1352,9 @@ fn process_replays(
                         device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("Clip replay batch"),
                         });
-                    if let Err(error) = crate::gpu_ops::copy_clip_samples(
-                        ops,
+                    if let Err(error) = crate::clip_gpu::copy_clip_samples(
+                        copy,
+                        device,
                         &mut encoder,
                         clip,
                         format,
