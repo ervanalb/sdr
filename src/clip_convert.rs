@@ -13,13 +13,20 @@
 //! `fft_size / (2 * sample_rate)` in time). Bounds may extend beyond the clip:
 //! samples outside the retained time range and spectral bins outside the source
 //! FFT band are zero-filled.
+//!
+//! Conversion and in-place region edits run entirely on the GPU: input batches
+//! are copied from the clip's stored chunk buffers, converted output is
+//! written directly into new GPU chunk buffers (or scattered back into edited
+//! chunk buffers), and only zero/noise spectrum masking, sample-format
+//! conversion, and scatter copies are encoded on the GPU without host
+//! readbacks.
 
 use crate::{Istft, Stft, TypedBufferSlice};
 use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
     document::{Chunk, Clip, ClipDescriptor},
-    hardware::RawIqSamples,
+    gpu_ops::{GpuOps, SpectrumRegionEdit, SpectrumRegionEditSpec, copy_clip_samples},
     spectrogram_config::{MIN_FFT_SIZE, SpectrogramTargets, resolve_for_device},
 };
 use num_complex::Complex;
@@ -56,6 +63,14 @@ impl ConvertOutputFormat {
             ConvertOutputFormat::I8 => 2,
             ConvertOutputFormat::I16 { .. } => 4,
             ConvertOutputFormat::F32 => 8,
+        }
+    }
+
+    fn iq_format(self) -> IqFormat {
+        match self {
+            ConvertOutputFormat::I8 => IqFormat::Cs8,
+            ConvertOutputFormat::I16 { full_scale } => IqFormat::cs16(full_scale),
+            ConvertOutputFormat::F32 => IqFormat::F32,
         }
     }
 }
@@ -211,7 +226,7 @@ pub fn plan_conversion(clip: &Clip, request: &ConvertRequest) -> Result<ConvertP
         .chunks
         .get(start_index)
         .ok_or(ConvertError::EmptyClip)?;
-    let input_format = IqFormat::of(first_chunk.as_ref());
+    let input_format = first_chunk.format();
     if input_format.full_scale() <= 0.0 || !input_format.full_scale().is_finite() {
         return Err(ConvertError::InvalidSettings(
             "clip sample full_scale must be finite and positive".to_string(),
@@ -454,7 +469,7 @@ pub fn convert_clip(
     // Validate every retained chunk uses the same storage format before any
     // GPU work.
     for chunk in clip.chunks.iter() {
-        if IqFormat::of(chunk.as_ref()) != input_format {
+        if chunk.format() != input_format {
             return Err(ConvertError::InvalidSettings(
                 "clip combines different IQ sample formats".to_string(),
             ));
@@ -552,10 +567,12 @@ pub fn convert_clip(
     let max_rows = 2 * batch_chunks;
 
     let input_bytes_max =
-        batch_chunks as u64 * fft_size as u64 * input_format.bytes_per_sample() as u64;
+        (batch_chunks as u64 * fft_size as u64 * input_format.bytes_per_sample() as u64)
+            .max(4)
+            .next_multiple_of(4);
     let input_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Clip convert input"),
-        size: input_bytes_max.max(4),
+        size: input_bytes_max,
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -586,23 +603,29 @@ pub fn convert_clip(
             mapped_at_creation: false,
         })
     });
-    let output_bytes_per_chunk = synthesis_len as u64 * 8;
+    let output_format = request.output_format;
+    let output_iq_format = output_format.iq_format();
+    let output_bytes_per_sample = output_format.bytes_per_sample() as u64;
+    let output_bytes_per_chunk = synthesis_len as u64 * output_bytes_per_sample;
     let max_output_bytes = batch_chunks as u64 * output_bytes_per_chunk;
     let istft_output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Clip convert ISTFT output"),
-        size: max_output_bytes.max(4),
-        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        size: (batch_chunks as u64 * synthesis_len as u64 * 8)
+            .max(4)
+            .next_multiple_of(4),
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Clip convert readback"),
-        size: max_output_bytes.max(4),
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+    let converted_buffer = (output_format != ConvertOutputFormat::F32).then(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Clip convert output"),
+            size: max_output_bytes.max(4).next_multiple_of(4),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
     });
-
+    let ops = GpuOps::new(device);
     let mut chunks = ChunkedDeque::starting_at(start_chunk as isize);
-    let output_format = request.output_format;
     let mut produced_chunks = 0usize;
     let mut input_chunk_position = 0usize;
     let total_input_chunks = stft_input_chunks;
@@ -614,34 +637,34 @@ pub fn convert_clip(
         let sample_count = batch * fft_size;
         let start_sample = stream_start_sample
             + i128::from(input_chunk_position as i64) * i128::from(fft_size as i64);
-        let mut input_bytes = vec![0u8; sample_count * input_format.bytes_per_sample()];
-        fill_clip_bytes(
-            clip,
-            input_format,
-            start_sample,
-            sample_count,
-            &mut input_bytes,
-        )?;
-        queue.write_buffer(&input_buffer, 0, &input_bytes);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Clip convert batch"),
         });
-        let stft_input_slice = input_buffer.slice(0..input_bytes.len() as u64);
-        let stft_scratch_slice = stft_scratch_buffer.slice(..);
+        copy_clip_samples(
+            &ops,
+            &mut encoder,
+            clip,
+            input_format,
+            start_sample,
+            sample_count as u64,
+            &input_buffer,
+        )
+        .map_err(ConvertError::Gpu)?;
         encode_forward(
             &mut stft,
             device,
-            stft_input_slice,
+            input_buffer.slice(0..sample_count as u64 * input_format.bytes_per_sample() as u64),
             &stft_output_buffer,
-            stft_scratch_slice,
+            stft_scratch_buffer.slice(..),
             batch as u64,
             fft_size as u64,
             &mut encoder,
         )?;
         let stft_rows = rows as u64;
         let istft_input_bytes = stft_rows * fft_size as u64 * 8;
-        let batch_output_bytes = batch as u64 * output_bytes_per_chunk;
+        let batch_output_samples = (batch * synthesis_len) as u64;
+        let batch_output_bytes = batch_output_samples * 8;
         istft
             .encode(
                 device,
@@ -662,17 +685,22 @@ pub fn convert_clip(
                 &mut encoder,
             )
             .map_err(|error| ConvertError::Gpu(error.to_string()))?;
-        encoder.copy_buffer_to_buffer(
-            &istft_output_buffer,
-            0,
-            &staging_buffer,
-            0,
-            batch_output_bytes,
-        );
-        queue.submit([encoder.finish()]);
 
-        let mapped = read_staging(device, &staging_buffer, batch_output_bytes)?;
-        let samples = bytemuck_cast_f32(&mapped);
+        let source_buffer = match &converted_buffer {
+            Some(buffer) => {
+                ops.convert_samples(
+                    &mut encoder,
+                    &istft_output_buffer,
+                    batch_output_samples,
+                    output_iq_format,
+                    buffer,
+                )
+                .map_err(ConvertError::Gpu)?;
+                buffer
+            }
+            None => &istft_output_buffer,
+        };
+
         for local_chunk in 0..batch {
             let output_chunk = current_output_chunk + local_chunk;
             let base = output_chunk_base(local_chunk, synthesis_len);
@@ -682,12 +710,40 @@ pub fn convert_clip(
                 [(half_a_start, base), (half_b_start, base + new_chunk_size)]
             {
                 if half_index >= start_chunk as usize && half_index < end_chunk as usize {
-                    let slice = &samples[offset..offset + new_chunk_size];
-                    chunks.push_back(Chunk::new(convert_samples(slice, output_format)));
+                    let byte_len = new_chunk_size as u64 * output_bytes_per_sample;
+                    let padded = byte_len.max(4).next_multiple_of(4);
+                    let chunk_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Converted IQ chunk"),
+                        size: padded,
+                        usage: BufferUsages::STORAGE
+                            | BufferUsages::COPY_SRC
+                            | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    if padded > byte_len {
+                        encoder.clear_buffer(&chunk_buffer, 0, Some(padded));
+                    }
+                    ops.copy_bytes(
+                        &mut encoder,
+                        source_buffer,
+                        offset as u64 * output_bytes_per_sample,
+                        &chunk_buffer,
+                        0,
+                        byte_len,
+                    )
+                    .map_err(ConvertError::Gpu)?;
+                    chunks.push_back(Chunk::from_gpu_buffer(
+                        device,
+                        queue,
+                        chunk_buffer,
+                        output_iq_format,
+                        new_chunk_size,
+                    ));
                     produced_chunks += 1;
                 }
             }
         }
+        queue.submit([encoder.finish()]);
         current_output_chunk += batch;
         input_chunk_position += batch;
     }
@@ -818,122 +874,6 @@ fn edit_frequency_bin_range(
     Ok((first_bin, last_bin, actual_low, actual_high))
 }
 
-struct EditRng(u64);
-
-impl EditRng {
-    fn new(seed: u64) -> Self {
-        Self(if seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            seed
-        })
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    fn next_signed(&mut self) -> f32 {
-        let value = (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32;
-        value * 2.0 - 1.0
-    }
-}
-
-fn overwrite_raw_samples(
-    samples: &RawIqSamples,
-    start: usize,
-    values: &[Complex<f32>],
-) -> RawIqSamples {
-    match samples {
-        RawIqSamples::CF32(data) => {
-            let mut out = data.to_vec();
-            let take = values.len().min(out.len().saturating_sub(start));
-            out[start..start + take].copy_from_slice(&values[..take]);
-            RawIqSamples::CF32(out.into_boxed_slice())
-        }
-        RawIqSamples::CS8(data) => {
-            let mut out = data.to_vec();
-            let take = values.len().min(out.len().saturating_sub(start));
-            for (index, value) in values[..take].iter().enumerate() {
-                let convert = |component: f32| {
-                    if component.is_finite() {
-                        (component * 128.0).round().clamp(-128.0, 127.0) as i8
-                    } else {
-                        0
-                    }
-                };
-                out[start + index] = Complex::new(convert(value.re), convert(value.im));
-            }
-            RawIqSamples::CS8(out.into_boxed_slice())
-        }
-        RawIqSamples::CS16 {
-            samples: data,
-            full_scale,
-        } => {
-            let scale = f64::from(*full_scale);
-            let mut out = data.to_vec();
-            let take = values.len().min(out.len().saturating_sub(start));
-            for (index, value) in values[..take].iter().enumerate() {
-                let convert = |component: f32| {
-                    if component.is_finite() {
-                        (f64::from(component) * scale)
-                            .round()
-                            .clamp(-32768.0, 32767.0) as i16
-                    } else {
-                        0
-                    }
-                };
-                out[start + index] = Complex::new(convert(value.re), convert(value.im));
-            }
-            RawIqSamples::cs16(out.into_boxed_slice(), *full_scale)
-        }
-    }
-}
-
-/// Write synthesized samples into `clip`'s existing chunks at `sample_base`
-/// (relative to the clip's reference time), clamping to the retained range and
-/// converting to each chunk's own storage format.
-fn overwrite_clip_samples(clip: &mut Clip, sample_base: i128, values: &[Complex<f32>]) {
-    if values.is_empty() {
-        return;
-    }
-    let chunk_size = clip.descriptor.chunk_size as i128;
-    if chunk_size <= 0 {
-        return;
-    }
-    let retained_start = clip.chunks.start_index() as i128 * chunk_size;
-    let retained_end = clip.chunks.end_index() as i128 * chunk_size;
-    let write_start = sample_base.max(retained_start);
-    let write_end = (sample_base + values.len() as i128).min(retained_end);
-    if write_start >= write_end {
-        return;
-    }
-    let mut position = write_start;
-    while position < write_end {
-        let chunk_index = position.div_euclid(chunk_size) as isize;
-        let chunk_start = chunk_index as i128 * chunk_size;
-        let intra = (position - chunk_start) as usize;
-        let span = (chunk_start + chunk_size - position)
-            .min(write_end - position)
-            .max(0) as usize;
-        let src_start = (position - sample_base) as usize;
-        let src_end = (src_start + span).min(values.len());
-        if src_end > src_start
-            && let Some(existing) = clip.chunks.get(chunk_index)
-        {
-            let updated =
-                overwrite_raw_samples(existing.as_ref(), intra, &values[src_start..src_end]);
-            clip.chunks.set(chunk_index, Chunk::new(updated));
-        }
-        position += span.max(1) as i128;
-    }
-}
-
 /// Replace a selected time-frequency region of `clip` in place with either
 /// zeros or white noise.
 ///
@@ -963,7 +903,7 @@ pub fn edit_clip_region(
     )?;
     let input_format = plan.input_format;
     for chunk in clip.chunks.iter() {
-        if IqFormat::of(chunk.as_ref()) != input_format {
+        if chunk.format() != input_format {
             return Err(ConvertError::InvalidSettings(
                 "clip combines different IQ sample formats".to_string(),
             ));
@@ -991,6 +931,18 @@ pub fn edit_clip_region(
             "time range does not overlap the clip".to_string(),
         ));
     }
+    if !(retained_end > retained_start) {
+        return Err(ConvertError::InvalidSettings(
+            "clip has no retained samples".to_string(),
+        ));
+    }
+
+    let total_rows = (2 * stft_input_chunks) as i128;
+    let row_start = ((sel_start - stream_start_sample).div_euclid(hop_samples))
+        .max(0)
+        .min(total_rows);
+    let row_end_raw = -((-(sel_end - stream_start_sample)).div_euclid(hop_samples)) + 1;
+    let row_end = row_end_raw.max(row_start).min(total_rows);
 
     let mut stft = match input_format {
         IqFormat::Cs8 => Stft::<i8>::new(device, fft_size)
@@ -1005,6 +957,7 @@ pub fn edit_clip_region(
     };
     let mut istft = Istft::new(device, 0, fft_size, 0, 0, fft_size, 0.0)
         .map_err(|error| ConvertError::Gpu(error.to_string()))?;
+    let ops = GpuOps::new(device);
 
     let mut batch_chunks = 32usize.min(stft_input_chunks.max(1));
     let buffer_cap = 32u64 * 1024 * 1024;
@@ -1029,10 +982,12 @@ pub fn edit_clip_region(
     let max_rows = 2 * batch_chunks;
 
     let input_bytes_max =
-        batch_chunks as u64 * fft_size as u64 * input_format.bytes_per_sample() as u64;
+        (batch_chunks as u64 * fft_size as u64 * input_format.bytes_per_sample() as u64)
+            .max(4)
+            .next_multiple_of(4);
     let input_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Clip edit input"),
-        size: input_bytes_max.max(4),
+        size: input_bytes_max,
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -1063,24 +1018,80 @@ pub fn edit_clip_region(
             mapped_at_creation: false,
         })
     });
-    let max_output_bytes = batch_chunks as u64 * fft_size as u64 * 8;
+    let max_output_bytes =
+        (batch_chunks as u64 * fft_size as u64 * input_format.bytes_per_sample() as u64)
+            .max(4)
+            .next_multiple_of(4);
     let istft_output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Clip edit ISTFT output"),
-        size: max_output_bytes.max(4),
-        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        size: (batch_chunks as u64 * fft_size as u64 * 8)
+            .max(4)
+            .next_multiple_of(4),
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let staging_bytes = spectrum_bytes_max.max(max_output_bytes).max(4);
-    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Clip edit readback"),
-        size: staging_bytes,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+    let converted_buffer = (input_format != IqFormat::F32).then(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Clip edit output"),
+            size: max_output_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
     });
 
     let noise_amplitude = (3.0 * EDIT_NOISE_RMS * EDIT_NOISE_RMS / (4.0 * bin_count as f32)).sqrt();
-    let mut rng = EditRng::new(seed);
+    let edit = SpectrumRegionEdit::new(
+        device,
+        SpectrumRegionEditSpec {
+            fft_size,
+            row_start: row_start as u64,
+            row_end: row_end as u64,
+            first_bin,
+            last_bin,
+            noise: kind == ClipEditKind::Noise,
+            amplitude: noise_amplitude,
+            seed: seed as u32,
+        },
+    )
+    .map_err(ConvertError::Gpu)?;
+
     let mut edited = clip.clone();
+    let mut edited_chunks: std::collections::HashMap<isize, Chunk> =
+        std::collections::HashMap::new();
+    let edit_start = sel_start.max(retained_start);
+    let edit_end = sel_end.min(retained_end);
+    if edit_start < edit_end && chunk_size > 0 {
+        let first_chunk = edit_start.div_euclid(chunk_size) as isize;
+        let last_chunk = (edit_end - 1).div_euclid(chunk_size) as isize;
+        let mut pre_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clip edit chunk copy"),
+        });
+        let mut copied_any = false;
+        for chunk_index in first_chunk..=last_chunk {
+            let Some(original) = clip.chunks.get(chunk_index) else {
+                continue;
+            };
+            let buffer_size = original.buffer().size().max(4);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Edited IQ chunk"),
+                size: buffer_size,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            pre_encoder.copy_buffer_to_buffer(original.buffer(), 0, &buffer, 0, buffer_size);
+            let chunk = Chunk::from_gpu_buffer(device, queue, buffer, input_format, original.len());
+            edited_chunks.insert(chunk_index, chunk);
+            copied_any = true;
+        }
+        if copied_any {
+            queue.submit([pre_encoder.finish()]);
+        }
+    }
+    for (chunk_index, chunk) in &edited_chunks {
+        edited.chunks.set(*chunk_index, chunk.clone());
+    }
+
+    let input_bps = input_format.bytes_per_sample() as u64;
     let mut produced_chunks = 0usize;
     let mut input_chunk_position = 0usize;
     let mut current_output_chunk = 0usize;
@@ -1091,70 +1102,42 @@ pub fn edit_clip_region(
         let sample_count = batch * fft_size;
         let start_sample = stream_start_sample
             + i128::from(input_chunk_position as i64) * i128::from(fft_size as i64);
-        let mut input_bytes = vec![0u8; sample_count * input_format.bytes_per_sample()];
-        fill_clip_bytes(
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clip edit batch"),
+        });
+        copy_clip_samples(
+            &ops,
+            &mut encoder,
             clip,
             input_format,
             start_sample,
-            sample_count,
-            &mut input_bytes,
-        )?;
-        queue.write_buffer(&input_buffer, 0, &input_bytes);
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Clip edit forward batch"),
-        });
-        let spectrum_bytes = rows as u64 * fft_size as u64 * 8;
+            sample_count as u64,
+            &input_buffer,
+        )
+        .map_err(ConvertError::Gpu)?;
         encode_forward(
             &mut stft,
             device,
-            input_buffer.slice(0..input_bytes.len() as u64),
+            input_buffer.slice(0..sample_count as u64 * input_bps),
             &stft_output_buffer,
             stft_scratch_buffer.slice(..),
             batch as u64,
             fft_size as u64,
             &mut encoder,
         )?;
-        encoder.copy_buffer_to_buffer(&stft_output_buffer, 0, &staging_buffer, 0, spectrum_bytes);
-        queue.submit([encoder.finish()]);
-
-        let mut spectrum = read_staging(device, &staging_buffer, spectrum_bytes)?;
         let first_frame_row = 2 * input_chunk_position as i64;
-        for local_row in 0..rows {
-            let global_row = first_frame_row + local_row as i64;
-            let chunk_k = global_row.div_euclid(2);
-            let window_start = if global_row.rem_euclid(2) == 0 {
-                stream_start_sample + i128::from(chunk_k) * i128::from(fft_size as i64)
-                    - hop_samples
-            } else {
-                stream_start_sample + i128::from(chunk_k) * i128::from(fft_size as i64)
-            };
-            let window_end = window_start + i128::from(fft_size as i64);
-            if !(window_start < sel_end && window_end > sel_start) {
-                continue;
-            }
-            for bin in first_bin..=last_bin {
-                let offset = (local_row * fft_size + bin) * 8;
-                match kind {
-                    ClipEditKind::Zero => {
-                        spectrum[offset..offset + 8].fill(0);
-                    }
-                    ClipEditKind::Noise => {
-                        let re = rng.next_signed() * noise_amplitude;
-                        let im = rng.next_signed() * noise_amplitude;
-                        spectrum[offset..offset + 4].copy_from_slice(&re.to_le_bytes());
-                        spectrum[offset + 4..offset + 8].copy_from_slice(&im.to_le_bytes());
-                    }
-                }
-            }
-        }
-        queue.write_buffer(&stft_output_buffer, 0, &spectrum);
-        drop(spectrum);
+        edit.encode(
+            queue,
+            &mut encoder,
+            &stft_output_buffer,
+            rows as u64,
+            first_frame_row as u64,
+        )
+        .map_err(ConvertError::Gpu)?;
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Clip edit inverse batch"),
-        });
-        let batch_output_bytes = batch as u64 * fft_size as u64 * 8;
+        let spectrum_bytes = rows as u64 * fft_size as u64 * 8;
+        let batch_output_samples = batch as u64 * fft_size as u64;
+        let batch_output_bytes = batch_output_samples * 8;
         istft
             .encode(
                 device,
@@ -1175,17 +1158,22 @@ pub fn edit_clip_region(
                 &mut encoder,
             )
             .map_err(|error| ConvertError::Gpu(error.to_string()))?;
-        encoder.copy_buffer_to_buffer(
-            &istft_output_buffer,
-            0,
-            &staging_buffer,
-            0,
-            batch_output_bytes,
-        );
-        queue.submit([encoder.finish()]);
 
-        let mapped = read_staging(device, &staging_buffer, batch_output_bytes)?;
-        let samples = bytemuck_cast_f32(&mapped);
+        let source_buffer = match &converted_buffer {
+            Some(buffer) => {
+                ops.convert_samples(
+                    &mut encoder,
+                    &istft_output_buffer,
+                    batch_output_samples,
+                    input_format,
+                    buffer,
+                )
+                .map_err(ConvertError::Gpu)?;
+                buffer
+            }
+            None => &istft_output_buffer,
+        };
+
         for local_chunk in 0..batch {
             let output_row = current_output_chunk + local_chunk;
             let base = output_chunk_base(local_chunk, fft_size);
@@ -1193,13 +1181,49 @@ pub fn edit_clip_region(
             let half_b = half_a + 1;
             for (half_index, offset) in [(half_a, base), (half_b, base + new_chunk_size)] {
                 if half_index >= start_chunk as usize && half_index < end_chunk as usize {
-                    let slice = &samples[offset..offset + new_chunk_size];
-                    let sample_base = stream_start_sample + (half_index as i128 - 2) * hop_samples;
-                    overwrite_clip_samples(&mut edited, sample_base, slice);
                     produced_chunks += 1;
+                    if edited_chunks.is_empty() {
+                        continue;
+                    }
+                    let sample_base = stream_start_sample + (half_index as i128 - 2) * hop_samples;
+                    let half_end = sample_base + new_chunk_size as i128;
+                    let write_start = sample_base.max(retained_start);
+                    let write_end = half_end.min(retained_end);
+                    if write_start >= write_end {
+                        continue;
+                    }
+                    let first_chunk = write_start.div_euclid(chunk_size) as isize;
+                    let last_chunk = (write_end - 1).div_euclid(chunk_size) as isize;
+                    for chunk_index in first_chunk..=last_chunk {
+                        let Some(edited_chunk) = edited_chunks.get(&chunk_index) else {
+                            continue;
+                        };
+                        let chunk_start = chunk_index as i128 * chunk_size;
+                        let chunk_len = (edited_chunk.len() as i128).min(chunk_size);
+                        let overlap_start = write_start.max(chunk_start);
+                        let overlap_end = write_end.min(chunk_start + chunk_len);
+                        if overlap_start >= overlap_end {
+                            continue;
+                        }
+                        let src_sample = offset as i128 + (overlap_start - sample_base);
+                        let dst_sample = overlap_start - chunk_start;
+                        let src_byte = (src_sample as u64) * input_bps;
+                        let dst_byte = (dst_sample as u64) * input_bps;
+                        let byte_len = ((overlap_end - overlap_start) as u64) * input_bps;
+                        ops.copy_bytes(
+                            &mut encoder,
+                            source_buffer,
+                            src_byte,
+                            edited_chunk.buffer(),
+                            dst_byte,
+                            byte_len,
+                        )
+                        .map_err(ConvertError::Gpu)?;
+                    }
                 }
             }
         }
+        queue.submit([encoder.finish()]);
         current_output_chunk += batch;
         input_chunk_position += batch;
     }
@@ -1287,150 +1311,18 @@ fn encode_forward(
     result.map_err(|error| ConvertError::Gpu(error.to_string()))
 }
 
-/// Copy `samples` raw input samples starting at `start_sample` (relative to
-/// the clip's reference time) into `out`, zero-filling anything outside the
-/// retained clip range.
-fn fill_clip_bytes(
-    clip: &Clip,
-    format: IqFormat,
-    start_sample: i128,
-    samples: usize,
-    out: &mut [u8],
-) -> Result<(), ConvertError> {
-    out.fill(0);
-    if samples == 0 {
-        return Ok(());
-    }
-    let descriptor = &clip.descriptor;
-    let chunk_size = descriptor.chunk_size as i128;
-    if chunk_size <= 0 {
-        return Err(ConvertError::EmptyClip);
-    }
-    let bytes_per_sample = format.bytes_per_sample();
-    let retained_start = clip.chunks.start_index() as i128 * chunk_size;
-    let retained_end = clip.chunks.end_index() as i128 * chunk_size;
-    let range_end = start_sample + samples as i128;
-    let mut position = start_sample.max(retained_start);
-    let copy_end = range_end.min(retained_end);
-    while position < copy_end {
-        let chunk_index = position.div_euclid(chunk_size) as isize;
-        let chunk_start = chunk_index as i128 * chunk_size;
-        let intra = (position - chunk_start) as usize;
-        let chunk = clip
-            .chunks
-            .get(chunk_index)
-            .ok_or(ConvertError::EmptyClip)?;
-        let data = IqFormat::bytes_of(chunk.as_ref());
-        let chunk_span = (chunk_start + chunk_size - position)
-            .min(copy_end - position)
-            .max(0) as usize;
-        let available = data
-            .len()
-            .saturating_sub(intra.saturating_mul(bytes_per_sample))
-            / bytes_per_sample;
-        let take = chunk_span.min(available);
-        if take > 0 {
-            let dst_start = (position - start_sample) as usize * bytes_per_sample;
-            let src_start = intra * bytes_per_sample;
-            let length = take * bytes_per_sample;
-            out[dst_start..dst_start + length]
-                .copy_from_slice(&data[src_start..src_start + length]);
-        }
-        position += chunk_span.max(1) as i128;
-    }
-    Ok(())
-}
-
 fn output_chunk_base(local_chunk: usize, synthesis_len: usize) -> usize {
     local_chunk * synthesis_len
-}
-
-fn bytemuck_cast_f32(bytes: &[u8]) -> Vec<Complex<f32>> {
-    bytes
-        .chunks_exact(8)
-        .map(|chunk| {
-            let re = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let im = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            Complex::new(re, im)
-        })
-        .collect()
-}
-
-fn convert_samples(samples: &[Complex<f32>], format: ConvertOutputFormat) -> RawIqSamples {
-    match format {
-        ConvertOutputFormat::F32 => RawIqSamples::CF32(samples.to_vec().into_boxed_slice()),
-        ConvertOutputFormat::I8 => {
-            let converted = samples
-                .iter()
-                .map(|sample| {
-                    let clamp = |value: f32| {
-                        if value.is_finite() {
-                            (value * 128.0).round().clamp(-128.0, 127.0) as i8
-                        } else {
-                            0
-                        }
-                    };
-                    Complex::new(clamp(sample.re), clamp(sample.im))
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            RawIqSamples::CS8(converted)
-        }
-        ConvertOutputFormat::I16 { full_scale } => {
-            let scale = f64::from(full_scale);
-            let converted = samples
-                .iter()
-                .map(|sample| {
-                    let clamp = |value: f32| {
-                        if value.is_finite() {
-                            (f64::from(value) * scale).round().clamp(-32768.0, 32767.0) as i16
-                        } else {
-                            0
-                        }
-                    };
-                    Complex::new(clamp(sample.re), clamp(sample.im))
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            RawIqSamples::cs16(converted, full_scale)
-        }
-    }
-}
-
-fn read_staging(
-    device: &wgpu::Device,
-    buffer: &wgpu::Buffer,
-    bytes: u64,
-) -> Result<Vec<u8>, ConvertError> {
-    if bytes == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = buffer.slice(0..bytes);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|error| ConvertError::Gpu(error.to_string()))?;
-    match receiver.recv() {
-        Ok(Ok(())) => {
-            let view = slice
-                .get_mapped_range()
-                .map_err(|error| ConvertError::Gpu(error.to_string()))?;
-            let data = view.to_vec();
-            drop(view);
-            buffer.unmap();
-            Ok(data)
-        }
-        Ok(Err(error)) => Err(ConvertError::Gpu(error.to_string())),
-        Err(error) => Err(ConvertError::Gpu(error.to_string())),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::RawIqSamples;
+
+    fn chunk_samples(chunk: &Chunk) -> RawIqSamples {
+        chunk.read_samples().expect("chunk readback")
+    }
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -1446,7 +1338,13 @@ mod tests {
         Some((device, queue))
     }
 
-    fn tone_clip(sample_rate: f64, chunks: usize, chunk_size: usize) -> Clip {
+    fn tone_clip(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sample_rate: f64,
+        chunks: usize,
+        chunk_size: usize,
+    ) -> Clip {
         let mut deque = ChunkedDeque::new();
         for chunk_index in 0..chunks {
             let samples = (0..chunk_size)
@@ -1457,7 +1355,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
-            deque.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+            deque.push_back(Chunk::upload(device, queue, &RawIqSamples::CF32(samples)));
         }
         Clip {
             descriptor: ClipDescriptor {
@@ -1481,7 +1379,7 @@ mod tests {
         };
         let sample_rate = 1024.0;
         let chunk_size = 1024;
-        let original = tone_clip(sample_rate, 4, chunk_size);
+        let original = tone_clip(&device, &queue, sample_rate, 4, chunk_size);
         let request = ConvertRequest {
             time_start: None,
             time_end: None,
@@ -1508,15 +1406,15 @@ mod tests {
         // Compare reconstructed samples near the middle of the clip.
         let mut converted_samples = Vec::new();
         for chunk in converted.chunks.iter() {
-            match chunk.as_ref() {
-                RawIqSamples::CF32(samples) => converted_samples.extend_from_slice(samples),
+            match chunk_samples(chunk) {
+                RawIqSamples::CF32(samples) => converted_samples.extend_from_slice(&samples),
                 _ => panic!("expected f32"),
             }
         }
         let mut original_samples = Vec::new();
         for chunk in original.chunks.iter() {
-            if let RawIqSamples::CF32(samples) = chunk.as_ref() {
-                original_samples.extend_from_slice(samples);
+            if let RawIqSamples::CF32(samples) = chunk_samples(chunk) {
+                original_samples.extend_from_slice(&samples);
             }
         }
         let start_time = converted
@@ -1541,6 +1439,8 @@ mod tests {
     }
 
     fn multi_tone_clip(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         sample_rate: f64,
         chunks: usize,
         chunk_size: usize,
@@ -1565,7 +1465,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
             sample_index += chunk_size;
-            deque.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+            deque.push_back(Chunk::upload(device, queue, &RawIqSamples::CF32(samples)));
         }
         Clip {
             descriptor: ClipDescriptor {
@@ -1584,16 +1484,16 @@ mod tests {
     fn decode_f32(clip: &Clip) -> Vec<Complex<f32>> {
         let mut out = Vec::new();
         for chunk in clip.chunks.iter() {
-            match chunk.as_ref() {
-                RawIqSamples::CF32(samples) => out.extend_from_slice(samples),
+            match chunk_samples(chunk) {
+                RawIqSamples::CF32(samples) => out.extend_from_slice(&samples),
                 RawIqSamples::CS16 {
                     samples,
                     full_scale,
                 } => {
                     for sample in samples.iter() {
                         out.push(Complex::new(
-                            f32::from(sample.re) / *full_scale,
-                            f32::from(sample.im) / *full_scale,
+                            f32::from(sample.re) / full_scale,
+                            f32::from(sample.im) / full_scale,
                         ));
                     }
                 }
@@ -1620,7 +1520,14 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let clip = multi_tone_clip(sample_rate, 4, 1024, &[(64.0, 0.25), (-128.0, 0.25)]);
+        let clip = multi_tone_clip(
+            &device,
+            &queue,
+            sample_rate,
+            4,
+            1024,
+            &[(64.0, 0.25), (-128.0, 0.25)],
+        );
         let request = ConvertRequest {
             time_start: None,
             time_end: None,
@@ -1669,7 +1576,7 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let clip = multi_tone_clip(sample_rate, 4, 1024, &[(64.0, 0.25)]);
+        let clip = multi_tone_clip(&device, &queue, sample_rate, 4, 1024, &[(64.0, 0.25)]);
         let request = ConvertRequest {
             time_start: Some(1.0),
             time_end: Some(2.0),
@@ -1694,8 +1601,8 @@ mod tests {
         assert_eq!(samples.len(), 1024);
         let mut original = Vec::new();
         for chunk in clip.chunks.iter() {
-            if let RawIqSamples::CF32(samples) = chunk.as_ref() {
-                original.extend_from_slice(samples);
+            if let RawIqSamples::CF32(samples) = chunk_samples(chunk) {
+                original.extend_from_slice(&samples);
             }
         }
         let mut worst = 0.0f32;
@@ -1741,7 +1648,7 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let clip = multi_tone_clip(sample_rate, 2, 1024, &[(64.0, 0.25)]);
+        let clip = multi_tone_clip(&device, &queue, sample_rate, 2, 1024, &[(64.0, 0.25)]);
         let base = ConvertRequest {
             time_start: None,
             time_end: None,
@@ -1781,8 +1688,8 @@ mod tests {
             let decoded = decode_f32(&converted);
             let mut original = Vec::new();
             for chunk in clip.chunks.iter() {
-                if let RawIqSamples::CF32(samples) = chunk.as_ref() {
-                    original.extend_from_slice(samples);
+                if let RawIqSamples::CF32(samples) = chunk_samples(chunk) {
+                    original.extend_from_slice(&samples);
                 }
             }
             let mut worst = 0.0f32;
@@ -1807,13 +1714,13 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let original = multi_tone_clip(sample_rate, 2, 1024, &[(64.0, 0.25)]);
+        let original = multi_tone_clip(&device, &queue, sample_rate, 2, 1024, &[(64.0, 0.25)]);
         // Build a CS16 copy with full_scale 2048.
         let mut cs16_clip = original.clone();
         cs16_clip.descriptor.name = "cs16".into();
         let mut deque = ChunkedDeque::new();
         for chunk in original.chunks.iter() {
-            if let RawIqSamples::CF32(samples) = chunk.as_ref() {
+            if let RawIqSamples::CF32(samples) = chunk_samples(chunk) {
                 let converted = samples
                     .iter()
                     .map(|s| {
@@ -1824,7 +1731,11 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
-                deque.push_back(Chunk::new(RawIqSamples::cs16(converted, 2048.0)));
+                deque.push_back(Chunk::upload(
+                    &device,
+                    &queue,
+                    &RawIqSamples::cs16(converted, 2048.0),
+                ));
             }
         }
         cs16_clip.chunks = deque;
@@ -1851,7 +1762,7 @@ mod tests {
         for (index, actual) in decoded.iter().enumerate() {
             let expected = {
                 let chunk = original.chunks.get(0).unwrap();
-                match chunk.as_ref() {
+                match chunk_samples(chunk) {
                     RawIqSamples::CF32(samples) => samples[index % 1024],
                     _ => unreachable!(),
                 }
@@ -1904,7 +1815,7 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let clip = multi_tone_clip(sample_rate, 4, 1024, &[(64.0, 0.25)]);
+        let clip = multi_tone_clip(&device, &queue, sample_rate, 4, 1024, &[(64.0, 0.25)]);
         let request = ConvertRequest {
             time_start: Some(-1.0),
             time_end: Some(5.0),
@@ -1950,7 +1861,7 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let clip = multi_tone_clip(sample_rate, 2, 1024, &[(64.0, 0.25)]);
+        let clip = multi_tone_clip(&device, &queue, sample_rate, 2, 1024, &[(64.0, 0.25)]);
         let request = ConvertRequest {
             time_start: None,
             time_end: None,
@@ -2025,7 +1936,14 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let clip = multi_tone_clip(sample_rate, 8, 256, &[(64.0, 0.25), (-128.0, 0.25)]);
+        let clip = multi_tone_clip(
+            &device,
+            &queue,
+            sample_rate,
+            8,
+            256,
+            &[(64.0, 0.25), (-128.0, 0.25)],
+        );
         let before = decode_f32(&clip);
         assert!((tone_amplitude(&before, sample_rate, 64.0) - 0.25).abs() < 0.05);
         assert!((tone_amplitude(&before, sample_rate, -128.0) - 0.25).abs() < 0.05);
@@ -2065,7 +1983,7 @@ mod tests {
             return;
         };
         let sample_rate = 1024.0;
-        let clip = multi_tone_clip(sample_rate, 8, 256, &[]);
+        let clip = multi_tone_clip(&device, &queue, sample_rate, 8, 256, &[]);
         let request = ClipEditRequest {
             time_start: Some(0.5),
             time_end: Some(1.0),

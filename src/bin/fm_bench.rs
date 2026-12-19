@@ -35,7 +35,6 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -44,7 +43,7 @@ use pollster::block_on;
 use sdr::{
     Stft, TypedBufferSlice,
     batch::{BatchCadence, IqFormat, processor_quantum_samples},
-    document::{ActiveDocument, Clip, ClipDescriptor},
+    document::{ActiveDocument, ClipDescriptor},
     fm_perf::{self, Counter},
     hardware::{RawIqSamples, STREAM_CHUNK_PERIOD},
     processor::{
@@ -64,8 +63,6 @@ struct Input {
 }
 
 enum Source {
-    /// Chunks borrowed from a loaded `.sdr` document.
-    Document(Arc<Clip>),
     /// Chunks owned by the bench.
     Owned(Vec<RawIqSamples>),
 }
@@ -73,25 +70,20 @@ enum Source {
 impl Input {
     fn len(&self) -> usize {
         match &self.source {
-            Source::Document(clip) => clip.chunks.len(),
             Source::Owned(chunks) => chunks.len(),
         }
     }
 
     fn chunk(&self, index: usize) -> &RawIqSamples {
         match &self.source {
-            Source::Document(clip) => {
-                let clip_index = clip.chunks.start_index() + index as isize;
-                clip.chunks.get(clip_index).expect("clip chunk").as_ref()
-            }
             Source::Owned(chunks) => &chunks[index],
         }
     }
 }
 
-fn load_sdr(path: &PathBuf) -> Result<Input, String> {
-    let document =
-        ActiveDocument::load_from_file(path).map_err(|error| format!("load {path:?}: {error}"))?;
+fn load_sdr(gpu: &Gpu, path: &PathBuf) -> Result<Input, String> {
+    let document = ActiveDocument::load_from_file(path, &gpu.device, &gpu.queue)
+        .map_err(|error| format!("load {path:?}: {error}"))?;
     let (&clip_id, clip) = document
         .document
         .clips
@@ -99,9 +91,17 @@ fn load_sdr(path: &PathBuf) -> Result<Input, String> {
         .next()
         .ok_or_else(|| format!("{path:?} contains no clips"))?;
     let descriptor = clip.descriptor.clone();
+    let mut chunks = Vec::with_capacity(clip.chunks.len());
+    for chunk in clip.chunks.iter() {
+        chunks.push(
+            chunk
+                .read_samples()
+                .map_err(|error| format!("read {path:?}: {error}"))?,
+        );
+    }
     Ok(Input {
         descriptor,
-        source: Source::Document(clip.clone()),
+        source: Source::Owned(chunks),
         label: format!("{path:?} (clip {clip_id})"),
     })
 }
@@ -918,6 +918,7 @@ fn main() {
         }
     }
 
+    let mut preloaded_gpu: Option<Gpu> = None;
     let input = if synthetic_mode {
         synthetic(sample_rate, center_frequency, seconds, &raw_format)
     } else {
@@ -926,7 +927,10 @@ fn main() {
             std::process::exit(2);
         };
         if path.extension().and_then(|ext| ext.to_str()) == Some("sdr") {
-            load_sdr(path).unwrap_or_else(|error| panic!("{error}"))
+            let gpu = gpu().unwrap_or_else(|error| panic!("{error}"));
+            let input = load_sdr(&gpu, path).unwrap_or_else(|error| panic!("{error}"));
+            preloaded_gpu = Some(gpu);
+            input
         } else {
             load_raw(path, sample_rate, center_frequency, &raw_format)
                 .unwrap_or_else(|error| panic!("{error}"))
@@ -953,7 +957,7 @@ fn main() {
         return;
     }
 
-    let gpu = gpu().unwrap_or_else(|error| panic!("{error}"));
+    let gpu = preloaded_gpu.unwrap_or_else(|| gpu().unwrap_or_else(|error| panic!("{error}")));
     println!("adapter: {}", gpu.adapter);
 
     if stft_only {

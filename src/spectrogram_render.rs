@@ -1,6 +1,7 @@
 //! Headless spectrogram PNG rendering for a clip.
 //!
-//! The renderer feeds raw retained IQ chunks through the GPU DSP stages'
+//! The renderer copies the clip's GPU-resident retained IQ chunks into each
+//! batch input buffer on the GPU and feeds them through the GPU DSP stages'
 //! [`Spectrogram`] and [`SpectrumAverager`] with the clip's baked `fft_size`
 //! and `averaging_count`, matching the live pipeline's transforms. Offline
 //! export batches whole display rows for simplicity; the live pipeline uses
@@ -19,14 +20,13 @@
 //! font crate.
 
 use crate::document::{Clip, ClipId};
-use crate::hardware::RawIqSamples;
+use crate::gpu_ops::{GpuOps, copy_clip_samples};
 use crate::spectrogram_config::{
     ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE, ADAPTIVE_LOW_QUANTILE,
     ADAPTIVE_QUANTILE_BINS, F32_BYTES, MIN_FFT_SIZE, batch_grouping,
 };
 use crate::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB};
 use crate::{Spectrogram, SpectrumAverager, TypedBufferSlice};
-use num_complex::Complex;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -208,12 +208,9 @@ pub fn render_clip_png(
         .chunks
         .get(clip.chunks.start_index())
         .ok_or(RenderError::EmptyClip)?;
-    let format = crate::batch::IqFormat::of(first_chunk.as_ref());
-    let source = ClipSampleSource {
-        clip,
-        chunk_size: descriptor.chunk_size,
-        format,
-    };
+    let format = first_chunk.format();
+    let retained_start_sample = clip.chunks.start_index() as i128 * descriptor.chunk_size as i128;
+    let ops = GpuOps::new(device);
 
     let (batch_chunks, spectra_per_batch, groups_per_batch) = batch_grouping(averaging_count);
     let batch_chunks_u64 = batch_chunks as u64;
@@ -276,12 +273,20 @@ pub fn render_clip_png(
     // requested global frame rather than the clip's first frame. One chunk of
     // leading samples is enough: the state keeps its last half.
     if first_sample > 0 {
-        let mut bytes = vec![0u8; fft_size * format.bytes_per_sample()];
-        source.copy_into(first_sample - fft_size as i64, fft_size, &mut bytes)?;
-        queue.write_buffer(&input_buffer, 0, &bytes);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Spectrogram PNG prime"),
         });
+        let prime_start = retained_start_sample + i128::from(first_sample) - fft_size as i128;
+        copy_clip_samples(
+            &ops,
+            &mut encoder,
+            clip,
+            format,
+            prime_start,
+            fft_size as u64,
+            &input_buffer,
+        )
+        .map_err(RenderError::Gpu)?;
         spectrogram.encode(
             device,
             fft_size,
@@ -325,13 +330,20 @@ pub fn render_clip_png(
             .ok_or_else(|| RenderError::InvalidRange("time range is too large".to_string()))?;
         let batch_offset = i64::try_from(batch_offset)
             .map_err(|_| RenderError::InvalidRange("time range is too large".to_string()))?;
-        let mut bytes = vec![0u8; input_bytes_per_batch as usize];
-        source.copy_into(batch_offset, batch_chunks * fft_size, &mut bytes)?;
-        queue.write_buffer(&input_buffer, 0, &bytes);
-
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Spectrogram PNG chain"),
         });
+        let batch_start = retained_start_sample + i128::from(batch_offset);
+        copy_clip_samples(
+            &ops,
+            &mut encoder,
+            clip,
+            format,
+            batch_start,
+            (batch_chunks * fft_size) as u64,
+            &input_buffer,
+        )
+        .map_err(RenderError::Gpu)?;
         spectrogram.encode(
             device,
             fft_size,
@@ -489,97 +501,6 @@ fn scratch_size(chunks: u64, fft_size: usize) -> u64 {
         .saturating_mul(2)
         .saturating_mul(fft_size as u64)
         .saturating_mul(8)
-}
-
-/// Copies retained complex samples from a clip into byte buffers.
-struct ClipSampleSource<'a> {
-    clip: &'a Clip,
-    chunk_size: usize,
-    format: crate::batch::IqFormat,
-}
-
-impl ClipSampleSource<'_> {
-    /// Copy `count` complex samples beginning at `offset` (relative to the
-    /// retained start) into `out`. Samples outside the retained range are
-    /// zeros, which matches the zero overlap state a stream starts with.
-    fn copy_into(&self, mut offset: i64, count: usize, out: &mut [u8]) -> Result<(), RenderError> {
-        let bytes_per_sample = self.format.bytes_per_sample();
-        let mut written = 0usize;
-        if offset < 0 {
-            let skipped = (-offset).min(count as i64) as usize;
-            let zero_bytes = skipped * bytes_per_sample;
-            if let Some(target) = out.get_mut(..zero_bytes) {
-                target.fill(0);
-            }
-            written += skipped;
-            offset += skipped as i64;
-        }
-
-        let start_index = self.clip.chunks.start_index() as i64;
-        let end_index = self.clip.chunks.end_index() as i64;
-        while written < count {
-            let chunk_rel = offset.div_euclid(self.chunk_size as i64);
-            let intra = offset.rem_euclid(self.chunk_size as i64) as usize;
-            let take = (self.chunk_size - intra).min(count - written);
-            let dst_start = written * bytes_per_sample;
-            let dst_end = dst_start + take * bytes_per_sample;
-            let dst = &mut out[dst_start..dst_end];
-
-            let global = start_index + chunk_rel;
-            let chunk = if global >= start_index && global < end_index {
-                self.clip.chunks.get(global as isize)
-            } else {
-                None
-            };
-
-            match chunk {
-                Some(chunk) => match (self.format, chunk.as_ref()) {
-                    (crate::batch::IqFormat::Cs8, RawIqSamples::CS8(samples)) => {
-                        copy_complex(&samples[..], intra, take, dst);
-                    }
-                    (crate::batch::IqFormat::F32, RawIqSamples::CF32(samples)) => {
-                        copy_complex(&samples[..], intra, take, dst);
-                    }
-                    (
-                        crate::batch::IqFormat::Cs16 { full_scale_bits },
-                        RawIqSamples::CS16 {
-                            samples,
-                            full_scale,
-                        },
-                    ) if full_scale.to_bits() == full_scale_bits => {
-                        copy_complex(&samples[..], intra, take, dst);
-                    }
-                    _ => {
-                        return Err(RenderError::InvalidSettings(
-                            "clip combines different IQ sample formats".to_string(),
-                        ));
-                    }
-                },
-                None => dst.fill(0),
-            }
-
-            written += take;
-            offset += take as i64;
-        }
-        Ok(())
-    }
-}
-
-fn copy_complex<T: Copy>(samples: &[Complex<T>], intra: usize, take: usize, dst: &mut [u8])
-where
-    Complex<T>: bytemuck::Pod,
-{
-    let bytes = bytemuck::cast_slice(samples);
-    let element_bytes = dst.len() / take.max(1);
-    let source_start = intra.saturating_mul(element_bytes);
-    let available = bytes.len().saturating_sub(source_start);
-    let copy_bytes = available.min(dst.len());
-    if copy_bytes > 0 {
-        dst[..copy_bytes].copy_from_slice(&bytes[source_start..source_start + copy_bytes]);
-    }
-    if copy_bytes < dst.len() {
-        dst[copy_bytes..].fill(0);
-    }
 }
 
 enum SpectrogramProcessor {
@@ -1295,6 +1216,8 @@ mod tests {
     use super::*;
     use crate::chunked_deque::ChunkedDeque;
     use crate::document::{Chunk, Clip, ClipDescriptor};
+    use crate::hardware::RawIqSamples;
+    use num_complex::Complex;
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -1316,7 +1239,7 @@ mod tests {
         Some((device, queue))
     }
 
-    fn tone_clip(tone_hz: f64) -> Clip {
+    fn tone_clip(device: &wgpu::Device, queue: &wgpu::Queue, tone_hz: f64) -> Clip {
         let sample_rate = 1_000_000.0;
         let chunk_size = 1024;
         let chunk_count = 8;
@@ -1328,7 +1251,11 @@ mod tests {
                 let phase = std::f64::consts::TAU * tone_hz * n / sample_rate;
                 samples.push(Complex::new(phase.cos() as f32, phase.sin() as f32));
             }
-            chunks.push_back(Chunk::new(RawIqSamples::CF32(samples.into_boxed_slice())));
+            chunks.push_back(Chunk::upload(
+                device,
+                queue,
+                &RawIqSamples::CF32(samples.into_boxed_slice()),
+            ));
         }
         Clip {
             descriptor: ClipDescriptor {
@@ -1413,7 +1340,7 @@ mod tests {
             height: 300,
             db_range: None,
         };
-        let clip = tone_clip(100_000.0);
+        let clip = tone_clip(&device, &queue, 100_000.0);
         let metadata = render_clip_png(&device, &queue, &clip, &request).expect("render");
         assert_eq!(metadata.width, 400);
         assert_eq!(metadata.height, 300);
@@ -1464,7 +1391,7 @@ mod tests {
         let Some((device, queue)) = gpu() else {
             return;
         };
-        let clip = tone_clip(50_000.0);
+        let clip = tone_clip(&device, &queue, 50_000.0);
         let request = PngRenderRequest {
             clip_id: 3,
             output: temp_path("subrange"),

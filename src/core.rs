@@ -25,7 +25,8 @@ use crate::analysis::{Analysis, AnalysisError};
 use crate::clip_convert::{ClipEditKind, ClipEditRequest, ConvertPrefill};
 use crate::clipboard::{self, ClipClipboard};
 use crate::document::{
-    ActiveDocument, ClipId, Document, ProcessorId, RecordingId, RecordingUpdateError,
+    ActiveDocument, ClipId, Document, GpuReceiveChunk, ProcessorId, RecordingId,
+    RecordingUpdateError,
 };
 use crate::hardware::{
     HardwareParams, IqSampleFormat, SignalSource, StreamId, effective_full_scale,
@@ -772,21 +773,46 @@ impl Core {
                     .map(|(stream_id, _)| *stream_id)
                     .collect(),
             );
-            if let Some(meter) = &mut self.receive_meter {
-                meter.push_chunks(&hardware_results.chunks);
-            }
-
-            if let Some(state) = &self.playback_state {
-                let recording_id = match &state.action {
+            let recording_id = self
+                .playback_state
+                .as_ref()
+                .and_then(|state| match &state.action {
                     PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => {
                         Some(Rc::clone(id))
                     }
                     PlaybackAction::Play => None,
-                };
-                if let Some(id) = recording_id {
+                });
+            let needs_chunks = self.receive_meter.is_some() || recording_id.is_some();
+            let uploaded_chunks = if needs_chunks && !hardware_results.chunks.is_empty() {
+                match &self.analysis {
+                    Some(analysis) => hardware_results
+                        .chunks
+                        .iter()
+                        .map(|chunk| {
+                            GpuReceiveChunk::upload(
+                                analysis.device(),
+                                analysis.queue(),
+                                chunk.stream_id,
+                                chunk.time,
+                                &chunk.chunk,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some(meter) = &mut self.receive_meter {
+                meter.push_chunks(&uploaded_chunks);
+            }
+
+            if let Some(id) = recording_id {
+                if self.analysis.is_some() {
                     match self.document.update_recording(
                         &id,
-                        hardware_results,
+                        &hardware_results.active_streams,
+                        uploaded_chunks,
                         self.max_storage_buffer_binding_size,
                     ) {
                         Ok(()) => {}
@@ -804,11 +830,16 @@ impl Core {
                             self.stop();
                         }
                     }
+                } else {
+                    log::error!(
+                        "recording {id} stopped: a GPU device is required to store IQ samples"
+                    );
+                    self.stop();
                 }
-                // Advance the playhead during any playback state.
-                if self.playback_state.is_some() {
-                    self.playhead += dt;
-                }
+            }
+            // Advance the playhead during any playback state.
+            if self.playback_state.is_some() {
+                self.playhead += dt;
             }
         }
         if tracks_state {
@@ -1450,8 +1481,19 @@ impl Core {
 
     pub fn open_document(&mut self, path: &std::path::Path) -> Result<(), CoreError> {
         // Load before stopping so a bad path leaves an active recording alone.
-        let document = ActiveDocument::load_from_file(path).map_err(|error| CoreError::Io {
-            message: format!("failed to open {}: {error}", path.display()),
+        let loaded = match &self.analysis {
+            Some(analysis) => {
+                ActiveDocument::load_from_file(path, analysis.device(), analysis.queue())
+            }
+            None => ActiveDocument::load_from_file_without_gpu(path),
+        };
+        let document = loaded.map_err(|error| match error {
+            crate::document::LoadError::GpuUnavailable => CoreError::Unavailable {
+                message: format!("failed to open {}: {error}", path.display()),
+            },
+            error => CoreError::Io {
+                message: format!("failed to open {}: {error}", path.display()),
+            },
         })?;
         // The loader cannot know the device. Reject descriptors whose baked
         // spectrogram settings would panic in `ClipGraphics` before installing
@@ -3443,13 +3485,7 @@ impl Core {
 fn clip_json(clip_id: ClipId, clip: &std::sync::Arc<crate::document::Clip>, active: bool) -> Value {
     let descriptor = &clip.descriptor;
     let (sample_format, full_scale) = match clip.chunks.front() {
-        Some(chunk) => {
-            let samples = chunk.as_ref();
-            (
-                Some(samples.sample_format().as_str()),
-                Some(samples.full_scale()),
-            )
-        }
+        Some(chunk) => (Some(chunk.format().as_str()), Some(chunk.full_scale())),
         None => (None, None),
     };
     json!({
@@ -3529,6 +3565,17 @@ mod tests {
     use super::*;
     use crate::analysis::AnalysisError;
     use crate::hardware::SyntheticSource;
+
+    fn gpu_core(source: Option<Box<dyn SignalSource>>) -> Option<Core> {
+        let (device, queue) = crate::test_gpu::gpu()?;
+        Some(Core::new(
+            AppMode::Headless,
+            source,
+            Some(Analysis::new(device, queue)),
+            None,
+            None,
+        ))
+    }
 
     #[test]
     fn timed_out_command_is_cancelled_before_the_owner_runs_it() {
@@ -3620,7 +3667,10 @@ mod tests {
 
     #[test]
     fn synthetic_tick_records_chunks_from_one_stream() {
-        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let Some(mut core) = gpu_core(Some(Box::new(SyntheticSource::new(256)))) else {
+            eprintln!("no GPU adapter, skipping recording test");
+            return;
+        };
         let recording = core.start_recording();
         core.playback_state = Some(PlaybackState {
             r#loop: false,
@@ -4104,7 +4154,10 @@ mod tests {
 
     #[test]
     fn record_start_and_stop_return_clips_and_duration() {
-        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+        let Some(mut core) = gpu_core(Some(Box::new(SyntheticSource::realtime()))) else {
+            eprintln!("no GPU adapter, skipping recording test");
+            return;
+        };
         core.execute(CoreCommand::RecordingStart).unwrap();
         assert!(core.is_recording());
 
@@ -4158,6 +4211,10 @@ mod tests {
         use crate::hardware::RawIqSamples;
         use std::sync::atomic::Ordering;
 
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping loop expiry graphics test");
+            return;
+        };
         let mut core = Core::without_gpu(None);
         let descriptor = ClipDescriptor {
             name: "Clip".into(),
@@ -4168,7 +4225,11 @@ mod tests {
             fft_size: 128,
             averaging_count: 2,
         };
-        let chunk = Chunk::new(RawIqSamples::CF32(Vec::new().into_boxed_slice()));
+        let chunk = Chunk::upload(
+            &device,
+            &queue,
+            &RawIqSamples::CF32(Vec::new().into_boxed_slice()),
+        );
         let mut chunks = ChunkedDeque::new();
         for _ in 0..4 {
             chunks.push_back(chunk.clone());
@@ -4719,7 +4780,10 @@ mod tests {
 
     #[test]
     fn new_document_while_recording_stops_and_resets() {
-        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let Some(mut core) = gpu_core(Some(Box::new(SyntheticSource::new(256)))) else {
+            eprintln!("no GPU adapter, skipping recording test");
+            return;
+        };
         start_recording(&mut core);
         let start = core.prev_time;
         for i in 1..=3 {
@@ -4750,7 +4814,10 @@ mod tests {
         let path = dir.join("document.sdr");
         ActiveDocument::new().save_to_file(&path).unwrap();
 
-        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let Some(mut core) = gpu_core(Some(Box::new(SyntheticSource::new(256)))) else {
+            eprintln!("no GPU adapter, skipping recording test");
+            return;
+        };
         let recording_id = core.start_recording();
         core.playback_state = Some(PlaybackState {
             r#loop: false,
@@ -4833,7 +4900,10 @@ mod tests {
 
     #[test]
     fn failed_open_keeps_the_active_recording() {
-        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let Some(mut core) = gpu_core(Some(Box::new(SyntheticSource::new(256)))) else {
+            eprintln!("no GPU adapter, skipping recording test");
+            return;
+        };
         start_recording(&mut core);
         let start = core.prev_time;
         core.tick_at(start + chrono::Duration::milliseconds(5));
@@ -4999,7 +5069,7 @@ mod tests {
         let mut core = Core::new(
             AppMode::Headless,
             None,
-            Some(Analysis::new(device, queue)),
+            Some(Analysis::new(device.clone(), queue.clone())),
             None,
             None,
         );
@@ -5019,7 +5089,7 @@ mod tests {
                     .map(|index| Complex::new((seed * descriptor.chunk_size + index) as f32, 0.0))
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
-                chunks.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+                chunks.push_back(Chunk::upload(&device, &queue, &RawIqSamples::CF32(samples)));
             }
             core.document
                 .document
@@ -5106,7 +5176,10 @@ mod tests {
 
     #[test]
     fn recording_stop_returns_clips_after_an_external_stop() {
-        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+        let Some(mut core) = gpu_core(Some(Box::new(SyntheticSource::realtime()))) else {
+            eprintln!("no GPU adapter, skipping recording test");
+            return;
+        };
         let started = core.execute(CoreCommand::RecordingStart).unwrap();
         let recording_id = started["recording_id"].as_u64().unwrap() as usize;
 

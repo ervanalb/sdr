@@ -78,6 +78,15 @@ impl IqFormat {
         }
     }
 
+    /// Stable shorthand name of this storage format.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IqFormat::Cs8 => "i8",
+            IqFormat::Cs16 { .. } => "i16",
+            IqFormat::F32 => "f32",
+        }
+    }
+
     pub fn of(samples: &RawIqSamples) -> Self {
         match samples {
             RawIqSamples::CS8(_) => IqFormat::Cs8,

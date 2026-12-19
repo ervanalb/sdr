@@ -4,18 +4,22 @@
 //! worker:
 //!
 //! * a processor stream, quantized to the FM shared STFT FFT size, which
-//!   uploads each batch to its own GPU buffer and delivers it to the clip's
-//!   FM processor channels; and
+//!   assembles each batch into its own GPU buffer and delivers it to the
+//!   clip's FM processor channels; and
 //! * a spectrogram stream, quantized to the clip's spectrogram FFT size, which
-//!   uploads each batch to its own GPU buffer and feeds the streaming
+//!   assembles each batch into its own GPU buffer and feeds the streaming
 //!   spectrogram pipeline.
 //!
-//! Both cadences target the configured processing batch duration (15 ms by
-//! default) but maintain independent accumulators, remainder buffers, input
-//! buffers, and submissions. They run in separate worker engines so a
-//! processor catch-up or late-join replay cannot stall spectrogram updates.
+//! Batches are assembled on the GPU by copying sample ranges directly from
+//! the clip's stored chunk buffers, zero-filling anything outside the retained
+//! range; no samples pass through host memory.
 //!
-//! Processors receive late-join replay batches through the processor upload
+//! Both cadences target the configured processing batch duration (15 ms by
+//! default) but maintain independent accumulators, input buffers, and
+//! submissions. They run in separate worker engines so a processor catch-up or
+//! late-join replay cannot stall spectrogram updates.
+//!
+//! Processors receive late-join replay batches through the processor input
 //! buffer: the replay resets the shared FM front end and advances only the
 //! joining channel, leaving already-processed channels untouched.
 
@@ -94,10 +98,16 @@ impl WorkerProcessor {
 
 fn clip_sample_bounds(clip: &Clip) -> (i128, i128) {
     let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
-    (
-        clip.chunks.start_index() as i128 * chunk_size,
-        clip.chunks.end_index() as i128 * chunk_size,
-    )
+    let start = clip.chunks.start_index() as i128 * chunk_size;
+    let end_index = clip.chunks.end_index();
+    let end = match end_index
+        .checked_sub(1)
+        .and_then(|index| clip.chunks.get(index))
+    {
+        Some(last) => (end_index - 1) as i128 * chunk_size + (last.len() as i128).min(chunk_size),
+        None => end_index as i128 * chunk_size,
+    };
+    (start, end)
 }
 
 /// Latest exclusive end sample among processors that process `clip_id`, or
@@ -129,23 +139,23 @@ enum BatchPeek {
     Ready(BatchPlan),
 }
 
-/// One sample stream's cadence accumulator, remainder buffer, and GPU upload
-/// buffer. Processor and spectrogram streams each own an independent instance.
+/// One sample stream's cadence accumulator and GPU batch input buffer.
+/// Processor and spectrogram streams each own an independent instance.
+///
+/// Samples are never staged through host memory. Each batch is assembled in
+/// the stream's own GPU input buffer by copying directly from the clip's
+/// chunk buffers, zero-filling anything outside the retained sample range.
 struct BatchStream {
     quantum_samples: usize,
     cadence: BatchCadence,
-    /// Upload buffer for one batch; `None` while the stream is idle or
+    /// Input buffer for one batch; `None` while the stream is idle or
     /// finished so no GPU allocation is retained.
     input_buffer: Option<Buffer>,
     input_capacity_samples: u64,
     format: Option<IqFormat>,
-    /// Samples fetched from the document but not yet emitted in a batch.
-    pending_raw: Vec<u8>,
-    /// Absolute sample coordinate of `pending_raw[0]`, relative to the clip's
-    /// `reference_time`.
-    pending_start_sample: i128,
-    /// Next document chunk index to append to `pending_raw`.
-    next_fetch_chunk: isize,
+    /// Absolute sample coordinate of the next sample to emit, relative to the
+    /// clip's `reference_time`.
+    next_sample: i128,
     /// Absolute sample coordinate where the current retained stream starts.
     stream_start_sample: i128,
     /// Number of samples emitted from this stream so far.
@@ -155,8 +165,6 @@ struct BatchStream {
     /// Optional exclusive sample bound for this stream. `None` follows the
     /// clip's current end.
     end_sample: Option<i128>,
-    /// Whether fetching reached `end_sample`.
-    range_end_reached: bool,
     finished: bool,
     error: Option<String>,
 }
@@ -178,39 +186,28 @@ impl BatchStream {
         let start_index = clip.chunks.start_index();
         let (clip_start, clip_end) = clip_sample_bounds(clip);
         let start_sample = start_sample.clamp(clip_start, clip_end);
-        let chunk_size = descriptor.chunk_size.max(1) as i128;
         BatchStream {
             quantum_samples,
             cadence,
             input_buffer,
             input_capacity_samples,
             format: None,
-            pending_raw: Vec::new(),
-            pending_start_sample: start_sample,
-            next_fetch_chunk: start_sample.div_euclid(chunk_size) as isize,
+            next_sample: start_sample,
             stream_start_sample: start_sample,
             processed_samples: 0,
             source_start_index: start_index,
             end_sample,
-            range_end_reached: false,
             finished: false,
             error: None,
         }
     }
 
-    fn set_end_sample(&mut self, clip: &Clip, end_sample: Option<i128>) {
+    fn set_end_sample(&mut self, _clip: &Clip, end_sample: Option<i128>) {
         if self.end_sample == end_sample {
             return;
         }
         self.end_sample = end_sample;
-        self.pending_raw.clear();
         self.format = None;
-        self.range_end_reached = false;
-        let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
-        self.next_fetch_chunk = self
-            .pending_start_sample
-            .div_euclid(chunk_size)
-            .max(clip.chunks.start_index() as i128) as isize;
     }
 
     /// Restart before any samples have been processed, moving the retained
@@ -218,15 +215,11 @@ impl BatchStream {
     fn restart_from_sample(&mut self, clip: &Clip, start_sample: i128) {
         let (clip_start, clip_end) = clip_sample_bounds(clip);
         let start_sample = start_sample.clamp(clip_start, clip_end);
-        let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
         self.format = None;
-        self.pending_raw.clear();
-        self.pending_start_sample = start_sample;
-        self.next_fetch_chunk = start_sample.div_euclid(chunk_size) as isize;
+        self.next_sample = start_sample;
         self.stream_start_sample = start_sample;
         self.processed_samples = 0;
         self.source_start_index = clip.chunks.start_index();
-        self.range_end_reached = false;
         self.finished = false;
         self.error = None;
     }
@@ -242,7 +235,6 @@ impl BatchStream {
     fn release_working_buffers(&mut self) {
         self.input_buffer = None;
         self.input_capacity_samples = 0;
-        self.pending_raw = Vec::new();
     }
 
     fn set_target_ms(&mut self, target_ms: f64, device: &Device) -> bool {
@@ -255,83 +247,36 @@ impl BatchStream {
         true
     }
 
-    fn pending_samples(&self) -> u64 {
-        match self.format {
-            Some(format) => self.pending_raw.len() as u64 / format.bytes_per_sample() as u64,
-            None => 0,
-        }
-    }
-
-    fn fill_pending(&mut self, clip: &Clip) {
-        let required = self.cadence.required_samples();
-        while self.pending_samples() < required
-            && self.next_fetch_chunk < clip.chunks.end_index()
-            && !self.range_end_reached
-        {
-            let Some(chunk) = clip.chunks.get(self.next_fetch_chunk) else {
-                self.next_fetch_chunk += 1;
-                continue;
-            };
-            let format = IqFormat::of(chunk.as_ref());
-            match self.format {
-                Some(existing) if existing != format => {
-                    let message = "clip stream received a different IQ sample format".to_string();
-                    log::error!("{message}");
-                    self.error.get_or_insert(message);
-                    self.next_fetch_chunk += 1;
-                    continue;
-                }
-                None => self.format = Some(format),
-                _ => {}
-            }
-            let bytes_per_sample = format.bytes_per_sample();
-            let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
-            let chunk_start_sample = self.next_fetch_chunk as i128 * chunk_size;
-            let data = IqFormat::bytes_of(chunk.as_ref());
-            let mut local_start = 0usize;
-            let mut local_end = data.len();
-            if self.pending_raw.is_empty() && chunk_start_sample < self.pending_start_sample {
-                let skip_samples = (self.pending_start_sample - chunk_start_sample) as usize;
-                local_start = skip_samples.saturating_mul(bytes_per_sample);
-            }
-            if let Some(end_sample) = self.end_sample {
-                if end_sample <= chunk_start_sample {
-                    self.range_end_reached = true;
-                    self.next_fetch_chunk = clip.chunks.end_index();
-                    break;
-                }
-                let chunk_end_sample = chunk_start_sample + chunk_size;
-                if end_sample <= chunk_end_sample {
-                    let keep_samples = (end_sample - chunk_start_sample) as usize;
-                    local_end = local_end.min(keep_samples.saturating_mul(bytes_per_sample));
-                    self.range_end_reached = true;
-                }
-            }
-            if local_start >= local_end {
-                self.next_fetch_chunk += 1;
-                continue;
-            }
-            self.pending_raw
-                .extend_from_slice(&data[local_start..local_end]);
-            self.next_fetch_chunk += 1;
-        }
-    }
-
     fn batch_start_time(&self, descriptor: &ClipDescriptor, start_sample: i128) -> f64 {
         descriptor.reference_time + start_sample as f64 / descriptor.sample_rate
+    }
+
+    fn available_samples(&self, clip: &Clip) -> u64 {
+        let clip_end = clip_sample_bounds(clip).1;
+        let end = match self.end_sample {
+            Some(end) => clip_end.min(end),
+            None => clip_end,
+        };
+        (end - self.next_sample).max(0) as u64
     }
 
     fn peek_batch(&mut self, clip: &Clip, active: bool) -> BatchPeek {
         if self.finished {
             return BatchPeek::Waiting;
         }
-        self.fill_pending(clip);
-        let pending = self.pending_samples();
+        let available = self.available_samples(clip);
+        if available > 0 && self.format.is_none() {
+            let chunk_size = clip.descriptor.chunk_size.max(1) as i128;
+            let chunk_index = self.next_sample.div_euclid(chunk_size) as isize;
+            if let Some(chunk) = clip.chunks.get(chunk_index) {
+                self.format = Some(chunk.format());
+            }
+        }
+        let clip_end = clip_sample_bounds(clip).1;
+        let end_bound_reached = self.end_sample.is_some_and(|end| end <= clip_end);
         let required = self.cadence.required_samples();
-        let fetched_all =
-            self.next_fetch_chunk >= clip.chunks.end_index() || self.range_end_reached;
-        if pending >= required && required > 0 {
-            let start_sample = self.pending_start_sample;
+        if available >= required && required > 0 {
+            let start_sample = self.next_sample;
             return BatchPeek::Ready(BatchPlan {
                 samples: required,
                 is_tail: false,
@@ -339,11 +284,11 @@ impl BatchStream {
                 start_time: self.batch_start_time(&clip.descriptor, start_sample),
             });
         }
-        if (!active || self.range_end_reached) && fetched_all {
-            if pending > 0 {
-                let start_sample = self.pending_start_sample;
+        if !active || end_bound_reached {
+            if available > 0 {
+                let start_sample = self.next_sample;
                 return BatchPeek::Ready(BatchPlan {
-                    samples: pending,
+                    samples: available,
                     is_tail: true,
                     start_sample,
                     start_time: self.batch_start_time(&clip.descriptor, start_sample),
@@ -354,36 +299,45 @@ impl BatchStream {
         BatchPeek::Waiting
     }
 
-    /// Upload the batch's samples to this stream's own input buffer.
-    fn upload_batch(
+    /// Assemble the batch's samples in this stream's input buffer by copying
+    /// directly from the clip's GPU chunks.
+    fn assemble_batch(
         &mut self,
         device: &Device,
         queue: &Queue,
+        ops: &crate::gpu_ops::GpuOps,
+        clip: &Clip,
         plan: &BatchPlan,
     ) -> Result<IqFormat, String> {
         let format = self
             .format
             .ok_or_else(|| "clip batch has no sample format".to_string())?;
         self.ensure_input_capacity(device, plan.samples);
-        let byte_len = (plan.samples as usize)
-            .saturating_mul(format.bytes_per_sample())
-            .min(self.pending_raw.len());
         let buffer = self
             .input_buffer
             .as_ref()
             .expect("input buffer allocated by ensure_input_capacity");
-        upload_bytes(queue, buffer, &self.pending_raw[..byte_len]);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clip batch assembly"),
+        });
+        crate::gpu_ops::copy_clip_samples(
+            ops,
+            &mut encoder,
+            clip,
+            format,
+            plan.start_sample,
+            plan.samples,
+            buffer,
+        )?;
+        queue.submit([encoder.finish()]);
         Ok(format)
     }
 
     fn drain_batch(&mut self, plan: &BatchPlan) {
-        let Some(format) = self.format else {
+        if self.format.is_none() {
             return;
-        };
-        let bytes = plan.samples as usize * format.bytes_per_sample();
-        let bytes = bytes.min(self.pending_raw.len());
-        self.pending_raw.drain(..bytes);
-        self.pending_start_sample += plan.samples as i128;
+        }
+        self.next_sample = plan.start_sample + plan.samples as i128;
         self.processed_samples = self.processed_samples.saturating_add(plan.samples);
         if !plan.is_tail {
             self.cadence.commit_batch();
@@ -408,22 +362,8 @@ impl BatchStream {
         let new_start_sample = new_start_index as i128 * chunk_size;
         if new_start_sample > self.stream_start_sample {
             let processed_end = self.absolute_processed_end();
-            if new_start_sample >= self.pending_start_sample {
-                if let Some(format) = self.format {
-                    let pending = self.pending_samples();
-                    let drop_samples = (new_start_sample - self.pending_start_sample)
-                        .min(pending as i128)
-                        .max(0) as usize;
-                    if drop_samples > 0 {
-                        let bytes = drop_samples * format.bytes_per_sample();
-                        self.pending_raw.drain(..bytes.min(self.pending_raw.len()));
-                        self.pending_start_sample += drop_samples as i128;
-                    }
-                }
-                if new_start_sample > self.pending_start_sample {
-                    self.pending_raw.clear();
-                    self.pending_start_sample = new_start_sample;
-                }
+            if new_start_sample >= self.next_sample {
+                self.next_sample = self.next_sample.max(new_start_sample);
                 self.stream_start_sample = new_start_sample;
                 self.processed_samples = 0;
             } else {
@@ -431,7 +371,6 @@ impl BatchStream {
                 self.processed_samples = (processed_end - new_start_sample).max(0) as u64;
             }
         }
-        self.next_fetch_chunk = self.next_fetch_chunk.max(new_start_index);
         self.source_start_index = new_start_index;
     }
 }
@@ -644,21 +583,11 @@ fn create_input_buffer(device: &Device, samples: u64) -> Buffer {
     })
 }
 
-fn upload_bytes(queue: &Queue, buffer: &Buffer, bytes: &[u8]) {
-    if bytes.len().is_multiple_of(4) {
-        queue.write_buffer(buffer, 0, bytes);
-    } else {
-        let padded_len = bytes.len().next_multiple_of(4);
-        let mut padded = vec![0u8; padded_len];
-        padded[..bytes.len()].copy_from_slice(bytes);
-        queue.write_buffer(buffer, 0, &padded);
-    }
-}
-
 /// Engine owning clip processor streams and worker-side processors.
 pub struct ProcessorPipelineEngine {
     device: Device,
     queue: Queue,
+    ops: crate::gpu_ops::GpuOps,
     processors: BTreeMap<ProcessorInstanceId, WorkerProcessor>,
     clips: BTreeMap<ClipId, ProcessorClipPipeline>,
     target_ms: f64,
@@ -666,9 +595,11 @@ pub struct ProcessorPipelineEngine {
 
 impl ProcessorPipelineEngine {
     pub fn new(device: Device, queue: Queue) -> ProcessorPipelineEngine {
+        let ops = crate::gpu_ops::GpuOps::new(&device);
         ProcessorPipelineEngine {
             device,
             queue,
+            ops,
             processors: BTreeMap::new(),
             clips: BTreeMap::new(),
             target_ms: crate::batch::processing_batch_target_ms(),
@@ -866,12 +797,13 @@ impl ProcessorPipelineEngine {
         let ProcessorPipelineEngine {
             device,
             queue,
+            ops,
             processors,
             clips,
             ..
         } = self;
 
-        if process_replays(device, queue, processors, clips, document, should_stop) {
+        if process_replays(device, queue, ops, processors, clips, document, should_stop) {
             return true;
         }
         for pipeline in clips.values_mut() {
@@ -942,7 +874,7 @@ impl ProcessorPipelineEngine {
                 continue;
             };
             if let Err(error) =
-                execute_processor_batch(device, queue, processors, pipeline, clip, &plan)
+                execute_processor_batch(device, queue, ops, processors, pipeline, clip, &plan)
             {
                 log::error!("clip {clip_id} processor batch: {error}");
                 pipeline.stream.error.get_or_insert(error);
@@ -990,6 +922,7 @@ impl ProcessorPipelineEngine {
 pub struct SpectrogramEngine {
     device: Device,
     queue: Queue,
+    ops: crate::gpu_ops::GpuOps,
     pipelines: Arc<PipelineCache>,
     store: SpectrogramStore,
     clips: BTreeMap<ClipId, SpectrogramClipPipeline>,
@@ -999,9 +932,11 @@ pub struct SpectrogramEngine {
 impl SpectrogramEngine {
     pub fn new(device: Device, queue: Queue, store: SpectrogramStore) -> SpectrogramEngine {
         store.clear();
+        let ops = crate::gpu_ops::GpuOps::new(&device);
         SpectrogramEngine {
             device,
             queue,
+            ops,
             pipelines: Arc::new(PipelineCache::new()),
             store,
             clips: BTreeMap::new(),
@@ -1030,6 +965,7 @@ impl SpectrogramEngine {
             store,
             clips,
             target_ms,
+            ..
         } = self;
         let previously_present: BTreeSet<ClipId> = clips.keys().copied().collect();
         let mut to_publish = BTreeSet::new();
@@ -1128,6 +1064,7 @@ impl SpectrogramEngine {
         let SpectrogramEngine {
             device,
             queue,
+            ops,
             store,
             clips,
             ..
@@ -1183,7 +1120,8 @@ impl SpectrogramEngine {
             let Some(pipeline) = clips.get_mut(&clip_id) else {
                 continue;
             };
-            if let Err(error) = execute_spectrogram_batch(device, queue, pipeline, &plan) {
+            if let Err(error) = execute_spectrogram_batch(device, queue, ops, pipeline, clip, &plan)
+            {
                 log::error!("clip {clip_id} spectrogram batch: {error}");
                 pipeline.stream.error.get_or_insert(error);
                 pipeline.finish();
@@ -1199,6 +1137,7 @@ impl SpectrogramEngine {
 fn execute_processor_batch(
     device: &Device,
     queue: &Queue,
+    ops: &crate::gpu_ops::GpuOps,
     processors: &mut BTreeMap<ProcessorInstanceId, WorkerProcessor>,
     pipeline: &mut ProcessorClipPipeline,
     clip: &Clip,
@@ -1238,7 +1177,9 @@ fn execute_processor_batch(
     if participants.is_empty() {
         return Ok(());
     }
-    let format = pipeline.stream.upload_batch(device, queue, plan)?;
+    let format = pipeline
+        .stream
+        .assemble_batch(device, queue, ops, clip, plan)?;
     let fm_chunks = plan.samples / pipeline.stream.quantum_samples as u64;
     if fm_chunks == 0 {
         return Ok(());
@@ -1248,7 +1189,7 @@ fn execute_processor_batch(
             .stream
             .input_buffer
             .as_ref()
-            .expect("input buffer allocated by upload_batch"),
+            .expect("input buffer allocated by assemble_batch"),
         format,
         samples: plan.samples,
         start_time: plan.start_time,
@@ -1270,7 +1211,9 @@ fn execute_processor_batch(
 fn execute_spectrogram_batch(
     device: &Device,
     queue: &Queue,
+    ops: &crate::gpu_ops::GpuOps,
     pipeline: &mut SpectrogramClipPipeline,
+    clip: &Clip,
     plan: &BatchPlan,
 ) -> Result<(), String> {
     let SpectrogramClipPipeline {
@@ -1278,13 +1221,13 @@ fn execute_spectrogram_batch(
         spectrogram,
         ..
     } = pipeline;
-    let format = stream.upload_batch(device, queue, plan)?;
+    let format = stream.assemble_batch(device, queue, ops, clip, plan)?;
     let chunks = plan.samples / stream.quantum_samples as u64;
     let submission = if chunks > 0 {
         let buffer = stream
             .input_buffer
             .as_ref()
-            .expect("input buffer allocated by upload_batch");
+            .expect("input buffer allocated by assemble_batch");
         spectrogram.process_batch(buffer, format, chunks as usize)
     } else {
         None
@@ -1300,47 +1243,10 @@ fn execute_spectrogram_batch(
     Ok(())
 }
 
-fn read_sample_range(clip: &Clip, format: IqFormat, start: i128, end: i128) -> Option<Vec<u8>> {
-    if end <= start {
-        return Some(Vec::new());
-    }
-    let chunk_size = clip.descriptor.chunk_size as i128;
-    if chunk_size <= 0 {
-        return None;
-    }
-    let bytes_per_sample = format.bytes_per_sample() as i128;
-    let expected = (end - start) * bytes_per_sample;
-    if expected <= 0 || expected > usize::MAX as i128 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(expected as usize);
-    let start_chunk = start.div_euclid(chunk_size) as isize;
-    let end_chunk = (end - 1).div_euclid(chunk_size) as isize;
-    for chunk_index in start_chunk..=end_chunk {
-        let chunk = clip.chunks.get(chunk_index)?;
-        if IqFormat::of(chunk.as_ref()) != format {
-            return None;
-        }
-        let data = IqFormat::bytes_of(chunk.as_ref());
-        let chunk_start = chunk_index as i128 * chunk_size;
-        let local_start = (start.max(chunk_start) - chunk_start) as i128;
-        let local_end = (end.min(chunk_start + chunk_size) - chunk_start) as i128;
-        let byte_start = (local_start * bytes_per_sample) as usize;
-        let byte_end = ((local_end * bytes_per_sample) as usize).min(data.len());
-        if byte_start >= byte_end {
-            continue;
-        }
-        out.extend_from_slice(&data[byte_start..byte_end]);
-    }
-    if out.len() != expected as usize {
-        return None;
-    }
-    Some(out)
-}
-
 fn process_replays(
     device: &Device,
     queue: &Queue,
+    ops: &crate::gpu_ops::GpuOps,
     processors: &mut BTreeMap<ProcessorInstanceId, WorkerProcessor>,
     clips: &mut BTreeMap<ClipId, ProcessorClipPipeline>,
     document: &Document,
@@ -1406,14 +1312,7 @@ fn process_replays(
                 }
                 continue;
             }
-            let Some(bytes) = read_sample_range(clip, format, range_start, range_end) else {
-                log::error!("clip {clip_id}: retained samples unavailable for replay");
-                if let Some(pipeline) = clips.get_mut(&clip_id) {
-                    pipeline.replay_pending.remove(&processor_id);
-                }
-                continue;
-            };
-            let total_samples = bytes.len() as u64 / format.bytes_per_sample() as u64;
+            let total_samples = (range_end - range_start).max(0) as u64;
             let quantum = pipeline.stream.quantum_samples;
             let sample_rate = pipeline.descriptor.sample_rate;
             let reference_time = pipeline.descriptor.reference_time;
@@ -1421,6 +1320,7 @@ fn process_replays(
             let mut cadence = BatchCadence::new(target_ms, sample_rate, quantum);
             let mut offset_samples = 0u64;
             let mut first_batch = true;
+            let mut failed = false;
             while offset_samples < total_samples {
                 if should_stop() {
                     return true;
@@ -1428,8 +1328,8 @@ fn process_replays(
                 let remaining = total_samples - offset_samples;
                 let required = cadence.required_samples();
                 let samples = remaining.min(required);
-                let byte_start = offset_samples as usize * format.bytes_per_sample();
-                let byte_end = (offset_samples + samples) as usize * format.bytes_per_sample();
+                let start_sample = range_start + offset_samples as i128;
+                let start_time = reference_time + start_sample as f64 / sample_rate;
                 {
                     let pipeline = clips.get_mut(&clip_id).unwrap();
                     pipeline.stream.ensure_input_capacity(device, samples);
@@ -1438,10 +1338,25 @@ fn process_replays(
                         .input_buffer
                         .as_ref()
                         .expect("input buffer allocated by ensure_input_capacity");
-                    upload_bytes(queue, buffer, &bytes[byte_start..byte_end]);
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Clip replay batch"),
+                        });
+                    if let Err(error) = crate::gpu_ops::copy_clip_samples(
+                        ops,
+                        &mut encoder,
+                        clip,
+                        format,
+                        start_sample,
+                        samples,
+                        buffer,
+                    ) {
+                        log::error!("clip {clip_id}: replay batch assembly failed: {error}");
+                        failed = true;
+                        break;
+                    }
+                    queue.submit([encoder.finish()]);
                 }
-                let start_sample = range_start + offset_samples as i128;
-                let start_time = reference_time + start_sample as f64 / sample_rate;
                 {
                     let pipeline = clips.get_mut(&clip_id).unwrap();
                     let batch = BatchInput {
@@ -1469,6 +1384,12 @@ fn process_replays(
                 } else {
                     break;
                 }
+            }
+            if failed {
+                if let Some(pipeline) = clips.get_mut(&clip_id) {
+                    pipeline.replay_pending.remove(&processor_id);
+                }
+                continue;
             }
             let should_end = {
                 let Some(pipeline) = clips.get_mut(&clip_id) else {
@@ -1543,6 +1464,8 @@ mod tests {
     }
 
     fn document_with_samples(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         descriptor: ClipDescriptor,
         chunk_count: usize,
         base: f32,
@@ -1556,7 +1479,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
-            chunks.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+            chunks.push_back(Chunk::upload(device, queue, &RawIqSamples::CF32(samples)));
         }
         let mut document = Document::new();
         document
@@ -1647,12 +1570,12 @@ mod tests {
         let store = SpectrogramStore::new();
         let mut spectrogram_engine =
             SpectrogramEngine::new(device.clone(), queue.clone(), store.clone());
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         spectrogram_engine.set_target_ms(15.0);
         let (calls, processor) = mock();
         engine.add_processor(1, None, None, None, processor);
-        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1);
         engine.sync_document(&document, &BTreeSet::new());
         spectrogram_engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
@@ -1719,10 +1642,10 @@ mod tests {
             eprintln!("no GPU adapter, skipping clip pipeline replay test");
             return;
         };
-        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1);
         let mut active = BTreeSet::new();
         active.insert(1);
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let (first_calls, first) = mock();
         engine.add_processor(1, None, None, None, first);
@@ -1816,7 +1739,7 @@ mod tests {
         let store = SpectrogramStore::new();
         let mut spectrogram_engine =
             SpectrogramEngine::new(device.clone(), queue.clone(), store.clone());
-        let mut processor_engine = ProcessorPipelineEngine::new(device, queue);
+        let mut processor_engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         let (entered_sender, entered_receiver) = channel();
         let (release_sender, release_receiver) = channel();
         processor_engine.set_target_ms(15.0);
@@ -1830,7 +1753,7 @@ mod tests {
                 release: Some(release_receiver),
             }),
         );
-        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1);
         processor_engine.sync_document(&document, &BTreeSet::new());
         spectrogram_engine.set_target_ms(15.0);
         spectrogram_engine.sync_document(&document, &BTreeSet::new());
@@ -1873,7 +1796,7 @@ mod tests {
         }
     }
 
-    fn fm_document() -> Document {
+    fn fm_document(device: &wgpu::Device, queue: &wgpu::Queue) -> Document {
         let descriptor = fm_descriptor();
         let mut chunks = ChunkedDeque::new();
         for chunk_index in 0..24 {
@@ -1885,7 +1808,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
-            chunks.push_back(Chunk::new(RawIqSamples::CF32(samples)));
+            chunks.push_back(Chunk::upload(device, queue, &RawIqSamples::CF32(samples)));
         }
         let mut document = Document::new();
         document
@@ -1940,7 +1863,7 @@ mod tests {
             eprintln!("no GPU adapter, skipping FM late-join replay test");
             return;
         };
-        let document = fm_document();
+        let document = fm_document(&device, &queue);
         let mut active = BTreeSet::new();
         active.insert(1);
         let parameters = fm_parameters(100e6);
@@ -1992,9 +1915,9 @@ mod tests {
             eprintln!("no GPU adapter, skipping clip pipeline start-time test");
             return;
         };
-        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1);
         let (calls, processor) = mock();
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let start_time = 0.0256; // sample 512 of 1024 at 20 kHz
         engine.add_processor(1, None, Some(start_time), None, processor);
@@ -2033,10 +1956,10 @@ mod tests {
             eprintln!("no GPU adapter, skipping clip pipeline replay start-time test");
             return;
         };
-        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
+        let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1);
         let mut active = BTreeSet::new();
         active.insert(1);
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let (first_calls, first) = mock();
         engine.add_processor(1, None, None, None, first);
@@ -2090,14 +2013,14 @@ mod tests {
             eprintln!("no GPU adapter, skipping per-clip sync test");
             return;
         };
-        let mut document = document_with_samples(descriptor("One"), 4, 0.1);
+        let mut document = document_with_samples(&device, &queue, descriptor("One"), 4, 0.1);
         let mut clip_two = document.clips.get(&1).unwrap().as_ref().clone();
         clip_two.descriptor.name = "Two".into();
         clip_two.descriptor.reference_time = 10.0;
         document.clips.insert(2, Arc::new(clip_two));
 
         let (calls, processor) = mock();
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, None, None, processor);
         engine.sync_document(&document, &BTreeSet::new());
@@ -2142,7 +2065,7 @@ mod tests {
             eprintln!("no GPU adapter, skipping spectrogram isolation test");
             return;
         };
-        let mut document = document_with_samples(descriptor("One"), 4, 0.1);
+        let mut document = document_with_samples(&device, &queue, descriptor("One"), 4, 0.1);
         let mut clip_two = document.clips.get(&1).unwrap().as_ref().clone();
         clip_two.descriptor.name = "Two".into();
         clip_two.descriptor.reference_time = 10.0;
@@ -2208,8 +2131,8 @@ mod tests {
             eprintln!("no GPU adapter, skipping finished late-join test");
             return;
         };
-        let document = document_with_samples(descriptor("Clip"), 4, 0.1);
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let (_first_calls, first) = mock();
         engine.add_processor(1, None, None, None, first);
@@ -2245,14 +2168,14 @@ mod tests {
             eprintln!("no GPU adapter, skipping per-clip expiry trim test");
             return;
         };
-        let mut document = document_with_samples(descriptor("One"), 4, 0.1);
+        let mut document = document_with_samples(&device, &queue, descriptor("One"), 4, 0.1);
         let mut clip_two = document.clips.get(&1).unwrap().as_ref().clone();
         clip_two.descriptor.name = "Two".into();
         clip_two.descriptor.reference_time = 10.0;
         document.clips.insert(2, Arc::new(clip_two));
 
         let (calls, processor) = mock();
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, None, None, processor);
         engine.sync_document(&document, &BTreeSet::new());
@@ -2281,7 +2204,7 @@ mod tests {
             eprintln!("no GPU adapter, skipping clip pipeline end-time test");
             return;
         };
-        let document = document_with_samples(descriptor("Clip"), 4, 0.1); // 1024 samples @ 20 kHz
+        let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1); // 1024 samples @ 20 kHz
 
         let (calls, processor) = mock();
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
@@ -2306,7 +2229,7 @@ mod tests {
         assert!(calls.contains(&MockCall::End(1)));
 
         let (calls, processor) = mock();
-        let mut engine = ProcessorPipelineEngine::new(device, queue);
+        let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         engine.add_processor(1, None, Some(0.0256), Some(0.0384), processor);
         engine.sync_document(&document, &BTreeSet::new());

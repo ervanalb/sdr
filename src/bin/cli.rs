@@ -1000,7 +1000,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("capture.sdr");
 
-        let mut core = Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+        let Ok((device, queue)) = init_gpu() else {
+            eprintln!("no GPU adapter, skipping record+reload test");
+            return;
+        };
+        let mut core = Core::new(
+            AppMode::Headless,
+            Some(Box::new(SyntheticSource::realtime())),
+            Some(sdr::analysis::Analysis::new(device.clone(), queue.clone())),
+            None,
+            None,
+        );
         let result = record_for(
             &mut core,
             Duration::from_secs_f64(0.4),
@@ -1019,7 +1029,7 @@ mod tests {
         );
         assert_eq!(result["saved"], path.display().to_string());
 
-        let loaded = sdr::document::ActiveDocument::load_from_file(&path).unwrap();
+        let loaded = sdr::document::ActiveDocument::load_from_file(&path, &device, &queue).unwrap();
         assert_eq!(loaded.document.clips.len(), 1);
         let clip = loaded.document.clips.values().next().unwrap();
         let loaded_duration = clip.descriptor.time(clip.chunks.end_index() as f64)

@@ -1,7 +1,16 @@
+//! Document model, clip IQ storage, and the `.sdr` file format.
+//!
+//! Clip IQ samples live exclusively in wgpu storage buffers wrapped by
+//! [`Chunk`]. A chunk is uploaded once when it is recorded or loaded from a
+//! file and downloaded once when the document is saved; all processing reads
+//! the GPU buffers directly. [`Document`] is the runtime document shared with
+//! analysis workers, while `StoredDocument` is its serializable on-disk
+//! mirror.
+
 use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
-    hardware::{HardwareResult, RawIqSamples, StreamId},
+    hardware::{RawIqSamples, StreamId},
     id_factory::IdFactory,
     processor::{ProcessorParameters, SpecificProcessorParameters},
     spectrogram_config::{
@@ -11,14 +20,16 @@ use crate::{
 };
 use bincode::Options as _;
 use chrono::{DateTime, Utc};
+use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
 };
+use wgpu::{Buffer, BufferUsages, Device, Queue};
 
 pub type ClipId = usize;
 pub type RecordingId = usize;
@@ -58,7 +69,7 @@ impl ClipDescriptor {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Clip {
     pub descriptor: ClipDescriptor,
     pub chunks: ChunkedDeque<Chunk>,
@@ -71,16 +82,192 @@ impl Clip {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Chunk(Arc<RawIqSamples>);
+struct GpuChunk {
+    buffer: Buffer,
+    format: IqFormat,
+    len: usize,
+    device: Device,
+    queue: Queue,
+}
+
+/// One GPU-resident IQ chunk.
+///
+/// Clip samples live in wgpu storage buffers for the lifetime of the
+/// document. The buffer's layout is the native complex sample format named by
+/// [`Chunk::format`], padded to a multiple of four bytes; [`Chunk::len`] is
+/// the exact complex sample count. Uploads happen once when a chunk is
+/// recorded or loaded, and the only host readback is when a document is saved.
+#[derive(Clone)]
+pub struct Chunk(Arc<GpuChunk>);
+
+impl std::fmt::Debug for Chunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Chunk({:?}, {} samples)", self.0.format, self.0.len)
+    }
+}
 
 impl Chunk {
-    pub fn new(value: RawIqSamples) -> Self {
-        Chunk(Arc::new(value))
+    /// Upload host IQ samples once into a GPU storage buffer.
+    pub fn upload(device: &Device, queue: &Queue, samples: &RawIqSamples) -> Self {
+        let format = IqFormat::of(samples);
+        let bytes = IqFormat::bytes_of(samples);
+        let padded = bytes.len().max(4).next_multiple_of(4);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Clip IQ chunk"),
+            size: padded as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        let mut padded_bytes = vec![0u8; padded];
+        padded_bytes[..bytes.len()].copy_from_slice(bytes);
+        {
+            let mut view = buffer
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("newly created chunk buffer is mapped");
+            view.copy_from_slice(&padded_bytes);
+        }
+        buffer.unmap();
+        Chunk(Arc::new(GpuChunk {
+            buffer,
+            format,
+            len: samples.len(),
+            device: device.clone(),
+            queue: queue.clone(),
+        }))
     }
 
-    pub fn as_ref(&self) -> &RawIqSamples {
-        &self.0
+    /// Wrap an existing GPU buffer as a chunk.
+    ///
+    /// The buffer must already contain `len` complex samples in `format` and
+    /// be padded to a multiple of four bytes. It must have been created on the
+    /// same device as `device`.
+    pub fn from_gpu_buffer(
+        device: &Device,
+        queue: &Queue,
+        buffer: Buffer,
+        format: IqFormat,
+        len: usize,
+    ) -> Self {
+        debug_assert!(
+            buffer.size() >= (len * format.bytes_per_sample()).max(4).next_multiple_of(4) as u64
+        );
+        Chunk(Arc::new(GpuChunk {
+            buffer,
+            format,
+            len,
+            device: device.clone(),
+            queue: queue.clone(),
+        }))
+    }
+
+    /// Storage format of this chunk.
+    pub fn format(&self) -> IqFormat {
+        self.0.format
+    }
+
+    /// Number of complex samples in this chunk.
+    pub fn len(&self) -> usize {
+        self.0.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.len == 0
+    }
+
+    /// Normalization full-scale for this chunk's storage format.
+    pub fn full_scale(&self) -> f64 {
+        f64::from(self.0.format.full_scale())
+    }
+
+    /// The chunk's GPU storage buffer.
+    pub fn buffer(&self) -> &Buffer {
+        &self.0.buffer
+    }
+
+    /// Download the chunk's samples to host memory.
+    ///
+    /// Used when saving a document to a file and by host-side tests. Normal
+    /// processing reads the buffer directly on the GPU.
+    pub fn read_samples(&self) -> Result<RawIqSamples, String> {
+        let bytes = self.read_bytes()?;
+        let len = self.0.len;
+        match self.0.format {
+            IqFormat::Cs8 => {
+                let mut samples = vec![Complex::new(0i8, 0i8); len];
+                bytemuck::cast_slice_mut::<Complex<i8>, u8>(&mut samples)
+                    .copy_from_slice(&bytes[..len * 2]);
+                Ok(RawIqSamples::CS8(samples.into_boxed_slice()))
+            }
+            IqFormat::F32 => {
+                let mut samples = vec![Complex::new(0.0f32, 0.0f32); len];
+                bytemuck::cast_slice_mut::<Complex<f32>, u8>(&mut samples)
+                    .copy_from_slice(&bytes[..len * 8]);
+                Ok(RawIqSamples::CF32(samples.into_boxed_slice()))
+            }
+            IqFormat::Cs16 { .. } => {
+                let mut samples = vec![Complex::new(0i16, 0i16); len];
+                bytemuck::cast_slice_mut::<Complex<i16>, u8>(&mut samples)
+                    .copy_from_slice(&bytes[..len * 4]);
+                Ok(RawIqSamples::cs16(
+                    samples.into_boxed_slice(),
+                    self.0.format.full_scale(),
+                ))
+            }
+        }
+    }
+
+    fn read_bytes(&self) -> Result<Vec<u8>, String> {
+        let byte_len = self.0.len * self.0.format.bytes_per_sample();
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        let padded = byte_len.next_multiple_of(4);
+        if padded as u64 > self.0.buffer.size() {
+            return Err(format!(
+                "chunk buffer is {} bytes but {} samples need {padded} bytes",
+                self.0.buffer.size(),
+                self.0.len
+            ));
+        }
+        let staging = self.0.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Chunk readback"),
+            size: padded as u64,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .0
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Chunk readback"),
+            });
+        encoder.copy_buffer_to_buffer(&self.0.buffer, 0, &staging, 0, padded as u64);
+        self.0.queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(0..padded as u64);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.0
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| error.to_string())?;
+        match receiver.recv() {
+            Ok(Ok(())) => {
+                let data = {
+                    let view = slice
+                        .get_mapped_range()
+                        .map_err(|error| error.to_string())?;
+                    view[..byte_len].to_vec()
+                };
+                staging.unmap();
+                Ok(data)
+            }
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Identity of the shared sample allocation, used to deduplicate
@@ -91,8 +278,7 @@ impl Chunk {
 
     /// Payload bytes of this chunk's IQ samples.
     pub(crate) fn storage_bytes(&self) -> u64 {
-        let samples = self.as_ref();
-        samples.len() as u64 * IqFormat::of(samples).bytes_per_sample() as u64
+        self.0.len as u64 * self.0.format.bytes_per_sample() as u64
     }
 }
 
@@ -102,25 +288,7 @@ impl PartialEq for Chunk {
     }
 }
 
-impl serde::Serialize for Chunk {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        self.as_ref().serialize(serializer)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Chunk {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(Chunk::new(RawIqSamples::deserialize(deserializer)?))
-    }
-}
-
-/// The serializable document containing clips
+/// The runtime document containing clips whose IQ chunks live in GPU memory.
 // TODO: Remove Clone and pass around Arc<Document>
 #[derive(Clone, Debug, Default)]
 pub struct Document {
@@ -128,43 +296,70 @@ pub struct Document {
     pub processors: BTreeMap<ProcessorId, ProcessorParameters>,
 }
 
-impl serde::Serialize for Document {
+/// One serialized IQ chunk in a saved document.
+#[derive(Clone, Debug)]
+struct StoredChunk(Arc<RawIqSamples>);
+
+impl serde::Serialize for StoredChunk {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StoredChunk {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(StoredChunk(Arc::new(RawIqSamples::deserialize(
+            deserializer,
+        )?)))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredClip {
+    descriptor: ClipDescriptor,
+    chunks: ChunkedDeque<StoredChunk>,
+}
+
+/// Serializable mirror of [`Document`] used for the on-disk format.
+#[derive(Clone, Debug, Default)]
+struct StoredDocument {
+    clips: BTreeMap<ClipId, StoredClip>,
+    processors: BTreeMap<ProcessorId, ProcessorParameters>,
+}
+
+impl serde::Serialize for StoredDocument {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
         let mut state = serializer.serialize_struct("Document", 2)?;
-        // Serialize the BTreeMap<ClipId, Arc<Clip>> as BTreeMap<ClipId, Clip>
-        let clips: BTreeMap<ClipId, &Clip> = self
-            .clips
-            .iter()
-            .map(|(id, clip)| (*id, clip.as_ref()))
-            .collect();
-        state.serialize_field("clips", &clips)?;
+        state.serialize_field("clips", &self.clips)?;
         state.serialize_field("processors", &self.processors)?;
         state.end()
     }
 }
 
-impl<'de> serde::Deserialize<'de> for Document {
+impl<'de> serde::Deserialize<'de> for StoredDocument {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
         struct DocumentHelper {
-            clips: BTreeMap<ClipId, Clip>,
+            clips: BTreeMap<ClipId, StoredClip>,
             processors: BTreeMap<ProcessorId, ProcessorParameters>,
         }
 
         let helper = DocumentHelper::deserialize(deserializer)?;
-        Ok(Document {
-            clips: helper
-                .clips
-                .into_iter()
-                .map(|(id, clip)| (id, Arc::new(clip)))
-                .collect(),
+        Ok(StoredDocument {
+            clips: helper.clips,
             processors: helper.processors,
         })
     }
@@ -348,6 +543,9 @@ pub enum LoadError {
     IdOverflow {
         kind: &'static str,
     },
+    /// The document contains IQ sample chunks and no GPU device was supplied
+    /// to upload them into.
+    GpuUnavailable,
 }
 
 impl std::fmt::Display for LoadError {
@@ -423,6 +621,12 @@ impl std::fmt::Display for LoadError {
             LoadError::IdOverflow { kind } => {
                 write!(f, "could not compute the next {kind} id (counter overflow)")
             }
+            LoadError::GpuUnavailable => {
+                write!(
+                    f,
+                    "document contains IQ samples but no GPU device is available to upload them"
+                )
+            }
         }
     }
 }
@@ -449,6 +653,7 @@ impl From<std::io::Error> for LoadError {
 pub enum SaveError {
     Io(std::io::Error),
     Postcard(postcard::Error),
+    Gpu(String),
 }
 
 impl std::fmt::Display for SaveError {
@@ -456,6 +661,7 @@ impl std::fmt::Display for SaveError {
         match self {
             SaveError::Io(error) => write!(f, "I/O error: {error}"),
             SaveError::Postcard(error) => write!(f, "could not encode postcard payload: {error}"),
+            SaveError::Gpu(message) => write!(f, "GPU readback error: {message}"),
         }
     }
 }
@@ -465,6 +671,7 @@ impl std::error::Error for SaveError {
         match self {
             SaveError::Io(error) => Some(error),
             SaveError::Postcard(error) => Some(error),
+            SaveError::Gpu(_) => None,
         }
     }
 }
@@ -493,7 +700,7 @@ mod legacy_v1 {
     #[derive(Deserialize)]
     pub struct Clip {
         pub descriptor: ClipDescriptor,
-        pub chunks: ChunkedDeque<Chunk>,
+        pub chunks: ChunkedDeque<StoredChunk>,
     }
 
     #[derive(Deserialize)]
@@ -506,10 +713,10 @@ mod legacy_v1 {
     }
 
     impl SavedDocument {
-        /// Convert a v1 document to the current schema. Clips get the
+        /// Convert a v1 document to the current stored schema. Clips get the
         /// spectrogram settings the v1 renderer would have derived from their
         /// chunk size and sample rate; processors start empty.
-        pub fn into_document(self) -> crate::document::Document {
+        pub fn into_document(self) -> crate::document::StoredDocument {
             // Version 1 documents predate configurable targets: the old
             // renderer always targeted a 500 Hz bin width.
             const LEGACY_V1_TARGET_BIN_WIDTH: f64 = 500.0;
@@ -534,14 +741,14 @@ mod legacy_v1 {
                     };
                     (
                         clip_id,
-                        Arc::new(crate::document::Clip {
+                        crate::document::StoredClip {
                             descriptor,
                             chunks: clip.chunks,
-                        }),
+                        },
                     )
                 })
                 .collect();
-            crate::document::Document {
+            crate::document::StoredDocument {
                 clips,
                 processors: BTreeMap::new(),
             }
@@ -609,7 +816,7 @@ mod legacy_intermediate {
     #[derive(Deserialize)]
     pub struct Clip {
         pub descriptor: ClipDescriptor,
-        pub chunks: ChunkedDeque<Chunk>,
+        pub chunks: ChunkedDeque<StoredChunk>,
     }
 
     #[derive(Deserialize)]
@@ -624,7 +831,7 @@ mod legacy_intermediate {
     }
 
     impl BakedDocument {
-        pub fn into_document(self) -> crate::document::Document {
+        pub fn into_document(self) -> crate::document::StoredDocument {
             ProcessorsDocument {
                 clips: self.clips,
                 processors: BTreeMap::new(),
@@ -636,8 +843,8 @@ mod legacy_intermediate {
     impl ProcessorsDocument {
         /// Convert to the current schema. Unlike the oldest v1 layout, these
         /// builds baked the spectrogram settings into the descriptor, so they
-        /// are preserved as-is; `ActiveDocument::from_document` validates them.
-        pub fn into_document(self) -> crate::document::Document {
+        /// are preserved as-is; `ActiveDocument::from_stored` validates them.
+        pub fn into_document(self) -> crate::document::StoredDocument {
             let clips = self
                 .clips
                 .into_iter()
@@ -653,14 +860,14 @@ mod legacy_intermediate {
                     };
                     (
                         clip_id,
-                        Arc::new(crate::document::Clip {
+                        crate::document::StoredClip {
                             descriptor,
                             chunks: clip.chunks,
-                        }),
+                        },
                     )
                 })
                 .collect();
-            crate::document::Document {
+            crate::document::StoredDocument {
                 clips,
                 processors: self
                     .processors
@@ -698,6 +905,25 @@ impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
+}
+
+fn write_v2(document: &StoredDocument, path: &Path) -> Result<(), SaveError> {
+    let file = std::fs::File::create(path).map_err(SaveError::Io)?;
+    let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+    writer.write_all(&[0u8; HEADER_LEN as usize])?;
+
+    let counting =
+        postcard::to_io(document, CountingWriter::new(&mut writer)).map_err(SaveError::Postcard)?;
+    let payload_len = counting.bytes_written;
+
+    writer.flush()?;
+    writer.seek(SeekFrom::Start(0))?;
+    writer.write_all(&v2_header(payload_len))?;
+    writer.flush()?;
+    // Force the payload and patched header to stable storage before the
+    // caller renames the temporary file over the target.
+    writer.get_ref().sync_all()?;
+    Ok(())
 }
 
 fn temporary_save_path(path: &Path) -> PathBuf {
@@ -793,6 +1019,31 @@ fn next_loaded_id(kind: &'static str, max_id: usize) -> Result<usize, LoadError>
     max_id.checked_add(1).ok_or(LoadError::IdOverflow { kind })
 }
 
+/// One captured hardware chunk that has been uploaded once to GPU storage.
+#[derive(Clone, Debug)]
+pub struct GpuReceiveChunk {
+    pub stream_id: StreamId,
+    pub time: DateTime<Utc>,
+    pub chunk: Chunk,
+}
+
+impl GpuReceiveChunk {
+    /// Upload host samples once and pair them with their stream metadata.
+    pub fn upload(
+        device: &Device,
+        queue: &Queue,
+        stream_id: StreamId,
+        time: DateTime<Utc>,
+        samples: &RawIqSamples,
+    ) -> Self {
+        GpuReceiveChunk {
+            stream_id,
+            time,
+            chunk: Chunk::upload(device, queue, samples),
+        }
+    }
+}
+
 /// Why [`ActiveDocument::update_recording`] rejected a hardware result batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordingUpdateError {
@@ -847,15 +1098,20 @@ impl ActiveDocument {
         }
     }
 
-    /// Reconstruct the runtime state from a loaded document.
+    /// Reconstruct the runtime state from a loaded stored document.
     ///
-    /// Every clip descriptor is validated first so a corrupt document fails
-    /// with a typed [`LoadError`] instead of reaching analysis or graphics.
-    fn from_document(document: Document) -> Result<ActiveDocument, LoadError> {
-        for (clip_id, clip) in &document.clips {
+    /// Every clip descriptor and processor bound is validated first so a
+    /// corrupt document fails with a typed [`LoadError`] instead of reaching
+    /// analysis or graphics. Each unique stored chunk is uploaded to the GPU
+    /// once; without a GPU device only documents with no chunks can load.
+    fn from_stored(
+        stored: StoredDocument,
+        gpu: Option<(&Device, &Queue)>,
+    ) -> Result<ActiveDocument, LoadError> {
+        for (clip_id, clip) in &stored.clips {
             validate_clip_descriptor(*clip_id, &clip.descriptor)?;
         }
-        for (processor_id, processor) in &document.processors {
+        for (processor_id, processor) in &stored.processors {
             for (field, value) in [
                 ("start_time", processor.start_time),
                 ("end_time", processor.end_time),
@@ -876,11 +1132,11 @@ impl ActiveDocument {
         // iterating every id below it. An absent maximum is treated as 0, so a
         // document with no clips still starts at id 1, matching the old
         // reconstruction loop.
-        let max_clip_id = document.clips.keys().next_back().copied().unwrap_or(0);
+        let max_clip_id = stored.clips.keys().next_back().copied().unwrap_or(0);
         let clip_id_factory = IdFactory::starting_at(next_loaded_id("clip", max_clip_id)?);
 
         // Find the highest clip number from clip names and set counter
-        let max_clip_number = document
+        let max_clip_number = stored
             .clips
             .values()
             .filter_map(|clip| {
@@ -899,11 +1155,60 @@ impl ActiveDocument {
 
         // Processor IDs are never reused; continue one past the largest ID in
         // the loaded document.
-        let max_processor_id = document.processors.keys().next_back().copied().unwrap_or(0);
+        let max_processor_id = stored.processors.keys().next_back().copied().unwrap_or(0);
         let next_processor_id = next_loaded_id("processor", max_processor_id)?;
 
+        if gpu.is_none() && stored.clips.values().any(|clip| !clip.chunks.is_empty()) {
+            return Err(LoadError::GpuUnavailable);
+        }
+
+        let mut clips = BTreeMap::new();
+        match gpu {
+            Some((device, queue)) => {
+                let mut uploaded: HashMap<usize, Chunk> = HashMap::new();
+                for (clip_id, clip) in stored.clips {
+                    let start_index = clip.chunks.start_index();
+                    let mut chunks = ChunkedDeque::starting_at(start_index);
+                    for stored_chunk in clip.chunks.iter() {
+                        let key = Arc::as_ptr(&stored_chunk.0) as usize;
+                        let chunk = match uploaded.get(&key) {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let chunk = Chunk::upload(device, queue, stored_chunk.0.as_ref());
+                                uploaded.insert(key, chunk.clone());
+                                chunk
+                            }
+                        };
+                        chunks.push_back(chunk);
+                    }
+                    clips.insert(
+                        clip_id,
+                        Arc::new(Clip {
+                            descriptor: clip.descriptor,
+                            chunks,
+                        }),
+                    );
+                }
+            }
+            None => {
+                for (clip_id, clip) in stored.clips {
+                    let chunks = ChunkedDeque::starting_at(clip.chunks.start_index());
+                    clips.insert(
+                        clip_id,
+                        Arc::new(Clip {
+                            descriptor: clip.descriptor,
+                            chunks,
+                        }),
+                    );
+                }
+            }
+        }
+
         Ok(ActiveDocument {
-            document,
+            document: Document {
+                clips,
+                processors: stored.processors,
+            },
             active_clips: BTreeSet::new(),
             spectrogram_targets: SpectrogramTargets::default(),
             clip_id_factory,
@@ -1025,15 +1330,17 @@ impl ActiveDocument {
 
     /// Save the document in the version 2 postcard format.
     ///
-    /// Writing is atomic and durable. The payload streams to a temporary file
-    /// beside the target, the header length is patched, the file is flushed and
-    /// `sync_all`ed, the temporary file is renamed into place, and the parent
-    /// directory is synced. If this returns `Ok(())` and the machine later loses
-    /// power, `path` holds either the old complete document or the new complete
-    /// document, never an empty or truncated one.
+    /// Each unique GPU-resident chunk is downloaded once into the serialized
+    /// payload. Writing is atomic and durable. The payload streams to a
+    /// temporary file beside the target, the header length is patched, the
+    /// file is flushed and `sync_all`ed, the temporary file is renamed into
+    /// place, and the parent directory is synced. If this returns `Ok(())` and
+    /// the machine later loses power, `path` holds either the old complete
+    /// document or the new complete document, never an empty or truncated one.
     pub fn save_to_file(&self, path: &Path) -> Result<(), SaveError> {
+        let stored = self.to_stored()?;
         let temporary_path = temporary_save_path(path);
-        let result = self.write_v2(&temporary_path).and_then(|()| {
+        let result = write_v2(&stored, &temporary_path).and_then(|()| {
             std::fs::rename(&temporary_path, path).map_err(SaveError::Io)?;
             sync_parent_directory(path).map_err(SaveError::Io)
         });
@@ -1043,26 +1350,58 @@ impl ActiveDocument {
         result
     }
 
-    fn write_v2(&self, path: &Path) -> Result<(), SaveError> {
-        let file = std::fs::File::create(path).map_err(SaveError::Io)?;
-        let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
-        writer.write_all(&[0u8; HEADER_LEN as usize])?;
-
-        let counting = postcard::to_io(&self.document, CountingWriter::new(&mut writer))
-            .map_err(SaveError::Postcard)?;
-        let payload_len = counting.bytes_written;
-
-        writer.flush()?;
-        writer.seek(SeekFrom::Start(0))?;
-        writer.write_all(&v2_header(payload_len))?;
-        writer.flush()?;
-        // Force the payload and patched header to stable storage before the
-        // caller renames the temporary file over the target.
-        writer.get_ref().sync_all()?;
-        Ok(())
+    fn to_stored(&self) -> Result<StoredDocument, SaveError> {
+        let mut downloaded: HashMap<usize, Arc<RawIqSamples>> = HashMap::new();
+        let mut clips = BTreeMap::new();
+        for (clip_id, clip) in &self.document.clips {
+            let mut chunks = ChunkedDeque::starting_at(clip.chunks.start_index());
+            for chunk in clip.chunks.iter() {
+                let key = chunk.allocation_id();
+                let stored = match downloaded.get(&key) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let samples = chunk.read_samples().map_err(SaveError::Gpu)?;
+                        let samples = Arc::new(samples);
+                        downloaded.insert(key, samples.clone());
+                        samples
+                    }
+                };
+                chunks.push_back(StoredChunk(stored));
+            }
+            clips.insert(
+                *clip_id,
+                StoredClip {
+                    descriptor: clip.descriptor.clone(),
+                    chunks,
+                },
+            );
+        }
+        Ok(StoredDocument {
+            clips,
+            processors: self.document.processors.clone(),
+        })
     }
 
-    pub fn load_from_file(path: &Path) -> Result<ActiveDocument, LoadError> {
+    /// Load a document from a version 2 or legacy version 1 file, uploading
+    /// each stored chunk once to `device`.
+    pub fn load_from_file(
+        path: &Path,
+        device: &Device,
+        queue: &Queue,
+    ) -> Result<ActiveDocument, LoadError> {
+        let stored = Self::load_stored(path)?;
+        Self::from_stored(stored, Some((device, queue)))
+    }
+
+    /// Load a document that has no IQ sample chunks without requiring a GPU
+    /// device. Returns [`LoadError::GpuUnavailable`] if the file contains
+    /// chunks.
+    pub fn load_from_file_without_gpu(path: &Path) -> Result<ActiveDocument, LoadError> {
+        let stored = Self::load_stored(path)?;
+        Self::from_stored(stored, None)
+    }
+
+    fn load_stored(path: &Path) -> Result<StoredDocument, LoadError> {
         let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
         let file_len = file.metadata().map_err(LoadError::Io)?.len();
 
@@ -1092,7 +1431,7 @@ impl ActiveDocument {
         mut file: std::fs::File,
         file_len: u64,
         header: [u8; HEADER_LEN as usize],
-    ) -> Result<ActiveDocument, LoadError> {
+    ) -> Result<StoredDocument, LoadError> {
         if header[..4] != MAGIC {
             let mut magic = [0u8; 4];
             magic.copy_from_slice(&header[..4]);
@@ -1127,12 +1466,12 @@ impl ActiveDocument {
             .map_err(LoadError::Io)?;
         let mut reader = BufReader::with_capacity(IO_BUFFER_SIZE, file).take(declared);
         let mut scratch = vec![0u8; IO_BUFFER_SIZE];
-        let (document, _) = postcard::from_io::<Document, _>((&mut reader, &mut scratch))
+        let (document, _) = postcard::from_io::<StoredDocument, _>((&mut reader, &mut scratch))
             .map_err(LoadError::Postcard)?;
         if reader.limit() != 0 {
             return Err(LoadError::TrailingPayloadBytes(reader.limit()));
         }
-        Ok(ActiveDocument::from_document(document)?)
+        Ok(document)
     }
 
     /// Decode a legacy bincode value from the start of `file`.
@@ -1165,7 +1504,7 @@ impl ActiveDocument {
         Ok(())
     }
 
-    fn load_legacy_v1(mut file: std::fs::File, file_len: u64) -> Result<ActiveDocument, LoadError> {
+    fn load_legacy_v1(mut file: std::fs::File, file_len: u64) -> Result<StoredDocument, LoadError> {
         // Three incompatible bincode layouts were written under the same magic
         // and version byte. Try the newest first, since it is the only one with
         // a processor map; every probe must consume the whole file so that a
@@ -1178,7 +1517,7 @@ impl ActiveDocument {
         ) {
             Ok((saved, consumed)) if consumed == file_len => {
                 Self::validate_legacy_magic(saved.magic)?;
-                return Self::from_document(saved.document.into_document());
+                return Ok(saved.document.into_document());
             }
             Ok((saved, consumed)) => {
                 Self::validate_legacy_magic(saved.magic)?;
@@ -1191,7 +1530,7 @@ impl ActiveDocument {
         match Self::decode_legacy::<legacy_intermediate::BakedSavedDocument>(&mut file, file_len) {
             Ok((saved, consumed)) if consumed == file_len => {
                 Self::validate_legacy_magic(saved.magic)?;
-                return Self::from_document(saved.document.into_document());
+                return Ok(saved.document.into_document());
             }
             Ok((saved, consumed)) => {
                 Self::validate_legacy_magic(saved.magic)?;
@@ -1204,7 +1543,7 @@ impl ActiveDocument {
         match Self::decode_legacy::<legacy_v1::SavedDocument>(&mut file, file_len) {
             Ok((saved, consumed)) if consumed == file_len => {
                 Self::validate_legacy_magic(saved.magic)?;
-                Self::from_document(saved.into_document())
+                Ok(saved.into_document())
             }
             Ok((saved, consumed)) => {
                 Self::validate_legacy_magic(saved.magic)?;
@@ -1290,7 +1629,8 @@ impl ActiveDocument {
     pub fn update_recording(
         &mut self,
         recording_id: &Rc<RecordingId>,
-        result: HardwareResult,
+        active_streams: &[(StreamId, Arc<crate::hardware::ReceiveStreamDescriptor>)],
+        chunks: Vec<GpuReceiveChunk>,
         max_storage_buffer_binding_size: u64,
     ) -> Result<(), RecordingUpdateError> {
         let Some(recording) = self.recordings.get_mut(&**recording_id) else {
@@ -1302,21 +1642,19 @@ impl ActiveDocument {
 
         // Remove streams from stream_to_clip mapping that are no longer active
         recording.stream_to_clip.retain(|stream_id, _| {
-            result
-                .active_streams
+            active_streams
                 .iter()
                 .any(|(active_stream_id, _)| active_stream_id == stream_id)
         });
 
         // Group chunks by stream_id
-        for chunk in result.chunks {
+        for chunk in chunks {
             // Get or create clip for this stream
             let clip_id = match recording.stream_to_clip.get(&chunk.stream_id).copied() {
                 Some(clip_id) => clip_id,
                 None => {
                     // Find the descriptor for this stream_id
-                    let descriptor = result
-                        .active_streams
+                    let descriptor = active_streams
                         .iter()
                         .find(|(id, _)| *id == chunk.stream_id)
                         .expect("Chunk received for stream without descriptor")
@@ -1380,9 +1718,7 @@ impl ActiveDocument {
             };
 
             let clip = self.document.clips.get_mut(&clip_id).unwrap();
-            Arc::make_mut(clip)
-                .chunks
-                .push_back(Chunk::new(chunk.chunk));
+            Arc::make_mut(clip).chunks.push_back(chunk.chunk);
         }
 
         Ok(())
@@ -1556,13 +1892,38 @@ impl ActiveDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hardware::{ReceiveStreamChunk, ReceiveStreamDescriptor};
+    use crate::hardware::ReceiveStreamDescriptor;
+
+    struct TestHardwareResult {
+        active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
+        chunks: Vec<(StreamId, DateTime<Utc>, RawIqSamples)>,
+    }
+
+    impl TestHardwareResult {
+        fn upload(
+            self,
+            device: &Device,
+            queue: &Queue,
+        ) -> (
+            Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
+            Vec<GpuReceiveChunk>,
+        ) {
+            let chunks = self
+                .chunks
+                .into_iter()
+                .map(|(stream_id, time, samples)| {
+                    GpuReceiveChunk::upload(device, queue, stream_id, time, &samples)
+                })
+                .collect();
+            (self.active_streams, chunks)
+        }
+    }
 
     fn hardware_result(
         stream_id: StreamId,
         sample_rate: f64,
         time: DateTime<Utc>,
-    ) -> HardwareResult {
+    ) -> TestHardwareResult {
         let descriptor = Arc::new(ReceiveStreamDescriptor {
             device_id: "test".to_string(),
             stream_index: 0,
@@ -1571,28 +1932,32 @@ mod tests {
             start_time: time,
             chunk_size: 128,
         });
-        HardwareResult {
+        TestHardwareResult {
             active_streams: vec![(stream_id, descriptor)],
-            chunks: vec![ReceiveStreamChunk {
+            chunks: vec![(
                 stream_id,
                 time,
-                chunk: RawIqSamples::CF32(
+                RawIqSamples::CF32(
                     vec![num_complex::Complex::new(0.0, 0.0); 128].into_boxed_slice(),
                 ),
-            }],
+            )],
         }
     }
 
     fn record_one_clip(
         document: &mut ActiveDocument,
+        device: &Device,
+        queue: &Queue,
         sample_rate: f64,
         max_storage_buffer_binding_size: u64,
     ) -> Result<(), RecordingUpdateError> {
         let now = Utc::now();
         let recording = document.record(now, 0.0);
+        let (active_streams, chunks) = hardware_result(1, sample_rate, now).upload(device, queue);
         document.update_recording(
             &recording,
-            hardware_result(1, sample_rate, now),
+            &active_streams,
+            chunks,
             max_storage_buffer_binding_size,
         )
     }
@@ -1603,13 +1968,17 @@ mod tests {
 
     #[test]
     fn clip_creation_clamps_an_oversized_fft_target() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping document recording test");
+            return;
+        };
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 100.0,
             averaging_count: 8,
         };
         let limit = 128 * 1024 * 1024;
-        record_one_clip(&mut document, 20e6, limit).unwrap();
+        record_one_clip(&mut document, &device, &queue, 20e6, limit).unwrap();
 
         let descriptor = only_clip(&document);
         assert_eq!(descriptor.fft_size, 131_072);
@@ -1622,13 +1991,17 @@ mod tests {
 
     #[test]
     fn clip_creation_clamps_an_oversized_averaging_count() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping document recording test");
+            return;
+        };
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = SpectrogramTargets {
             target_bin_width: 500.0,
             averaging_count: 8000,
         };
         let limit = 128 * 1024 * 1024;
-        record_one_clip(&mut document, 2.4e6, limit).unwrap();
+        record_one_clip(&mut document, &device, &queue, 2.4e6, limit).unwrap();
 
         let descriptor = only_clip(&document);
         assert_eq!(descriptor.fft_size, 8192);
@@ -1642,9 +2015,13 @@ mod tests {
 
     #[test]
     fn clip_creation_preserves_normal_targets() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping document recording test");
+            return;
+        };
         let mut document = ActiveDocument::new();
         let limit = 128 * 1024 * 1024;
-        record_one_clip(&mut document, 2.4e6, limit).unwrap();
+        record_one_clip(&mut document, &device, &queue, 2.4e6, limit).unwrap();
 
         let descriptor = only_clip(&document);
         assert_eq!(descriptor.fft_size, 2048);
@@ -1653,11 +2030,16 @@ mod tests {
 
     #[test]
     fn clip_creation_rejects_a_device_that_cannot_fit_a_tile() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping document recording test");
+            return;
+        };
         let mut document = ActiveDocument::new();
         let now = Utc::now();
         let recording = document.record(now, 0.0);
+        let (active_streams, chunks) = hardware_result(1, 2.4e6, now).upload(&device, &queue);
         let error = document
-            .update_recording(&recording, hardware_result(1, 2.4e6, now), 1023)
+            .update_recording(&recording, &active_streams, chunks, 1023)
             .unwrap_err();
 
         match error {
@@ -1712,13 +2094,28 @@ mod tests {
         document
     }
 
+    fn stored_from_descriptors(descriptors: &[ClipDescriptor]) -> StoredDocument {
+        let mut document = StoredDocument::default();
+        for (clip_id, descriptor) in descriptors.iter().enumerate() {
+            document.clips.insert(
+                clip_id,
+                StoredClip {
+                    descriptor: descriptor.clone(),
+                    chunks: ChunkedDeque::new(),
+                },
+            );
+        }
+        document
+    }
+
     #[test]
     fn loader_rejects_a_tiny_sample_rate_with_an_infinite_chunk_period() {
         let mut tiny_rate = descriptor(1e-308, 4, 1);
         tiny_rate.chunk_size = 128;
-        let error = ActiveDocument::from_document(document_from_descriptors(&[tiny_rate, {
-            descriptor(2.4e6, 8192, 8)
-        }]))
+        let error = ActiveDocument::from_stored(
+            stored_from_descriptors(&[tiny_rate, { descriptor(2.4e6, 8192, 8) }]),
+            None,
+        )
         .unwrap_err();
         assert!(matches!(
             error,
@@ -1735,7 +2132,7 @@ mod tests {
         let mut huge_chunk = descriptor(1e-308, 4, 1);
         huge_chunk.chunk_size = usize::MAX;
         let error =
-            ActiveDocument::from_document(document_from_descriptors(&[huge_chunk])).unwrap_err();
+            ActiveDocument::from_stored(stored_from_descriptors(&[huge_chunk]), None).unwrap_err();
         assert!(matches!(
             error,
             LoadError::InvalidClipDescriptor {
@@ -1747,11 +2144,10 @@ mod tests {
 
     #[test]
     fn loader_rejects_an_averaging_count_above_the_spectrum_averager_limit() {
-        let error = ActiveDocument::from_document(document_from_descriptors(&[descriptor(
-            2.4e6,
-            4,
-            MAX_LOADED_AVERAGING_COUNT + 1,
-        )]))
+        let error = ActiveDocument::from_stored(
+            stored_from_descriptors(&[descriptor(2.4e6, 4, MAX_LOADED_AVERAGING_COUNT + 1)]),
+            None,
+        )
         .unwrap_err();
         assert!(matches!(
             error,
@@ -1822,7 +2218,7 @@ mod tests {
                 )]),
             },
         };
-        let error = ActiveDocument::from_document(legacy.into_document()).unwrap_err();
+        let error = ActiveDocument::from_stored(legacy.into_document(), None).unwrap_err();
         assert!(matches!(
             error,
             LoadError::InvalidClipDescriptor {
@@ -1834,29 +2230,31 @@ mod tests {
 
     #[test]
     fn recording_refuses_to_overflow_the_clip_name_counter() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping document recording test");
+            return;
+        };
         let mut loaded_descriptor = descriptor(2.4e6, 8192, 8);
         loaded_descriptor.name = format!("Clip {}", usize::MAX - 1);
-        let mut loaded = Document::new();
+        let mut loaded = StoredDocument::default();
         loaded.clips.insert(
             0,
-            Arc::new(Clip {
+            StoredClip {
                 descriptor: loaded_descriptor,
                 chunks: ChunkedDeque::new(),
-            }),
+            },
         );
 
         // Loading `Clip usize::MAX - 1` advances the counter to `usize::MAX`,
         // so the next name cannot be allocated.
-        let mut document = ActiveDocument::from_document(loaded).unwrap();
+        let mut document = ActiveDocument::from_stored(loaded, None).unwrap();
         assert_eq!(document.clip_name_counter, usize::MAX);
 
         let now = Utc::now();
         let recording = document.record(now, 0.0);
-        let result = document.update_recording(
-            &recording,
-            hardware_result(1, 2.4e6, now),
-            128 * 1024 * 1024,
-        );
+        let (active_streams, chunks) = hardware_result(1, 2.4e6, now).upload(&device, &queue);
+        let result =
+            document.update_recording(&recording, &active_streams, chunks, 128 * 1024 * 1024);
         match result {
             Err(RecordingUpdateError::ClipCreationFailed(message)) => {
                 assert!(

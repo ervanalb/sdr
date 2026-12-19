@@ -15,7 +15,20 @@ use sdr::spectrogram_config::{SpectrogramTargets, resolve_averaging_count, resol
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+mod common;
+
+struct TestGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn gpu() -> Option<&'static TestGpu> {
+    static GPU: OnceLock<Option<TestGpu>> = OnceLock::new();
+    GPU.get_or_init(|| common::gpu().map(|(device, queue)| TestGpu { device, queue }))
+        .as_ref()
+}
 
 const V1_MAGIC: [u8; 5] = [0x53, 0x44, 0x52, 0x00, 0x01];
 
@@ -37,7 +50,10 @@ fn save_bytes(document: &ActiveDocument, name: &str) -> Vec<u8> {
 fn load_bytes(bytes: &[u8], name: &str) -> Result<ActiveDocument, LoadError> {
     let path = temporary_path(name);
     std::fs::write(&path, bytes).unwrap();
-    let result = ActiveDocument::load_from_file(&path);
+    let result = match gpu() {
+        Some(gpu) => ActiveDocument::load_from_file(&path, &gpu.device, &gpu.queue),
+        None => ActiveDocument::load_from_file_without_gpu(&path),
+    };
     let _ = std::fs::remove_file(&path);
     result
 }
@@ -69,37 +85,49 @@ fn descriptor(name: &str, sample_rate: f64, chunk_size: usize) -> ClipDescriptor
     }
 }
 
-fn cs8_chunk(length: usize, seed: i8) -> Chunk {
-    Chunk::new(RawIqSamples::CS8(
+fn cs8_samples(length: usize, seed: i8) -> RawIqSamples {
+    RawIqSamples::CS8(
         (0..length)
             .map(|index| Complex::new(seed.wrapping_add(index as i8), -(index as i8)))
             .collect::<Vec<_>>()
             .into_boxed_slice(),
-    ))
+    )
 }
 
-fn cs16_chunk(length: usize, full_scale: f32) -> Chunk {
-    Chunk::new(RawIqSamples::cs16(
-        (0..length)
-            .map(|index| {
-                Complex::new(
-                    (index as i32 * 37 - 100).clamp(-32768, 32767) as i16,
-                    (index as i32 * -53 + 200).clamp(-32768, 32767) as i16,
-                )
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-        full_scale,
-    ))
+fn cs8_chunk(gpu: &TestGpu, length: usize, seed: i8) -> Chunk {
+    Chunk::upload(&gpu.device, &gpu.queue, &cs8_samples(length, seed))
 }
 
-fn cf32_chunk(length: usize) -> Chunk {
-    Chunk::new(RawIqSamples::CF32(
-        (0..length)
-            .map(|index| Complex::new(index as f32 * 0.25, -(index as f32) * 0.5))
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    ))
+fn cs16_chunk(gpu: &TestGpu, length: usize, full_scale: f32) -> Chunk {
+    Chunk::upload(
+        &gpu.device,
+        &gpu.queue,
+        &RawIqSamples::cs16(
+            (0..length)
+                .map(|index| {
+                    Complex::new(
+                        (index as i32 * 37 - 100).clamp(-32768, 32767) as i16,
+                        (index as i32 * -53 + 200).clamp(-32768, 32767) as i16,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            full_scale,
+        ),
+    )
+}
+
+fn cf32_chunk(gpu: &TestGpu, length: usize) -> Chunk {
+    Chunk::upload(
+        &gpu.device,
+        &gpu.queue,
+        &RawIqSamples::CF32(
+            (0..length)
+                .map(|index| Complex::new(index as f32 * 0.25, -(index as f32) * 0.5))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    )
 }
 
 /// Writers mirroring the two intermediate bincode v1 layouts that were
@@ -117,10 +145,22 @@ struct BakedDocumentFixture {
     clips: BTreeMap<usize, BakedClipFixture>,
 }
 
+#[derive(Clone)]
+struct FixtureChunk(RawIqSamples);
+
+impl Serialize for FixtureChunk {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
 #[derive(Serialize)]
 struct BakedClipFixture {
     descriptor: BakedDescriptorFixture,
-    chunks: ChunkedDeque<Chunk>,
+    chunks: ChunkedDeque<FixtureChunk>,
 }
 
 #[derive(Serialize)]
@@ -157,7 +197,7 @@ struct LegacyProcessorFixture {
 
 fn baked_clip(name: &str) -> BakedClipFixture {
     let mut chunks = ChunkedDeque::new();
-    chunks.push_back(cs8_chunk(16, 5));
+    chunks.push_back(FixtureChunk(cs8_samples(16, 5)));
     BakedClipFixture {
         // Deliberately not the values the oldest layout would derive for a
         // 2.4 MSPS / 12,000-sample clip, so a misdecode is visible.
@@ -237,7 +277,10 @@ fn assert_document_eq(expected: &Document, actual: &Document) {
         let actual_chunks: Vec<_> = actual_clip.chunks.iter().collect();
         assert_eq!(expected_chunks.len(), actual_chunks.len());
         for (expected_chunk, actual_chunk) in expected_chunks.into_iter().zip(actual_chunks) {
-            match (expected_chunk.as_ref(), actual_chunk.as_ref()) {
+            match (
+                expected_chunk.read_samples().unwrap(),
+                actual_chunk.read_samples().unwrap(),
+            ) {
                 (RawIqSamples::CS8(expected), RawIqSamples::CS8(actual)) => {
                     assert_eq!(&expected[..], &actual[..]);
                 }
@@ -278,6 +321,11 @@ fn v1_empty_fixture_loads() {
 
 #[test]
 fn v1_clip_fixture_restores_legacy_spectrogram_settings() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
+    let _ = gpu;
     let document = load_fixture(V1_ONE_CS8_CLIP, "v1-clip");
     assert_eq!(document.document.clips.len(), 1);
     assert!(document.document.processors.is_empty());
@@ -292,7 +340,7 @@ fn v1_clip_fixture_restores_legacy_spectrogram_settings() {
     assert_eq!(clip.descriptor.averaging_count, 3);
     assert_eq!(clip.chunks.start_index(), 0);
     assert_eq!(clip.chunks.end_index(), 1);
-    match clip.chunks.get(0).unwrap().as_ref() {
+    match clip.chunks.get(0).unwrap().read_samples().unwrap() {
         RawIqSamples::CS8(samples) => {
             assert_eq!(samples.len(), 16);
             assert_eq!(samples[0], Complex::new(1, -1));
@@ -303,6 +351,11 @@ fn v1_clip_fixture_restores_legacy_spectrogram_settings() {
 
 #[test]
 fn v1_baked_layout_loads_and_preserves_baked_settings() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
+    let _ = gpu;
     let document = load_fixture(&baked_fixture(), "v1-baked");
     assert_eq!(document.document.clips.len(), 1);
     assert!(document.document.processors.is_empty());
@@ -317,7 +370,7 @@ fn v1_baked_layout_loads_and_preserves_baked_settings() {
     assert_eq!(clip.descriptor.fft_size, 512);
     assert_eq!(clip.descriptor.averaging_count, 7);
     assert_eq!(clip.chunks.end_index(), 1);
-    match clip.chunks.get(0).unwrap().as_ref() {
+    match clip.chunks.get(0).unwrap().read_samples().unwrap() {
         RawIqSamples::CS8(samples) => assert_eq!(samples.len(), 16),
         RawIqSamples::CF32(_) | RawIqSamples::CS16 { .. } => panic!("fixture should be CS8"),
     }
@@ -325,6 +378,11 @@ fn v1_baked_layout_loads_and_preserves_baked_settings() {
 
 #[test]
 fn v1_processors_layout_loads_processors() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
+    let _ = gpu;
     let document = load_fixture(&processors_fixture(), "v1-processors");
     assert_eq!(document.document.clips.len(), 1);
     assert_eq!(document.document.clips[&4].descriptor.fft_size, 512);
@@ -397,19 +455,23 @@ fn v2_empty_document_round_trips() {
 
 #[test]
 fn v2_multiple_clips_and_both_sample_formats_round_trip() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
     let mut document = ActiveDocument::new();
     document.document.clips.insert(
         2,
         Arc::new(clip_with_chunks(
             descriptor("CS8", 2.4e6, 12_000),
-            vec![cs8_chunk(32, 3), cs8_chunk(16, -7)],
+            vec![cs8_chunk(gpu, 32, 3), cs8_chunk(gpu, 16, -7)],
         )),
     );
     document.document.clips.insert(
         9,
         Arc::new(clip_with_chunks(
             descriptor("CF32", 48_000.0, 1_024),
-            vec![cf32_chunk(64)],
+            vec![cf32_chunk(gpu, 64)],
         )),
     );
 
@@ -438,12 +500,16 @@ fn v2_multiple_clips_and_both_sample_formats_round_trip() {
 
 #[test]
 fn v2_cs16_clip_with_custom_full_scale_round_trips() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
     let mut document = ActiveDocument::new();
     document.document.clips.insert(
         4,
         Arc::new(clip_with_chunks(
             descriptor("CS16", 2.4e6, 12_000),
-            vec![cs16_chunk(24, 2048.0), cs16_chunk(8, 2048.0)],
+            vec![cs16_chunk(gpu, 24, 2048.0), cs16_chunk(gpu, 8, 2048.0)],
         )),
     );
 
@@ -451,13 +517,13 @@ fn v2_cs16_clip_with_custom_full_scale_round_trips() {
     let loaded = load_bytes(&bytes, "v2-cs16-load").unwrap();
     assert_document_eq(&document.document, &loaded.document);
     let clip = loaded.document.clips.get(&4).unwrap();
-    match clip.chunks.get(0).unwrap().as_ref() {
+    match clip.chunks.get(0).unwrap().read_samples().unwrap() {
         RawIqSamples::CS16 {
             samples,
             full_scale,
         } => {
             assert_eq!(samples.len(), 24);
-            assert_eq!(*full_scale, 2048.0);
+            assert_eq!(full_scale, 2048.0);
         }
         other => panic!("expected CS16, got {other:?}"),
     }
@@ -465,12 +531,16 @@ fn v2_cs16_clip_with_custom_full_scale_round_trips() {
 
 #[test]
 fn v2_custom_spectrogram_overrides_round_trip() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
     let mut document = ActiveDocument::new();
     document.document.clips.insert(
         2,
         Arc::new(clip_with_chunks(
             descriptor("CS8", 2.4e6, 12_000),
-            vec![cs8_chunk(32, 3)],
+            vec![cs8_chunk(gpu, 32, 3)],
         )),
     );
     let selection = BTreeSet::from([2]);
@@ -658,13 +728,46 @@ fn processors_are_document_scoped() {
 }
 
 #[test]
+fn v2_odd_length_cs8_chunk_round_trips() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
+    let mut document = ActiveDocument::new();
+    document.document.clips.insert(
+        0,
+        Arc::new(clip_with_chunks(
+            descriptor("Odd", 2.4e6, 5),
+            vec![cs8_chunk(gpu, 5, 9)],
+        )),
+    );
+    let bytes = save_bytes(&document, "v2-odd-cs8");
+    let loaded = load_bytes(&bytes, "v2-odd-cs8-load").unwrap();
+    assert_document_eq(&document.document, &loaded.document);
+    match loaded.document.clips[&0]
+        .chunks
+        .get(0)
+        .unwrap()
+        .read_samples()
+        .unwrap()
+    {
+        RawIqSamples::CS8(samples) => assert_eq!(samples.len(), 5),
+        other => panic!("expected CS8, got {other:?}"),
+    }
+}
+
+#[test]
 fn v2_byte_output_is_deterministic() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter, skipping document format test");
+        return;
+    };
     let mut document = ActiveDocument::new();
     document.document.clips.insert(
         1,
         Arc::new(clip_with_chunks(
             descriptor("Deterministic", 2.4e6, 4_096),
-            vec![cs8_chunk(32, 1)],
+            vec![cs8_chunk(gpu, 32, 1)],
         )),
     );
     document.add_processor(default_processor_parameters());

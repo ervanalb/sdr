@@ -2769,12 +2769,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mcp-record.sdr");
 
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping MCP record test");
+            return;
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let (handle_sender, handle_receiver) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
-            let mut core =
-                crate::core::Core::without_gpu(Some(Box::new(SyntheticSource::realtime())));
+            let mut core = crate::core::Core::new(
+                crate::core::AppMode::Headless,
+                Some(Box::new(SyntheticSource::realtime())),
+                Some(crate::analysis::Analysis::new(device, queue)),
+                None,
+                None,
+            );
             let (job_sender, job_receiver) = std::sync::mpsc::channel();
             handle_sender
                 .send(CoreHandle::new(job_sender))
@@ -2816,7 +2825,9 @@ mod tests {
         );
         assert_eq!(content["saved"], path.display().to_string());
 
-        let loaded = crate::document::ActiveDocument::load_from_file(&path).unwrap();
+        let (device, queue) = crate::test_gpu::gpu().unwrap();
+        let loaded =
+            crate::document::ActiveDocument::load_from_file(&path, &device, &queue).unwrap();
         assert_eq!(loaded.document.clips.len(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2844,7 +2855,17 @@ mod tests {
         use crate::document::ActiveDocument;
         use crate::hardware::SyntheticSource;
 
-        let mut core = crate::core::Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping MCP recording test");
+            return;
+        };
+        let mut core = crate::core::Core::new(
+            crate::core::AppMode::Headless,
+            Some(Box::new(SyntheticSource::new(256))),
+            Some(crate::analysis::Analysis::new(device, queue)),
+            None,
+            None,
+        );
 
         let recording_id = core.start_recording();
         core.playback_state = Some(PlaybackState {
@@ -2893,12 +2914,21 @@ mod tests {
     fn spawn_synthetic_core() -> (CoreHandle, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         use crate::hardware::SyntheticSource;
 
+        let gpu = crate::test_gpu::gpu();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let (handle_sender, handle_receiver) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
-            let mut core =
-                crate::core::Core::without_gpu(Some(Box::new(SyntheticSource::new(256))));
+            let analysis = gpu.as_ref().map(|(device, queue)| {
+                crate::analysis::Analysis::new(device.clone(), queue.clone())
+            });
+            let mut core = crate::core::Core::new(
+                crate::core::AppMode::Headless,
+                Some(Box::new(SyntheticSource::new(256))),
+                analysis,
+                None,
+                None,
+            );
             let (job_sender, job_receiver) = std::sync::mpsc::channel();
             handle_sender
                 .send(CoreHandle::new(job_sender))
@@ -3194,6 +3224,10 @@ mod tests {
 
     #[test]
     fn serve_record_for_returns_clips_after_an_external_stop() {
+        if crate::test_gpu::gpu().is_none() {
+            eprintln!("no GPU adapter, skipping MCP record test");
+            return;
+        }
         let (handle, stop, core_join) = spawn_synthetic_core();
         let external = handle.clone();
         let mut harness = ServeHarness::start(handle);
