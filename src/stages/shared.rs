@@ -504,7 +504,7 @@ pub(crate) fn dispatch_fft_chain(
         let bind_group = create_bind_group(
             device,
             layout,
-            "wgpu-sdr fft stage",
+            "fft stage",
             &[
                 wgpu::BindingResource::Buffer(buffers[source].clone()),
                 wgpu::BindingResource::Buffer(buffers[destination].clone()),

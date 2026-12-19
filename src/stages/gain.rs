@@ -143,7 +143,7 @@ impl RealGain {
         let state = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
-                &format!("wgpu-sdr gain state {index}"),
+                &format!("gain state {index}"),
                 &initial,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )
@@ -153,11 +153,11 @@ impl RealGain {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let bind_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr gain bind group layout",
+            "gain bind group layout",
             &[read, write, read, write],
         );
         let pipeline_layout =
-            shared::create_pipeline_layout(device, "wgpu-sdr gain pipeline layout", &bind_layout);
+            shared::create_pipeline_layout(device, "gain pipeline layout", &bind_layout);
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
@@ -167,7 +167,7 @@ impl RealGain {
                 time_constant_alpha(dc_time_constant),
                 target_max_amplitude,
             ),
-            "wgpu-sdr gain",
+            "gain",
         );
 
         Ok(Self {
@@ -258,7 +258,7 @@ impl RealGain {
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_layout,
-            "wgpu-sdr gain bind group",
+            "gain bind group",
             &[
                 wgpu::BindingResource::Buffer(input_binding),
                 wgpu::BindingResource::Buffer(output_binding),
@@ -269,7 +269,7 @@ impl RealGain {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr gain"),
+                label: Some("gain"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);

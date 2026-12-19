@@ -160,7 +160,7 @@ impl<T> IqPowerPeak<T> {
         let limits = shared::kernel_limits(device)?;
         let bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr iq power peak bind group layout",
+            "iq power peak bind group layout",
             &[
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
@@ -168,14 +168,14 @@ impl<T> IqPowerPeak<T> {
         );
         let pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr iq power peak pipeline layout",
+            "iq power peak pipeline layout",
             &bind_group_layout,
         );
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
             &peak_shader(set_size_u32, rank_u32, input),
-            "wgpu-sdr iq power peak",
+            "iq power peak",
         );
 
         Ok(Self {
@@ -289,7 +289,7 @@ impl<T> IqPowerPeak<T> {
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_group_layout,
-            "wgpu-sdr iq power peak bind group",
+            "iq power peak bind group",
             &[
                 wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
                 wgpu::BindingResource::Buffer(shared::bind_slice(&output, output_bytes)),
@@ -297,7 +297,7 @@ impl<T> IqPowerPeak<T> {
         );
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgpu-sdr iq power peak"),
+            label: Some("iq power peak"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);

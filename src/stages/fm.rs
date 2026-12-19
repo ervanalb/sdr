@@ -120,7 +120,7 @@ impl FmDemodulator {
         let state = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
-                &format!("wgpu-sdr fm state {index}"),
+                &format!("fm state {index}"),
                 initial,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )
@@ -130,34 +130,24 @@ impl FmDemodulator {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let demod_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr fm demod bind group layout",
+            "fm demod bind group layout",
             &[read, read, write],
         );
-        let state_layout = shared::create_bind_group_layout(
-            device,
-            "wgpu-sdr fm state bind group layout",
-            &[read, write],
-        );
+        let state_layout =
+            shared::create_bind_group_layout(device, "fm state bind group layout", &[read, write]);
 
-        let demod_pl = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr fm demod pipeline layout",
-            &demod_layout,
-        );
-        let state_pl = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr fm state pipeline layout",
-            &state_layout,
-        );
+        let demod_pl =
+            shared::create_pipeline_layout(device, "fm demod pipeline layout", &demod_layout);
+        let state_pl =
+            shared::create_pipeline_layout(device, "fm state pipeline layout", &state_layout);
 
         let demod_pipeline = shared::create_pipeline(
             device,
             &demod_pl,
             &demod_shader(omega_e, 1.0 / omega_max),
-            "wgpu-sdr fm demod",
+            "fm demod",
         );
-        let state_pipeline =
-            shared::create_pipeline(device, &state_pl, STATE_SHADER, "wgpu-sdr fm state");
+        let state_pipeline = shared::create_pipeline(device, &state_pl, STATE_SHADER, "fm state");
 
         Ok(Self {
             state,
@@ -271,7 +261,7 @@ impl FmDemodulator {
         let demod = shared::create_bind_group(
             device,
             &self.demod_layout,
-            "wgpu-sdr fm demod bind group",
+            "fm demod bind group",
             &[
                 wgpu::BindingResource::Buffer(input_binding.clone()),
                 self.state[active].as_entire_binding(),
@@ -281,7 +271,7 @@ impl FmDemodulator {
         let state_update = shared::create_bind_group(
             device,
             &self.state_layout,
-            "wgpu-sdr fm state bind group",
+            "fm state bind group",
             &[
                 wgpu::BindingResource::Buffer(input_binding),
                 self.state[next].as_entire_binding(),
@@ -290,7 +280,7 @@ impl FmDemodulator {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr fm demod"),
+                label: Some("fm demod"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.demod_pipeline);

@@ -74,23 +74,16 @@ impl RowPowerSum {
 
         let bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr row power bind group layout",
+            "row power bind group layout",
             &[
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
             ],
         );
-        let pipeline_layout = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr row power pipeline layout",
-            &bind_group_layout,
-        );
-        let pipeline = shared::create_pipeline(
-            device,
-            &pipeline_layout,
-            &power_shader(),
-            "wgpu-sdr row power",
-        );
+        let pipeline_layout =
+            shared::create_pipeline_layout(device, "row power pipeline layout", &bind_group_layout);
+        let pipeline =
+            shared::create_pipeline(device, &pipeline_layout, &power_shader(), "row power");
 
         Ok(Self {
             bind_group_layout,
@@ -175,7 +168,7 @@ impl RowPowerSum {
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_group_layout,
-            "wgpu-sdr row power bind group",
+            "row power bind group",
             &[
                 wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
                 wgpu::BindingResource::Buffer(shared::bind_slice(&output, output_bytes)),
@@ -183,7 +176,7 @@ impl RowPowerSum {
         );
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgpu-sdr row power"),
+            label: Some("row power"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);

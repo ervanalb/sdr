@@ -86,22 +86,12 @@ impl AmDemodulator {
 
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let write = wgpu::BufferBindingType::Storage { read_only: false };
-        let bind_layout = shared::create_bind_group_layout(
-            device,
-            "wgpu-sdr am demod bind group layout",
-            &[read, write],
-        );
-        let pipeline_layout = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr am demod pipeline layout",
-            &bind_layout,
-        );
-        let pipeline = shared::create_pipeline(
-            device,
-            &pipeline_layout,
-            &demod_shader(),
-            "wgpu-sdr am demod",
-        );
+        let bind_layout =
+            shared::create_bind_group_layout(device, "am demod bind group layout", &[read, write]);
+        let pipeline_layout =
+            shared::create_pipeline_layout(device, "am demod pipeline layout", &bind_layout);
+        let pipeline =
+            shared::create_pipeline(device, &pipeline_layout, &demod_shader(), "am demod");
 
         Ok(Self {
             bind_layout,
@@ -196,7 +186,7 @@ impl AmDemodulator {
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_layout,
-            "wgpu-sdr am demod bind group",
+            "am demod bind group",
             &[
                 wgpu::BindingResource::Buffer(input_binding),
                 wgpu::BindingResource::Buffer(output_binding),
@@ -205,7 +195,7 @@ impl AmDemodulator {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr am demod"),
+                label: Some("am demod"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);

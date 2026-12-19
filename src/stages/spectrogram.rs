@@ -226,12 +226,12 @@ impl<T> SpectrogramPipelines<T> {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr spectrogram bind group layout",
+            "spectrogram bind group layout",
             &[read, write, read, read, write],
         );
         let pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr spectrogram pipeline layout",
+            "spectrogram pipeline layout",
             &bind_group_layout,
         );
 
@@ -243,14 +243,14 @@ impl<T> SpectrogramPipelines<T> {
             input,
             POWER_STORE_DEFINITION,
             POWER_STORE_FN,
-            "wgpu-sdr spectrogram",
+            "spectrogram",
         );
 
         let state_pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
             &shared::state_shader(chunk_size, WORKGROUP_SIZE, input),
-            "wgpu-sdr spectrogram state update",
+            "spectrogram state update",
         );
 
         Ok(Self {
@@ -288,19 +288,19 @@ impl<T> Spectrogram<T> {
         }
         let window_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr spectrogram window",
+            "spectrogram window",
             bytemuck::cast_slice(&pipelines.window),
             wgpu::BufferUsages::STORAGE,
         );
         let twiddle_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr spectrogram twiddles",
+            "spectrogram twiddles",
             bytemuck::cast_slice(&pipelines.twiddles),
             wgpu::BufferUsages::STORAGE,
         );
         let state_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr spectrogram overlap state",
+            "spectrogram overlap state",
             &vec![0u8; chunk_size * 4],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
@@ -512,7 +512,7 @@ impl<T> Spectrogram<T> {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr spectrogram"),
+                label: Some("spectrogram"),
                 timestamp_writes: None,
             });
             for (stage, bind_group) in self.stages.iter().zip(&bind_groups) {
@@ -537,7 +537,7 @@ impl<T> Spectrogram<T> {
         destination: wgpu::BufferBinding<'_>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgpu-sdr spectrogram bind group"),
+            label: Some("spectrogram bind group"),
             layout: &self.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {

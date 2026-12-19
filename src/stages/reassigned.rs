@@ -352,31 +352,31 @@ impl<T> ReassignedSpectrogram<T> {
 
         let window_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr reassigned window",
+            "reassigned window",
             bytemuck::cast_slice(&window),
             wgpu::BufferUsages::STORAGE,
         );
         let ramped_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr reassigned ramped window",
+            "reassigned ramped window",
             bytemuck::cast_slice(&ramped_window),
             wgpu::BufferUsages::STORAGE,
         );
         let derivative_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr reassigned derivative window",
+            "reassigned derivative window",
             bytemuck::cast_slice(&derivative_window),
             wgpu::BufferUsages::STORAGE,
         );
         let twiddle_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr reassigned twiddles",
+            "reassigned twiddles",
             bytemuck::cast_slice(plan.twiddles()),
             wgpu::BufferUsages::STORAGE,
         );
         let state_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr reassigned overlap state",
+            "reassigned overlap state",
             &vec![0u8; chunk_size as usize * 4],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
@@ -385,32 +385,32 @@ impl<T> ReassignedSpectrogram<T> {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr reassigned bind group layout",
+            "reassigned bind group layout",
             &[read, write, read, read, write],
         );
         let combine_bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr reassigned combine bind group layout",
+            "reassigned combine bind group layout",
             &[read, write, read, read, write, read, read],
         );
         let confidence_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr reassigned confidence bind group layout",
+            "reassigned confidence bind group layout",
             &[read, write],
         );
         let pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr reassigned pipeline layout",
+            "reassigned pipeline layout",
             &bind_group_layout,
         );
         let combine_pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr reassigned combine pipeline layout",
+            "reassigned combine pipeline layout",
             &combine_bind_group_layout,
         );
         let confidence_pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr reassigned confidence pipeline layout",
+            "reassigned confidence pipeline layout",
             &confidence_layout,
         );
 
@@ -425,7 +425,7 @@ impl<T> ReassignedSpectrogram<T> {
             input,
             PLAIN_STORE,
             PLAIN_STORE_FN,
-            "wgpu-sdr reassigned",
+            "reassigned",
         );
         let last = stages.len() - 1;
         let combine_last = shared::build_stage_pipeline(
@@ -438,20 +438,20 @@ impl<T> ReassignedSpectrogram<T> {
             input,
             REASSIGNED_STORE_DEFINITION,
             "store_reassigned",
-            "wgpu-sdr reassigned combine",
+            "reassigned combine",
         );
 
         let confidence_pipeline = shared::create_pipeline(
             device,
             &confidence_pipeline_layout,
             &confidence_shader(chunk_size),
-            "wgpu-sdr reassigned confidence",
+            "reassigned confidence",
         );
         let state_pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
             &shared::state_shader(chunk_size, WORKGROUP_SIZE, input),
-            "wgpu-sdr reassigned state update",
+            "reassigned state update",
         );
 
         Ok(Self {
@@ -668,7 +668,7 @@ impl<T> ReassignedSpectrogram<T> {
         let confidence_bind_group = shared::create_bind_group(
             device,
             &self.confidence_layout,
-            "wgpu-sdr reassigned confidence bind group",
+            "reassigned confidence bind group",
             &[
                 wgpu::BindingResource::Buffer(cell_binding.clone()),
                 wgpu::BindingResource::Buffer(output_binding),
@@ -678,7 +678,7 @@ impl<T> ReassignedSpectrogram<T> {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr reassigned spectrogram"),
+                label: Some("reassigned spectrogram"),
                 timestamp_writes: None,
             });
 
@@ -828,7 +828,7 @@ impl<T> ReassignedSpectrogram<T> {
         window: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgpu-sdr reassigned bind group"),
+            label: Some("reassigned bind group"),
             layout: &self.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -866,7 +866,7 @@ impl<T> ReassignedSpectrogram<T> {
         aux_nw: wgpu::BufferBinding<'_>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgpu-sdr reassigned combine bind group"),
+            label: Some("reassigned combine bind group"),
             layout: &self.combine_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {

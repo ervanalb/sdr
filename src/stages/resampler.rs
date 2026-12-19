@@ -139,20 +139,20 @@ impl Core {
         let history = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
-                &format!("wgpu-sdr resampler history {index}"),
+                &format!("resampler history {index}"),
                 &vec![0u8; history_bytes as usize],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )
         });
         let zeros = shared::storage_buffer(
             device,
-            "wgpu-sdr resampler zeros",
+            "resampler zeros",
             &vec![0u8; u64::from(FLUSH_ZEROS) as usize * sample_bytes as usize],
             wgpu::BufferUsages::STORAGE,
         );
         let dummy = shared::storage_buffer(
             device,
-            "wgpu-sdr resampler dummy",
+            "resampler dummy",
             &vec![0u8; sample_bytes as usize],
             wgpu::BufferUsages::STORAGE,
         );
@@ -161,16 +161,16 @@ impl Core {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr resampler bind group layout",
+            "resampler bind group layout",
             &[read, read, write, write, read],
         );
         let pipeline_layout =
-            shared::create_pipeline_layout(device, "wgpu-sdr resampler pipeline layout", &layout);
+            shared::create_pipeline_layout(device, "resampler pipeline layout", &layout);
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
             &resample_shader(complex, rate as f32),
-            "wgpu-sdr resampler",
+            "resampler",
         );
 
         Ok(Self {
@@ -215,7 +215,7 @@ impl Core {
             length,
         };
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wgpu-sdr resampler params"),
+            label: Some("resampler params"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::STORAGE,
         })
@@ -231,7 +231,7 @@ impl Core {
         shared::create_bind_group(
             device,
             &self.layout,
-            "wgpu-sdr resampler",
+            "resampler",
             &[
                 wgpu::BindingResource::Buffer(stream),
                 self.history[self.active].as_entire_binding(),
@@ -251,7 +251,7 @@ impl Core {
         shared::create_bind_group(
             device,
             &self.layout,
-            "wgpu-sdr resampler flush",
+            "resampler flush",
             &[
                 self.zeros.as_entire_binding(),
                 self.history[self.active].as_entire_binding(),
@@ -491,7 +491,7 @@ fn encode_impl<T: TypedElement>(
     );
     let (x, y) = dispatch(count, limits.max_workgroups)?;
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("wgpu-sdr resampler"),
+        label: Some("resampler"),
         timestamp_writes: None,
     });
     pass.set_pipeline(&core.pipeline);
@@ -534,7 +534,7 @@ fn flush_impl<T: TypedElement>(
     );
     let (x, y) = dispatch(count, limits.max_workgroups)?;
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("wgpu-sdr resampler flush"),
+        label: Some("resampler flush"),
         timestamp_writes: None,
     });
     pass.set_pipeline(&core.pipeline);
