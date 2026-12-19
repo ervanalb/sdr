@@ -21,11 +21,11 @@ pub fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()?;
     let info = adapter.get_info();
     eprintln!(
-        "wgpu-sdr tests: using adapter `{}` ({:?})",
+        "sdr tests: using adapter `{}` ({:?})",
         info.name, info.backend
     );
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("wgpu-sdr test device"),
+        label: Some("sdr test device"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         ..Default::default()

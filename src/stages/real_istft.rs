@@ -248,25 +248,25 @@ impl RealIstft {
 
         let pre_chirp = shared::storage_buffer(
             device,
-            "wgpu-sdr real istft pre-chirp",
+            "real istft pre-chirp",
             bytemuck::cast_slice(plan.pre_chirp()),
             wgpu::BufferUsages::STORAGE,
         );
         let post_chirp = shared::storage_buffer(
             device,
-            "wgpu-sdr real istft post-chirp",
+            "real istft post-chirp",
             bytemuck::cast_slice(plan.post_chirp()),
             wgpu::BufferUsages::STORAGE,
         );
         let kernel_fft = shared::storage_buffer(
             device,
-            "wgpu-sdr real istft kernel fft",
+            "real istft kernel fft",
             bytemuck::cast_slice(plan.kernel_fft()),
             wgpu::BufferUsages::STORAGE,
         );
         let twiddles = shared::storage_buffer(
             device,
-            "wgpu-sdr real istft twiddles",
+            "real istft twiddles",
             bytemuck::cast_slice(plan.fft_plan().twiddles()),
             wgpu::BufferUsages::STORAGE,
         );
@@ -275,7 +275,7 @@ impl RealIstft {
         let overlap = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
-                &format!("wgpu-sdr real istft overlap {index}"),
+                &format!("real istft overlap {index}"),
                 &vec![0u8; overlap_bytes as usize],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )
@@ -283,7 +283,7 @@ impl RealIstft {
         let carry_bytes = u64::from(output_chunk.saturating_sub(1)).max(1) * F32_BYTES;
         let remainder = shared::storage_buffer(
             device,
-            "wgpu-sdr real istft remainder",
+            "real istft remainder",
             &vec![0u8; carry_bytes as usize],
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         );
@@ -292,63 +292,57 @@ impl RealIstft {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let prepare_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real istft prepare bind group layout",
+            "real istft prepare bind group layout",
             &[read, write],
         );
         let pack_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real istft pack bind group layout",
+            "real istft pack bind group layout",
             &[read, read, write],
         );
         let fft_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real istft fft bind group layout",
+            "real istft fft bind group layout",
             &[read, write, read],
         );
         let multiply_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real istft multiply bind group layout",
+            "real istft multiply bind group layout",
             &[read, read, write],
         );
         let postprocess_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real istft postprocess bind group layout",
+            "real istft postprocess bind group layout",
             &[read, read, write],
         );
         let overlap_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real istft overlap bind group layout",
+            "real istft overlap bind group layout",
             &[read, write, read, write],
         );
 
         let prepare_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real istft prepare pipeline layout",
+            "real istft prepare pipeline layout",
             &prepare_layout,
         );
-        let pack_pl = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr real istft pack pipeline layout",
-            &pack_layout,
-        );
-        let fft_pl = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr real istft fft pipeline layout",
-            &fft_layout,
-        );
+        let pack_pl =
+            shared::create_pipeline_layout(device, "real istft pack pipeline layout", &pack_layout);
+        let fft_pl =
+            shared::create_pipeline_layout(device, "real istft fft pipeline layout", &fft_layout);
         let multiply_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real istft multiply pipeline layout",
+            "real istft multiply pipeline layout",
             &multiply_layout,
         );
         let postprocess_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real istft postprocess pipeline layout",
+            "real istft postprocess pipeline layout",
             &postprocess_layout,
         );
         let overlap_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real istft overlap pipeline layout",
+            "real istft overlap pipeline layout",
             &overlap_layout,
         );
 
@@ -364,38 +358,38 @@ impl RealIstft {
                 n_bins_u32,
                 start_bin_u32,
             ),
-            "wgpu-sdr real istft prepare",
+            "real istft prepare",
         );
         let pack_pipeline = shared::create_pipeline(
             device,
             &pack_pl,
             &pack_shader(half, padded_fft_length),
-            "wgpu-sdr real istft pack",
+            "real istft pack",
         );
         let multiply_pipeline = shared::create_pipeline(
             device,
             &multiply_pl,
             &shared::bluestein_multiply_shader(padded_fft_length, WORKGROUP_SIZE),
-            "wgpu-sdr real istft multiply",
+            "real istft multiply",
         );
         let postprocess_pipeline = shared::create_pipeline(
             device,
             &postprocess_pl,
             &postprocess_shader(length, half, padded_fft_length, flip_odd_rows),
-            "wgpu-sdr real istft postprocess",
+            "real istft postprocess",
         );
         let overlap_pipeline = shared::create_pipeline(
             device,
             &overlap_pl,
             &overlap_shader(length),
-            "wgpu-sdr real istft overlap",
+            "real istft overlap",
         );
         let fft_stages = shared::build_plain_stage_pipelines(
             device,
             &fft_pl,
             plan.fft_plan(),
             padded_fft_length,
-            "wgpu-sdr real istft fft",
+            "real istft fft",
         );
 
         Ok(Self {
@@ -654,7 +648,7 @@ impl RealIstft {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr real istft"),
+                label: Some("real istft"),
                 timestamp_writes: None,
             });
 
@@ -663,7 +657,7 @@ impl RealIstft {
             let prepare = shared::create_bind_group(
                 device,
                 &self.prepare_layout,
-                "wgpu-sdr real istft prepare",
+                "real istft prepare",
                 &[
                     wgpu::BindingResource::Buffer(input_binding),
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
@@ -682,7 +676,7 @@ impl RealIstft {
             let pack = shared::create_bind_group(
                 device,
                 &self.pack_layout,
-                "wgpu-sdr real istft pack",
+                "real istft pack",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                     self.pre_chirp.as_entire_binding(),
@@ -710,7 +704,7 @@ impl RealIstft {
             let multiply = shared::create_bind_group(
                 device,
                 &self.multiply_layout,
-                "wgpu-sdr real istft multiply",
+                "real istft multiply",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[first_result].clone()),
                     self.kernel_fft.as_entire_binding(),
@@ -738,7 +732,7 @@ impl RealIstft {
             let postprocess = shared::create_bind_group(
                 device,
                 &self.postprocess_layout,
-                "wgpu-sdr real istft postprocess",
+                "real istft postprocess",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                     self.post_chirp.as_entire_binding(),
@@ -758,7 +752,7 @@ impl RealIstft {
             let overlap = shared::create_bind_group(
                 device,
                 &self.overlap_layout,
-                "wgpu-sdr real istft overlap",
+                "real istft overlap",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),

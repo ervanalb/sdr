@@ -143,13 +143,13 @@ impl RealStft {
         let window = shared::hann_window(chunk_size);
         let window_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr real stft window",
+            "real stft window",
             bytemuck::cast_slice(&window),
             wgpu::BufferUsages::STORAGE,
         );
         let twiddle_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr real stft twiddles",
+            "real stft twiddles",
             bytemuck::cast_slice(plan.twiddles()),
             wgpu::BufferUsages::STORAGE,
         );
@@ -157,7 +157,7 @@ impl RealStft {
         // real samples.
         let state_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr real stft overlap state",
+            "real stft overlap state",
             &vec![0u8; transform_size as usize * F32_BYTES as usize],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
@@ -166,22 +166,19 @@ impl RealStft {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let stage_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real stft bind group layout",
+            "real stft bind group layout",
             &[read, write, read, read, write],
         );
         let simple_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real stft simple bind group layout",
+            "real stft simple bind group layout",
             &[read, write],
         );
-        let pipeline_layout = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr real stft pipeline layout",
-            &stage_layout,
-        );
+        let pipeline_layout =
+            shared::create_pipeline_layout(device, "real stft pipeline layout", &stage_layout);
         let simple_pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real stft simple pipeline layout",
+            "real stft simple pipeline layout",
             &simple_layout,
         );
 
@@ -198,7 +195,7 @@ impl RealStft {
                         device,
                         &pipeline_layout,
                         &source,
-                        &format!("wgpu-sdr real stft stage {index}"),
+                        &format!("real stft stage {index}"),
                     ),
                     workgroups: stage.groups(transform_size).div_ceil(WORKGROUP_SIZE),
                     // The last stage must leave the packed half-spectrum in
@@ -223,13 +220,13 @@ impl RealStft {
             device,
             &simple_pipeline_layout,
             &postprocess_shader(chunk_size),
-            "wgpu-sdr real stft postprocess",
+            "real stft postprocess",
         );
         let state_pipeline = shared::create_pipeline(
             device,
             &simple_pipeline_layout,
             &shared::real_state_shader(chunk_size, WORKGROUP_SIZE),
-            "wgpu-sdr real stft state update",
+            "real stft state update",
         );
 
         Ok(Self {
@@ -404,7 +401,7 @@ impl RealStft {
         let postprocess = shared::create_bind_group(
             device,
             &self.simple_layout,
-            "wgpu-sdr real stft postprocess",
+            "real stft postprocess",
             &[
                 wgpu::BindingResource::Buffer(shared::bind_slice(&scratch, stage_bytes)),
                 wgpu::BindingResource::Buffer(shared::bind_slice(&output, required_output)),
@@ -413,7 +410,7 @@ impl RealStft {
         let state_bind_group = shared::create_bind_group(
             device,
             &self.simple_layout,
-            "wgpu-sdr real stft state",
+            "real stft state",
             &[
                 wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
                 self.state.as_entire_binding(),
@@ -422,7 +419,7 @@ impl RealStft {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr real stft"),
+                label: Some("real stft"),
                 timestamp_writes: None,
             });
             for (stage, bind_group) in self.stages.iter().zip(&stage_bind_groups) {
@@ -470,7 +467,7 @@ impl RealStft {
             bind_groups.push(shared::create_bind_group(
                 device,
                 &self.stage_layout,
-                "wgpu-sdr real stft bind group",
+                "real stft bind group",
                 &[
                     wgpu::BindingResource::Buffer(source.clone()),
                     wgpu::BindingResource::Buffer(destination.clone()),

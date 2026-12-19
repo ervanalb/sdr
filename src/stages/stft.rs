@@ -188,26 +188,26 @@ impl<T> Stft<T> {
 
         let window_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr stft window",
+            "stft window",
             bytemuck::cast_slice(&window),
             wgpu::BufferUsages::STORAGE,
         );
         let twiddle_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr stft twiddles",
+            "stft twiddles",
             bytemuck::cast_slice(plan.twiddles()),
             wgpu::BufferUsages::STORAGE,
         );
         let state_buffer = shared::storage_buffer(
             device,
-            "wgpu-sdr stft overlap state",
+            "stft overlap state",
             &vec![0u8; chunk_size as usize * 4],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
 
         let bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr stft bind group layout",
+            "stft bind group layout",
             &[
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
@@ -216,11 +216,8 @@ impl<T> Stft<T> {
                 wgpu::BufferBindingType::Storage { read_only: false },
             ],
         );
-        let pipeline_layout = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr stft pipeline layout",
-            &bind_group_layout,
-        );
+        let pipeline_layout =
+            shared::create_pipeline_layout(device, "stft pipeline layout", &bind_group_layout);
 
         let stage_count = plan.stages().len();
         let built = shared::build_stage_pipelines(
@@ -231,7 +228,7 @@ impl<T> Stft<T> {
             input,
             SHIFTED_STORE_DEFINITION,
             "store_shifted",
-            "wgpu-sdr stft",
+            "stft",
         );
         let stages = built
             .into_iter()
@@ -249,12 +246,8 @@ impl<T> Stft<T> {
             .collect();
 
         let state_source = shared::state_shader(chunk_size, WORKGROUP_SIZE, input);
-        let state_pipeline = shared::create_pipeline(
-            device,
-            &pipeline_layout,
-            &state_source,
-            "wgpu-sdr stft state update",
-        );
+        let state_pipeline =
+            shared::create_pipeline(device, &pipeline_layout, &state_source, "stft state update");
 
         Ok(Self {
             chunk_size,
@@ -434,7 +427,7 @@ impl<T> Stft<T> {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr stft"),
+                label: Some("stft"),
                 timestamp_writes: None,
             });
             for (stage, bind_group) in self.stages.iter().zip(&bind_groups) {
@@ -497,7 +490,7 @@ impl<T> Stft<T> {
         destination: wgpu::BufferBinding<'_>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgpu-sdr stft bind group"),
+            label: Some("stft bind group"),
             layout: &self.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {

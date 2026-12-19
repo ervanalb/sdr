@@ -343,25 +343,25 @@ impl Istft {
 
         let pre_chirp = shared::storage_buffer(
             device,
-            "wgpu-sdr istft pre-chirp",
+            "istft pre-chirp",
             bytemuck::cast_slice(plan.pre_chirp()),
             wgpu::BufferUsages::STORAGE,
         );
         let post_chirp = shared::storage_buffer(
             device,
-            "wgpu-sdr istft post-chirp",
+            "istft post-chirp",
             bytemuck::cast_slice(plan.post_chirp()),
             wgpu::BufferUsages::STORAGE,
         );
         let kernel_fft = shared::storage_buffer(
             device,
-            "wgpu-sdr istft kernel fft",
+            "istft kernel fft",
             bytemuck::cast_slice(plan.kernel_fft()),
             wgpu::BufferUsages::STORAGE,
         );
         let twiddles = shared::storage_buffer(
             device,
-            "wgpu-sdr istft twiddles",
+            "istft twiddles",
             bytemuck::cast_slice(plan.fft_plan().twiddles()),
             wgpu::BufferUsages::STORAGE,
         );
@@ -374,7 +374,7 @@ impl Istft {
         let overlap = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
-                &format!("wgpu-sdr istft overlap {index}"),
+                &format!("istft overlap {index}"),
                 &vec![0u8; overlap_bytes as usize],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )
@@ -384,7 +384,7 @@ impl Istft {
         let carry_bytes = u64::from(output_chunk.saturating_sub(1)).max(1) * COMPLEX_F32_BYTES;
         let remainder = shared::storage_buffer(
             device,
-            "wgpu-sdr istft remainder",
+            "istft remainder",
             &vec![0u8; carry_bytes as usize],
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         );
@@ -393,53 +393,50 @@ impl Istft {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let prepare_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr istft prepare bind group layout",
+            "istft prepare bind group layout",
             &[read, read, write],
         );
         let fft_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr istft fft bind group layout",
+            "istft fft bind group layout",
             &[read, write, read],
         );
         let multiply_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr istft multiply bind group layout",
+            "istft multiply bind group layout",
             &[read, read, write],
         );
         let postprocess_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr istft postprocess bind group layout",
+            "istft postprocess bind group layout",
             &[read, read, write],
         );
         let overlap_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr istft overlap bind group layout",
+            "istft overlap bind group layout",
             &[read, write, read, write],
         );
 
         let prepare_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr istft prepare pipeline layout",
+            "istft prepare pipeline layout",
             &prepare_layout,
         );
-        let fft_pl = shared::create_pipeline_layout(
-            device,
-            "wgpu-sdr istft fft pipeline layout",
-            &fft_layout,
-        );
+        let fft_pl =
+            shared::create_pipeline_layout(device, "istft fft pipeline layout", &fft_layout);
         let multiply_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr istft multiply pipeline layout",
+            "istft multiply pipeline layout",
             &multiply_layout,
         );
         let postprocess_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr istft postprocess pipeline layout",
+            "istft postprocess pipeline layout",
             &postprocess_layout,
         );
         let overlap_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr istft overlap pipeline layout",
+            "istft overlap pipeline layout",
             &overlap_layout,
         );
 
@@ -453,31 +450,31 @@ impl Istft {
                 n_bins_u32,
                 start_bin_u32,
             ),
-            "wgpu-sdr istft prepare",
+            "istft prepare",
         );
         let multiply_pipeline = shared::create_pipeline(
             device,
             &multiply_pl,
             &shared::bluestein_multiply_shader(padded_fft_length, WORKGROUP_SIZE),
-            "wgpu-sdr istft multiply",
+            "istft multiply",
         );
         let postprocess_pipeline = shared::create_pipeline(
             device,
             &postprocess_pl,
             &postprocess_shader(length, padded_fft_length, false),
-            "wgpu-sdr istft postprocess",
+            "istft postprocess",
         );
         let postprocess_flipped_pipeline = shared::create_pipeline(
             device,
             &postprocess_pl,
             &postprocess_shader(length, padded_fft_length, true),
-            "wgpu-sdr istft postprocess (flipped rows)",
+            "istft postprocess (flipped rows)",
         );
         let overlap_pipeline = shared::create_pipeline(
             device,
             &overlap_pl,
             &overlap_shader(length),
-            "wgpu-sdr istft overlap",
+            "istft overlap",
         );
         // The frequency shift is fused into a second overlap-add kernel.
         let shift = if omega == 0.0 {
@@ -486,19 +483,19 @@ impl Istft {
             let phase = shift_phase(omega);
             let layout = shared::create_bind_group_layout(
                 device,
-                "wgpu-sdr istft shifted overlap bind group layout",
+                "istft shifted overlap bind group layout",
                 &[read, write, read, write, read],
             );
             let pipeline_layout = shared::create_pipeline_layout(
                 device,
-                "wgpu-sdr istft shifted overlap pipeline layout",
+                "istft shifted overlap pipeline layout",
                 &layout,
             );
             let pipeline = shared::create_pipeline(
                 device,
                 &pipeline_layout,
                 &overlap_shader_shifted(length, phase.step, phase.residual),
-                "wgpu-sdr istft shifted overlap",
+                "istft shifted overlap",
             );
             Some(ShiftState {
                 phase: 0.0,
@@ -512,7 +509,7 @@ impl Istft {
             &fft_pl,
             plan.fft_plan(),
             padded_fft_length,
-            "wgpu-sdr istft fft",
+            "istft fft",
         );
 
         Ok(Self {
@@ -786,7 +783,7 @@ impl Istft {
         let shift_phasor = self.shift.as_ref().map(|shift| {
             let phasor = [shift.phase.cos() as f32, shift.phase.sin() as f32];
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("wgpu-sdr istft shift phasor"),
+                label: Some("istft shift phasor"),
                 contents: bytemuck::cast_slice(&phasor),
                 usage: wgpu::BufferUsages::STORAGE,
             })
@@ -794,7 +791,7 @@ impl Istft {
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr istft"),
+                label: Some("istft"),
                 timestamp_writes: None,
             });
 
@@ -802,7 +799,7 @@ impl Istft {
             let prepare = shared::create_bind_group(
                 device,
                 &self.prepare_layout,
-                "wgpu-sdr istft prepare",
+                "istft prepare",
                 &[
                     wgpu::BindingResource::Buffer(input_binding),
                     self.pre_chirp.as_entire_binding(),
@@ -828,7 +825,7 @@ impl Istft {
             let multiply = shared::create_bind_group(
                 device,
                 &self.multiply_layout,
-                "wgpu-sdr istft multiply",
+                "istft multiply",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[first_result].clone()),
                     self.kernel_fft.as_entire_binding(),
@@ -854,7 +851,7 @@ impl Istft {
             let postprocess = shared::create_bind_group(
                 device,
                 &self.postprocess_layout,
-                "wgpu-sdr istft postprocess",
+                "istft postprocess",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
                     self.post_chirp.as_entire_binding(),
@@ -879,7 +876,7 @@ impl Istft {
                 let overlap = shared::create_bind_group(
                     device,
                     &shift.layout,
-                    "wgpu-sdr istft shifted overlap",
+                    "istft shifted overlap",
                     &[
                         wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                         wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
@@ -894,7 +891,7 @@ impl Istft {
                 let overlap = shared::create_bind_group(
                     device,
                     &self.overlap_layout,
-                    "wgpu-sdr istft overlap",
+                    "istft overlap",
                     &[
                         wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                         wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),

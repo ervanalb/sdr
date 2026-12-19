@@ -94,7 +94,7 @@ impl SpectrumAverager {
         let limits = shared::kernel_limits(device)?;
         let bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr spectrum averager bind group layout",
+            "spectrum averager bind group layout",
             &[
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
@@ -102,14 +102,14 @@ impl SpectrumAverager {
         );
         let pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr spectrum averager pipeline layout",
+            "spectrum averager pipeline layout",
             &bind_group_layout,
         );
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
             &average_shader(group_size),
-            "wgpu-sdr spectrum averager",
+            "spectrum averager",
         );
 
         Ok(Self {
@@ -226,7 +226,7 @@ impl SpectrumAverager {
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_group_layout,
-            "wgpu-sdr spectrum averager bind group",
+            "spectrum averager bind group",
             &[
                 wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
                 wgpu::BindingResource::Buffer(shared::bind_slice(&output, output_bytes)),
@@ -234,7 +234,7 @@ impl SpectrumAverager {
         );
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgpu-sdr spectrum averager"),
+            label: Some("spectrum averager"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);

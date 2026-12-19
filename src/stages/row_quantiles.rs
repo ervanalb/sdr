@@ -121,7 +121,7 @@ impl RowQuantiles {
         let limits = shared::kernel_limits(device)?;
         let bind_group_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr row quantiles bind group layout",
+            "row quantiles bind group layout",
             &[
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
@@ -129,14 +129,14 @@ impl RowQuantiles {
         );
         let pipeline_layout = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr row quantiles pipeline layout",
+            "row quantiles pipeline layout",
             &bind_group_layout,
         );
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
             &quantile_shader(low_quantile, high_quantile, db_floor, db_ceiling),
-            "wgpu-sdr row quantiles",
+            "row quantiles",
         );
 
         Ok(Self {
@@ -250,7 +250,7 @@ impl RowQuantiles {
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_group_layout,
-            "wgpu-sdr row quantiles bind group",
+            "row quantiles bind group",
             &[
                 wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
                 wgpu::BindingResource::Buffer(shared::bind_slice(&output, output_bytes)),
@@ -258,7 +258,7 @@ impl RowQuantiles {
         );
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgpu-sdr row quantiles"),
+            label: Some("row quantiles"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
