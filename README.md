@@ -10,9 +10,12 @@ single crate.
     `mcp`, `hardware`, `spectrogram_*`, `preferences`, `state`, and helpers;
   - GPU DSP modules: `stages/` (the primary GPU operation API, re-exported
     from the crate root), `kernels.rs`, `fft.rs`, `slice.rs`, and `error.rs`;
-  - binaries: `src/bin/main.rs` → `sdr-gui`, `src/bin/headless.rs` →
-    `sdr-headless`, and the `fm_bench.rs` development helper.
+  - binaries: `src/bin/main.rs` → `sdr-gui` (the default `cargo run` app),
+    `src/bin/headless.rs` → `sdr-headless` (MCP over stdio),
+    `src/bin/cli.rs` → `sdr-cli` (ordered one-shot command stream), and the
+    `fm_bench.rs` development helper.
 - `docs/mcp.md` — the MCP tool reference and the GUI-to-tool coverage matrix.
+- `docs/cli.md` — the `sdr-cli` command-stream reference and examples.
 - `docs/gpu-dsp.md` — the GPU DSP stage API guide and examples.
 - `LICENSE-APACHE` and `LICENSE-MIT` — the crate's dual licenses, Apache-2.0 or
   MIT at your option.
@@ -39,8 +42,10 @@ compiled; without `app` the crate is a lightweight GPU DSP library:
 cargo build --lib --no-default-features
 # Application engine without UI or MCP
 cargo build --lib --no-default-features --features app
-# Headless binary with its required features
+# Headless MCP server with its required features
 cargo build --no-default-features --bin sdr-headless --features mcp,hardware,cli
+# One-shot command-stream CLI without MCP or UI features
+cargo build --no-default-features --bin sdr-cli --features hardware,cli
 ```
 
 ## Build and test
@@ -50,11 +55,19 @@ cargo check --all-targets
 cargo test
 cargo test --lib --no-default-features
 cargo check --lib --no-default-features --features app
-cargo run --bin sdr-headless -- --source synthetic --mcp stdio
-cargo run --bin sdr-gui
+cargo run --bin sdr-headless -- --source synthetic
+cargo run --bin sdr-cli -- --source synthetic record-for --seconds 1 \
+  --output capture.sdr
+cargo run
 cargo fmt --all --check
 cargo clippy --all-targets
 ```
+
+`sdr-gui` is the default `cargo run` binary. `sdr-headless` serves only MCP
+over stdio; its `--source` and `--synthetic-chunk-size` options select the
+input source, and all workflow actions go through MCP tools. `sdr-cli` runs
+commands directly against the core in argument order and exits; see
+[`docs/cli.md`](docs/cli.md) for the command stream.
 
 The full binaries need SoapySDR, ALSA, and Wayland/X11 development headers at
 build time (see `.github/workflows/ci.yml`). A real radio is not needed; tests

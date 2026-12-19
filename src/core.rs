@@ -2,8 +2,8 @@
 //!
 //! The core owns hardware, the document, processor analysis, preferences,
 //! playback/recording state, the playhead, and the tick clock. Frontends
-//! (the eframe GUI and the MCP server) drive it either by calling methods or
-//! by sending [`CoreCommand`]s through a [`CoreHandle`].
+//! (the eframe GUI, the MCP server, and `sdr-cli`) drive it either by calling
+//! methods or by sending [`CoreCommand`]s through a [`CoreHandle`].
 //!
 //! ## Threading model
 //!
@@ -12,7 +12,9 @@
 //! * the GUI owns the core on the eframe thread and executes queued commands
 //!   once per frame;
 //! * `sdr-headless` owns the core on its main thread and executes queued
-//!   commands in its tick loop.
+//!   commands in its tick loop;
+//! * `sdr-cli` owns the core on its main thread and executes commands from its
+//!   ordered argument stream directly.
 //!
 //! An MCP server runs on its own thread, but it never touches the core
 //! directly. It sends `(command, reply)` jobs over a channel and blocks on the

@@ -11,12 +11,15 @@ its GPU signal-processing library:
   `processor`, `ui`, `mcp`, `hardware`, `spectrogram_*`, `preferences`,
   `state`) plus the GPU DSP modules (`stages/`, `kernels.rs`, `fft.rs`,
   `slice.rs`, `error.rs`).
-- Binaries: `src/bin/main.rs` → `sdr-gui`, `src/bin/headless.rs` →
-  `sdr-headless`, and the `fm_bench` development helper (`src/bin/fm_bench.rs`).
+- Binaries: `src/bin/main.rs` → `sdr-gui` (the default `cargo run` binary),
+  `src/bin/headless.rs` → `sdr-headless` (MCP over stdio only),
+  `src/bin/cli.rs` → `sdr-cli` (ordered one-shot command stream, no MCP), and
+  the `fm_bench` development helper (`src/bin/fm_bench.rs`).
 - Integration tests live in `tests/`, including the GPU DSP tests.
 - `docs/gpu-dsp.md` documents the GPU DSP stages; `docs/mcp.md` is the
-  checked-in source of truth for the MCP tool surface. `README.md` covers the
-  layout, feature flags, and licenses (`LICENSE-APACHE` and `LICENSE-MIT`).
+  checked-in source of truth for the MCP tool surface; `docs/cli.md` documents
+  the `sdr-cli` command stream. `README.md` covers the layout, feature flags,
+  and licenses (`LICENSE-APACHE` and `LICENSE-MIT`).
 
 Feature flags (default: `app`, `ui`, `mcp`, `hardware`, `cli`):
 
@@ -81,13 +84,16 @@ cargo check --lib --no-default-features
 cargo check --lib --no-default-features --features app
 cargo test --lib --no-default-features
 cargo test --test headless_mcp_stdio
+cargo test --test cli
 cargo test --test document_format v1_empty_fixture_loads   # single test
 cargo test --test stft_gpu stft_complex_f32_all_chunk_sizes # single GPU test
 cargo test --doc
 cargo doc --no-deps
 
+cargo run
 cargo run --bin sdr-gui
-cargo run --bin sdr-headless -- --source synthetic --mcp stdio
+cargo run --bin sdr-headless -- --source synthetic
+cargo run --bin sdr-cli -- --source synthetic record-for --seconds 1 --output capture.sdr
 cargo run --release --bin fm_bench -- --input FILE.sdr --seconds 1 --processors 1
 ```
 
@@ -113,9 +119,11 @@ runs in this order: hardware poll → recording/document feed → playhead advan
 processing → loop expiry.
 
 - GUI: eframe calls one `core.tick()` per frame (`src/bin/main.rs`).
-- Headless: a loop of `drain_commands` + tick + sleep (`src/bin/headless.rs`).
-  Tick cadence is 5 ms while recording and 20 ms idle (`RECORDING_TICK` and
-  `IDLE_TICK` in `src/core.rs`).
+- Headless: MCP commands are drained in a loop of `drain_commands` + tick +
+  sleep (`src/bin/headless.rs`). Tick cadence is 5 ms while recording and 20 ms
+  idle (`RECORDING_TICK` and `IDLE_TICK` in `src/core.rs`).
+- CLI: `sdr-cli` (`src/bin/cli.rs`) executes its commands in argument order
+  through `Core::execute` (and ticks during `record-for`) without using MCP.
 - MCP runs on a separate thread and never touches `Core`. It sends
   `CoreCommand` values through `CoreHandle::call`; the owner executes them in
   `drain_commands` (`src/core.rs`). A timed-out/cancelled command is not
@@ -228,11 +236,14 @@ all canvas, overlay, and tile geometry is in figure-local pixels.
 
 ### MCP surface
 
-`sdr-gui --mcp stdio` and `sdr-headless --mcp stdio` serve the same tools over
-newline-delimited JSON-RPC 2.0 on stdio (`src/mcp.rs`). The protocol is
-hand-written, not the async SDK. `docs/mcp.md` documents every tool, the stable
-error codes, and the GUI-to-tool coverage matrix; update it (and the tool-list
-assertion in `tests/headless_mcp_stdio.rs`) whenever the surface changes.
+`sdr-gui --mcp stdio` and `sdr-headless` (always MCP over stdio) serve the same
+tools over newline-delimited JSON-RPC 2.0 on stdio (`src/mcp.rs`). The protocol
+is hand-written, not the async SDK. `docs/mcp.md` documents every tool, the
+stable error codes, and the GUI-to-tool coverage matrix; update it (and the
+tool-list assertion in `tests/headless_mcp_stdio.rs`) whenever the surface
+changes. `sdr-headless` accepts only startup arguments that select the input
+source (`--source`, `--synthetic-chunk-size`; `--mcp stdio` is accepted for
+compatibility); workflow flags live in MCP tools, not on `sdr-headless`.
 
 Key conventions: long calls (`record_for`, `play_for`,
 `processor_wait_until_idle`) are jobs; mutating tools return `busy` while a job
@@ -242,15 +253,17 @@ available; errors are `isError: true` with a stable
 `structuredContent.error.code`; `generation` guards stale writes. GUI-only
 tools such as `viewport_set`, `selection_set`, and `canvas_clip_box_select`
 return `unavailable` in headless. Headless creates its own wgpu device with no
-window/eframe; under `--mcp stdio`, human-readable output goes to stderr.
+window/eframe; in `sdr-gui --mcp stdio`, human-readable output goes to stderr
+because stdout carries JSON-RPC.
 
 ## Testing and fixtures
 
 - Unit tests are inline `#[cfg(test)]` modules. Integration tests are
   `tests/document_format.rs` (document serialization, fixtures built in memory;
-  v2 byte output is asserted deterministic) and `tests/headless_mcp_stdio.rs`
+  v2 byte output is asserted deterministic), `tests/headless_mcp_stdio.rs`
   (spawns the real `sdr-headless` binary against `--source synthetic`, isolates
-  `XDG_CONFIG_HOME`, asserts the exact tool list, then opens/renders/records).
+  `XDG_CONFIG_HOME`, asserts the exact tool list, then opens/renders/records),
+  and `tests/cli.rs` (spawns `sdr-cli` to verify ordered command execution).
 - GPU integration tests are in `tests/` and skip without an adapter; see the
   GPU DSP section below.
 - Tracked fixtures are `testing/fixtures/v1_empty.sdr` and
