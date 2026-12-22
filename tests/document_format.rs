@@ -572,9 +572,10 @@ fn v2_processors_round_trip() {
     let loaded = load_bytes(&bytes, "v2-processors-load").unwrap();
     assert_document_eq(&document.document, &loaded.document);
     assert_eq!(loaded.document.processors.len(), 2);
+    assert_eq!(loaded.document.processors.get(&1).unwrap().name, "");
     assert_eq!(
-        loaded.document.processors.get(&1).unwrap().name,
-        "FM Demodulator 1"
+        loaded.document.processors.get(&1).unwrap().display_title(),
+        "FM - 100 MHz"
     );
     assert!(!loaded.document.processors.get(&1).unwrap().enabled);
     assert_eq!(
@@ -602,7 +603,11 @@ fn v2_am_processor_round_trips() {
         dc_time_constant: 0.75,
         target_max_amplitude: 0.9,
     }));
-    assert_eq!(document.document.processors[&id].name, "AM Demodulator 1");
+    assert_eq!(document.document.processors[&id].name, "");
+    assert_eq!(
+        document.document.processors[&id].display_title(),
+        "AM - 118.5 MHz"
+    );
 
     let bytes = save_bytes(&document, "v2-am-processor");
     let loaded = load_bytes(&bytes, "v2-am-processor-load").unwrap();
@@ -660,17 +665,11 @@ fn processor_ids_are_never_reused() {
     let mut document = ActiveDocument::new();
     assert_eq!(document.add_processor(default_processor_parameters()), 1);
     assert_eq!(document.add_processor(default_processor_parameters()), 2);
-    assert_eq!(
-        document.document.processors.get(&1).unwrap().name,
-        "FM Demodulator 1"
-    );
-    assert_eq!(
-        document.document.processors.get(&2).unwrap().name,
-        "FM Demodulator 2"
-    );
+    assert_eq!(document.document.processors.get(&1).unwrap().name, "");
+    assert_eq!(document.document.processors.get(&2).unwrap().name, "");
 
     let removed = document.remove_processor(1).unwrap();
-    assert_eq!(removed.name, "FM Demodulator 1");
+    assert_eq!(removed.name, "");
 
     // ID 1 is not reused even though the name becomes available again.
     assert_eq!(document.add_processor(default_processor_parameters()), 3);
@@ -693,10 +692,7 @@ fn processor_allocation_continues_after_load() {
     let mut loaded = load_bytes(&bytes, "allocation-load").unwrap();
     assert_eq!(loaded.document.processors.len(), 2);
     assert_eq!(loaded.add_processor(default_processor_parameters()), 10);
-    assert_eq!(
-        loaded.document.processors.get(&10).unwrap().name,
-        "FM Demodulator 1"
-    );
+    assert_eq!(loaded.document.processors.get(&10).unwrap().name, "");
 }
 
 #[test]
@@ -717,13 +713,10 @@ fn processors_are_document_scoped() {
     let reloaded_second = load_bytes(&second_bytes, "scope-second-load").unwrap();
     assert_eq!(reloaded_first.document.processors.len(), 1);
     assert_eq!(reloaded_second.document.processors.len(), 1);
-    assert_eq!(
-        reloaded_first.document.processors.get(&1).unwrap().name,
-        "FM Demodulator 1"
-    );
+    assert_eq!(reloaded_first.document.processors.get(&1).unwrap().name, "");
     assert_eq!(
         reloaded_second.document.processors.get(&1).unwrap().name,
-        "FM Demodulator 1"
+        ""
     );
 }
 

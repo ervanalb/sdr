@@ -414,6 +414,10 @@ impl Analysis {
                 new_processors.push(NewProcessor {
                     instance_id,
                     associated_clip: processor_parameters.associated_clip,
+                    center_frequency: processor_parameters
+                        .specific_parameters
+                        .band_center_bandwidth()
+                        .0,
                     start_time: processor_parameters.start_time,
                     end_time: processor_parameters.end_time,
                     processor,
@@ -439,6 +443,7 @@ impl Analysis {
                 new_processors.push(NewProcessor {
                     instance_id,
                     associated_clip: parameters.associated_clip,
+                    center_frequency: parameters.specific_parameters.band_center_bandwidth().0,
                     start_time: parameters.start_time,
                     end_time: parameters.end_time,
                     processor,
@@ -689,6 +694,7 @@ fn processors_invalidate_processing(
 struct NewProcessor {
     instance_id: ProcessorInstanceId,
     associated_clip: Option<ClipId>,
+    center_frequency: f64,
     start_time: Option<f64>,
     end_time: Option<f64>,
     processor: Box<dyn Processor>,
@@ -811,6 +817,7 @@ fn processing_thread_loop(
                     engine.add_processor(
                         new_processor.instance_id,
                         new_processor.associated_clip,
+                        new_processor.center_frequency,
                         new_processor.start_time,
                         new_processor.end_time,
                         new_processor.processor,

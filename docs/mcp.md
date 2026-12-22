@@ -127,7 +127,7 @@ and `clip_region_get` are read-only and remain available.
 | `document_zero_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Replaces the selected time/frequency region of the clip in place with zeros using a full-band STFT and returns `{ clip_id, clip, generation, edit }`. The clip descriptor, duration, chunk layout, and sample format are unchanged; the edit metadata reports kind, STFT size, bin count/width, and snapped time/frequency ranges. Active recording clips are refused. |
 | `document_noise_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Same as `document_zero_clip_region`, but fills the selected region with white noise. |
 | `document_get_processors` | none | `generation`, `processors`. |
-| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator or AM Demodulator and defaults to FM Demodulator. |
+| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator or AM Demodulator and defaults to FM Demodulator. New processors start without an explicit name; `name` in processor results is the display title, generated from the type and current center frequency (for example `FM - 100 MHz`) unless an explicit name is set. |
 
 ### Recording, playback, and jobs
 
@@ -221,7 +221,7 @@ picker).
 | Right-click clip outside its ROI | canvas | `clip_region_get` | Covered; the clip context menu offers Cut clip / Copy clip, and right-clicking outside the persisted ROI clears it. Right-clicking the ROI offers Copy region with no Cut entry. |
 | Right-click clip > Zero... / Noise... | canvas | `document_zero_clip_region`, `document_noise_clip_region`, `clip_edit_dialog_get_state` | Covered for in-place region edits and dialog state; the GUI dialogs pre-fill from the clip's persisted region. |
 | Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
-| Right-click canvas or clip > channel preset entry (creates a processor) | `src/ui/canvas.rs` | none | Gap: channel plans create an FM/AM processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. |
+| Right-click canvas, clip, or region > channel preset entry (creates a processor) | `src/ui/canvas.rs` | none | Gap: channel plans create an FM/AM processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. Region menus offer every plan center inside the region's frequency range. |
 | Clip head drag (move together with selection) | canvas | `document_move_clips` | Covered as a document edit; GUI drag uses the same time/frequency deltas and keeps relative offsets across the selection. |
 | Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
 | Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |
@@ -240,16 +240,16 @@ picker).
 |---|---|---|---|
 | Add processor menu (FM Demodulator / AM Demodulator) | `src/processor_graphics.rs` | `document_set_processor` (omit `processor_id`) | Covered |
 | Enabled checkbox | processor header | `document_set_processor.enabled` | Covered |
-| Click name, edit, Enter to accept | processor header | `document_set_processor.name` | Covered |
+| Click name, edit, Enter to accept | processor header | `document_set_processor.name` | Covered; newly added processors are not put into rename mode automatically. |
 | Escape / focus loss cancels rename | processor header | none | Intentional gap: editing gesture, not a document action. |
-| Clip association combo ("All matching clips" or one clip) | processor header | `document_set_processor.associated_clip` | Covered |
+| Clip association combo ("All matching clips" or one clip) | processor header | `document_set_processor.associated_clip` | Covered; a processor only runs on a clip whose frequency range contains the processor center. |
 | Processor time range controls | processor header | `document_set_processor.start_time` / `end_time` | Covered |
 | Clear association (missing clip) | processor header | `document_set_processor.associated_clip: null` | Covered |
 | Setup toggle and FM/AM frequency field | FM/AM setup | `document_set_processor` has no type-specific fields | Gap: frequency is not exposed. |
 | FM/AM bandwidth field | FM/AM setup | none | Gap: processor parameters not exposed. |
 | FM squelch and hysteresis fields | FM setup | none | Gap: processor parameters not exposed. |
 | AM gain up/down and DC time constants, target max amplitude | AM setup | none | Gap: processor parameters not exposed. |
-| Delete processor | processor header | none | Gap: no `processor_remove` tool. |
+| Delete processor | processor header, canvas processor region context menu, or Delete/Backspace with region selected | none | Gap: no `processor_remove` tool. |
 | Filter > enabled checkbox | processor panel | none | Intentional gap: view filter only. |
 | Transmission list and click-to-inspect/play | FM/AM history | none | Gap: no `processor_get_transmissions`. |
 | Inspector previous/play/pause/next | FM/AM history | none | Gap: transmission playback is not exposed. |

@@ -44,18 +44,18 @@ impl ChannelCandidate {
         Some(parameters)
     }
 
-    /// Menu label, using the shared frequency formatter.
-    pub fn menu_label(&self) -> String {
-        let type_name = self
-            .specific_parameters()
-            .map_or(self.processor_key.clone(), |parameters| {
-                parameters.type_name().to_string()
-            });
+    /// Explicit processor title from the channel plan and center frequency.
+    pub fn title(&self) -> String {
         format!(
-            "Add {type_name} — {} at {}",
+            "{} - {}",
             self.plan_name,
             format_freq_compact(self.frequency)
         )
+    }
+
+    /// Menu label, using the candidate's explicit processor title.
+    pub fn menu_label(&self) -> String {
+        format!("Add Processor: {}", self.title())
     }
 }
 
@@ -177,6 +177,69 @@ impl ChannelPlanCatalog {
                 centers
             };
             for frequency in centers {
+                candidates.push(ChannelCandidate {
+                    plan_name: plan.name.clone(),
+                    processor_key: plan.processor_key.clone(),
+                    frequency,
+                    bandwidth: plan.bandwidth,
+                    settings: plan.settings.clone(),
+                });
+            }
+        }
+        candidates.sort_by(|a, b| {
+            a.frequency
+                .partial_cmp(&b.frequency)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.plan_name.cmp(&b.plan_name))
+                .then_with(|| a.processor_key.cmp(&b.processor_key))
+        });
+        candidates
+    }
+
+    /// Every channel whose center frequency lies inside `frequency_low..=frequency_high`.
+    /// Each matching plan contributes one candidate per grid center inside the
+    /// range, ordered by frequency, then plan name, then processor key.
+    pub fn candidates_in_range(
+        &self,
+        frequency_low: f64,
+        frequency_high: f64,
+    ) -> Vec<ChannelCandidate> {
+        if !frequency_low.is_finite() || !frequency_high.is_finite() {
+            return Vec::new();
+        }
+        let low = frequency_low.min(frequency_high);
+        let high = frequency_low.max(frequency_high);
+        let mut candidates = Vec::new();
+        for plan in &self.channels {
+            if !plan.frequency_min.is_finite()
+                || !plan.frequency_max.is_finite()
+                || !plan.spacing.is_finite()
+                || plan.spacing <= 0.0
+                || plan.frequency_min > plan.frequency_max
+            {
+                continue;
+            }
+            let range_low = low.max(plan.frequency_min);
+            let range_high = high.min(plan.frequency_max);
+            if range_low > range_high {
+                continue;
+            }
+            let max_k = ((plan.frequency_max - plan.frequency_min) / plan.spacing + 1e-9).floor();
+            if !max_k.is_finite() || max_k < 0.0 {
+                continue;
+            }
+            let max_k = max_k.min(i64::MAX as f64) as i64;
+            let k_min = (((range_low - plan.frequency_min) / plan.spacing) - 1e-9)
+                .ceil()
+                .max(0.0) as i64;
+            let k_max = (((range_high - plan.frequency_min) / plan.spacing) + 1e-9)
+                .floor()
+                .min(max_k as f64) as i64;
+            for k in k_min..=k_max {
+                let frequency = plan.frequency_min + k as f64 * plan.spacing;
+                if frequency < low || frequency > high {
+                    continue;
+                }
                 candidates.push(ChannelCandidate {
                     plan_name: plan.name.clone(),
                     processor_key: plan.processor_key.clone(),
@@ -388,11 +451,11 @@ mod tests {
         assert_eq!(candidates[0].plan_name, "Broadcast FM");
         assert_eq!(
             candidates[0].menu_label(),
-            "Add FM Demodulator — Broadcast FM at 100.7 MHz"
+            "Add Processor: Broadcast FM - 100.7 MHz"
         );
         assert_eq!(
             candidates[1].menu_label(),
-            "Add FM Demodulator — Broadcast FM at 100.8 MHz"
+            "Add Processor: Broadcast FM - 100.8 MHz"
         );
 
         let parameters = candidates[1].specific_parameters().expect("preset applies");

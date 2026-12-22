@@ -1260,7 +1260,7 @@ impl ActiveDocument {
         Ok(())
     }
 
-    /// Add an enabled processor with default parameters and a unique name.
+    /// Add an enabled processor with default parameters and no explicit title.
     pub fn add_processor(
         &mut self,
         specific_parameters: SpecificProcessorParameters,
@@ -1268,19 +1268,31 @@ impl ActiveDocument {
         self.add_processor_at(specific_parameters, None)
     }
 
-    /// Add an enabled processor with an optional document start time.
+    /// Add an enabled processor with an optional document start time and no
+    /// explicit title.
     pub fn add_processor_at(
         &mut self,
         specific_parameters: SpecificProcessorParameters,
         start_time: Option<f64>,
     ) -> ProcessorId {
+        self.add_processor_at_named(specific_parameters, start_time, None)
+    }
+
+    /// Add an enabled processor with an optional document start time and
+    /// optional explicit title. An absent or empty title is generated from the
+    /// parameters for display.
+    pub fn add_processor_at_named(
+        &mut self,
+        specific_parameters: SpecificProcessorParameters,
+        start_time: Option<f64>,
+        name: Option<String>,
+    ) -> ProcessorId {
         let processor_id = self.next_processor_id;
         self.next_processor_id += 1;
-        let name = self.unique_processor_name(specific_parameters.type_name());
         self.document.processors.insert(
             processor_id,
             ProcessorParameters {
-                name,
+                name: name.unwrap_or_default(),
                 enabled: true,
                 specific_parameters,
                 associated_clip: None,
@@ -1309,23 +1321,6 @@ impl ActiveDocument {
     /// name counter has overflowed.
     pub fn allocate_clip_name(&mut self) -> Option<String> {
         next_clip_name(&mut self.clip_name_counter)
-    }
-
-    /// A unique default name for a new processor of the given type.
-    pub fn unique_processor_name(&self, type_name: &str) -> String {
-        let mut number = 1;
-        loop {
-            let candidate = format!("{type_name} {number}");
-            if !self
-                .document
-                .processors
-                .values()
-                .any(|processor| processor.name == candidate)
-            {
-                return candidate;
-            }
-            number += 1;
-        }
     }
 
     /// Save the document in the version 2 postcard format.

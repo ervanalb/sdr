@@ -375,6 +375,8 @@ pub enum DocumentEditIntent {
     AddProcessor {
         parameters: SpecificProcessorParameters,
         start_time: Option<f64>,
+        /// Explicit title; `None` generates a title from the parameters.
+        name: Option<String>,
     },
     UpdateProcessor {
         processor_id: ProcessorId,
@@ -672,6 +674,10 @@ impl Core {
                 .devices
                 .insert(device_id.clone(), saved.to_params());
         }
+        let mut viewport = Viewport::new();
+        if let Some(scale_x) = state.viewport.scale_x {
+            viewport.scale_x = scale_x;
+        }
         let mut document = ActiveDocument::new();
         document.spectrogram_targets = preferences.spectrogram_targets();
         crate::batch::set_processing_batch_target_ms(
@@ -704,7 +710,7 @@ impl Core {
             playback_state: None,
             loop_enabled: false,
             playhead: 0.0,
-            viewport: Viewport::new(),
+            viewport,
             viewport_canvas_size: None,
             preferences,
             preferences_store,
@@ -947,8 +953,21 @@ impl Core {
         parameters: SpecificProcessorParameters,
         start_time: Option<f64>,
     ) -> ProcessorId {
+        self.add_processor_named(parameters, start_time, None)
+    }
+
+    /// Add an enabled processor with an optional explicit title as one
+    /// document revision.
+    pub fn add_processor_named(
+        &mut self,
+        parameters: SpecificProcessorParameters,
+        start_time: Option<f64>,
+        name: Option<String>,
+    ) -> ProcessorId {
         let before = self.document.document.clone();
-        let processor_id = self.document.add_processor_at(parameters, start_time);
+        let processor_id = self
+            .document
+            .add_processor_at_named(parameters, start_time, name);
         self.record_document_change(before);
         processor_id
     }
@@ -1003,7 +1022,8 @@ impl Core {
             DocumentEditIntent::AddProcessor {
                 parameters,
                 start_time,
-            } => Some(self.add_processor(parameters, start_time)),
+                name,
+            } => Some(self.add_processor_named(parameters, start_time, name)),
             DocumentEditIntent::UpdateProcessor {
                 processor_id,
                 parameters,
@@ -1364,6 +1384,9 @@ impl Core {
 
     pub fn persist_state(&mut self) {
         self.state.preferences = Some(self.preferences.clone());
+        self.state.viewport.scale_x = (self.viewport.scale_x.is_finite()
+            && self.viewport.scale_x > 0.0)
+            .then_some(self.viewport.scale_x);
         let Some(store) = &self.state_store else {
             return;
         };
@@ -3534,7 +3557,7 @@ fn optional_range_json(range: Option<(f64, f64)>) -> Value {
 fn processor_json(processor_id: ProcessorId, parameters: &ProcessorParameters) -> Value {
     json!({
         "processor_id": processor_id,
-        "name": parameters.name,
+        "name": parameters.display_title(),
         "enabled": parameters.enabled,
         "type": parameters.specific_parameters.type_name(),
         "associated_clip": parameters.associated_clip,
@@ -3932,6 +3955,9 @@ mod tests {
                     },
                 )]),
             },
+            viewport: crate::state::ViewportState {
+                scale_x: Some(2500.0),
+            },
             preferences: None,
         };
         store.save(&saved).unwrap();
@@ -3943,6 +3969,7 @@ mod tests {
             None,
             Some(store.clone()),
         );
+        assert_eq!(core.viewport.scale_x, 2500.0);
         core.tick();
 
         let state = core.hardware_state_json();
@@ -4077,6 +4104,7 @@ mod tests {
                     },
                 )]),
             },
+            viewport: Default::default(),
             preferences: None,
         };
         store.save(&saved).unwrap();

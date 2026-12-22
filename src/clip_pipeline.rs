@@ -31,7 +31,7 @@ use wgpu::{Buffer, BufferUsages, Device, Queue};
 use crate::{
     batch::{BatchCadence, IqFormat, processor_quantum_samples, spectrogram_quantum_samples},
     document::{Clip, ClipDescriptor, ClipId, Document},
-    processor::{BatchInput, Processor},
+    processor::{BatchInput, Processor, center_in_clip},
     spectrogram_pipeline::{PipelineCache, SpectrogramPipeline, SpectrogramStore},
 };
 
@@ -40,14 +40,16 @@ pub type ProcessorInstanceId = usize;
 struct WorkerProcessor {
     processor: Box<dyn Processor>,
     associated_clip: Option<ClipId>,
+    center_frequency: f64,
     start_time: Option<f64>,
     end_time: Option<f64>,
 }
 
 impl WorkerProcessor {
-    fn processes(&self, clip_id: ClipId) -> bool {
+    fn processes(&self, clip_id: ClipId, clip: &Clip) -> bool {
         self.associated_clip
             .map_or(true, |associated| associated == clip_id)
+            && center_in_clip(self.center_frequency, clip)
     }
 
     /// First clip sample coordinate this processor should receive, relative
@@ -118,7 +120,7 @@ fn stream_end_sample(
     clip_id: ClipId,
 ) -> Option<i128> {
     let mut latest = None;
-    for processor in processors.values().filter(|p| p.processes(clip_id)) {
+    for processor in processors.values().filter(|p| p.processes(clip_id, clip)) {
         let end = processor.end_sample(clip)?;
         latest = Some(latest.map_or(end, |current: i128| current.max(end)));
     }
@@ -438,7 +440,7 @@ impl ProcessorClipPipeline {
         let Some(entry) = processors.get_mut(&processor_id) else {
             return;
         };
-        if !entry.processes(self.clip_id) {
+        if !entry.processes(self.clip_id, clip) {
             return;
         }
         let start_sample = entry.start_sample(clip);
@@ -607,10 +609,12 @@ impl ProcessorPipelineEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_processor(
         &mut self,
         processor_id: ProcessorInstanceId,
         associated_clip: Option<ClipId>,
+        center_frequency: f64,
         start_time: Option<f64>,
         end_time: Option<f64>,
         processor: Box<dyn Processor>,
@@ -620,6 +624,7 @@ impl ProcessorPipelineEngine {
             WorkerProcessor {
                 processor,
                 associated_clip,
+                center_frequency,
                 start_time,
                 end_time,
             },
@@ -633,7 +638,7 @@ impl ProcessorPipelineEngine {
     ) -> i128 {
         processors
             .values()
-            .filter(|processor| processor.processes(clip_id))
+            .filter(|processor| processor.processes(clip_id, clip))
             .map(|processor| processor.start_sample(clip))
             .min()
             .unwrap_or_else(|| clip_sample_bounds(clip).0)
@@ -714,7 +719,7 @@ impl ProcessorPipelineEngine {
                     pipeline.attach_processor(processor_id, processors, clip);
                 }
             } else {
-                let needed = processors.values().any(|p| p.processes(*clip_id));
+                let needed = processors.values().any(|p| p.processes(*clip_id, clip));
                 if !needed {
                     continue;
                 }
@@ -1585,7 +1590,7 @@ mod tests {
         engine.set_target_ms(15.0);
         spectrogram_engine.set_target_ms(15.0);
         let (calls, processor) = mock();
-        engine.add_processor(1, None, None, None, processor);
+        engine.add_processor(1, None, 100e6, None, None, processor);
         let document = document_with_samples(&device, &queue, descriptor("Clip"), 4, 0.1);
         engine.sync_document(&document, &BTreeSet::new());
         spectrogram_engine.sync_document(&document, &BTreeSet::new());
@@ -1659,7 +1664,7 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let (first_calls, first) = mock();
-        engine.add_processor(1, None, None, None, first);
+        engine.add_processor(1, None, 100e6, None, None, first);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
@@ -1672,7 +1677,7 @@ mod tests {
         );
 
         let (second_calls, second) = mock();
-        engine.add_processor(2, None, None, None, second);
+        engine.add_processor(2, None, 100e6, None, None, second);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
@@ -1757,6 +1762,7 @@ mod tests {
         processor_engine.add_processor(
             1,
             None,
+            100e6,
             None,
             None,
             Box::new(BlockingMock {
@@ -1889,7 +1895,7 @@ mod tests {
         );
         let mut solo_engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         solo_engine.set_target_ms(15.0);
-        solo_engine.add_processor(1, None, None, None, solo_processor);
+        solo_engine.add_processor(1, None, 100e6, None, None, solo_processor);
         solo_engine.sync_document(&document, &BTreeSet::new());
         assert!(!solo_engine.advance(&document, &active, &|| false));
         let solo_output = collect_fm_output(&solo_receiver);
@@ -1901,14 +1907,14 @@ mod tests {
             parameters.create_demod_processor(first_sender, &device, &queue, group);
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
-        engine.add_processor(1, None, None, None, first_processor);
+        engine.add_processor(1, None, 100e6, None, None, first_processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
         let first_output = collect_fm_output(&first_receiver);
 
         let (late_sender, late_receiver) = channel();
         let late_processor = parameters.create_demod_processor(late_sender, &device, &queue, group);
-        engine.add_processor(2, None, None, None, late_processor);
+        engine.add_processor(2, None, 100e6, None, None, late_processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
@@ -1931,7 +1937,7 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let start_time = 0.0256; // sample 512 of 1024 at 20 kHz
-        engine.add_processor(1, None, Some(start_time), None, processor);
+        engine.add_processor(1, None, 100e6, Some(start_time), None, processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
 
@@ -1973,14 +1979,14 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let (first_calls, first) = mock();
-        engine.add_processor(1, None, None, None, first);
+        engine.add_processor(1, None, 100e6, None, None, first);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
         let first_initial = first_calls.lock().unwrap().clone();
 
         let (second_calls, second) = mock();
         let start_time = 0.0256; // sample 512; processed tail ends at 896
-        engine.add_processor(2, None, Some(start_time), None, second);
+        engine.add_processor(2, None, 100e6, Some(start_time), None, second);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &active, &|| false));
 
@@ -2033,7 +2039,7 @@ mod tests {
         let (calls, processor) = mock();
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
-        engine.add_processor(1, None, None, None, processor);
+        engine.add_processor(1, None, 100e6, None, None, processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
@@ -2146,12 +2152,12 @@ mod tests {
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
         let (_first_calls, first) = mock();
-        engine.add_processor(1, None, None, None, first);
+        engine.add_processor(1, None, 100e6, None, None, first);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
 
         let (second_calls, second) = mock();
-        engine.add_processor(2, None, None, None, second);
+        engine.add_processor(2, None, 100e6, None, None, second);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         let after_replay = second_calls.lock().unwrap().clone();
@@ -2188,7 +2194,7 @@ mod tests {
         let (calls, processor) = mock();
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
-        engine.add_processor(1, None, None, None, processor);
+        engine.add_processor(1, None, 100e6, None, None, processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         assert_eq!(engine.clips[&1].stream.processed_samples, 1024);
@@ -2220,7 +2226,7 @@ mod tests {
         let (calls, processor) = mock();
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
-        engine.add_processor(1, None, None, Some(0.0256), processor);
+        engine.add_processor(1, None, 100e6, None, Some(0.0256), processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         let calls = calls.lock().unwrap().clone();
@@ -2242,7 +2248,7 @@ mod tests {
         let (calls, processor) = mock();
         let mut engine = ProcessorPipelineEngine::new(device.clone(), queue.clone());
         engine.set_target_ms(15.0);
-        engine.add_processor(1, None, Some(0.0256), Some(0.0384), processor);
+        engine.add_processor(1, None, 100e6, Some(0.0256), Some(0.0384), processor);
         engine.sync_document(&document, &BTreeSet::new());
         assert!(!engine.advance(&document, &BTreeSet::new(), &|| false));
         let calls = calls.lock().unwrap().clone();

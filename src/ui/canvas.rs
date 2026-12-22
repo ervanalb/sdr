@@ -6,7 +6,7 @@ use crate::box_select::{
 };
 use crate::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
 use crate::clip_convert::{ClipEditKind, ConvertPrefill};
-use crate::document::{ActiveDocument, ClipDescriptor, ClipId};
+use crate::document::{ActiveDocument, ClipDescriptor, ClipId, ProcessorId};
 use crate::document_graphics::DocumentGraphics;
 use crate::format::{
     format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
@@ -1397,6 +1397,7 @@ fn clip_context_menu(
     copy_region: &mut Option<ConvertPrefill>,
     continuous_start_time: Option<f64>,
     target: ClipContextTarget,
+    processor_id: Option<ProcessorId>,
 ) {
     match target {
         ClipContextTarget::Clip => {
@@ -1439,14 +1440,51 @@ fn clip_context_menu(
         *open_clip_settings = Some(clip_id);
         ui.close();
     }
+    if let Some(processor_id) = processor_id {
+        ui.separator();
+        if ui.button("Delete processor").clicked() {
+            document_edits.push(DocumentEditIntent::RemoveProcessor { processor_id });
+            ui.close();
+        }
+    }
     ui.separator();
-    channel_preset_menu(
-        ui,
-        channels,
-        frequency,
-        document_edits,
-        continuous_start_time,
-    );
+    match target {
+        ClipContextTarget::Region => {
+            let frequency_range = copy_region_override.or(region).and_then(|prefill| {
+                let low = prefill.frequency_low?;
+                let high = prefill.frequency_high?;
+                (low.is_finite() && high.is_finite()).then_some((low, high))
+            });
+            if let Some((low, high)) = frequency_range {
+                channel_preset_menu_in_range(
+                    ui,
+                    channels,
+                    frequency,
+                    low,
+                    high,
+                    document_edits,
+                    continuous_start_time,
+                );
+            } else {
+                channel_preset_menu(
+                    ui,
+                    channels,
+                    frequency,
+                    document_edits,
+                    continuous_start_time,
+                );
+            }
+        }
+        ClipContextTarget::Clip => {
+            channel_preset_menu(
+                ui,
+                channels,
+                frequency,
+                document_edits,
+                continuous_start_time,
+            );
+        }
+    }
 }
 
 /// Render the channel-preset entries and emit the chosen processor edit.
@@ -1468,17 +1506,63 @@ fn channel_preset_menu(
             ui.label("No channel presets at this frequency.");
         }
         ChannelPresetMenu::Candidates(candidates) => {
-            for candidate in candidates {
-                if ui.button(candidate.menu_label()).clicked() {
-                    if let Some(parameters) = candidate.specific_parameters() {
-                        document_edits.push(DocumentEditIntent::AddProcessor {
-                            parameters,
-                            start_time: continuous_start_time,
-                        });
-                    }
-                    ui.close();
-                }
+            draw_channel_preset_candidates(ui, candidates, document_edits, continuous_start_time);
+        }
+    }
+}
+
+fn channel_preset_menu_in_range(
+    ui: &mut egui::Ui,
+    channels: &ChannelPlanCatalog,
+    frequency: Option<f64>,
+    frequency_low: f64,
+    frequency_high: f64,
+    document_edits: &mut Vec<DocumentEditIntent>,
+    continuous_start_time: Option<f64>,
+) {
+    let mut candidates = channels.candidates_in_range(frequency_low, frequency_high);
+    if let Some(frequency) = frequency.filter(|frequency| frequency.is_finite()) {
+        for candidate in channels.candidates(frequency) {
+            let duplicate = candidates.iter().any(|existing| {
+                existing.plan_name == candidate.plan_name
+                    && existing.processor_key == candidate.processor_key
+                    && existing.frequency == candidate.frequency
+            });
+            if !duplicate {
+                candidates.push(candidate);
             }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        a.frequency
+            .partial_cmp(&b.frequency)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.plan_name.cmp(&b.plan_name))
+            .then_with(|| a.processor_key.cmp(&b.processor_key))
+    });
+    if candidates.is_empty() {
+        ui.label("No channel presets in this region.");
+        return;
+    }
+    draw_channel_preset_candidates(ui, candidates, document_edits, continuous_start_time);
+}
+
+fn draw_channel_preset_candidates(
+    ui: &mut egui::Ui,
+    candidates: Vec<ChannelCandidate>,
+    document_edits: &mut Vec<DocumentEditIntent>,
+    continuous_start_time: Option<f64>,
+) {
+    for candidate in candidates {
+        if ui.button(candidate.menu_label()).clicked() {
+            if let Some(parameters) = candidate.specific_parameters() {
+                document_edits.push(DocumentEditIntent::AddProcessor {
+                    parameters,
+                    start_time: continuous_start_time,
+                    name: Some(candidate.title()),
+                });
+            }
+            ui.close();
         }
     }
 }
@@ -1639,6 +1723,79 @@ fn reveal_time_in_viewport(viewport: &mut Viewport, time: f64, width: f64) {
     }
 }
 
+/// Frequency extent of the hardware RX channels currently present, including
+/// their sample-rate/bandwidth span.
+fn present_radio_channel_frequency_range(hardware_params: &HardwareParams) -> Option<(f64, f64)> {
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for device in hardware_params.devices.values() {
+        for stream in &device.rx_streams {
+            let Some(frequency) = stream.frequency.filter(|value| value.is_finite()) else {
+                continue;
+            };
+            let sample_rate_half = stream
+                .sample_rate
+                .filter(|value| value.is_finite())
+                .map(|value| 0.5 * value.abs())
+                .unwrap_or(0.0);
+            let bandwidth_half = stream
+                .bandwidth
+                .filter(|value| value.is_finite())
+                .map(|value| 0.5 * value.abs())
+                .unwrap_or(0.0);
+            let half_span = sample_rate_half.max(bandwidth_half);
+            low = low.min(frequency - half_span);
+            high = high.max(frequency + half_span);
+        }
+    }
+    (low.is_finite() && high.is_finite() && high >= low).then_some((low, high))
+}
+
+/// Zoom the frequency axis to include `min_frequency..=max_frequency`, adding
+/// a small margin and staying within the configured frequency bounds.
+#[allow(clippy::too_many_arguments)]
+fn fit_viewport_frequency_range(
+    viewport: &mut Viewport,
+    min_frequency: f64,
+    max_frequency: f64,
+    canvas_height: f64,
+    highest_frequency: f64,
+    min_scale_y: f64,
+    max_zoom: f64,
+) {
+    if !min_frequency.is_finite()
+        || !max_frequency.is_finite()
+        || !canvas_height.is_finite()
+        || canvas_height <= 0.0
+        || !highest_frequency.is_finite()
+        || highest_frequency <= 0.0
+    {
+        return;
+    }
+    let low = min_frequency.min(max_frequency).max(0.0);
+    let high = min_frequency.max(max_frequency).min(highest_frequency);
+    if high < low {
+        return;
+    }
+    let raw_span = high - low;
+    let margin = if raw_span > 0.0 {
+        raw_span * 0.05
+    } else {
+        (high.abs() * 1e-3).max(1.0)
+    };
+    let view_low = (low - margin).max(0.0);
+    let view_high = (high + margin).min(highest_frequency);
+    let span = view_high - view_low;
+    if !(span > 0.0) || !span.is_finite() {
+        return;
+    }
+    let min_scale = min_scale_y.max(f64::MIN_POSITIVE);
+    let max_scale = min_scale * max_zoom.max(1.0);
+    let scale_y = (canvas_height / span).clamp(min_scale, max_scale);
+    viewport.scale_y = scale_y;
+    viewport.translation_y = view_high * scale_y;
+}
+
 pub fn ui(
     ui: &mut egui::Ui,
     viewport: &mut Viewport,
@@ -1709,6 +1866,32 @@ pub fn ui(
     };
     let min_scale = vec2(min_scale_x, min_scale_y);
     let max_zoom = 1e9;
+
+    // On the first canvas frame, zoom the frequency axis to include any
+    // hardware receive channels present at startup.
+    let startup_viewport_fit_id = ui.scope_id().with("startup_viewport_frequency_fit");
+    if !ui.ctx().memory(|memory| {
+        memory
+            .data
+            .get_temp::<bool>(startup_viewport_fit_id)
+            .unwrap_or(false)
+    }) {
+        if let Some((min_frequency, max_frequency)) =
+            present_radio_channel_frequency_range(hardware_params)
+        {
+            fit_viewport_frequency_range(
+                viewport,
+                min_frequency,
+                max_frequency,
+                figure_size.y as f64,
+                highest_freq,
+                min_scale.y as f64,
+                max_zoom as f64,
+            );
+        }
+        ui.ctx()
+            .memory_mut(|memory| memory.data.insert_temp(startup_viewport_fit_id, true));
+    }
 
     // Get clip drag state from egui memory. Read it before the zoom handlers:
     // its foreground backdrop must suppress the raw-pointer right-drag zoom.
@@ -2511,7 +2694,8 @@ pub fn ui(
                     |ui: &mut egui::Ui,
                      menu_clip_id: ClipId,
                      copy_region_prefill: ConvertPrefill,
-                     frequency: Option<f64>| {
+                     frequency: Option<f64>,
+                     processor_id: ProcessorId| {
                         let frequency = frequency.or_else(|| {
                             ui.ctx()
                                 .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id))
@@ -2535,6 +2719,7 @@ pub fn ui(
                             &mut copy_region,
                             continuous_start_time,
                             ClipContextTarget::Region,
+                            Some(processor_id),
                         );
                     };
                 processor_graphics.draw_clip(
@@ -2554,6 +2739,9 @@ pub fn ui(
             };
             document_edits.extend(overlay.edits);
             processor_band_clicked |= overlay.band_clicked;
+            if overlay.band_clicked {
+                ui_response.request_focus();
+            }
             for band in &overlay.bands {
                 // Both the band body and its header share secondary-click
                 // selection and the clip context menu; Copy copies the band
@@ -2606,6 +2794,7 @@ pub fn ui(
                             &mut copy_region,
                             continuous_start_time,
                             ClipContextTarget::Region,
+                            Some(band_processor_id),
                         );
                         ui.separator();
                         let time = ui
@@ -2776,6 +2965,7 @@ pub fn ui(
                     &mut copy_region,
                     continuous_start_time,
                     target,
+                    None,
                 );
             });
             if let Some(head_bar_response) = &head_bar_response {
@@ -2815,6 +3005,7 @@ pub fn ui(
                         &mut copy_region,
                         continuous_start_time,
                         target,
+                        None,
                     );
                 });
             }
@@ -3176,6 +3367,7 @@ pub fn ui(
                     &mut copy_region,
                     continuous_start_time,
                     ClipContextTarget::Region,
+                    None,
                 );
             });
             if response.drag_started_by(egui::PointerButton::Primary)
@@ -3419,19 +3611,28 @@ pub fn ui(
         ui_response.request_focus();
     }
 
-    // Handle Delete/Backspace to delete selected clips (only when canvas has
-    // focus and no drag popup is open, so typing a delta cannot delete clips).
+    // Handle Delete/Backspace to delete the selected processor region or
+    // selected clips (only when canvas has focus and no drag popup is open, so
+    // typing a delta cannot delete anything).
+    let selected_processor = processor_graphics
+        .selected_processor(document_epoch)
+        .filter(|processor_id| document.document.processors.contains_key(processor_id));
     if clip_drag_state.is_none()
         && ui_response.has_focus()
-        && !document_graphics.selected.is_empty()
+        && (selected_processor.is_some() || !document_graphics.selected.is_empty())
     {
         let delete_consumed = ui.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
                 || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
         });
         if delete_consumed {
-            // Delete selected clips (skips active clips and keeps them selected)
-            delete_selected_clips = true;
+            if let Some(processor_id) = selected_processor {
+                document_edits.push(DocumentEditIntent::RemoveProcessor { processor_id });
+                processor_graphics.clear_selection();
+            } else {
+                // Delete selected clips (skips active clips and keeps them selected)
+                delete_selected_clips = true;
+            }
         }
     }
 
@@ -3781,11 +3982,11 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         assert_eq!(
             candidates[0].menu_label(),
-            "Add FM Demodulator — Broadcast FM at 102.8 MHz"
+            "Add Processor: Broadcast FM - 102.8 MHz"
         );
         assert_eq!(
             candidates[1].menu_label(),
-            "Add FM Demodulator — Broadcast FM at 102.9 MHz"
+            "Add Processor: Broadcast FM - 102.9 MHz"
         );
     }
 

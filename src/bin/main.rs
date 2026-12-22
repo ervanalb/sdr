@@ -1374,8 +1374,8 @@ fn apply_clip_settings_edits(
     (changed_any, error)
 }
 
-/// Apply widget-requested document edits through Core, focusing newly added
-/// processors in the sidebar.
+/// Apply widget-requested document edits through Core, opening newly added
+/// processors' Setup panels in the sidebar.
 fn apply_document_edits(
     core: &mut Core,
     processor_graphics: &mut ProcessorGraphics,

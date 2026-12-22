@@ -1,8 +1,9 @@
-//! Persistent application state for connected hardware and preferences.
+//! Persistent application state for connected hardware, preferences, and the
+//! viewport horizontal scale.
 //!
-//! Hardware settings and preferences live in `state.json` under the user's
-//! config directory (`dirs::config_dir()/sdr/state.json`), beside
-//! `preferences.json`. The file remembers every radio that has been seen and
+//! Hardware settings, preferences, and saved viewport settings live in
+//! `state.json` under the user's config directory
+//! (`dirs::config_dir()/sdr/state.json`), beside `preferences.json`. The file remembers every radio that has been seen and
 //! its per-stream settings, and mirrors the user's preferences so the two are
 //! saved together and restored when the radio is present at startup or
 //! reconnects later. It is never stored in `.sdr` documents.
@@ -153,6 +154,14 @@ pub struct HardwareState {
     pub devices: BTreeMap<HardwareDeviceId, DeviceState>,
 }
 
+/// Saved canvas viewport settings that should survive a restart.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewportState {
+    /// Horizontal pixels per second; `None` uses the default scale.
+    pub scale_x: Option<f64>,
+}
+
 /// The whole application state file.
 ///
 /// `#[serde(default)]` makes missing fields fall back to defaults and ignores
@@ -162,6 +171,8 @@ pub struct HardwareState {
 pub struct State {
     pub version: u32,
     pub hardware: HardwareState,
+    /// Canvas viewport settings preserved between launches.
+    pub viewport: ViewportState,
     /// Preferences mirrored alongside the hardware settings. Older state files
     /// omit this and fall back to `preferences.json`.
     pub preferences: Option<Preferences>,
@@ -172,6 +183,7 @@ impl Default for State {
         Self {
             version: CURRENT_VERSION,
             hardware: HardwareState::default(),
+            viewport: ViewportState::default(),
             preferences: None,
         }
     }
@@ -181,6 +193,12 @@ impl State {
     /// Repair invalid values loaded from disk, keeping valid siblings.
     fn sanitize(&mut self) {
         self.version = CURRENT_VERSION;
+        if let Some(scale_x) = self.viewport.scale_x
+            && (!scale_x.is_finite() || scale_x <= 0.0)
+        {
+            log::warn!("invalid viewport horizontal scale {scale_x} in state; dropping it");
+            self.viewport.scale_x = None;
+        }
         if let Some(preferences) = &mut self.preferences {
             if preferences.version > crate::preferences::CURRENT_VERSION {
                 log::warn!(
@@ -465,6 +483,9 @@ mod tests {
         State {
             version: CURRENT_VERSION,
             hardware: HardwareState { devices },
+            viewport: ViewportState {
+                scale_x: Some(4321.0),
+            },
             preferences: Some(Preferences {
                 version: crate::preferences::CURRENT_VERSION,
                 spectrogram: crate::preferences::SpectrogramPreferences {
@@ -510,6 +531,7 @@ mod tests {
             250.0
         );
         assert_eq!(json["preferences"]["processing_batch_target_ms"], 30.0);
+        assert_eq!(json["viewport"]["scale_x"], 4321.0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -543,6 +565,7 @@ mod tests {
         let dir = temp_dir("sanitize");
         let path = dir.join(STATE_FILE_NAME);
         let json = r#"{
+            "viewport": { "scale_x": -1.0 },
             "hardware": {
                 "devices": {
                     "radio": {
@@ -560,6 +583,7 @@ mod tests {
         fs::write(&path, json).unwrap();
         let loaded = StateStore::at(&path).load();
         assert_eq!(loaded.status, StateLoadStatus::Loaded);
+        assert_eq!(loaded.state.viewport.scale_x, None);
         let stream = &loaded.state.hardware.devices["radio"].rx_streams[0];
         assert_eq!(stream.sample_rate, None);
         assert_eq!(stream.frequency, Some(100_000_000.0));

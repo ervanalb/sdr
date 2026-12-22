@@ -8,7 +8,8 @@ use fm::FmProcessorParameters;
 use crate::viewport::Viewport;
 use crate::{
     batch::IqFormat,
-    document::{ClipDescriptor, ClipId},
+    document::{Clip, ClipDescriptor, ClipId},
+    format::format_freq_compact,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -91,6 +92,11 @@ macro_rules! define_processor_types {
             /// Get the display name for this processor type
             pub fn type_name(&self) -> &'static str {
                 self.kind().type_name()
+            }
+
+            /// Short type label used in generated processor titles.
+            pub fn short_type_name(&self) -> String {
+                self.kind().metadata().1.to_ascii_uppercase()
             }
 
             /// Stable shorthand used by the system-wide channel plan file.
@@ -220,9 +226,9 @@ pub struct ProcessorParameters {
     pub enabled: bool,
     pub specific_parameters: SpecificProcessorParameters,
     /// Optional document-scoped clip this processor is bound to. `None` runs
-    /// the processor on every clip; `Some(clip_id)` restricts it to that clip.
-    /// A clip outside the target band is valid: the processor zero-pads the
-    /// missing FFT bins instead of skipping the clip.
+    /// the processor on every clip whose frequency range contains the
+    /// processor's center frequency; `Some(clip_id)` restricts it to that clip
+    /// as well.
     #[serde(default)]
     pub associated_clip: Option<ClipId>,
     /// Optional document time at which this processor's range begins. Samples
@@ -236,6 +242,26 @@ pub struct ProcessorParameters {
 }
 
 impl ProcessorParameters {
+    /// Title generated from the processor type and center frequency.
+    pub fn generated_title(&self) -> String {
+        let (frequency, _) = self.specific_parameters.band_center_bandwidth();
+        format!(
+            "{} - {}",
+            self.specific_parameters.short_type_name(),
+            format_freq_compact(frequency)
+        )
+    }
+
+    /// Title shown in the UI: the explicit name when set, otherwise a title
+    /// generated from the current parameters.
+    pub fn display_title(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.generated_title()
+        } else {
+            self.name.clone()
+        }
+    }
+
     /// Whether a change from `self` to `other` invalidates this processor's
     /// accumulated state or output. Name and start-time edits are excluded.
     pub fn invalidates_processing_state(&self, other: &Self) -> bool {
@@ -246,12 +272,29 @@ impl ProcessorParameters {
 
     /// Whether this processor should receive events for `clip_id`.
     ///
-    /// An association narrows the candidate set; processors run on every
-    /// associated clip regardless of whether its range covers the target band.
-    pub fn processes_clip(&self, clip_id: ClipId) -> bool {
-        self.associated_clip
-            .map_or(true, |associated| associated == clip_id)
+    /// The clip must be in the processor's association and its frequency range
+    /// must contain the processor's center frequency.
+    pub fn processes_clip(&self, clip_id: ClipId, clip: &Clip) -> bool {
+        let association_matches = self
+            .associated_clip
+            .map_or(true, |associated| associated == clip_id);
+        if !association_matches {
+            return false;
+        }
+        let center_frequency = self.specific_parameters.band_center_bandwidth().0;
+        center_in_clip(center_frequency, clip)
     }
+}
+
+/// Whether `clip`'s frequency span contains `frequency`.
+pub(crate) fn center_in_clip(center_frequency: f64, clip: &Clip) -> bool {
+    let min = clip.descriptor.freq_min();
+    let max = clip.descriptor.freq_max();
+    center_frequency.is_finite()
+        && min.is_finite()
+        && max.is_finite()
+        && center_frequency >= min
+        && center_frequency <= max
 }
 
 /// One uploaded GPU input batch shared by the clip's processor channels.
@@ -352,6 +395,22 @@ pub trait ProcessorUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunked_deque::ChunkedDeque;
+
+    fn empty_clip(frequency: f64, sample_rate: f64) -> Clip {
+        Clip {
+            descriptor: ClipDescriptor {
+                name: "clip".into(),
+                frequency,
+                sample_rate,
+                reference_time: 0.0,
+                chunk_size: 4,
+                fft_size: 4,
+                averaging_count: 1,
+            },
+            chunks: ChunkedDeque::new(),
+        }
+    }
 
     fn parameters(associated_clip: Option<ClipId>) -> ProcessorParameters {
         ProcessorParameters {
@@ -366,23 +425,27 @@ mod tests {
 
     #[test]
     fn processes_clip_honors_the_association() {
+        let clip = empty_clip(100e6, 2.4e6);
         let all = parameters(None);
-        assert!(all.processes_clip(1));
-        assert!(all.processes_clip(2));
+        assert!(all.processes_clip(1, &clip));
+        assert!(all.processes_clip(2, &clip));
 
         let associated = parameters(Some(2));
-        assert!(!associated.processes_clip(1));
-        assert!(associated.processes_clip(2));
-        assert!(!associated.processes_clip(99));
+        assert!(!associated.processes_clip(1, &clip));
+        assert!(associated.processes_clip(2, &clip));
+        assert!(!associated.processes_clip(99, &clip));
     }
 
     #[test]
-    fn association_coverage_does_not_gate_processing() {
+    fn processes_clip_requires_the_center_inside_the_clip() {
         let parameters = parameters(Some(1));
-        // The target band of the default FM parameters is 100 MHz +/- 100 kHz.
-        // A clip whose range does not cover it is still processed; the clip
-        // zero-pads the bins outside its range.
-        assert!(parameters.processes_clip(1));
+        let (center_frequency, _) = parameters.specific_parameters.band_center_bandwidth();
+        assert!(parameters.processes_clip(1, &empty_clip(center_frequency, 2.4e6)));
+        // The clip's upper edge equals the processor center: inclusive.
+        assert!(parameters.processes_clip(1, &empty_clip(center_frequency - 1.2e6, 2.4e6)));
+        // The target band overlaps the clip, but the center is outside it.
+        assert!(!parameters.processes_clip(1, &empty_clip(center_frequency - 1.25e6, 2.4e6)));
+        assert!(!parameters.processes_clip(1, &empty_clip(90e6, 2.4e6)));
         assert_eq!(
             parameters.specific_parameters.target_frequency_band(),
             (99.9e6, 100.1e6)

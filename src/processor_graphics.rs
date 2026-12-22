@@ -280,9 +280,8 @@ impl ProcessorGraphics {
         }
     }
 
-    /// Ask the sidebar to focus a processor's name/setup editor on its next
-    /// frame. Used by canvas-created processors so both creation paths behave
-    /// the same.
+    /// Ask the sidebar to open a processor's Setup panel on its next frame.
+    /// Used by newly added processors; inline renaming is not activated.
     pub fn request_focus(&mut self, processor_id: ProcessorId) {
         self.pending_focus = Some(processor_id);
     }
@@ -294,15 +293,22 @@ impl ProcessorGraphics {
         self.selected_clip = None;
     }
 
+    /// Processor selected on the canvas for `document_epoch`, if any.
+    pub fn selected_processor(&self, document_epoch: u64) -> Option<ProcessorId> {
+        self.selected
+            .filter(|selection| selection.document_epoch == document_epoch)
+            .map(|selection| selection.processor_id)
+    }
+
     /// Document-space region bounds of the selected processor band, if any.
     pub fn selected_region(&self, document: &Document) -> Option<ConvertPrefill> {
         let selection = self.selected?;
         let clip_id = self.selected_clip?;
         let parameters = document.processors.get(&selection.processor_id)?;
-        if !parameters.enabled || !parameters.processes_clip(clip_id) {
+        let clip = document.clips.get(&clip_id)?;
+        if !parameters.enabled || !parameters.processes_clip(clip_id, clip) {
             return None;
         }
-        let clip = document.clips.get(&clip_id)?;
         let start_time = clip.descriptor.time(clip.chunks.start_index() as f64);
         let end_time = clip.descriptor.time(clip.chunks.end_index() as f64);
         let (frequency, bandwidth) = parameters.specific_parameters.band_center_bandwidth();
@@ -350,6 +356,7 @@ impl ProcessorGraphics {
                                 edits.push(DocumentEditIntent::AddProcessor {
                                     parameters: create_fn(),
                                     start_time: continuous_start_time,
+                                    name: None,
                                 });
                                 ui.close();
                             }
@@ -384,13 +391,11 @@ impl ProcessorGraphics {
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
 
-                // A processor created from the canvas gets the same initial
-                // name-edit and Setup focus as one added through the sidebar.
+                // A newly added processor opens its Setup panel without
+                // activating inline renaming.
                 if self.pending_focus == Some(*processor_id) {
                     self.pending_focus = None;
-                    let name = parameters.name.clone();
                     ui.data_mut(|d| {
-                        d.insert_temp(id.with("processor_name_editing"), Some(name));
                         d.insert_temp(setup_id, true);
                     });
                     show_setup = true;
@@ -433,7 +438,14 @@ impl ProcessorGraphics {
                                             || response.lost_focus();
 
                                         if accept {
-                                            parameters.name = temp_name;
+                                            let generated_title = parameters.generated_title();
+                                            parameters.name = if temp_name.trim().is_empty()
+                                                || temp_name == generated_title
+                                            {
+                                                String::new()
+                                            } else {
+                                                temp_name
+                                            };
                                             processor_changed = true;
                                             ui.data_mut(|d| {
                                                 d.insert_temp(name_edit_id, None::<String>)
@@ -453,12 +465,13 @@ impl ProcessorGraphics {
                                         }
                                     } else {
                                         // Not editing - show as heading
-                                        let response = ui.heading(&parameters.name);
+                                        let display_title = parameters.display_title();
+                                        let response = ui.heading(&display_title);
                                         if response.clicked() {
                                             ui.data_mut(|d| {
                                                 d.insert_temp(
                                                     name_edit_id,
-                                                    Some(parameters.name.clone()),
+                                                    Some(display_title.clone()),
                                                 )
                                             });
                                         }
@@ -580,7 +593,13 @@ impl ProcessorGraphics {
         document: &Document,
         analysis: &mut Analysis,
         document_epoch: u64,
-        region_menu: &mut dyn FnMut(&mut egui::Ui, ClipId, ConvertPrefill, Option<f64>),
+        region_menu: &mut dyn FnMut(
+            &mut egui::Ui,
+            ClipId,
+            ConvertPrefill,
+            Option<f64>,
+            ProcessorId,
+        ),
     ) -> ProcessorOverlayOutput {
         // A drag or selection from a replaced document is discarded:
         // processor ids restart per document.
@@ -602,13 +621,7 @@ impl ProcessorGraphics {
             self.selected_clip = None;
         }
 
-        let Some((start_time, end_time, sample_rate)) = document.clips.get(&clip_id).map(|clip| {
-            (
-                clip.descriptor.time(clip.chunks.start_index() as f64),
-                clip.descriptor.time(clip.chunks.end_index() as f64),
-                clip.descriptor.sample_rate,
-            )
-        }) else {
+        let Some(clip) = document.clips.get(&clip_id) else {
             return ProcessorOverlayOutput {
                 changed: false,
                 edits: Vec::new(),
@@ -617,6 +630,9 @@ impl ProcessorGraphics {
                 bands: Vec::new(),
             };
         };
+        let start_time = clip.descriptor.time(clip.chunks.start_index() as f64);
+        let end_time = clip.descriptor.time(clip.chunks.end_index() as f64);
+        let sample_rate = clip.descriptor.sample_rate;
 
         let mut edits = Vec::new();
         let mut band_clicked = false;
@@ -628,10 +644,11 @@ impl ProcessorGraphics {
         let selected_clip = &mut self.selected_clip;
         for (processor_id, parameters) in &document.processors {
             // Associated processors overlay only the clip they are bound to.
-            if !parameters.enabled || !parameters.processes_clip(clip_id) {
+            if !parameters.enabled || !parameters.processes_clip(clip_id, clip) {
                 continue;
             }
             let mut updated = parameters.clone();
+            let display_title = parameters.display_title();
             let (frequency, bandwidth) = parameters.specific_parameters.band_center_bandwidth();
             let (time_start, time_end) = (start_time.min(end_time), start_time.max(end_time));
             let half_bandwidth = 0.5 * bandwidth;
@@ -658,7 +675,7 @@ impl ProcessorGraphics {
                     *processor_id,
                     clip_id,
                     document_epoch,
-                    &parameters.name,
+                    &display_title,
                     &mut updated.specific_parameters,
                     clip_name_bar,
                     band_drag,
@@ -687,7 +704,7 @@ impl ProcessorGraphics {
                     && entry.instance_id == instance_id
                 {
                     let mut processor_region_menu = |ui: &mut egui::Ui, frequency: Option<f64>| {
-                        region_menu(ui, clip_id, band_region, frequency);
+                        region_menu(ui, clip_id, band_region, frequency, *processor_id);
                     };
                     entry.ui.draw_clip(
                         history,
@@ -990,11 +1007,7 @@ fn draw_processor_band(
         };
         figure_painter.rect_filled(header_rect, 0.0, header_fill);
 
-        let label = format!(
-            "{name}  {}  {}",
-            format_freq_compact(drawn.frequency),
-            format_freq_compact(drawn.bandwidth)
-        );
+        let label = name.to_string();
         let padding = 4.0;
         let label_left = header_rect.left() + padding;
         let label_right = (header_rect.right() - padding).max(label_left);
@@ -1115,8 +1128,6 @@ fn clip_association_ui(
                     }
                 });
             }
-            // A clip outside the target band is valid: the processor runs
-            // with zero-padded FFT bins rather than being marked as an error.
             Some(_) => {}
         },
         None => {}
@@ -1270,20 +1281,22 @@ mod tests {
             (SpecificProcessorParameters::available_types()[0].1)(),
             None,
         );
-        let name = core
+        let parameters = core
             .document
             .document
             .processors
             .get(&processor_id)
-            .unwrap()
-            .name
-            .clone();
+            .unwrap();
+        let display_title = parameters.display_title();
+        let name = parameters.name.clone();
+        assert!(name.is_empty(), "new processors have no explicit title");
         let mut graphics = ProcessorGraphics::new();
         let ctx = egui::Context::default();
 
         let (output, changed) = run_frame(&ctx, &mut core, &mut graphics, Vec::new());
         assert!(!changed);
-        let heading_pos = text_center(&output, &name).expect("the real processor heading is drawn");
+        let heading_pos =
+            text_center(&output, &display_title).expect("the real processor heading is drawn");
 
         // Clicking the heading starts an inline rename, then Enter accepts it
         // without changing the text, so no document edit is emitted.
