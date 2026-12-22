@@ -100,6 +100,15 @@ pub enum ClipboardAction {
     Paste,
 }
 
+/// Predicted document-space bounds of a new clip produced by a conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConvertGhost {
+    pub time_start: f64,
+    pub time_end: f64,
+    pub frequency_low: f64,
+    pub frequency_high: f64,
+}
+
 /// Side effects the canvas asks its host to apply after the frame. Keeping
 /// them in one value lets the canvas add more without widening its argument
 /// list.
@@ -115,6 +124,9 @@ pub struct CanvasOutput {
     pub open_clip_settings: Option<ClipId>,
     /// A context menu asked the host to cut, copy, or paste clips.
     pub clipboard_action: Option<ClipboardAction>,
+    /// Bounds to copy instead of the selected clip or its persisted region
+    /// (for example a processor band region).
+    pub copy_region: Option<ConvertPrefill>,
     /// The user asked to open the clip conversion dialog with these bounds.
     pub open_convert: Option<ConvertPrefill>,
     /// The user asked to open an in-place clip edit dialog (Zero or Noise)
@@ -125,6 +137,8 @@ pub struct CanvasOutput {
     pub committed_region: Option<ConvertPrefill>,
     /// Selection-region bounds changed by dragging a boundary on the canvas.
     pub convert_region_updates: Vec<ConvertPrefill>,
+    /// Clips whose persistent selection region was cleared by clicking them.
+    pub cleared_regions: Vec<ClipId>,
     /// Figure size in pixels, used by the core to resolve viewport center and
     /// span in document units.
     pub figure_size: egui::Vec2,
@@ -602,6 +616,46 @@ fn convert_region_rect(
 ) -> Option<egui::Rect> {
     let (time_start, time_end, frequency_low, frequency_high) =
         convert_region_bounds(region, document)?;
+    convert_bounds_rect(
+        time_start,
+        time_end,
+        frequency_low,
+        frequency_high,
+        viewport,
+        figure_rect,
+    )
+}
+
+fn convert_ghost_rect(
+    ghost: &ConvertGhost,
+    viewport: &Viewport,
+    figure_rect: egui::Rect,
+) -> Option<egui::Rect> {
+    convert_bounds_rect(
+        ghost.time_start,
+        ghost.time_end,
+        ghost.frequency_low,
+        ghost.frequency_high,
+        viewport,
+        figure_rect,
+    )
+}
+
+fn convert_bounds_rect(
+    time_start: f64,
+    time_end: f64,
+    frequency_low: f64,
+    frequency_high: f64,
+    viewport: &Viewport,
+    figure_rect: egui::Rect,
+) -> Option<egui::Rect> {
+    if !time_start.is_finite()
+        || !time_end.is_finite()
+        || !frequency_low.is_finite()
+        || !frequency_high.is_finite()
+    {
+        return None;
+    }
     let (t0, t1) = (time_start.min(time_end), time_start.max(time_end));
     let (f0, f1) = (
         frequency_low.min(frequency_high),
@@ -833,6 +887,47 @@ fn paint_box_overlay(
         painter.vline(rect.left(), rect.top()..=rect.bottom(), stroke);
         painter.vline(rect.right(), rect.top()..=rect.bottom(), stroke);
     }
+}
+
+/// Dashed rectangle used for the ghost preview of a converted clip.
+fn paint_ghost_outline(painter: &egui::Painter, rect: egui::Rect) {
+    painter.rect_filled(
+        rect,
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(255, 215, 120, 24),
+    );
+    let stroke = egui::Stroke::new(
+        1.5,
+        egui::Color32::from_rgba_unmultiplied(255, 215, 120, 190),
+    );
+    let paint_dashed = |start: egui::Pos2, end: egui::Pos2| {
+        let delta = end - start;
+        let length = delta.length();
+        if length <= f32::EPSILON {
+            return;
+        }
+        let direction = delta / length;
+        let mut position = 0.0;
+        while position < length {
+            let segment_end = (position + 6.0).min(length);
+            painter.line_segment(
+                [
+                    start + direction * position,
+                    start + direction * segment_end,
+                ],
+                stroke,
+            );
+            position += 10.0;
+        }
+    };
+    let top_left = rect.left_top();
+    let top_right = rect.right_top();
+    let bottom_left = rect.left_bottom();
+    let bottom_right = rect.right_bottom();
+    paint_dashed(top_left, top_right);
+    paint_dashed(bottom_left, bottom_right);
+    paint_dashed(top_left, bottom_left);
+    paint_dashed(top_right, bottom_right);
 }
 
 /// Convert a within-clip box drag into conversion dialog bounds. A drag
@@ -1268,6 +1363,13 @@ enum ClipSecondaryClick {
     NameBar,
 }
 
+/// Which content a clip context menu targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipContextTarget {
+    Clip,
+    Region,
+}
+
 fn clip_secondary_click(body: bool, name_bar: Option<bool>) -> ClipSecondaryClick {
     if body {
         ClipSecondaryClick::Body
@@ -1290,24 +1392,31 @@ fn clip_context_menu(
     open_convert: &mut Option<ConvertPrefill>,
     open_clip_edit: &mut Option<(ClipEditKind, ConvertPrefill)>,
     region: Option<ConvertPrefill>,
-    clipboard_has_clips: bool,
+    copy_region_override: Option<ConvertPrefill>,
     clipboard_action: &mut Option<ClipboardAction>,
+    copy_region: &mut Option<ConvertPrefill>,
     continuous_start_time: Option<f64>,
+    target: ClipContextTarget,
 ) {
-    if ui.button("Cut").clicked() {
-        *clipboard_action = Some(ClipboardAction::Cut);
-        ui.close();
-    }
-    if ui.button("Copy").clicked() {
-        *clipboard_action = Some(ClipboardAction::Copy);
-        ui.close();
-    }
-    if ui
-        .add_enabled(clipboard_has_clips, egui::Button::new("Paste"))
-        .clicked()
-    {
-        *clipboard_action = Some(ClipboardAction::Paste);
-        ui.close();
+    match target {
+        ClipContextTarget::Clip => {
+            if ui.button("Cut clip").clicked() {
+                *clipboard_action = Some(ClipboardAction::Cut);
+                ui.close();
+            }
+            if ui.button("Copy clip").clicked() {
+                *clipboard_action = Some(ClipboardAction::Copy);
+                *copy_region = None;
+                ui.close();
+            }
+        }
+        ClipContextTarget::Region => {
+            if ui.button("Copy region").clicked() {
+                *clipboard_action = Some(ClipboardAction::Copy);
+                *copy_region = copy_region_override;
+                ui.close();
+            }
+        }
     }
     ui.separator();
     let prefill = region.unwrap_or(ConvertPrefill {
@@ -1549,16 +1658,19 @@ pub fn ui(
     clipboard_has_clips: bool,
     continuous_start_time: Option<f64>,
     convert_regions: &[ConvertPrefill],
+    convert_ghosts: &[ConvertGhost],
 ) -> CanvasOutput {
     let mut document_edits = Vec::new();
     let mut hardware_edits = Vec::new();
     let mut delete_selected_clips = false;
     let mut open_clip_settings: Option<ClipId> = None;
     let mut clipboard_action = None;
+    let mut copy_region: Option<ConvertPrefill> = None;
     let mut open_convert: Option<ConvertPrefill> = None;
     let mut open_clip_edit: Option<(ClipEditKind, ConvertPrefill)> = None;
     let mut committed_region: Option<ConvertPrefill> = None;
     let mut convert_region_updates: Vec<ConvertPrefill> = Vec::new();
+    let mut cleared_regions: Vec<ClipId> = Vec::new();
     let mut convert_regions: Vec<ConvertPrefill> = convert_regions.to_vec();
     let mut box_overlay: Option<BoxOverlay> = None;
     let highest_freq = bands_info.highest_freq;
@@ -2299,6 +2411,7 @@ pub fn ui(
     // context menus. Both capture it with the same canvas-to-frequency
     // conversion before their menu opens.
     let channel_menu_frequency_id = ui.scope_id().with("channel_menu_frequency");
+    let processor_menu_time_id = ui.scope_id().with("processor_region_menu_time");
 
     // Get clip drag state from egui memory. A drag that started before the
     // document was replaced is discarded: clip ids restart per document, so it
@@ -2393,62 +2506,120 @@ pub fn ui(
             // before the clip's own drag starts below, so a press on a band
             // handle owns the drag instead of moving the clip.
             let mut focus_response = response.clone();
-            let overlay = processor_graphics.draw_clip(
-                ui,
-                &figure_painter,
-                figure_rect,
-                viewport,
-                dt,
-                clip_id,
-                &mut focus_response,
-                Some(clip_name_bar_rect),
-                &document.document,
-                analysis,
-                document_epoch,
-            );
+            let overlay = {
+                let mut region_menu =
+                    |ui: &mut egui::Ui,
+                     menu_clip_id: ClipId,
+                     copy_region_prefill: ConvertPrefill,
+                     frequency: Option<f64>| {
+                        let frequency = frequency.or_else(|| {
+                            ui.ctx()
+                                .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id))
+                        });
+                        let persisted_region = convert_regions
+                            .iter()
+                            .find(|region| region.clip_id == menu_clip_id)
+                            .copied();
+                        clip_context_menu(
+                            ui,
+                            menu_clip_id,
+                            channels,
+                            frequency,
+                            &mut document_edits,
+                            &mut open_clip_settings,
+                            &mut open_convert,
+                            &mut open_clip_edit,
+                            persisted_region,
+                            Some(copy_region_prefill),
+                            &mut clipboard_action,
+                            &mut copy_region,
+                            continuous_start_time,
+                            ClipContextTarget::Region,
+                        );
+                    };
+                processor_graphics.draw_clip(
+                    ui,
+                    &figure_painter,
+                    figure_rect,
+                    viewport,
+                    dt,
+                    clip_id,
+                    &mut focus_response,
+                    Some(clip_name_bar_rect),
+                    &document.document,
+                    analysis,
+                    document_epoch,
+                    &mut region_menu,
+                )
+            };
             document_edits.extend(overlay.edits);
             processor_band_clicked |= overlay.band_clicked;
-            for band_body in &overlay.band_body_responses {
-                // The band body senses clicks so it can be selected; keep the
-                // clip's secondary-click selection and context menu working
-                // over it.
-                if band_body.secondary_clicked() {
-                    document_graphics.bring_to_top(clip_id);
-                    if !document_graphics.selected.contains(&clip_id) {
-                        document_graphics.selected.clear();
-                        document_graphics.selected.insert(clip_id);
-                    }
-                    if let Some(pos) = band_body.interact_pointer_pos() {
-                        let frequency = viewport.canvas_y(pos.y - figure_rect.top());
-                        if frequency.is_finite() {
-                            ui.ctx().memory_mut(|m| {
-                                m.data.insert_temp(channel_menu_frequency_id, frequency)
-                            });
+            for band in &overlay.bands {
+                // Both the band body and its header share secondary-click
+                // selection and the clip context menu; Copy copies the band
+                // region.
+                for band_response in
+                    std::iter::once(&band.body_response).chain(band.header_response.iter())
+                {
+                    if band_response.secondary_clicked() {
+                        document_graphics.bring_to_top(clip_id);
+                        if !document_graphics.selected.contains(&clip_id) {
+                            document_graphics.selected.clear();
+                            document_graphics.selected.insert(clip_id);
+                        }
+                        if let Some(pos) = band_response.interact_pointer_pos() {
+                            let frequency = viewport.canvas_y(pos.y - figure_rect.top());
+                            if frequency.is_finite() {
+                                ui.ctx().memory_mut(|m| {
+                                    m.data.insert_temp(channel_menu_frequency_id, frequency)
+                                });
+                            }
+                            let time = viewport.canvas_x(pos.x - figure_rect.left());
+                            if time.is_finite() {
+                                ui.ctx().memory_mut(|m| {
+                                    m.data.insert_temp(processor_menu_time_id, time)
+                                });
+                            }
                         }
                     }
+                    let band_processor_id = band.processor_id;
+                    let band_region = band.region;
+                    band_response.context_menu(|ui| {
+                        let frequency = ui
+                            .ctx()
+                            .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+                        clip_context_menu(
+                            ui,
+                            clip_id,
+                            channels,
+                            frequency,
+                            &mut document_edits,
+                            &mut open_clip_settings,
+                            &mut open_convert,
+                            &mut open_clip_edit,
+                            convert_regions
+                                .iter()
+                                .find(|region| region.clip_id == clip_id)
+                                .copied(),
+                            Some(band_region),
+                            &mut clipboard_action,
+                            &mut copy_region,
+                            continuous_start_time,
+                            ClipContextTarget::Region,
+                        );
+                        ui.separator();
+                        let time = ui
+                            .ctx()
+                            .memory(|m| m.data.get_temp::<f64>(processor_menu_time_id));
+                        processor_graphics.draw_region_export_menu_items(
+                            ui,
+                            analysis,
+                            band_processor_id,
+                            clip_id,
+                            time,
+                        );
+                    });
                 }
-                band_body.context_menu(|ui| {
-                    let frequency = ui
-                        .ctx()
-                        .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
-                    clip_context_menu(
-                        ui,
-                        clip_id,
-                        channels,
-                        frequency,
-                        &mut document_edits,
-                        &mut open_clip_settings,
-                        &mut open_convert,
-                        &mut open_clip_edit,
-                        convert_regions
-                            .iter()
-                            .find(|region| region.clip_id == clip_id)
-                            .copied(),
-                        clipboard_has_clips,
-                        &mut clipboard_action,
-                        continuous_start_time,
-                    );
-                });
             }
 
             // Handle hover. The head bar is its own widget above the body, so
@@ -2495,6 +2666,19 @@ pub fn ui(
                     document_graphics.selected.clear();
                     document_graphics.selected.insert(clip_id);
                 }
+                if convert_regions
+                    .iter()
+                    .any(|region| region.clip_id == clip_id)
+                {
+                    convert_regions.retain(|region| region.clip_id != clip_id);
+                    cleared_regions.push(clip_id);
+                    ui.ctx().memory_mut(|m| {
+                        m.data.insert_temp(
+                            ui.scope_id().with("clip_context_target"),
+                            ClipContextTarget::Clip,
+                        );
+                    });
+                }
             }
 
             // Right-clicking a clip selects it like a regular click, so the
@@ -2510,6 +2694,7 @@ pub fn ui(
                     .as_ref()
                     .map(|response| response.secondary_clicked()),
             );
+            let clip_context_target_id = ui.scope_id().with("clip_context_target");
             if !drag_popup_consumed_pointer && secondary_click != ClipSecondaryClick::None {
                 document_graphics.bring_to_top(clip_id);
                 if !document_graphics.selected.contains(&clip_id) {
@@ -2523,6 +2708,31 @@ pub fn ui(
                         .and_then(|response| response.interact_pointer_pos()),
                     ClipSecondaryClick::None => None,
                 };
+                let clip_region = convert_regions
+                    .iter()
+                    .find(|region| region.clip_id == clip_id)
+                    .copied();
+                let inside_region =
+                    click_position
+                        .zip(clip_region)
+                        .is_some_and(|(position, region)| {
+                            convert_region_rect(&region, document, viewport, figure_rect)
+                                .is_some_and(|rect| rect.contains(position))
+                        });
+                if clip_region.is_some() && !inside_region {
+                    convert_regions.retain(|region| region.clip_id != clip_id);
+                    if !cleared_regions.contains(&clip_id) {
+                        cleared_regions.push(clip_id);
+                    }
+                }
+                let target = if inside_region {
+                    ClipContextTarget::Region
+                } else {
+                    ClipContextTarget::Clip
+                };
+                ui.ctx().memory_mut(|m| {
+                    m.data.insert_temp(clip_context_target_id, target);
+                });
                 if let Some(pos) = click_position {
                     let frequency = viewport.canvas_y(pos.y - figure_rect.top());
                     if frequency.is_finite() {
@@ -2536,6 +2746,17 @@ pub fn ui(
                 let frequency = ui
                     .ctx()
                     .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+                let persisted_region = convert_regions
+                    .iter()
+                    .find(|region| region.clip_id == clip_id)
+                    .copied();
+                let target = if persisted_region.is_none() {
+                    ClipContextTarget::Clip
+                } else {
+                    ui.ctx()
+                        .memory(|m| m.data.get_temp::<ClipContextTarget>(clip_context_target_id))
+                        .unwrap_or(ClipContextTarget::Clip)
+                };
                 clip_context_menu(
                     ui,
                     clip_id,
@@ -2545,13 +2766,16 @@ pub fn ui(
                     &mut open_clip_settings,
                     &mut open_convert,
                     &mut open_clip_edit,
-                    convert_regions
-                        .iter()
-                        .find(|region| region.clip_id == clip_id)
-                        .copied(),
-                    clipboard_has_clips,
+                    persisted_region,
+                    if target == ClipContextTarget::Region {
+                        persisted_region
+                    } else {
+                        None
+                    },
                     &mut clipboard_action,
+                    &mut copy_region,
                     continuous_start_time,
+                    target,
                 );
             });
             if let Some(head_bar_response) = &head_bar_response {
@@ -2559,6 +2783,19 @@ pub fn ui(
                     let frequency = ui
                         .ctx()
                         .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+                    let persisted_region = convert_regions
+                        .iter()
+                        .find(|region| region.clip_id == clip_id)
+                        .copied();
+                    let target = if persisted_region.is_none() {
+                        ClipContextTarget::Clip
+                    } else {
+                        ui.ctx()
+                            .memory(|m| {
+                                m.data.get_temp::<ClipContextTarget>(clip_context_target_id)
+                            })
+                            .unwrap_or(ClipContextTarget::Clip)
+                    };
                     clip_context_menu(
                         ui,
                         clip_id,
@@ -2568,13 +2805,16 @@ pub fn ui(
                         &mut open_clip_settings,
                         &mut open_convert,
                         &mut open_clip_edit,
-                        convert_regions
-                            .iter()
-                            .find(|region| region.clip_id == clip_id)
-                            .copied(),
-                        clipboard_has_clips,
+                        persisted_region,
+                        if target == ClipContextTarget::Region {
+                            persisted_region
+                        } else {
+                            None
+                        },
                         &mut clipboard_action,
+                        &mut copy_region,
                         continuous_start_time,
+                        target,
                     );
                 });
             }
@@ -2625,6 +2865,10 @@ pub fn ui(
                 && response.drag_started_by(egui::PointerButton::Primary)
             {
                 if let Some(press_pos) = ui.input(|i| i.pointer.press_origin()) {
+                    ui_response.request_focus();
+                    document_graphics.bring_to_top(clip_id);
+                    document_graphics.selected.clear();
+                    document_graphics.selected.insert(clip_id);
                     clip_box_state = Some(ClipBoxSelectState {
                         document_epoch,
                         clip_id,
@@ -2884,6 +3128,7 @@ pub fn ui(
             convert_regions[region_index].clip_id,
         ));
         let mut changed = false;
+        let region_prefill = convert_regions[region_index];
         for handle in ConvertRegionHandle::ALL {
             let Some(rect) = handle.rect(&geometry, figure_rect) else {
                 continue;
@@ -2895,6 +3140,53 @@ pub fn ui(
             );
             if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
                 ui.ctx().set_cursor_icon(handle.cursor());
+            }
+            if response.secondary_clicked() && !drag_popup_consumed_pointer {
+                ui_response.request_focus();
+                document_graphics.bring_to_top(region_prefill.clip_id);
+                if !document_graphics.selected.contains(&region_prefill.clip_id) {
+                    document_graphics.selected.clear();
+                    document_graphics.selected.insert(region_prefill.clip_id);
+                }
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let frequency = viewport.canvas_y(pos.y - figure_rect.top());
+                    if frequency.is_finite() {
+                        ui.ctx().memory_mut(|m| {
+                            m.data.insert_temp(channel_menu_frequency_id, frequency)
+                        });
+                    }
+                }
+            }
+            response.context_menu(|ui| {
+                let frequency = ui
+                    .ctx()
+                    .memory(|m| m.data.get_temp::<f64>(channel_menu_frequency_id));
+                clip_context_menu(
+                    ui,
+                    region_prefill.clip_id,
+                    channels,
+                    frequency,
+                    &mut document_edits,
+                    &mut open_clip_settings,
+                    &mut open_convert,
+                    &mut open_clip_edit,
+                    Some(region_prefill),
+                    Some(region_prefill),
+                    &mut clipboard_action,
+                    &mut copy_region,
+                    continuous_start_time,
+                    ClipContextTarget::Region,
+                );
+            });
+            if response.drag_started_by(egui::PointerButton::Primary)
+                || response.clicked_by(egui::PointerButton::Primary)
+            {
+                ui_response.request_focus();
+                document_graphics.bring_to_top(convert_regions[region_index].clip_id);
+                document_graphics.selected.clear();
+                document_graphics
+                    .selected
+                    .insert(convert_regions[region_index].clip_id);
             }
             if response.dragged_by(egui::PointerButton::Primary)
                 && let Some(pointer) = response
@@ -2993,6 +3285,11 @@ pub fn ui(
     for region in &convert_regions {
         if let Some(rect) = convert_region_rect(region, document, viewport, figure_rect) {
             paint_box_overlay(&overlay_painter, rect, true, true);
+        }
+    }
+    for ghost in convert_ghosts {
+        if let Some(rect) = convert_ghost_rect(ghost, viewport, figure_rect) {
+            paint_ghost_outline(&overlay_painter, rect);
         }
     }
 
@@ -3149,10 +3446,12 @@ pub fn ui(
         delete_selected_clips,
         open_clip_settings,
         clipboard_action,
+        copy_region,
         open_convert,
         open_clip_edit,
         committed_region,
         convert_region_updates,
+        cleared_regions,
         figure_size,
     }
 }

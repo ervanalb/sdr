@@ -3,12 +3,14 @@
 use eframe::egui;
 use sdr::band_info::BandsInfo;
 use sdr::channel_plan::ChannelPlanCatalog;
-use sdr::clip_convert::{ClipEditKind, ConvertOutputFormat, ConvertPrefill, plan_conversion};
+use sdr::clip_convert::{
+    ClipEditKind, ConvertOutputFormat, ConvertPrefill, ConvertRequest, plan_conversion,
+};
 use sdr::core::{
     AppMode, Core, CoreCommand, CoreHandle, CoreJob, DocumentEditIntent, HardwareEditIntent,
     HardwareStreamPatch, PendingLoopAction, PlaybackAction, PlaybackState, drain_commands,
 };
-use sdr::document::ClipId;
+use sdr::document::{Clip, ClipId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{Hardware, IqSampleFormat, effective_full_scale};
 use sdr::preferences::PreferencesStore;
@@ -22,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
-use sdr::ui::canvas::ClipboardAction;
+use sdr::ui::canvas::{ClipboardAction, ConvertGhost};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConvertDatatype {
@@ -65,11 +67,22 @@ struct ConvertDialogState {
     time_end: f64,
     frequency_low: f64,
     frequency_high: f64,
+    delta_t: f64,
     stft_size: usize,
     datatype: ConvertDatatype,
     full_scale: f64,
     keep_original: bool,
+    /// Detached source clip (for example a clipboard region) instead of the
+    /// live document clip named by `clip_id`.
+    source_clip: Option<Arc<Clip>>,
     error: Option<String>,
+}
+
+/// Request to open a conversion dialog, optionally for a clipboard region.
+struct ConvertDialogOpen {
+    prefill: ConvertPrefill,
+    delta_t: f64,
+    source_clip: Option<Arc<Clip>>,
 }
 
 struct ClipEditDialogState {
@@ -755,24 +768,40 @@ impl SdrApp {
         }
     }
 
-    fn open_convert_dialog(&mut self, prefill: ConvertPrefill) {
-        let Some(clip) = self.core.document.document.clips.get(&prefill.clip_id) else {
+    fn open_convert_dialog(&mut self, request: ConvertDialogOpen) {
+        let ConvertDialogOpen {
+            prefill,
+            delta_t,
+            source_clip,
+        } = request;
+        let clip = source_clip.clone().or_else(|| {
+            self.core
+                .document
+                .document
+                .clips
+                .get(&prefill.clip_id)
+                .cloned()
+        });
+        let Some(clip) = clip else {
             return;
         };
         let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
-            clip_time_frequency_bounds(clip);
+            clip_time_frequency_bounds(&clip);
         let stft_size = clip.descriptor.fft_size.max(4);
         let time_start = prefill.time_start.unwrap_or(clip_time_start);
         let time_end = prefill.time_end.unwrap_or(clip_time_end);
         let frequency_low = prefill.frequency_low.unwrap_or(clip_freq_min);
         let frequency_high = prefill.frequency_high.unwrap_or(clip_freq_max);
-        self.store_region_bounds(
-            prefill.clip_id,
-            time_start,
-            time_end,
-            frequency_low,
-            frequency_high,
-        );
+        let delta_t = if delta_t.is_finite() { delta_t } else { 0.0 };
+        if source_clip.is_none() {
+            self.store_region_bounds(
+                prefill.clip_id,
+                time_start,
+                time_end,
+                frequency_low,
+                frequency_high,
+            );
+        }
         self.convert_dialogs.insert(
             prefill.clip_id,
             ConvertDialogState {
@@ -781,10 +810,12 @@ impl SdrApp {
                 time_end,
                 frequency_low,
                 frequency_high,
+                delta_t,
                 stft_size,
                 datatype: ConvertDatatype::F32,
                 full_scale: 32768.0,
                 keep_original: true,
+                source_clip,
                 error: None,
             },
         );
@@ -837,14 +868,14 @@ impl SdrApp {
             let Some(mut dialog) = self.convert_dialogs.remove(&clip_id) else {
                 continue;
             };
-            let Some(clip) = self
-                .core
-                .document
-                .document
-                .clips
-                .get(&dialog.clip_id)
-                .cloned()
-            else {
+            let Some(clip) = dialog.source_clip.clone().or_else(|| {
+                self.core
+                    .document
+                    .document
+                    .clips
+                    .get(&dialog.clip_id)
+                    .cloned()
+            }) else {
                 continue;
             };
             let clip_name = clip.descriptor.name.clone();
@@ -907,6 +938,14 @@ impl SdrApp {
                             clip_freq_max,
                         ));
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Delta-T:");
+                        ui.add(sdr::ui::duration_delta_drag_value(&mut dialog.delta_t))
+                            .on_hover_text(
+                                "Time offset applied to the new clip's placement; positive \
+                                 shifts it later.",
+                            );
+                    });
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("STFT size:");
@@ -940,6 +979,7 @@ impl SdrApp {
                         frequency_high: Some(dialog.frequency_high),
                         fft_size: dialog.stft_size,
                         output_format: dialog.datatype.output_format(dialog.full_scale),
+                        delta_t: dialog.delta_t,
                     };
                     let plan = plan_conversion(clip.as_ref(), &request).ok();
                     let full_scale = dialog.full_scale;
@@ -1019,13 +1059,14 @@ impl SdrApp {
                         }
                     });
                 });
-            if original_bounds
-                != (
-                    dialog.time_start,
-                    dialog.time_end,
-                    dialog.frequency_low,
-                    dialog.frequency_high,
-                )
+            if dialog.source_clip.is_none()
+                && original_bounds
+                    != (
+                        dialog.time_start,
+                        dialog.time_end,
+                        dialog.frequency_low,
+                        dialog.frequency_high,
+                    )
             {
                 self.store_region_bounds(
                     dialog.clip_id,
@@ -1047,6 +1088,11 @@ impl SdrApp {
                 self.convert_dialogs.insert(clip_id, dialog);
                 continue;
             }
+            if !dialog.delta_t.is_finite() {
+                dialog.error = Some("Delta-T must be a finite number.".to_string());
+                self.convert_dialogs.insert(clip_id, dialog);
+                continue;
+            }
             let output_format = dialog.datatype.output_format(dialog.full_scale);
             let command = CoreCommand::DocumentConvertClip {
                 clip_id: dialog.clip_id,
@@ -1061,6 +1107,8 @@ impl SdrApp {
                     _ => None,
                 },
                 keep_original: dialog.keep_original,
+                delta_t: Some(dialog.delta_t),
+                source_clip: dialog.source_clip.clone(),
                 generation: None,
             };
             match self.core.execute(command) {
@@ -1361,16 +1409,145 @@ enum EditMenuAction {
     Paste,
 }
 
+/// Find the persisted selection region of a selected clip, if any.
+fn selected_clip_region(core: &Core, selected: &BTreeSet<ClipId>) -> Option<ConvertPrefill> {
+    selected.iter().find_map(|clip_id| {
+        let region = core.clip_regions.get(clip_id)?;
+        core.document
+            .document
+            .clips
+            .contains_key(&region.clip_id)
+            .then_some(*region)
+    })
+}
+
+/// Time offset that places the converted region's snapped start at the
+/// playhead for a specific source clip snapshot.
+fn clip_region_delta_to_playhead(playhead: f64, clip: &Clip, region: ConvertPrefill) -> f64 {
+    let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
+        clip_time_frequency_bounds(clip);
+    let time_start = region.time_start.unwrap_or(clip_time_start);
+    let time_end = region.time_end.unwrap_or(clip_time_end);
+    let frequency_low = region.frequency_low.unwrap_or(clip_freq_min);
+    let frequency_high = region.frequency_high.unwrap_or(clip_freq_max);
+    let request = ConvertRequest {
+        time_start: Some(time_start),
+        time_end: Some(time_end),
+        frequency_low: Some(frequency_low),
+        frequency_high: Some(frequency_high),
+        fft_size: clip.descriptor.fft_size.max(4),
+        output_format: ConvertOutputFormat::F32,
+        delta_t: 0.0,
+    };
+    let natural_start = plan_conversion(clip, &request)
+        .map(|plan| plan.output_time_range().0)
+        .unwrap_or(time_start);
+    let delta_t = playhead - natural_start;
+    if delta_t.is_finite() { delta_t } else { 0.0 }
+}
+
+/// Put a selection region on the clipboard by reference without mutating the
+/// document.
+fn store_region_clipboard(core: &mut Core, region: ConvertPrefill, ctx: &egui::Context) -> bool {
+    let Some(clip) = core.document.document.clips.get(&region.clip_id).cloned() else {
+        return false;
+    };
+    core.clipboard.copy_region(region, clip);
+    if let Some(text) = core.clipboard.text() {
+        ctx.copy_text(text.to_string());
+    }
+    true
+}
+
+/// Copy a selection region by reference and remove its source clip.
+fn cut_region_to_clipboard(
+    core: &mut Core,
+    document_graphics: &mut DocumentGraphics,
+    region: ConvertPrefill,
+    ctx: &egui::Context,
+) -> bool {
+    if core.document.active_clips.contains(&region.clip_id) {
+        log::warn!("cannot cut a region from a clip that is still recording");
+        return false;
+    }
+    if !store_region_clipboard(core, region, ctx) {
+        return false;
+    }
+    let mut selection = BTreeSet::from([region.clip_id]);
+    let changed = core.delete_selected_clips(&mut selection);
+    core.clear_clip_region(region.clip_id);
+    document_graphics.selected.remove(&region.clip_id);
+    changed
+}
+
+/// Build the convert-dialog request that pastes a clipboard region at the
+/// playhead.
+fn clipboard_region_paste_request(
+    core: &Core,
+    document_graphics: &DocumentGraphics,
+) -> Option<ConvertDialogOpen> {
+    if let Some(region) = core.clipboard.region() {
+        let delta_t = clip_region_delta_to_playhead(core.playhead, &region.clip, region.prefill);
+        return Some(ConvertDialogOpen {
+            prefill: region.prefill,
+            delta_t,
+            source_clip: Some(Arc::clone(&region.clip)),
+        });
+    }
+    let region = selected_clip_region(core, &document_graphics.selected)?;
+    let clip = core.document.document.clips.get(&region.clip_id)?;
+    let delta_t = clip_region_delta_to_playhead(core.playhead, clip, region);
+    Some(ConvertDialogOpen {
+        prefill: region,
+        delta_t,
+        source_clip: None,
+    })
+}
+
 /// Apply a clip clipboard action to the current document and selection.
-/// Returns whether the document changed. Copy is the only action that does not
-/// mutate the document; it writes the clipboard's text form to the system
+/// Returns whether the document changed and, when paste needs the convert
+/// dialog, the dialog request to open. With a clip selection region, copy and
+/// cut put the region on the clipboard by reference; paste opens the convert
+/// dialog for the clipboard region (or the selected region when none is on the
+/// clipboard). Copy also writes the clipboard's text form to the system
 /// clipboard for pasting into text fields.
 fn apply_clipboard_action(
     core: &mut Core,
     document_graphics: &mut DocumentGraphics,
     ctx: &egui::Context,
     action: ClipboardAction,
-) -> bool {
+    copy_region: Option<ConvertPrefill>,
+) -> (bool, Option<ConvertDialogOpen>) {
+    if action == ClipboardAction::Copy
+        && let Some(region) = copy_region
+    {
+        store_region_clipboard(core, region, ctx);
+        return (false, None);
+    }
+    if action == ClipboardAction::Paste {
+        if let Some(request) = clipboard_region_paste_request(core, document_graphics) {
+            return (false, Some(request));
+        }
+    }
+    if let Some(region) = selected_clip_region(core, &document_graphics.selected) {
+        match action {
+            ClipboardAction::Copy => {
+                store_region_clipboard(core, region, ctx);
+                return (false, None);
+            }
+            ClipboardAction::Cut => {
+                return (
+                    cut_region_to_clipboard(core, document_graphics, region, ctx),
+                    None,
+                );
+            }
+            ClipboardAction::Paste => {
+                if let Some(request) = clipboard_region_paste_request(core, document_graphics) {
+                    return (false, Some(request));
+                }
+            }
+        }
+    }
     match action {
         ClipboardAction::Copy => {
             let copied = core.copy_selected_clips(&document_graphics.selected);
@@ -1379,28 +1556,61 @@ fn apply_clipboard_action(
             {
                 ctx.copy_text(text.to_string());
             }
-            false
+            (false, None)
         }
         ClipboardAction::Cut => {
             let changed = core.cut_selection(&mut document_graphics.selected);
             if changed && let Some(text) = core.clipboard.text() {
                 ctx.copy_text(text.to_string());
             }
-            changed
+            (changed, None)
         }
         ClipboardAction::Paste => {
             let pasted = core.paste_at(core.playhead);
             if pasted.is_empty() {
-                false
+                (false, None)
             } else {
                 document_graphics.selected = pasted.iter().copied().collect();
                 for clip_id in pasted {
                     document_graphics.bring_to_top(clip_id);
                 }
-                true
+                (true, None)
             }
         }
     }
+}
+
+/// Document-space ghost bounds for every open conversion dialog.
+fn convert_dialog_ghosts(
+    core: &Core,
+    dialogs: &BTreeMap<ClipId, ConvertDialogState>,
+) -> Vec<ConvertGhost> {
+    dialogs
+        .values()
+        .filter_map(|dialog| {
+            let clip = dialog
+                .source_clip
+                .as_ref()
+                .or_else(|| core.document.document.clips.get(&dialog.clip_id))?;
+            let request = ConvertRequest {
+                time_start: Some(dialog.time_start),
+                time_end: Some(dialog.time_end),
+                frequency_low: Some(dialog.frequency_low),
+                frequency_high: Some(dialog.frequency_high),
+                fft_size: dialog.stft_size,
+                output_format: dialog.datatype.output_format(dialog.full_scale),
+                delta_t: dialog.delta_t,
+            };
+            let plan = plan_conversion(clip, &request).ok()?;
+            let (time_start, time_end) = plan.output_time_range();
+            Some(ConvertGhost {
+                time_start,
+                time_end,
+                frequency_low: plan.actual_low_frequency,
+                frequency_high: plan.actual_high_frequency,
+            })
+        })
+        .collect()
 }
 
 /// Drop selection/hover entries and processor selection that name objects no
@@ -1439,9 +1649,9 @@ fn handle_document_shortcuts(
     processor_graphics: &mut ProcessorGraphics,
     ctx: &egui::Context,
     text_focus: bool,
-) {
+) -> Option<ConvertDialogOpen> {
     if text_focus {
-        return;
+        return None;
     }
 
     let mut undo = false;
@@ -1483,30 +1693,46 @@ fn handle_document_shortcuts(
         if matches!(core.redo_document(), Ok(true)) {
             prune_document_ui_state(core, document_graphics, processor_graphics);
         }
-        return;
+        return None;
     }
     if undo {
         if matches!(core.undo_document(), Ok(true)) {
             prune_document_ui_state(core, document_graphics, processor_graphics);
         }
-        return;
+        return None;
     }
 
+    let mut pending_convert = None;
     if copy {
-        apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Copy);
+        let selected_processor_region = processor_graphics.selected_region(&core.document.document);
+        let (_, pending) = apply_clipboard_action(
+            core,
+            document_graphics,
+            ctx,
+            ClipboardAction::Copy,
+            selected_processor_region,
+        );
+        pending_convert = pending_convert.or(pending);
     }
     if cut {
-        apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Cut);
+        let (_, pending) =
+            apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Cut, None);
+        pending_convert = pending_convert.or(pending);
     }
     for text in pasted_texts {
-        if core.clipboard.matches_text(&text) {
-            apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Paste);
+        if core.clipboard.matches_text(&text)
+            || selected_clip_region(core, &document_graphics.selected).is_some()
+        {
+            let (_, pending) =
+                apply_clipboard_action(core, document_graphics, ctx, ClipboardAction::Paste, None);
+            pending_convert = pending_convert.or(pending);
         } else if !core.clipboard.is_empty() {
             // The system clipboard now holds unrelated text; the clip payload
             // is stale and must not be pasted over it.
             core.clipboard.clear();
         }
     }
+    pending_convert
 }
 
 /// Apply an Edit-menu action aimed at a focused text field by injecting the
@@ -1762,13 +1988,15 @@ impl eframe::App for SdrApp {
         // is focused do shortcuts target clips and the document.
         let text_focus_at_start = ctx.text_edit_focused();
         let focused_text_id = ctx.memory(|memory| memory.focused());
-        handle_document_shortcuts(
+        if let Some(request) = handle_document_shortcuts(
             &mut self.core,
             &mut self.document_graphics,
             &mut self.processor_graphics,
             &ctx,
             text_focus_at_start,
-        );
+        ) {
+            self.open_convert_dialog(request);
+        }
 
         let wgpu_render_state = frame.wgpu_render_state().unwrap();
 
@@ -1833,6 +2061,9 @@ impl eframe::App for SdrApp {
                             && !self.core.document.active_clips.contains(clip_id)
                     });
                     let has_clipboard = !self.core.clipboard.is_empty();
+                    let has_roi =
+                        selected_clip_region(&self.core, &self.document_graphics.selected)
+                            .is_some();
                     let (undo_enabled, redo_enabled, cut_enabled, copy_enabled, paste_enabled) =
                         if text_focus_at_start {
                             (true, true, true, true, true)
@@ -1842,7 +2073,7 @@ impl eframe::App for SdrApp {
                                 self.core.can_redo(),
                                 has_cuttable,
                                 has_selection,
-                                has_clipboard,
+                                has_clipboard || has_roi,
                             )
                         };
                     for (label, enabled, action) in [
@@ -1932,12 +2163,22 @@ impl eframe::App for SdrApp {
                             | EditMenuAction::Redo
                             | EditMenuAction::ClearUndoStack => unreachable!(),
                         };
-                        apply_clipboard_action(
+                        let copy_region = (clipboard_action == ClipboardAction::Copy)
+                            .then(|| {
+                                self.processor_graphics
+                                    .selected_region(&self.core.document.document)
+                            })
+                            .flatten();
+                        let (_, pending) = apply_clipboard_action(
                             &mut self.core,
                             &mut self.document_graphics,
                             &ctx,
                             clipboard_action,
+                            copy_region,
                         );
+                        if let Some(request) = pending {
+                            self.open_convert_dialog(request);
+                        }
                     }
                     EditMenuAction::ClearUndoStack => unreachable!(),
                 }
@@ -2343,7 +2584,7 @@ impl eframe::App for SdrApp {
             self.document_memory_status_ui(ui);
         });
 
-        let mut pending_convert = None;
+        let mut pending_convert: Option<ConvertDialogOpen> = None;
         let mut pending_clip_edit = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
@@ -2544,6 +2785,9 @@ impl eframe::App for SdrApp {
             } = self;
             let convert_regions: Vec<ConvertPrefill> =
                 core.clip_regions.values().copied().collect();
+            let convert_ghosts = convert_dialog_ghosts(core, convert_dialogs);
+            let clipboard_has_clips = !core.clipboard.is_empty()
+                || selected_clip_region(core, &document_graphics.selected).is_some();
             let canvas_output = {
                 let Core {
                     viewport,
@@ -2553,11 +2797,9 @@ impl eframe::App for SdrApp {
                     hardware_params,
                     document_epoch,
                     loop_enabled,
-                    clipboard,
                     ..
                 } = core;
                 let analysis = analysis.as_mut().expect("GUI core has analysis");
-                let clipboard_has_clips = !clipboard.is_empty();
                 let continuous_start_time = loop_enabled.then_some(*playhead);
                 sdr::ui::canvas::ui(
                     ui,
@@ -2578,6 +2820,7 @@ impl eframe::App for SdrApp {
                     clipboard_has_clips,
                     continuous_start_time,
                     &convert_regions,
+                    &convert_ghosts,
                 )
             };
             core.note_viewport_canvas_size(
@@ -2589,8 +2832,20 @@ impl eframe::App for SdrApp {
             if canvas_output.delete_selected_clips {
                 core.delete_selected_clips(&mut document_graphics.selected);
             }
+            for clip_id in &canvas_output.cleared_regions {
+                core.clear_clip_region(*clip_id);
+            }
             if let Some(action) = canvas_output.clipboard_action {
-                apply_clipboard_action(core, document_graphics, &ctx, action);
+                let copy_region = canvas_output.copy_region.or_else(|| {
+                    (action == ClipboardAction::Copy)
+                        .then(|| processor_graphics.selected_region(&core.document.document))
+                        .flatten()
+                });
+                let (_, pending) =
+                    apply_clipboard_action(core, document_graphics, &ctx, action, copy_region);
+                if let Some(pending) = pending {
+                    pending_convert = Some(pending);
+                }
             }
             if let Some(clip_id) = canvas_output.open_clip_settings {
                 clip_settings_windows
@@ -2666,15 +2921,19 @@ impl eframe::App for SdrApp {
                 }
             }
             if let Some(prefill) = canvas_output.open_convert {
-                pending_convert = Some(prefill);
+                pending_convert = Some(ConvertDialogOpen {
+                    prefill,
+                    delta_t: 0.0,
+                    source_clip: None,
+                });
             }
             if let Some(open) = canvas_output.open_clip_edit {
                 pending_clip_edit = Some(open);
             }
         });
 
-        if let Some(prefill) = pending_convert {
-            self.open_convert_dialog(prefill);
+        if let Some(request) = pending_convert {
+            self.open_convert_dialog(request);
         }
         if let Some((kind, prefill)) = pending_clip_edit {
             self.open_clip_edit_dialog(kind, prefill);
@@ -2828,6 +3087,7 @@ fn convert_dialog_json(dialog: &ConvertDialogState) -> serde_json::Value {
         "time_end": dialog.time_end,
         "frequency_low": dialog.frequency_low,
         "frequency_high": dialog.frequency_high,
+        "delta_t": dialog.delta_t,
         "stft_size": dialog.stft_size,
         "datatype": dialog.datatype.as_str(),
         "full_scale": dialog.full_scale,

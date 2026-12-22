@@ -25,7 +25,7 @@ use crate::analysis::{Analysis, AnalysisError};
 use crate::clip_convert::{ClipEditKind, ClipEditRequest, ConvertPrefill};
 use crate::clipboard::{self, ClipClipboard};
 use crate::document::{
-    ActiveDocument, ClipId, Document, GpuReceiveChunk, ProcessorId, RecordingId,
+    ActiveDocument, Clip, ClipId, Document, GpuReceiveChunk, ProcessorId, RecordingId,
     RecordingUpdateError,
 };
 use crate::hardware::{
@@ -308,7 +308,8 @@ pub enum CoreCommand {
         generation: Option<u64>,
     },
     /// Convert a clip through an STFT with selected time/frequency bounds,
-    /// creating a new clip and optionally deleting the original.
+    /// creating a new clip optionally offset in time and optionally deleting
+    /// the original.
     DocumentConvertClip {
         clip_id: ClipId,
         time_start: Option<f64>,
@@ -319,6 +320,10 @@ pub enum CoreCommand {
         output_format: Option<crate::clip_convert::ConvertOutputFormat>,
         full_scale: Option<f64>,
         keep_original: bool,
+        delta_t: Option<f64>,
+        /// Detached source snapshot (for example a clipboard region); when
+        /// absent the source is looked up in the document by `clip_id`.
+        source_clip: Option<Arc<Clip>>,
         generation: Option<u64>,
     },
     /// Replace a selected time/frequency region of a clip in place with zeros
@@ -1916,17 +1921,25 @@ impl Core {
                 output_format,
                 full_scale,
                 keep_original,
+                delta_t,
+                source_clip,
                 generation,
             } => {
                 self.check_generation(generation)?;
-                let clip = self
-                    .document
-                    .document
-                    .clips
-                    .get(&clip_id)
-                    .cloned()
-                    .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
-                if !keep_original && self.document.active_clips.contains(&clip_id) {
+                let clip = match source_clip {
+                    Some(clip) => clip,
+                    None => self
+                        .document
+                        .document
+                        .clips
+                        .get(&clip_id)
+                        .cloned()
+                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?,
+                };
+                if !keep_original
+                    && self.document.document.clips.contains_key(&clip_id)
+                    && self.document.active_clips.contains(&clip_id)
+                {
                     return Err(CoreError::invalid(format!(
                         "clip {clip_id} is still recording"
                     )));
@@ -1966,6 +1979,7 @@ impl Core {
                     frequency_high,
                     fft_size: stft_size.unwrap_or(clip.descriptor.fft_size),
                     output_format,
+                    delta_t: delta_t.unwrap_or(0.0),
                 };
                 let (mut converted, metadata) = crate::clip_convert::convert_clip(
                     analysis.device(),
@@ -1991,8 +2005,7 @@ impl Core {
                     .document
                     .insert_clip(std::sync::Arc::new(converted.clone()));
                 let mut deleted_original = false;
-                if !keep_original {
-                    self.document.document.clips.remove(&clip_id);
+                if !keep_original && self.document.document.clips.remove(&clip_id).is_some() {
                     self.document.document.remove_processors_for_missing_clips();
                     deleted_original = true;
                 }
@@ -2338,6 +2351,11 @@ impl Core {
         if self.document.document.clips.contains_key(&region.clip_id) {
             self.clip_regions.insert(region.clip_id, region);
         }
+    }
+
+    /// Clear a clip's persistent selection region.
+    pub fn clear_clip_region(&mut self, clip_id: ClipId) {
+        self.clip_regions.remove(&clip_id);
     }
 
     fn clip_regions_json(&self) -> Value {

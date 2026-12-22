@@ -1,5 +1,6 @@
 use crate::{
     analysis::Analysis,
+    clip_convert::ConvertPrefill,
     core::DocumentEditIntent,
     document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
     format::format_freq_compact,
@@ -83,9 +84,17 @@ pub struct ProcessorOverlayOutput {
     pub band_clicked: bool,
     /// Whether a processor band or its header is hovered or being dragged.
     pub band_hovered: bool,
-    /// Band body responses, one per drawn band, so the canvas can keep the
-    /// clip's context menu working over a band body.
-    pub band_body_responses: Vec<egui::Response>,
+    /// Drawn bands with their body and header responses and document-space
+    /// region bounds, so the canvas can attach context-menu behavior to both.
+    pub bands: Vec<ProcessorBandInteraction>,
+}
+
+/// Interaction handles and region bounds for one drawn processor band.
+pub struct ProcessorBandInteraction {
+    pub processor_id: ProcessorId,
+    pub region: ConvertPrefill,
+    pub body_response: egui::Response,
+    pub header_response: Option<egui::Response>,
 }
 
 /// What drawing one processor band produced this frame.
@@ -94,6 +103,7 @@ struct BandDrawOutcome {
     band_clicked: bool,
     band_hovered: bool,
     body_response: egui::Response,
+    header_response: Option<egui::Response>,
 }
 
 /// Screen rect of a processor band's header bar.
@@ -251,6 +261,8 @@ pub struct ProcessorGraphics {
     band_drag: Option<ProcessorBandDrag>,
     /// Processor band selected on the canvas, if any.
     selected: Option<ProcessorSelection>,
+    /// Clip whose drawn copy of the selected band was interacted with.
+    selected_clip: Option<ClipId>,
     /// Processor created outside the sidebar that should open its name/setup
     /// editor on the next sidebar frame.
     pending_focus: Option<ProcessorId>,
@@ -263,6 +275,7 @@ impl ProcessorGraphics {
             filter_enabled: false,
             band_drag: None,
             selected: None,
+            selected_clip: None,
             pending_focus: None,
         }
     }
@@ -278,6 +291,32 @@ impl ProcessorGraphics {
     /// processor band.
     pub fn clear_selection(&mut self) {
         self.selected = None;
+        self.selected_clip = None;
+    }
+
+    /// Document-space region bounds of the selected processor band, if any.
+    pub fn selected_region(&self, document: &Document) -> Option<ConvertPrefill> {
+        let selection = self.selected?;
+        let clip_id = self.selected_clip?;
+        let parameters = document.processors.get(&selection.processor_id)?;
+        if !parameters.enabled || !parameters.processes_clip(clip_id) {
+            return None;
+        }
+        let clip = document.clips.get(&clip_id)?;
+        let start_time = clip.descriptor.time(clip.chunks.start_index() as f64);
+        let end_time = clip.descriptor.time(clip.chunks.end_index() as f64);
+        let (frequency, bandwidth) = parameters.specific_parameters.band_center_bandwidth();
+        if !frequency.is_finite() || !bandwidth.is_finite() || bandwidth <= 0.0 {
+            return None;
+        }
+        let half_bandwidth = 0.5 * bandwidth;
+        Some(ConvertPrefill {
+            clip_id,
+            time_start: Some(start_time.min(end_time)),
+            time_end: Some(start_time.max(end_time)),
+            frequency_low: Some(frequency - half_bandwidth),
+            frequency_high: Some(frequency + half_bandwidth),
+        })
     }
 
     /// Render the entire right sidebar with all processors.
@@ -541,6 +580,7 @@ impl ProcessorGraphics {
         document: &Document,
         analysis: &mut Analysis,
         document_epoch: u64,
+        region_menu: &mut dyn FnMut(&mut egui::Ui, ClipId, ConvertPrefill, Option<f64>),
     ) -> ProcessorOverlayOutput {
         // A drag or selection from a replaced document is discarded:
         // processor ids restart per document.
@@ -559,6 +599,7 @@ impl ProcessorGraphics {
                     .is_some_and(|parameters| parameters.enabled)
         }) {
             self.selected = None;
+            self.selected_clip = None;
         }
 
         let Some((start_time, end_time, sample_rate)) = document.clips.get(&clip_id).map(|clip| {
@@ -573,23 +614,34 @@ impl ProcessorGraphics {
                 edits: Vec::new(),
                 band_clicked: false,
                 band_hovered: false,
-                band_body_responses: Vec::new(),
+                bands: Vec::new(),
             };
         };
 
         let mut edits = Vec::new();
         let mut band_clicked = false;
         let mut band_hovered = false;
-        let mut band_body_responses = Vec::new();
+        let mut bands = Vec::new();
         let uis = &mut self.uis;
         let band_drag = &mut self.band_drag;
         let selected = &mut self.selected;
+        let selected_clip = &mut self.selected_clip;
         for (processor_id, parameters) in &document.processors {
             // Associated processors overlay only the clip they are bound to.
             if !parameters.enabled || !parameters.processes_clip(clip_id) {
                 continue;
             }
             let mut updated = parameters.clone();
+            let (frequency, bandwidth) = parameters.specific_parameters.band_center_bandwidth();
+            let (time_start, time_end) = (start_time.min(end_time), start_time.max(end_time));
+            let half_bandwidth = 0.5 * bandwidth;
+            let band_region = ConvertPrefill {
+                clip_id,
+                time_start: Some(time_start),
+                time_end: Some(time_end),
+                frequency_low: Some(frequency - half_bandwidth),
+                frequency_high: Some(frequency + half_bandwidth),
+            };
 
             ui.push_id(ui.scope_id().with(("processor", processor_id)), |ui| {
                 // The band is registered before transmission overlays, so
@@ -611,6 +663,7 @@ impl ProcessorGraphics {
                     clip_name_bar,
                     band_drag,
                     selected,
+                    selected_clip,
                 ) {
                     if outcome.changed {
                         edits.push(DocumentEditIntent::UpdateProcessor {
@@ -620,7 +673,12 @@ impl ProcessorGraphics {
                     }
                     band_clicked |= outcome.band_clicked;
                     band_hovered |= outcome.band_hovered;
-                    band_body_responses.push(outcome.body_response);
+                    bands.push(ProcessorBandInteraction {
+                        processor_id: *processor_id,
+                        region: band_region,
+                        body_response: outcome.body_response,
+                        header_response: outcome.header_response,
+                    });
                 }
 
                 if let Some((instance_id, history)) =
@@ -628,6 +686,9 @@ impl ProcessorGraphics {
                     && let Some(entry) = uis.get_mut(processor_id)
                     && entry.instance_id == instance_id
                 {
+                    let mut processor_region_menu = |ui: &mut egui::Ui, frequency: Option<f64>| {
+                        region_menu(ui, clip_id, band_region, frequency);
+                    };
                     entry.ui.draw_clip(
                         history,
                         ui,
@@ -637,6 +698,7 @@ impl ProcessorGraphics {
                         dt,
                         clip_id,
                         clip_response,
+                        &mut processor_region_menu,
                     );
                 }
             });
@@ -648,8 +710,31 @@ impl ProcessorGraphics {
             edits,
             band_clicked,
             band_hovered,
-            band_body_responses,
+            bands,
         }
+    }
+
+    /// Add a processor's export actions to an open region context menu.
+    pub fn draw_region_export_menu_items(
+        &mut self,
+        ui: &mut egui::Ui,
+        analysis: &mut Analysis,
+        processor_id: ProcessorId,
+        clip_id: ClipId,
+        time: Option<f64>,
+    ) {
+        let Some((instance_id, history)) =
+            analysis.get_processor_instance_and_history_mut(processor_id)
+        else {
+            return;
+        };
+        let Some(entry) = self.uis.get_mut(&processor_id) else {
+            return;
+        };
+        if entry.instance_id != instance_id {
+            return;
+        }
+        entry.ui.draw_export_menu_items(history, ui, clip_id, time);
     }
 }
 
@@ -677,6 +762,7 @@ fn draw_processor_band(
     clip_name_bar: Option<egui::Rect>,
     drag: &mut Option<ProcessorBandDrag>,
     selected: &mut Option<ProcessorSelection>,
+    selected_clip: &mut Option<ClipId>,
 ) -> Option<BandDrawOutcome> {
     let (frequency, bandwidth) = specific.band_center_bandwidth();
     if !frequency.is_finite() || !bandwidth.is_finite() || bandwidth <= 0.0 {
@@ -751,7 +837,7 @@ fn draw_processor_band(
         ui.interact(
             header_rect,
             ui.scope_id().with("processor_band_header"),
-            egui::Sense::drag(),
+            egui::Sense::click_and_drag(),
         )
     });
 
@@ -774,6 +860,7 @@ fn draw_processor_band(
     let band_clicked_here = primary_clicked && pointer_on_band;
     if body_clicked || header_pressed || band_clicked_here {
         *selected = Some(selection);
+        *selected_clip = Some(clip_id);
     }
     let is_selected = *selected == Some(selection);
 
@@ -801,6 +888,8 @@ fn draw_processor_band(
         && let Some(press) = ui.input(|i| i.pointer.press_origin())
         && let Some(mode) = band_drag_start(press, header_rect, drag.is_some())
     {
+        *selected = Some(selection);
+        *selected_clip = Some(clip_id);
         let press_frequency = viewport.canvas_y(press.y - figure_rect.top());
         *drag = Some(ProcessorBandDrag {
             processor_id,
@@ -926,8 +1015,8 @@ fn draw_processor_band(
             "drag the header to retune, or a grip to resize",
             BandDragMode::hint,
         );
-        if let Some(header_response) = header_response {
-            let _ = header_response.on_hover_ui(|ui| {
+        if let Some(header_response) = header_response.as_ref() {
+            let _ = header_response.clone().on_hover_ui(|ui| {
                 ui.label(format!(
                     "{} center, {} bandwidth — {mode_hint}",
                     format_freq_compact(drawn.frequency),
@@ -942,6 +1031,7 @@ fn draw_processor_band(
         band_clicked: body_clicked || header_pressed || band_clicked_here || dragging_now,
         band_hovered: hovered || dragging_now,
         body_response,
+        header_response,
     })
 }
 

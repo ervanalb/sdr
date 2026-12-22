@@ -1751,6 +1751,56 @@ impl DemodUi {
         // Clear temp_play
         inspector_state.play_state = PlayState::Paused;
     }
+
+    fn draw_export_items(
+        ui: &mut egui::Ui,
+        kind: DemodKind,
+        transmission: Option<&DemodTransmission>,
+    ) {
+        if ui
+            .add_enabled(transmission.is_some(), egui::Button::new("Export audio..."))
+            .clicked()
+            && let Some(transmission) = transmission
+        {
+            ui.close();
+            let default_name = format!("{}.wav", kind.file_prefix())
+                .replace(" ", "_")
+                .replace("/", "_");
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .add_filter("WAV Audio", &["wav"])
+                .save_file()
+                && let Err(e) = transmission.export_audio_data(&path)
+            {
+                eprintln!("Failed to export audio data: {}", e);
+            }
+        }
+        if ui
+            .add_enabled(
+                transmission.is_some(),
+                egui::Button::new("Export IQ data..."),
+            )
+            .clicked()
+            && let Some(transmission) = transmission
+        {
+            ui.close();
+            let default_name = format!(
+                "{}_{}sps.raw",
+                kind.file_prefix(),
+                transmission.iq_sample_rate.round()
+            )
+            .replace(" ", "_")
+            .replace("/", "_");
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .add_filter("Raw (complex f32 samples)", &["raw"])
+                .save_file()
+                && let Err(e) = transmission.export_iq_data(&path)
+            {
+                eprintln!("Failed to export IQ data: {}", e);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "ui")]
@@ -1765,7 +1815,9 @@ impl ProcessorUi for DemodUi {
         _dt: f64,
         clip_id: ClipId,
         clip_response: &mut egui::Response,
+        region_menu: &mut dyn FnMut(&mut egui::Ui, Option<f64>),
     ) {
+        let kind = self.kind;
         let fm_history = history
             .as_any_mut()
             .downcast_mut::<DemodHistory>()
@@ -1773,6 +1825,7 @@ impl ProcessorUi for DemodUi {
 
         let freq_min = fm_history.frequency - 0.5 * fm_history.bandwidth;
         let freq_max = fm_history.frequency + 0.5 * fm_history.bandwidth;
+        let fallback_frequency = fm_history.frequency;
         for (transmission_id, transmission) in fm_history.transmissions.iter() {
             if transmission.chunks.is_empty() || transmission.clip_id != clip_id {
                 continue;
@@ -1822,54 +1875,49 @@ impl ProcessorUi for DemodUi {
                     // Pass hover/click down to parent
                     *clip_response = clip_response.union(response.clone());
 
+                    let menu_frequency_id = ui.scope_id().with("transmission_menu_frequency");
+                    if response.secondary_clicked()
+                        && let Some(position) = response.interact_pointer_pos()
+                    {
+                        let frequency = viewport.canvas_y(position.y - figure_rect.top());
+                        if frequency.is_finite() {
+                            ui.ctx().memory_mut(|memory| {
+                                memory.data.insert_temp(menu_frequency_id, frequency);
+                            });
+                        }
+                    }
+                    let menu_frequency = ui
+                        .ctx()
+                        .memory(|memory| memory.data.get_temp::<f64>(menu_frequency_id))
+                        .or(Some(fallback_frequency));
+
                     egui::Popup::context_menu(&response)
                         .id(ui.scope_id().with("context_menu"))
                         .show(|ui| {
-                            if ui.button("Export audio...").clicked() {
-                                ui.close();
-
-                                // Sanitize the channel name for use as a filename
-                                let default_name = format!("{}.wav", self.kind.file_prefix())
-                                    .replace(" ", "_")
-                                    .replace("/", "_");
-
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name(&default_name)
-                                    .add_filter("WAV Audio", &["wav"])
-                                    .save_file()
-                                {
-                                    if let Err(e) = transmission.export_audio_data(&path) {
-                                        eprintln!("Failed to export audio data: {}", e);
-                                    }
-                                }
-                            }
-                            if ui.button("Export IQ data...").clicked() {
-                                ui.close();
-
-                                // Sanitize the channel name for use as a filename
-                                let default_name = format!(
-                                    "{}_{}sps.raw",
-                                    self.kind.file_prefix(),
-                                    transmission.iq_sample_rate.round()
-                                )
-                                .replace(" ", "_")
-                                .replace("/", "_");
-
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name(&default_name)
-                                    .add_filter("Raw (complex f32 samples)", &["raw"])
-                                    .save_file()
-                                {
-                                    if let Err(e) = transmission.export_iq_data(&path) {
-                                        eprintln!("Failed to export IQ data: {}", e);
-                                    }
-                                }
-                            }
+                            region_menu(ui, menu_frequency);
+                            ui.separator();
+                            Self::draw_export_items(ui, kind, Some(transmission));
                         });
                     //response.on_hover_text(descriptor.name.clone());
                 },
             );
         }
+    }
+
+    fn draw_export_menu_items(
+        &mut self,
+        history: &mut Box<dyn ProcessorHistory>,
+        ui: &mut egui::Ui,
+        clip_id: ClipId,
+        time: Option<f64>,
+    ) {
+        let kind = self.kind;
+        let fm_history = history
+            .as_any_mut()
+            .downcast_mut::<DemodHistory>()
+            .expect("DemodUi should only be used with DemodHistory");
+        let transmission = fm_history.transmission_for_context_menu(clip_id, time);
+        Self::draw_export_items(ui, kind, transmission);
     }
 
     fn on_processor_replaced(&mut self) {
@@ -2384,6 +2432,29 @@ impl DemodHistory {
             receiver,
             transmissions: BTreeMap::new(),
         }
+    }
+
+    /// Pick a transmission to export from a processor-region context menu:
+    /// the one containing `time`, or the latest one for the clip.
+    fn transmission_for_context_menu(
+        &self,
+        clip_id: ClipId,
+        time: Option<f64>,
+    ) -> Option<&DemodTransmission> {
+        let mut fallback = None;
+        for (_, transmission) in self.chronological_transmissions() {
+            if transmission.clip_id != clip_id || transmission.chunks.is_empty() {
+                continue;
+            }
+            if let Some(time) = time
+                && transmission.start_time() <= time
+                && time <= transmission.end_time()
+            {
+                return Some(transmission);
+            }
+            fallback = Some(transmission);
+        }
+        fallback
     }
 
     /// Transmissions sorted by start time, with the transmission id breaking

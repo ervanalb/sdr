@@ -11,14 +11,25 @@
 //! field works and so a paste can tell whether the system clipboard still holds
 //! the clip payload or text copied from somewhere else.
 
+use crate::clip_convert::ConvertPrefill;
 use crate::document::{ActiveDocument, Clip, ClipId, Document};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Clips remembered by the last copy or cut.
+/// A clip's selection region remembered by reference for conversion on paste.
+#[derive(Clone, Debug)]
+pub struct ClipboardRegion {
+    pub prefill: ConvertPrefill,
+    /// Snapshot of the source clip sharing its descriptor and chunk data.
+    pub clip: Arc<Clip>,
+}
+
+/// Clips or a clip selection region remembered by the last copy or cut.
 #[derive(Clone, Debug, Default)]
 pub struct ClipClipboard {
     clips: Vec<Arc<Clip>>,
+    /// A copied selection region, converted into a new clip on paste.
+    region: Option<ClipboardRegion>,
     /// Earliest retained clip start time when the clips were copied.
     anchor_time: f64,
     text: Option<String>,
@@ -32,12 +43,17 @@ impl ClipClipboard {
 
     /// Whether the clipboard holds clip data.
     pub fn is_empty(&self) -> bool {
-        self.clips.is_empty()
+        self.clips.is_empty() && self.region.is_none()
     }
 
-    /// Number of clips currently held.
+    /// Number of clips or regions currently held.
     pub fn clip_count(&self) -> usize {
-        self.clips.len()
+        self.clips.len() + usize::from(self.region.is_some())
+    }
+
+    /// The copied selection region, if any.
+    pub fn region(&self) -> Option<&ClipboardRegion> {
+        self.region.as_ref()
     }
 
     /// Plain-text representation written to the system clipboard alongside
@@ -55,8 +71,26 @@ impl ClipClipboard {
     /// Drop the clip payload so a later paste is a no-op.
     pub fn clear(&mut self) {
         self.clips.clear();
+        self.region = None;
         self.anchor_time = 0.0;
         self.text = None;
+    }
+
+    /// Remember a clip selection region by reference. Pasting opens the
+    /// conversion dialog for this region instead of inserting clips directly.
+    pub fn copy_region(&mut self, prefill: ConvertPrefill, clip: Arc<Clip>) {
+        let mut text = if clip.descriptor.name.is_empty() {
+            "SDR clip region".to_string()
+        } else {
+            format!("{} region", clip.descriptor.name)
+        };
+        if text.is_empty() {
+            text = "SDR clip region".to_string();
+        }
+        self.clips.clear();
+        self.anchor_time = 0.0;
+        self.region = Some(ClipboardRegion { prefill, clip });
+        self.text = Some(text);
     }
 
     /// Copy the clips named by `clip_ids` from `document`. Missing IDs are
@@ -93,6 +127,7 @@ impl ClipClipboard {
             text = format!("SDR clip{}", if clips.len() == 1 { "" } else { "s" });
         }
         self.clips = clips;
+        self.region = None;
         self.anchor_time = anchor;
         self.text = Some(text);
         copied

@@ -87,6 +87,8 @@ pub struct ConvertRequest {
     pub frequency_high: Option<f64>,
     pub fft_size: usize,
     pub output_format: ConvertOutputFormat,
+    /// Time offset in seconds applied to the converted clip's placement.
+    pub delta_t: f64,
 }
 
 /// Prefilled state for opening the clip conversion dialog from a box drag.
@@ -182,6 +184,8 @@ pub struct ConvertPlan {
     pub actual_high_frequency: f64,
     pub hop_time: f64,
     pub reference_time: f64,
+    /// Time offset in seconds applied when placing the converted clip.
+    pub delta_t: f64,
     pub stream_start_sample: i128,
     pub start_chunk: i64,
     pub end_chunk: i64,
@@ -190,6 +194,20 @@ pub struct ConvertPlan {
 }
 
 impl ConvertPlan {
+    /// Reference time of the output clip, including [`Self::delta_t`].
+    pub fn output_reference_time(&self) -> f64 {
+        self.reference_time + self.delta_t
+    }
+
+    /// Document time range spanned by the converted clip's chunks.
+    pub fn output_time_range(&self) -> (f64, f64) {
+        let reference_time = self.output_reference_time();
+        (
+            reference_time + self.start_chunk as f64 * self.hop_time,
+            reference_time + self.end_chunk as f64 * self.hop_time,
+        )
+    }
+
     /// Payload bytes the converted clip will occupy in `output_format`.
     pub fn output_bytes(&self, output_format: ConvertOutputFormat) -> u64 {
         (self.output_chunks_needed as u64)
@@ -238,6 +256,11 @@ pub fn plan_conversion(clip: &Clip, request: &ConvertRequest) -> Result<ConvertP
 
     let retained_start_time = descriptor.time(start_index as f64);
     let retained_end_time = descriptor.time(end_index as f64);
+    if !request.delta_t.is_finite() {
+        return Err(ConvertError::InvalidSettings(
+            "delta_t must be finite".to_string(),
+        ));
+    }
     for (name, value) in [
         ("time_start", request.time_start),
         ("time_end", request.time_end),
@@ -406,6 +429,15 @@ pub fn plan_conversion(clip: &Clip, request: &ConvertRequest) -> Result<ConvertP
         end_chunk = start_chunk + 1;
     }
     let output_chunks_needed = (end_chunk - start_chunk) as usize;
+    let output_reference_time = reference_time + request.delta_t;
+    if !output_reference_time.is_finite()
+        || !(output_reference_time + start_chunk as f64 * hop_time).is_finite()
+        || !(output_reference_time + end_chunk as f64 * hop_time).is_finite()
+    {
+        return Err(ConvertError::InvalidSettings(
+            "delta_t places the converted clip at a non-finite time".to_string(),
+        ));
+    }
     // Istft emits one K-sample output row per pair of STFT rows. Each output
     // row spans two hop-grid chunks.
     let istft_rows_needed = (end_chunk as usize).div_ceil(2) * 2;
@@ -428,6 +460,7 @@ pub fn plan_conversion(clip: &Clip, request: &ConvertRequest) -> Result<ConvertP
         actual_high_frequency,
         hop_time,
         reference_time,
+        delta_t: request.delta_t,
         stream_start_sample,
         start_chunk,
         end_chunk,
@@ -501,8 +534,8 @@ pub fn convert_clip(
     let new_center_frequency = plan.new_center_frequency;
     let actual_low_frequency = plan.actual_low_frequency;
     let actual_high_frequency = plan.actual_high_frequency;
-    let hop_time = plan.hop_time;
-    let reference_time = plan.reference_time;
+    let output_reference_time = plan.output_reference_time();
+    let output_time_range = plan.output_time_range();
     let stream_start_sample = plan.stream_start_sample;
     let start_chunk = plan.start_chunk;
     let end_chunk = plan.end_chunk;
@@ -778,7 +811,7 @@ pub fn convert_clip(
             name,
             frequency: new_center_frequency,
             sample_rate: new_sample_rate,
-            reference_time,
+            reference_time: output_reference_time,
             chunk_size: new_chunk_size,
             fft_size: fft_size_new,
             averaging_count,
@@ -789,10 +822,7 @@ pub fn convert_clip(
         fft_size,
         bin_count,
         bin_width_hz: bin_width,
-        time_range: [
-            reference_time + start_chunk as f64 * hop_time,
-            reference_time + end_chunk as f64 * hop_time,
-        ],
+        time_range: [output_time_range.0, output_time_range.1],
         frequency_range: [actual_low_frequency, actual_high_frequency],
         center_frequency: new_center_frequency,
         sample_rate: new_sample_rate,
@@ -912,6 +942,7 @@ pub fn edit_clip_region(
             frequency_high: None,
             fft_size: request.fft_size,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         },
     )?;
     let input_format = plan.input_format;
@@ -1425,6 +1456,7 @@ mod tests {
             frequency_high: None,
             fft_size: 128,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (converted, metadata) = convert_clip(
             &device,
@@ -1474,6 +1506,59 @@ mod tests {
         }
         eprintln!("worst sample error {worst}");
         assert!(worst < 5e-2, "worst error {worst}");
+    }
+
+    #[test]
+    fn convert_delta_t_shifts_output_clip_placement() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let sample_rate = 1024.0;
+        let clip = tone_clip(&device, &queue, sample_rate, 4, 1024);
+        let base = ConvertRequest {
+            time_start: Some(0.5),
+            time_end: Some(1.5),
+            frequency_low: None,
+            frequency_high: None,
+            fft_size: 64,
+            output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
+        };
+        let (unshifted, unshifted_metadata) = convert_clip(
+            &device,
+            &queue,
+            &clip,
+            "unshifted".into(),
+            &base,
+            default_targets(),
+            128 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_t = 2.5;
+        let shifted_request = ConvertRequest { delta_t, ..base };
+        let (shifted, shifted_metadata) = convert_clip(
+            &device,
+            &queue,
+            &clip,
+            "shifted".into(),
+            &shifted_request,
+            default_targets(),
+            128 * 1024 * 1024,
+        )
+        .unwrap();
+        let unshifted_start = unshifted
+            .descriptor
+            .time(unshifted.chunks.start_index() as f64);
+        let shifted_start = shifted.descriptor.time(shifted.chunks.start_index() as f64);
+        assert!((shifted_start - (unshifted_start + delta_t)).abs() < 1e-9);
+        assert!(
+            (shifted_metadata.time_range[0] - (unshifted_metadata.time_range[0] + delta_t)).abs()
+                < 1e-9
+        );
+        assert!(
+            (shifted_metadata.time_range[1] - (unshifted_metadata.time_range[1] + delta_t)).abs()
+                < 1e-9
+        );
     }
 
     fn multi_tone_clip(
@@ -1573,6 +1658,7 @@ mod tests {
             frequency_high: Some(100e6 + 88.0),
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (converted, metadata) = convert_clip(
             &device,
@@ -1622,6 +1708,7 @@ mod tests {
             frequency_high: None,
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (converted, metadata) = convert_clip(
             &device,
@@ -1661,6 +1748,7 @@ mod tests {
             frequency_high: None,
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (converted, metadata) = convert_clip(
             &device,
@@ -1694,6 +1782,7 @@ mod tests {
             frequency_high: None,
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         for (format, tolerance, expected_scale) in [
             (ConvertOutputFormat::I8, 0.02, None),
@@ -1784,6 +1873,7 @@ mod tests {
             frequency_high: None,
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (converted, _) = convert_clip(
             &device,
@@ -1861,6 +1951,7 @@ mod tests {
             frequency_high: None,
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (converted, metadata) = convert_clip(
             &device,
@@ -1907,6 +1998,7 @@ mod tests {
             frequency_high: Some(100e6 + 1008.0),
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (converted, metadata) = convert_clip(
             &device,
@@ -1936,6 +2028,7 @@ mod tests {
             frequency_high: Some(100e6 + 3000.0),
             fft_size: 64,
             output_format: ConvertOutputFormat::F32,
+            delta_t: 0.0,
         };
         let (outside_clip, _) = convert_clip(
             &device,

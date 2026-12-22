@@ -1403,6 +1403,8 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 output_format,
                 full_scale: optional_f64(arguments, "full_scale")?,
                 keep_original: optional_bool(arguments, "keep_original")?.unwrap_or(true),
+                delta_t: optional_f64(arguments, "delta_t")?,
+                source_clip: None,
                 generation: optional_u64(arguments, "generation")?,
             }
         }
@@ -2195,6 +2197,10 @@ pub fn tools() -> Value {
                     "keep_original": {
                         "type": "boolean",
                         "description": "Keep the source clip (default true); false deletes it after conversion.",
+                    },
+                    "delta_t": {
+                        "type": "number",
+                        "description": "Time offset in seconds applied to the new clip's placement (default 0).",
                     },
                     "generation": u64_property("Generation the client read; omitted means current."),
                 }),

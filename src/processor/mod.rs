@@ -305,7 +305,10 @@ pub trait ProcessorHistory {
 
 #[cfg(feature = "ui")]
 pub trait ProcessorUi {
-    /// Draw UI for a given clip onto the canvas
+    /// Draw UI for a given clip onto the canvas. `region_menu` renders the
+    /// standard processor-region context menu items for the current processor
+    /// band and clip.
+    #[allow(clippy::too_many_arguments)]
     fn draw_clip(
         &mut self,
         history: &mut Box<dyn ProcessorHistory>,
@@ -316,7 +319,19 @@ pub trait ProcessorUi {
         dt: f64,
         clip_id: ClipId,
         clip_response: &mut egui::Response,
+        region_menu: &mut dyn FnMut(&mut egui::Ui, Option<f64>),
     );
+
+    /// Add this processor's export actions to an open region context menu.
+    #[allow(unused_variables)]
+    fn draw_export_menu_items(
+        &mut self,
+        history: &mut Box<dyn ProcessorHistory>,
+        ui: &mut egui::Ui,
+        clip_id: ClipId,
+        time: Option<f64>,
+    ) {
+    }
 
     /// Draw the sidebar UI for this processor (e.g., inspector panels, controls)
     fn draw(
