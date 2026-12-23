@@ -386,8 +386,11 @@ impl SdrApp {
         let mut target_bin_width_hz = current.spectrogram.target_bin_width_hz;
         let mut averaging_count = current.spectrogram.averaging_count;
         let mut latency_seconds = current.processing_batch_target_ms * 1e-3;
+        let mut continuous_recording_seconds =
+            current.effective_continuous_recording_duration_seconds();
         let mut spectrogram_changed = false;
         let mut latency_changed = false;
+        let mut continuous_recording_changed = false;
         let mut open = self.preferences_window_open;
         egui::Window::new("Preferences")
             .open(&mut open)
@@ -474,10 +477,37 @@ impl SdrApp {
                         latency_changed = true;
                     }
                 });
+
+                ui.separator();
+                ui.heading("Continuous recording");
+                ui.label(
+                    "Retained time window for continuous mode. Clip data older than this \
+                     is expired while continuous recording or playback is active.",
+                );
+                ui.horizontal(|ui| {
+                    let response = ui.add(sdr::ui::duration_drag_value(
+                        &mut continuous_recording_seconds,
+                        sdr::preferences::MIN_CONTINUOUS_RECORDING_DURATION_SECONDS
+                            ..=sdr::preferences::MAX_CONTINUOUS_RECORDING_DURATION_SECONDS,
+                        Some(3),
+                    ));
+                    continuous_recording_changed |= response.changed();
+                    let default_seconds =
+                        sdr::preferences::DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS;
+                    if (continuous_recording_seconds - default_seconds).abs() > 1e-12
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset to default")
+                            .clicked()
+                    {
+                        continuous_recording_seconds = default_seconds;
+                        continuous_recording_changed = true;
+                    }
+                });
             });
         self.preferences_window_open = open;
 
-        if !spectrogram_changed && !latency_changed {
+        if !spectrogram_changed && !latency_changed && !continuous_recording_changed {
             return;
         }
         let mut updated = current;
@@ -487,6 +517,10 @@ impl SdrApp {
         }
         if latency_changed {
             updated.processing_batch_target_ms = (latency_seconds * 1e6).round() / 1e3;
+        }
+        if continuous_recording_changed {
+            updated.continuous_recording_duration_seconds =
+                (continuous_recording_seconds * 1e3).round() / 1e3;
         }
         if let Err(error) = self.core.set_preferences(updated) {
             log::warn!("failed to apply preferences: {error:?}");
@@ -1039,13 +1073,22 @@ impl SdrApp {
                         }
                         None => ui.label("New clip size: n/a"),
                     };
-                    ui.checkbox(
-                        &mut dialog.keep_original,
-                        format!(
-                            "Retain original clip ({})",
-                            format_megabytes(original_bytes)
+                    let clip_is_recording =
+                        self.core.document.active_clips.contains(&dialog.clip_id);
+                    if clip_is_recording {
+                        dialog.keep_original = true;
+                    }
+                    ui.add_enabled(
+                        !clip_is_recording,
+                        egui::Checkbox::new(
+                            &mut dialog.keep_original,
+                            format!(
+                                "Retain original clip ({})",
+                                format_megabytes(original_bytes)
+                            ),
                         ),
-                    );
+                    )
+                    .on_disabled_hover_text("A recording clip must be retained.");
                     if let Some(error) = &dialog.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
@@ -2797,6 +2840,7 @@ impl eframe::App for SdrApp {
                     hardware_params,
                     document_epoch,
                     loop_enabled,
+                    preferences,
                     ..
                 } = core;
                 let analysis = analysis.as_mut().expect("GUI core has analysis");
@@ -2814,6 +2858,7 @@ impl eframe::App for SdrApp {
                     channels,
                     playback_enabled,
                     loop_active,
+                    preferences.effective_continuous_recording_duration_seconds(),
                     scroll_to_playhead,
                     processor_graphics,
                     *document_epoch,

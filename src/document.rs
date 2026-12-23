@@ -1812,14 +1812,21 @@ impl ActiveDocument {
         )
     }
 
-    /// Drop data older than `retain_time`. Returns whether any clip,
-    /// processor, or retained chunk actually changed; callers use this to
-    /// invalidate edit history only when the document really moved.
+    /// Drop data older than `retain_time` from clips that are currently
+    /// recording. Returns whether any clip, processor, or retained chunk
+    /// actually changed; callers use this to invalidate edit history only when
+    /// the document really moved.
     pub fn expire(&mut self, retain_time: f64) -> bool {
         let mut changed = false;
         // Remove chunks that are older than retain_time
         let before_clips = self.document.clips.len();
         self.document.clips.retain(|clip_id, clip| {
+            // Only clips that are currently recording are part of the
+            // continuous stream window; converted or finished clips keep all
+            // retained chunks.
+            if !self.active_clips.contains(clip_id) {
+                return true;
+            }
             // Calculate elapsed time from clip start to retain_time
             if retain_time > clip.descriptor.reference_time {
                 // Convert retain_time to retain_index

@@ -23,6 +23,13 @@ pub const CONFIG_DIR_NAME: &str = "sdr";
 /// Preferences file name, shared by all preference-owning tickets.
 pub const PREFERENCES_FILE_NAME: &str = "preferences.json";
 
+/// Default retained window for continuous recording/playback, in seconds.
+pub const DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS: f64 = 120.0;
+/// Minimum continuous recording window shown in preferences controls.
+pub const MIN_CONTINUOUS_RECORDING_DURATION_SECONDS: f64 = 0.001;
+/// Maximum continuous recording window shown in preferences controls.
+pub const MAX_CONTINUOUS_RECORDING_DURATION_SECONDS: f64 = 1_000_000_000.0;
+
 /// Default maximum span of IQ grouped into one GPU submission.
 ///
 /// This is a scheduling parameter only: it groups fixed-size FFT frames and
@@ -44,6 +51,10 @@ fn default_averaging_count() -> usize {
 
 fn default_processing_batch_target_ms() -> f64 {
     DEFAULT_PROCESSING_BATCH_TARGET_MS
+}
+
+fn default_continuous_recording_duration_seconds() -> f64 {
+    DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS
 }
 
 /// Clamp a batch target into the supported range.
@@ -180,6 +191,8 @@ pub enum PreferenceValidationError {
     AveragingCountTooSmall,
     ProcessingBatchTargetNotFinite,
     ProcessingBatchTargetNotPositive,
+    ContinuousRecordingDurationNotFinite,
+    ContinuousRecordingDurationNotPositive,
 }
 
 impl fmt::Display for PreferenceValidationError {
@@ -199,6 +212,12 @@ impl fmt::Display for PreferenceValidationError {
             }
             PreferenceValidationError::ProcessingBatchTargetNotPositive => {
                 write!(f, "processing batch target must be greater than zero")
+            }
+            PreferenceValidationError::ContinuousRecordingDurationNotFinite => {
+                write!(f, "continuous recording duration must be a finite number")
+            }
+            PreferenceValidationError::ContinuousRecordingDurationNotPositive => {
+                write!(f, "continuous recording duration must be greater than zero")
             }
         }
     }
@@ -223,6 +242,8 @@ pub struct Preferences {
     /// This is a system-level scheduling preference; it is never serialized
     /// into a document.
     pub processing_batch_target_ms: f64,
+    /// Retained time window for continuous mode, in seconds.
+    pub continuous_recording_duration_seconds: f64,
 }
 
 impl Default for Preferences {
@@ -231,6 +252,7 @@ impl Default for Preferences {
             version: CURRENT_VERSION,
             spectrogram: SpectrogramPreferences::default(),
             processing_batch_target_ms: default_processing_batch_target_ms(),
+            continuous_recording_duration_seconds: default_continuous_recording_duration_seconds(),
         }
     }
 }
@@ -244,12 +266,30 @@ impl Preferences {
         if self.processing_batch_target_ms <= 0.0 {
             return Err(PreferenceValidationError::ProcessingBatchTargetNotPositive);
         }
+        if !self.continuous_recording_duration_seconds.is_finite() {
+            return Err(PreferenceValidationError::ContinuousRecordingDurationNotFinite);
+        }
+        if self.continuous_recording_duration_seconds <= 0.0 {
+            return Err(PreferenceValidationError::ContinuousRecordingDurationNotPositive);
+        }
         Ok(())
     }
 
     /// The effective batch target: finite and clamped to the supported range.
     pub fn effective_processing_batch_target_ms(&self) -> f64 {
         normalize_processing_batch_target_ms(self.processing_batch_target_ms)
+    }
+
+    /// The effective continuous recording window, falling back to the default
+    /// if a malformed value reaches the runtime.
+    pub fn effective_continuous_recording_duration_seconds(&self) -> f64 {
+        if self.continuous_recording_duration_seconds.is_finite()
+            && self.continuous_recording_duration_seconds > 0.0
+        {
+            self.continuous_recording_duration_seconds
+        } else {
+            DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS
+        }
     }
 
     /// Repair invalid values loaded from disk, keeping valid siblings.
@@ -274,6 +314,17 @@ impl Preferences {
                 );
                 self.processing_batch_target_ms = clamped;
             }
+        }
+        if !self.continuous_recording_duration_seconds.is_finite()
+            || self.continuous_recording_duration_seconds <= 0.0
+        {
+            log::warn!(
+                "invalid continuous_recording_duration_seconds {} in preferences; using default {}",
+                self.continuous_recording_duration_seconds,
+                DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS
+            );
+            self.continuous_recording_duration_seconds =
+                DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS;
         }
     }
 

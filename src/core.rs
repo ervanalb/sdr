@@ -49,8 +49,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
-/// Length of the loop buffer in seconds.
-pub const LOOP_LENGTH: f64 = 120.0;
+/// Default length of the continuous-mode loop window in seconds.
+pub const LOOP_LENGTH: f64 = crate::preferences::DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS;
 
 /// Tick cadence while recording (matches the 5 ms hardware chunk period).
 pub const RECORDING_TICK: Duration = Duration::from_millis(5);
@@ -350,6 +350,7 @@ pub enum CoreCommand {
         target_bin_width_hz: Option<f64>,
         averaging_count: Option<usize>,
         processing_batch_target_ms: Option<f64>,
+        continuous_recording_duration_seconds: Option<f64>,
     },
     /// Render a clip's classic spectrogram to a PNG on the headless GPU.
     SpectrogramRenderPng {
@@ -889,7 +890,10 @@ impl Core {
 
         if let Some(state) = &self.playback_state {
             if state.r#loop {
-                let retain_time = self.playhead - LOOP_LENGTH;
+                let retain_time = self.playhead
+                    - self
+                        .preferences
+                        .effective_continuous_recording_duration_seconds();
                 if self.document.expire(retain_time) {
                     // Expiry trims retained clip data, which would make an
                     // older snapshot resurrect expired chunks or drop recent
@@ -899,6 +903,7 @@ impl Core {
                 if let Some(analysis) = &mut self.analysis {
                     let result = analysis.process_expiry(
                         &self.document.document,
+                        &self.document.active_clips,
                         retain_time,
                         self.generation,
                     );
@@ -2070,11 +2075,6 @@ impl Core {
                     .get(&clip_id)
                     .cloned()
                     .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
-                if self.document.active_clips.contains(&clip_id) {
-                    return Err(CoreError::invalid(format!(
-                        "clip {clip_id} is still recording"
-                    )));
-                }
                 let request = ClipEditRequest {
                     time_start,
                     time_end,
@@ -2146,6 +2146,7 @@ impl Core {
                 target_bin_width_hz,
                 averaging_count,
                 processing_batch_target_ms,
+                continuous_recording_duration_seconds,
             } => {
                 let mut preferences = self.preferences.clone();
                 if let Some(value) = target_bin_width_hz {
@@ -2156,6 +2157,9 @@ impl Core {
                 }
                 if let Some(value) = processing_batch_target_ms {
                     preferences.processing_batch_target_ms = value;
+                }
+                if let Some(value) = continuous_recording_duration_seconds {
+                    preferences.continuous_recording_duration_seconds = value;
                 }
                 self.set_preferences(preferences)
             }
@@ -3576,6 +3580,12 @@ pub fn preferences_json(preferences: &Preferences) -> Value {
                 retained_row_mb_per_s_per_msps(preferences.spectrogram.averaging_count),
         },
         "processing_batch_target_ms": preferences.effective_processing_batch_target_ms(),
+        "continuous_recording_duration_seconds":
+            preferences.effective_continuous_recording_duration_seconds(),
+        "continuous_recording_duration_bounds_seconds": {
+            "min": crate::preferences::MIN_CONTINUOUS_RECORDING_DURATION_SECONDS,
+            "max": crate::preferences::MAX_CONTINUOUS_RECORDING_DURATION_SECONDS,
+        },
         "processing_batch_target_bounds_ms": {
             "min": crate::preferences::MIN_PROCESSING_BATCH_TARGET_MS,
             "max": crate::preferences::MAX_PROCESSING_BATCH_TARGET_MS,
@@ -4145,6 +4155,7 @@ mod tests {
             target_bin_width_hz: Some(250.0),
             averaging_count: Some(4),
             processing_batch_target_ms: Some(30.0),
+            continuous_recording_duration_seconds: None,
         })
         .unwrap();
 
@@ -4297,12 +4308,22 @@ mod tests {
 
         assert_eq!(
             core.document.document.clips[&0].chunks.start_index(),
-            2,
-            "the core expired the retained chunks"
+            0,
+            "non-recording clips must not be expired"
         );
         assert_eq!(
             calls_before, calls_after,
             "the core tick must not touch graphics"
+        );
+
+        // A clip that is actively recording is part of the continuous window
+        // and still expires normally.
+        core.document.active_clips.insert(0);
+        assert!(core.document.expire(122.5 - 120.0));
+        assert_eq!(
+            core.document.document.clips[&0].chunks.start_index(),
+            2,
+            "active recording clips expire from the continuous window"
         );
     }
 
@@ -4344,6 +4365,7 @@ mod tests {
             target_bin_width_hz: Some(250.0),
             averaging_count: Some(4),
             processing_batch_target_ms: Some(30.0),
+            continuous_recording_duration_seconds: None,
         });
         assert!(reply.is_ok());
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
@@ -4358,6 +4380,7 @@ mod tests {
                 target_bin_width_hz: None,
                 averaging_count: None,
                 processing_batch_target_ms: Some(5.0),
+                continuous_recording_duration_seconds: None,
             })
             .is_ok()
         );
@@ -4368,6 +4391,7 @@ mod tests {
             target_bin_width_hz: Some(0.0),
             averaging_count: None,
             processing_batch_target_ms: None,
+            continuous_recording_duration_seconds: None,
         });
         assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
@@ -5042,6 +5066,7 @@ mod tests {
                 target_bin_width_hz: Some(250.0),
                 averaging_count: None,
                 processing_batch_target_ms: None,
+                continuous_recording_duration_seconds: None,
             })
             .is_ok()
         );

@@ -491,6 +491,7 @@ impl Analysis {
     pub fn process_expiry(
         &mut self,
         document: &Document,
+        active_clips: &BTreeSet<ClipId>,
         retain_time: f64,
         generation: u64,
     ) -> Result<(), AnalysisError> {
@@ -505,7 +506,9 @@ impl Analysis {
             && self.prev_document.clips_are_identical(document);
 
         for processor_state in self.processors.values_mut() {
-            processor_state.history.expire(retain_time);
+            processor_state
+                .history
+                .expire_recording_clips(retain_time, active_clips);
         }
         if unchanged {
             return Ok(());

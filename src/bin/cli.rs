@@ -116,6 +116,7 @@ enum Command {
         target_bin_width_hz: Option<f64>,
         averaging_count: Option<usize>,
         processing_batch_target_ms: Option<f64>,
+        continuous_recording_duration_seconds: Option<f64>,
     },
     DocumentNew,
     DocumentOpen {
@@ -444,11 +445,14 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
             let averaging_count = options.optional_parsed("--averaging-count", parse_usize)?;
             let processing_batch_target_ms =
                 options.optional_parsed("--processing-batch-target-ms", parse_f64)?;
+            let continuous_recording_duration_seconds =
+                options.optional_parsed("--continuous-recording-duration-seconds", parse_f64)?;
             options.finish()?;
             Command::PreferencesSet {
                 target_bin_width_hz,
                 averaging_count,
                 processing_batch_target_ms,
+                continuous_recording_duration_seconds,
             }
         }
         "document-new" => {
@@ -672,11 +676,13 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
             target_bin_width_hz,
             averaging_count,
             processing_batch_target_ms,
+            continuous_recording_duration_seconds,
         } => core_reply(
             core.execute(CoreCommand::PreferencesSet {
                 target_bin_width_hz: *target_bin_width_hz,
                 averaging_count: *averaging_count,
                 processing_batch_target_ms: *processing_batch_target_ms,
+                continuous_recording_duration_seconds: *continuous_recording_duration_seconds,
             }),
             "preferences-set",
         ),

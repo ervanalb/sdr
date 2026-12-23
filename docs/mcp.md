@@ -160,8 +160,8 @@ not implemented; the optional `mode` field from ticket 0017 is not accepted.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, and the effective bounded processing cadence target shared by the independent processor and spectrogram streams. |
-| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processing_batch_target_ms?` | Updated preferences. `processing_batch_target_ms` is clamped to 5-200 ms. |
+| `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, the effective bounded processing cadence target shared by the independent processor and spectrogram streams, and the continuous-mode recording window. |
+| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processing_batch_target_ms?`, `continuous_recording_duration_seconds?` | Updated preferences. `processing_batch_target_ms` is clamped to 5-200 ms. `continuous_recording_duration_seconds` must be finite and positive. |
 
 ## GUI-to-tool coverage matrix
 
@@ -186,6 +186,7 @@ picker).
 | Target bin width input | preferences window | `preferences_set.target_bin_width_hz` | Covered |
 | Averaging window selector | preferences window | `preferences_set.averaging_count` | Covered |
 | Latency input | preferences window | `preferences_set.processing_batch_target_ms` | Covered |
+| Continuous recording duration input | preferences window | `preferences_set.continuous_recording_duration_seconds` | Covered |
 | View menu (placeholder) | `src/bin/main.rs` | none | Intentional gap: the menu has no action. |
 
 ### Hardware sidebar

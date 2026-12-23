@@ -18,7 +18,7 @@ use crate::ui::{Viewport, paint_elided_text};
 use egui::epaint::MarginF32;
 use egui::vec2;
 
-use crate::core::{DocumentEditIntent, HardwareEditIntent, HardwareStreamPatch, LOOP_LENGTH};
+use crate::core::{DocumentEditIntent, HardwareEditIntent, HardwareStreamPatch};
 
 const SCROLL_SPEED: f32 = 1.0;
 const WHEEL_ZOOM_SPEED: f32 = 1.0;
@@ -1398,10 +1398,14 @@ fn clip_context_menu(
     continuous_start_time: Option<f64>,
     target: ClipContextTarget,
     processor_id: Option<ProcessorId>,
+    clip_is_recording: bool,
 ) {
     match target {
         ClipContextTarget::Clip => {
-            if ui.button("Cut clip").clicked() {
+            if ui
+                .add_enabled(!clip_is_recording, egui::Button::new("Cut clip"))
+                .clicked()
+            {
                 *clipboard_action = Some(ClipboardAction::Cut);
                 ui.close();
             }
@@ -1809,6 +1813,7 @@ pub fn ui(
     channels: &ChannelPlanCatalog,
     playback_enabled: bool,
     loop_active: bool,
+    loop_duration: f64,
     scroll_to_playhead: bool,
     processor_graphics: &mut ProcessorGraphics,
     document_epoch: u64,
@@ -1858,9 +1863,14 @@ pub fn ui(
 
     let figure_size = figure_rect.size();
     let min_scale_y = figure_size.y / highest_freq as f32;
+    let loop_duration = if loop_duration.is_finite() && loop_duration > 0.0 {
+        loop_duration
+    } else {
+        crate::preferences::DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS
+    };
     let min_scale_x = if loop_active {
         // When continuous mode is active, set min_scale_x so the entire loop fits in the viewport
-        figure_size.x / LOOP_LENGTH as f32
+        figure_size.x / loop_duration as f32
     } else {
         min_scale_y * 1e6 // Difference in dynamic range between default scales of X and Y axes
     };
@@ -2086,7 +2096,7 @@ pub fn ui(
 
     // Clamp translation_x in continuous mode to keep viewport within loop window
     let new_translation_x = if loop_active {
-        let loop_start_time = *playhead - LOOP_LENGTH;
+        let loop_start_time = *playhead - loop_duration;
         let loop_end_time = *playhead;
 
         let min_translation_x = -viewport.scale_x * loop_end_time + figure_size.x as f64;
@@ -2689,6 +2699,7 @@ pub fn ui(
             // before the clip's own drag starts below, so a press on a band
             // handle owns the drag instead of moving the clip.
             let mut focus_response = response.clone();
+            let clip_is_recording = document.active_clips.contains(&clip_id);
             let overlay = {
                 let mut region_menu =
                     |ui: &mut egui::Ui,
@@ -2720,6 +2731,7 @@ pub fn ui(
                             continuous_start_time,
                             ClipContextTarget::Region,
                             Some(processor_id),
+                            clip_is_recording,
                         );
                     };
                 processor_graphics.draw_clip(
@@ -2795,6 +2807,7 @@ pub fn ui(
                             continuous_start_time,
                             ClipContextTarget::Region,
                             Some(band_processor_id),
+                            clip_is_recording,
                         );
                         ui.separator();
                         let time = ui
@@ -2966,6 +2979,7 @@ pub fn ui(
                     continuous_start_time,
                     target,
                     None,
+                    clip_is_recording,
                 );
             });
             if let Some(head_bar_response) = &head_bar_response {
@@ -3006,6 +3020,7 @@ pub fn ui(
                         continuous_start_time,
                         target,
                         None,
+                        clip_is_recording,
                     );
                 });
             }
@@ -3051,7 +3066,6 @@ pub fn ui(
             });
             let primary_down_clip = ui.input(|i| i.pointer.primary_down());
             if !drag_popup_consumed_pointer
-                && !playback_enabled
                 && clip_drag_state.is_none()
                 && response.drag_started_by(egui::PointerButton::Primary)
             {
@@ -3368,6 +3382,7 @@ pub fn ui(
                     continuous_start_time,
                     ClipContextTarget::Region,
                     None,
+                    document.active_clips.contains(&region_prefill.clip_id),
                 );
             });
             if response.drag_started_by(egui::PointerButton::Primary)

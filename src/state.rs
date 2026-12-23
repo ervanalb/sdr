@@ -493,6 +493,7 @@ mod tests {
                     averaging_count: 4,
                 },
                 processing_batch_target_ms: 30.0,
+                continuous_recording_duration_seconds: 45.0,
             }),
         }
     }
@@ -531,6 +532,10 @@ mod tests {
             250.0
         );
         assert_eq!(json["preferences"]["processing_batch_target_ms"], 30.0);
+        assert_eq!(
+            json["preferences"]["continuous_recording_duration_seconds"],
+            45.0
+        );
         assert_eq!(json["viewport"]["scale_x"], 4321.0);
         fs::remove_dir_all(&dir).unwrap();
     }

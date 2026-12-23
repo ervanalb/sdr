@@ -14,6 +14,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
+    collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -334,6 +335,12 @@ pub trait Processor: Send {
 pub trait ProcessorHistory {
     fn update(&mut self);
     fn expire(&mut self, retain_time: f64);
+
+    /// Expire history belonging to currently recording clips only.
+    fn expire_recording_clips(&mut self, retain_time: f64, active_clips: &BTreeSet<ClipId>) {
+        let _ = active_clips;
+        self.expire(retain_time);
+    }
 
     /// Create a new UI instance for this processor type
     #[cfg(feature = "ui")]

@@ -1457,6 +1457,10 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             target_bin_width_hz: optional_f64(arguments, "target_bin_width_hz")?,
             averaging_count: optional_usize(arguments, "averaging_count")?,
             processing_batch_target_ms: optional_f64(arguments, "processing_batch_target_ms")?,
+            continuous_recording_duration_seconds: optional_f64(
+                arguments,
+                "continuous_recording_duration_seconds",
+            )?,
         },
         "spectrogram_render_png" => CoreCommand::SpectrogramRenderPng {
             clip_id: required_usize(arguments, "clip_id")?,
@@ -2311,6 +2315,7 @@ pub fn tools() -> Value {
                     "target_bin_width_hz": { "type": "number", "description": "Target spectrogram bin width in Hz." },
                     "averaging_count": { "type": "integer", "minimum": 1, "description": "Number of STFT frames averaged into each display row." },
                     "processing_batch_target_ms": { "type": "number", "description": "Approximate IQ span per batch for the independent processor and spectrogram streams, in milliseconds (clamped to 5-200), quantized to each stream's FFT. Scheduling only; never changes DSP output." },
+                    "continuous_recording_duration_seconds": { "type": "number", "exclusiveMinimum": 0, "description": "Retained time window for continuous mode, in seconds." },
                 }),
                 json!([]),
             ),

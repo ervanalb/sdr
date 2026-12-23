@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         mpsc::{Receiver, Sender},
@@ -2528,6 +2528,13 @@ impl ProcessorHistory for DemodHistory {
     fn expire(&mut self, retain_time: f64) {
         self.transmissions
             .retain(|_, transmission| transmission.prune_old_data(retain_time));
+    }
+
+    fn expire_recording_clips(&mut self, retain_time: f64, active_clips: &BTreeSet<ClipId>) {
+        self.transmissions.retain(|_, transmission| {
+            !active_clips.contains(&transmission.clip_id)
+                || transmission.prune_old_data(retain_time)
+        });
     }
 
     #[cfg(feature = "ui")]
