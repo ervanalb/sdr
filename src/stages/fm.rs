@@ -4,10 +4,12 @@
 //! real `f32` samples by differentiating the signal's phase:
 //!
 //! ```text
-//! y[n] = wrap(arg(x[n]) - arg(x[n-1]) - omega_e) / omega_max
+//! y[n] = wrap(arg(x[n] * conj(x[n-1])) - omega_e) / omega_max
 //! ```
 //!
-//! where `wrap` folds the angle into `[-pi, pi]`. `omega_e` is the tuning error
+//! The product's argument is the phase difference `arg(x[n]) - arg(x[n-1])`,
+//! computed with one `atan2` per sample. `wrap` folds the angle into
+//! `[-pi, pi]`. `omega_e` is the tuning error
 //! in radians per sample and `omega_max` is the maximum frequency deviation
 //! (for example `pi` for full-channel modulation); both are fixed at
 //! construction. Subtracting `omega_e` removes a constant carrier offset, and
@@ -20,10 +22,10 @@
 //! same shape; both are processed as plain raveled (row-major) data, so the
 //! shape is only a length contract.
 //!
-//! The stage keeps one scalar of state, `arg(x[n-1])`, so successive calls
-//! continue the stream seamlessly. It starts at zero, so the first output uses
-//! a previous phase of zero. Call [`FmDemodulator::reset_state`] to begin a
-//! new stream.
+//! The stage keeps one complex sample of state, `x[n-1]`, so successive calls
+//! continue the stream seamlessly. It starts at `1 + 0i`, so the first output
+//! uses a previous phase of zero. Call [`FmDemodulator::reset_state`] to begin
+//! a new stream.
 //!
 //! # Example
 //!
@@ -79,10 +81,12 @@ use super::shared::{self, COMPLEX_F32_BYTES, F32_BYTES, WORKGROUP_SIZE};
 /// [stage conventions](crate::stages) for the shared API shape.
 #[derive(Debug)]
 pub struct FmDemodulator {
-    /// Ping-pong buffers, each holding one `f32`: `arg(x[n-1])`.
+    /// Ping-pong buffers, each holding one complex sample: `x[n-1]`.
     state: [wgpu::Buffer; 2],
-    /// Index of the buffer holding the current `arg(x[n-1])`.
+    /// Index of the buffer holding the current `x[n-1]`.
     active: usize,
+    /// Immutable `(1, 0)` used to restore both state buffers on reset.
+    initial_state: wgpu::Buffer,
 
     demod_layout: wgpu::BindGroupLayout,
     state_layout: wgpu::BindGroupLayout,
@@ -115,8 +119,14 @@ impl FmDemodulator {
 
         let limits = shared::kernel_limits(device)?;
 
-        // State starts at a previous phase of zero.
-        let initial = bytemuck::cast_slice(&[0.0f32]);
+        // State starts at `1 + 0i`, a previous phase of zero.
+        let initial = bytemuck::cast_slice(&[1.0f32, 0.0f32]);
+        let initial_state = shared::storage_buffer(
+            device,
+            "fm initial state",
+            initial,
+            wgpu::BufferUsages::COPY_SRC,
+        );
         let state = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
@@ -152,6 +162,7 @@ impl FmDemodulator {
         Ok(Self {
             state,
             active: 0,
+            initial_state,
             demod_layout,
             state_layout,
             demod_pipeline,
@@ -166,15 +177,16 @@ impl FmDemodulator {
         elements.saturating_mul(F32_BYTES)
     }
 
-    /// Reset the retained `arg(x[n-1])` to zero so the next call starts a new
-    /// stream.
+    /// Reset the retained previous sample to `1 + 0i` (phase zero) so the next
+    /// call starts a new stream.
     ///
     /// Records the reset into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
     /// [`FmDemodulator::encode`].
     pub fn reset_state(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        encoder.clear_buffer(&self.state[0], 0, None);
-        encoder.clear_buffer(&self.state[1], 0, None);
+        let bytes = 2 * F32_BYTES;
+        shared::copy_bytes(encoder, &self.initial_state, 0, &self.state[0], 0, bytes);
+        shared::copy_bytes(encoder, &self.initial_state, 0, &self.state[1], 0, bytes);
         self.active = 0;
     }
 
@@ -287,9 +299,9 @@ impl FmDemodulator {
             pass.set_bind_group(0, &demod, &[]);
             pass.dispatch_workgroups(x, y, 1);
 
-            // Save the last sample's argument for the next call. This reads
-            // the input and writes the other state buffer, so it does not
-            // disturb the bind group above.
+            // Save the last input sample for the next call. This reads the
+            // input and writes the other state buffer, so it does not disturb
+            // the bind group above.
             pass.set_pipeline(&self.state_pipeline);
             pass.set_bind_group(0, &state_update, &[]);
             pass.dispatch_workgroups(1, 1, 1);
@@ -302,13 +314,14 @@ impl FmDemodulator {
 
 /// WGSL for phase differentiation.
 ///
-/// The linearization of the invocation id matches [`shared::split_dispatch`]:
-/// the `y` index counts `x`-rows of workgroups.
+/// Each invocation forms `x[n] * conj(x[n-1])` and takes one `atan2` of the
+/// product. The linearization of the invocation id matches
+/// [`shared::split_dispatch`]: the `y` index counts `x`-rows of workgroups.
 fn demod_shader(omega_e: f32, inv_omega_max: f32) -> String {
     format!(
         r#"
 @group(0) @binding(0) var<storage, read> input: array<vec2<f32>>;
-@group(0) @binding(1) var<storage, read> previous: array<f32>;
+@group(0) @binding(1) var<storage, read> previous: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 const OMEGA_E: f32 = {omega_e:?};
@@ -330,16 +343,18 @@ fn main(
         return;
     }}
 
-    var prev_arg: f32;
+    var prev: vec2<f32>;
     if (index == 0u) {{
-        prev_arg = previous[0];
+        prev = previous[0];
     }} else {{
-        let prev = input[index - 1u];
-        prev_arg = atan2(prev.y, prev.x);
+        prev = input[index - 1u];
     }}
 
     let value = input[index];
-    let delta = atan2(value.y, value.x) - prev_arg - OMEGA_E;
+    // value * conj(prev)
+    let re = value.x * prev.x + value.y * prev.y;
+    let im = value.y * prev.x - value.x * prev.y;
+    let delta = atan2(im, re) - OMEGA_E;
     output[index] = wrap_phase(delta) * INV_OMEGA_MAX;
 }}
 "#,
@@ -349,16 +364,15 @@ fn main(
     )
 }
 
-/// WGSL that stores the last input sample's argument into the state.
+/// WGSL that stores the last input sample into the state.
 const STATE_SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> input: array<vec2<f32>>;
-@group(0) @binding(1) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read_write> state: array<vec2<f32>>;
 
 @compute @workgroup_size(1, 1, 1)
 fn main() {
     let total = arrayLength(&input);
-    let last = input[total - 1u];
-    state[0] = atan2(last.y, last.x);
+    state[0] = input[total - 1u];
 }
 "#;
 
