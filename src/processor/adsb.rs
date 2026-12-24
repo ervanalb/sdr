@@ -123,6 +123,47 @@ impl AdsbProcessorParameters {
             )
             .changed();
 
+        ui.label("Squelch (dB):");
+        const SQUELCH_DB_FLOOR: f32 = -120.0;
+        let mut squelch_db = if self.squelch > 0.0 {
+            10.0 * self.squelch.log10()
+        } else {
+            SQUELCH_DB_FLOOR
+        };
+        let squelch_response = ui
+            .add(
+                egui::DragValue::new(&mut squelch_db)
+                    .speed(0.1)
+                    .range(SQUELCH_DB_FLOOR..=120.0)
+                    .custom_formatter(move |value, _| {
+                        if value <= f64::from(SQUELCH_DB_FLOOR) {
+                            "off".to_string()
+                        } else {
+                            format!("{value:.1} dB")
+                        }
+                    })
+                    .custom_parser(|text| {
+                        let text = text.trim().trim_end_matches("dB").trim();
+                        if text.eq_ignore_ascii_case("off") {
+                            Some(f64::from(SQUELCH_DB_FLOOR))
+                        } else {
+                            text.parse::<f64>().ok()
+                        }
+                    }),
+            )
+            .on_hover_text(
+                "Minimum preamble window energy in dB (10 log10 of the linear squelch; \
+                 the energy gate uses squelch / 4). Set to off to disable.",
+            );
+        if squelch_response.changed() {
+            self.squelch = if squelch_db <= SQUELCH_DB_FLOOR {
+                0.0
+            } else {
+                10_f32.powf(squelch_db / 10.0)
+            };
+            changed = true;
+        }
+
         ui.label("Preamble Match Threshold:");
         changed |= ui
             .add(
@@ -132,18 +173,6 @@ impl AdsbProcessorParameters {
                     .suffix(" dB"),
             )
             .on_hover_text("Normalized cross-correlation coefficient")
-            .changed();
-
-        ui.label("Squelch:");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut self.squelch)
-                    .speed(0.01)
-                    .range(0.0..=f32::MAX as f64),
-            )
-            .on_hover_text(
-                "Minimum preamble window energy (squelch / 4); windows below this are ignored.                  0 disables.",
-            )
             .changed();
 
         changed
