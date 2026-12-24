@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::fm_stft_fft_size;
 use crate::document::{ClipDescriptor, ClipId};
 use crate::id_factory::IdFactory;
+use crate::processor::adsb_decode::{self, CrcStatus, DecodedPacket};
 use crate::processor::clip_chain::{
     self, ChannelId, ClipChain, ReadbackData, ReadbackKind, ReadbackSpec,
 };
@@ -298,6 +299,13 @@ fn threshold_from_db(threshold_db: f32) -> Option<f32> {
     } else {
         None
     }
+}
+
+fn decoded_packet_samples(decoded: &DecodedPacket, geometry: &AdsbGeometry) -> usize {
+    geometry
+        .preamble_len
+        .saturating_add(decoded.bit_len.saturating_mul(geometry.bit_len))
+        .min(geometry.packet_len)
 }
 
 /// Derived ADS-B geometry for one upsampling factor.
@@ -942,9 +950,6 @@ impl AdsbChannelState {
         rows = rows.min(decoded_values.len() / symbols_per_packet.max(1));
         for row in 0..rows {
             let sample_start = row * self.geometry.packet_len;
-            let samples = slice_values[sample_start..sample_start + self.geometry.packet_len]
-                .to_vec()
-                .into_boxed_slice();
             let symbol_start = row * symbols_per_packet + preamble_symbols;
             let mut bits = vec![0u8; ADSB_DATA_BITS];
             for (index, bit) in bits.iter_mut().enumerate() {
@@ -954,6 +959,14 @@ impl AdsbChannelState {
                     .unwrap_or(0.0);
                 *bit = u8::from(correlation > 0.0);
             }
+            let decoded = adsb_decode::decode_adsb(&bits);
+            let bit_len = decoded.bit_len.min(bits.len());
+            bits.truncate(bit_len);
+            let packet_samples = decoded_packet_samples(&decoded, &self.geometry);
+            let sample_end = (sample_start + packet_samples).min(slice_values.len());
+            let samples = slice_values[sample_start..sample_end]
+                .to_vec()
+                .into_boxed_slice();
             let time = self
                 .pending_packet_times
                 .pop_front()
@@ -968,6 +981,7 @@ impl AdsbChannelState {
                 time,
                 strength,
                 window_energy,
+                decoded,
                 samples,
                 bits: bits.into_boxed_slice(),
             });
@@ -983,6 +997,7 @@ pub(crate) struct RawPacket {
     pub(crate) time: f64,
     pub(crate) strength: f32,
     pub(crate) window_energy: f32,
+    pub(crate) decoded: DecodedPacket,
     pub(crate) samples: Box<[f32]>,
     pub(crate) bits: Box<[u8]>,
 }
@@ -1112,6 +1127,7 @@ impl Processor for AdsbProcessor {
                     time: packet.time,
                     strength: packet.strength,
                     window_energy: packet.window_energy,
+                    decoded: packet.decoded,
                     samples: packet.samples,
                     bits: packet.bits,
                 })
@@ -1135,6 +1151,7 @@ enum AdsbMessage {
         time: f64,
         strength: f32,
         window_energy: f32,
+        decoded: DecodedPacket,
         samples: Box<[f32]>,
         bits: Box<[u8]>,
     },
@@ -1150,6 +1167,8 @@ pub struct AdsbPacket {
     pub strength: f32,
     /// Energy (`sum of squares`) of the correlator window over the preamble.
     pub window_energy: f32,
+    /// CPU-decoded Mode S fields and CRC status.
+    pub(crate) decoded: DecodedPacket,
     pub samples: Box<[f32]>,
     pub bits: Box<[u8]>,
 }
@@ -1232,6 +1251,7 @@ impl ProcessorHistory for AdsbHistory {
                     time,
                     strength,
                     window_energy,
+                    decoded,
                     samples,
                     bits,
                 } => {
@@ -1245,6 +1265,7 @@ impl ProcessorHistory for AdsbHistory {
                             time,
                             strength,
                             window_energy,
+                            decoded,
                             samples,
                             bits,
                         },
@@ -1275,6 +1296,7 @@ impl ProcessorHistory for AdsbHistory {
 struct AdsbUi {
     selected: Option<usize>,
     last_plotted_packet: Option<usize>,
+    show_bad_crc: bool,
 }
 
 #[cfg(feature = "ui")]
@@ -1313,7 +1335,10 @@ impl crate::processor::ProcessorUi for AdsbUi {
         let visible_top = line_top.max(figure_rect.top());
         let visible_bottom = line_bottom.min(figure_rect.bottom());
         for (&packet_id, packet) in &history.packets {
-            if packet.clip_id != clip_id || !packet.time.is_finite() {
+            if packet.clip_id != clip_id
+                || !packet.time.is_finite()
+                || (!self.show_bad_crc && packet.decoded.crc_status == CrcStatus::Invalid)
+            {
                 continue;
             }
             let x = figure_rect.left() + viewport.screen_space_x(packet.time);
@@ -1367,15 +1392,39 @@ impl crate::processor::ProcessorUi for AdsbUi {
             .downcast_mut::<AdsbHistory>()
             .expect("AdsbUi should only be used with AdsbHistory");
 
-        if history.packets.is_empty() {
+        let total_matches = history.packets.len();
+        let valid_crc = history
+            .packets
+            .values()
+            .filter(|packet| packet.decoded.crc_status == CrcStatus::Valid)
+            .count();
+        let bad_crc = history
+            .packets
+            .values()
+            .filter(|packet| packet.decoded.crc_status == CrcStatus::Invalid)
+            .count();
+        let unverified_crc = total_matches - valid_crc - bad_crc;
+        ui.label(format!("Matches generated: {total_matches}"));
+        if total_matches == 0 {
             ui.label("No ADSB packets received.");
             return;
         }
+        ui.label(format!(
+            "{valid_crc} valid CRC, {bad_crc} bad CRC, {unverified_crc} unverified CRC"
+        ));
+        ui.checkbox(&mut self.show_bad_crc, "Show bad CRCs");
 
         if self
             .selected
             .is_some_and(|selected| !history.packets.contains_key(&selected))
         {
+            self.selected = None;
+        }
+        if self.selected.is_some_and(|selected| {
+            history.packets.get(&selected).is_some_and(|packet| {
+                !self.show_bad_crc && packet.decoded.crc_status == CrcStatus::Invalid
+            })
+        }) {
             self.selected = None;
         }
         if self.selected.is_none() {
@@ -1385,12 +1434,18 @@ impl crate::processor::ProcessorUi for AdsbUi {
         egui::ScrollArea::vertical()
             .max_height(300.0)
             .show(ui, |ui| {
+                let mut visible_packets = 0usize;
                 for (&packet_id, packet) in &history.packets {
+                    if !self.show_bad_crc && packet.decoded.crc_status == CrcStatus::Invalid {
+                        continue;
+                    }
+                    visible_packets += 1;
                     let is_current = self.selected == Some(packet_id);
                     let label = format!(
-                        "{} | #{} | {:.2} | E={:.2e} | {}",
+                        "{} | #{} | DF{} | {:.2} | E={:.2e} | {}",
                         packet.clip_name,
                         packet_id,
+                        packet.decoded.df,
                         packet.strength,
                         packet.window_energy,
                         packet.hex_string()
@@ -1402,10 +1457,36 @@ impl crate::processor::ProcessorUi for AdsbUi {
                         self.selected = Some(packet_id);
                     }
                 }
+                if visible_packets == 0 {
+                    ui.label("No packets match the CRC filter.");
+                }
             });
 
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
+            let crc_color = match packet.decoded.crc_status {
+                CrcStatus::Valid => ui.visuals().text_color(),
+                CrcStatus::Invalid => ui.visuals().error_fg_color,
+                CrcStatus::Unverified => ui.visuals().weak_text_color(),
+            };
+            ui.colored_label(
+                crc_color,
+                format!(
+                    "CRC: {} (0x{:06X})",
+                    packet.decoded.crc_status.label(),
+                    packet.decoded.crc_remainder
+                ),
+            );
+            if !packet.decoded.summary.is_empty() {
+                ui.label(format!("Decoded: {}", packet.decoded.summary));
+            }
+            egui::CollapsingHeader::new("Decoded fields")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for field in &packet.decoded.fields {
+                        ui.label(format!("{}: {}", field.label, field.value));
+                    }
+                });
             let strength_db = if packet.strength > 0.0 {
                 format!("{:.1} dB", 20.0 * packet.strength.log10())
             } else {
@@ -1607,6 +1688,40 @@ mod tests {
     }
 
     #[test]
+    fn short_packets_truncate_samples_and_bits() {
+        let geometry = AdsbGeometry::new(&AdsbProcessorParameters::default()).unwrap();
+        let mut bits = vec![0u8; ADSB_DATA_BITS];
+        // DF 11 = 0b01011.
+        for index in [1usize, 3, 4] {
+            bits[index] = 1;
+        }
+        let decoded = adsb_decode::decode_adsb(&bits);
+        assert_eq!(decoded.df, 11);
+        assert_eq!(decoded.bit_len, 56);
+        assert_eq!(
+            decoded_packet_samples(&decoded, &geometry),
+            geometry.preamble_len + 56 * geometry.bit_len
+        );
+        let packet = AdsbPacket {
+            packet_id: 0,
+            clip_id: 0,
+            clip_name: "test".into(),
+            upsampling_factor: 8,
+            time: 0.0,
+            strength: 0.0,
+            window_energy: 0.0,
+            decoded,
+            samples: Box::new([]),
+            bits: bits[..56].to_vec().into_boxed_slice(),
+        };
+        assert_eq!(packet.bit_string().len(), 56);
+        assert_eq!(
+            packet.reference_signal().len(),
+            geometry.preamble_len + 56 * geometry.bit_len
+        );
+    }
+
+    #[test]
     fn geometry_matches_adsb_symbol_lengths() {
         let geometry = AdsbGeometry::new(&AdsbProcessorParameters::default()).unwrap();
         assert_eq!(geometry.upsampling_factor, 8);
@@ -1628,6 +1743,17 @@ mod tests {
             time: 0.0,
             strength: 0.0,
             window_energy: 0.0,
+            decoded: DecodedPacket {
+                df: 0,
+                df_name: "Unknown",
+                bit_len: 112,
+                crc_status: CrcStatus::Unverified,
+                parity: 0,
+                crc_remainder: 0,
+                icao: None,
+                summary: String::new(),
+                fields: Vec::new(),
+            },
             samples: Box::new([]),
             bits: (0..ADSB_DATA_BITS).map(|i| u8::from(i % 2 == 0)).collect(),
         };
