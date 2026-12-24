@@ -662,7 +662,8 @@ mod tests {
                 assert_eq!(fm.squelch_db, -100.0);
                 assert_eq!(fm.squelch_hysteresis_db, 3.0);
             }
-            crate::processor::SpecificProcessorParameters::Am(_) => panic!("expected FM"),
+            crate::processor::SpecificProcessorParameters::Am(_)
+            | crate::processor::SpecificProcessorParameters::Adsb(_) => panic!("expected FM"),
         }
     }
 }

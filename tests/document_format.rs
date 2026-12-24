@@ -401,7 +401,9 @@ fn v1_processors_layout_loads_processors() {
             assert_eq!(parameters.squelch_db, -90.0);
             assert_eq!(parameters.squelch_hysteresis_db, 2.5);
         }
-        SpecificProcessorParameters::Am(_) => panic!("fixture should decode as FM"),
+        SpecificProcessorParameters::Am(_) | SpecificProcessorParameters::Adsb(_) => {
+            panic!("fixture should decode as FM")
+        }
     }
 }
 

@@ -1,6 +1,8 @@
+pub mod adsb;
 pub mod am;
 mod demod;
 pub mod fm;
+use adsb::AdsbProcessorParameters;
 use am::AmProcessorParameters;
 use fm::FmProcessorParameters;
 
@@ -133,6 +135,7 @@ macro_rules! define_processor_types {
 define_processor_types! {
     Fm(FmProcessorParameters) => ("FM Demodulator", "fm"),
     Am(AmProcessorParameters) => ("AM Demodulator", "am"),
+    Adsb(AdsbProcessorParameters) => ("ADSB Receiver", "adsb"),
 }
 
 impl SpecificProcessorParameters {
@@ -145,6 +148,7 @@ impl SpecificProcessorParameters {
         match self {
             SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue, group),
             SpecificProcessorParameters::Am(p) => p.create_processor(device, queue, group),
+            SpecificProcessorParameters::Adsb(p) => p.create_processor(device, queue, group),
         }
     }
 
@@ -154,6 +158,7 @@ impl SpecificProcessorParameters {
         match self {
             SpecificProcessorParameters::Fm(p) => p.draw_setup(ui),
             SpecificProcessorParameters::Am(p) => p.draw_setup(ui),
+            SpecificProcessorParameters::Adsb(p) => p.draw_setup(ui),
         }
     }
 
@@ -174,6 +179,9 @@ impl SpecificProcessorParameters {
             SpecificProcessorParameters::Am(p) => {
                 p.apply_channel_preset(frequency, bandwidth, settings)
             }
+            SpecificProcessorParameters::Adsb(p) => {
+                p.apply_channel_preset(frequency, bandwidth, settings)
+            }
         }
     }
 
@@ -189,6 +197,11 @@ impl SpecificProcessorParameters {
                 let half_bandwidth = 0.5 * p.bandwidth;
                 (p.frequency - half_bandwidth, p.frequency + half_bandwidth)
             }
+            SpecificProcessorParameters::Adsb(p) => {
+                let bandwidth = p.bandwidth();
+                let half_bandwidth = 0.5 * bandwidth;
+                (p.frequency - half_bandwidth, p.frequency + half_bandwidth)
+            }
         }
     }
 
@@ -200,6 +213,7 @@ impl SpecificProcessorParameters {
         match self {
             SpecificProcessorParameters::Fm(p) => (p.frequency, p.bandwidth),
             SpecificProcessorParameters::Am(p) => (p.frequency, p.bandwidth),
+            SpecificProcessorParameters::Adsb(p) => (p.frequency, p.bandwidth()),
         }
     }
 
@@ -216,6 +230,10 @@ impl SpecificProcessorParameters {
             SpecificProcessorParameters::Am(p) => {
                 p.frequency = frequency;
                 p.bandwidth = bandwidth;
+            }
+            SpecificProcessorParameters::Adsb(p) => {
+                p.frequency = frequency;
+                let _ = bandwidth;
             }
         }
     }
@@ -462,16 +480,19 @@ mod tests {
     fn processor_type_keys_are_stable() {
         let fm = SpecificProcessorParameters::Fm(FmProcessorParameters::default());
         let am = SpecificProcessorParameters::Am(AmProcessorParameters::default());
+        let adsb = SpecificProcessorParameters::Adsb(AdsbProcessorParameters::default());
         assert_eq!(fm.type_key(), "fm");
         assert_eq!(am.type_key(), "am");
+        assert_eq!(adsb.type_key(), "adsb");
         assert_eq!(fm.type_name(), "FM Demodulator");
         assert_eq!(am.type_name(), "AM Demodulator");
+        assert_eq!(adsb.type_name(), "ADSB Receiver");
         assert_eq!(
             SpecificProcessorParameters::available_types()
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>(),
-            vec!["FM Demodulator", "AM Demodulator"]
+            vec!["FM Demodulator", "AM Demodulator", "ADSB Receiver"]
         );
         assert_eq!(
             SpecificProcessorParameters::from_type_key("fm"),
