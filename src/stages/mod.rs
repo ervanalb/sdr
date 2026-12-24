@@ -4,7 +4,8 @@
 //! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
 //! [`RowQuantiles`], [`IqPowerPeak`], [`FmDemodulator`], [`AmDemodulator`],
-//! [`RealGain`], [`ComplexPower`], [`ByteCopy`], [`IqConvert`], [`SpectrumRegionEdit`], and [`DcBlocker`].
+//! [`RealGain`], [`ComplexPower`], [`CrossCorrelator`], [`ByteCopy`], [`IqConvert`],
+//! [`SpectrumRegionEdit`], and [`DcBlocker`].
 //! They share FFT stage rendering, input readers, buffer validation, and other
 //! low-level plumbing through the private helpers in this module.
 //!
@@ -32,6 +33,7 @@
 //! | [`AmDemodulator`]        | complex `f32` baseband         | real magnitude                    |
 //! | [`RealGain`]             | real `f32`                     | real `f32` with AGC and DC removal |
 //! | [`ComplexPower`]         | complex `f32`                  | real squared magnitude per sample |
+//! | [`CrossCorrelator`]      | real `f32`                     | correlation against a fixed test signal |
 //! | [`DcBlocker`]            | complex `i8`, `i16`, or `f32`  | complex samples with tracked DC removed |
 //!
 //! Complex input stages accept `f32`, `i8` (two bytes per sample,
@@ -98,6 +100,7 @@
 pub mod am;
 pub mod byte_copy;
 pub mod complex_power;
+pub mod cross_correlation;
 pub mod dc_block;
 pub mod fm;
 pub mod gain;
@@ -119,6 +122,7 @@ pub mod stft;
 pub use am::AmDemodulator;
 pub use byte_copy::ByteCopy;
 pub use complex_power::ComplexPower;
+pub use cross_correlation::{CrossCorrelator, normalize_signal_in_place, normalized_signal};
 pub use dc_block::DcBlocker;
 pub use fm::FmDemodulator;
 pub use gain::RealGain;
