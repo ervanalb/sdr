@@ -134,7 +134,7 @@ fn main() -> eframe::Result<()> {
 
 struct SdrApp {
     /// The single-owner core. The GUI thread owns it and drains MCP commands
-    /// once per frame.
+    /// once per logic pass, including while the window is hidden.
     core: Core,
     command_receiver: Option<Receiver<CoreJob>>,
     /// Core document epoch the GUI state was last reset for. A change means an
@@ -158,6 +158,10 @@ struct SdrApp {
     /// Core selection revision last applied to `document_graphics.selected`.
     seen_selection_revision: u64,
     document_switch_error: Option<String>,
+    /// Elapsed seconds from the most recent core tick, used for per-frame UI
+    /// animation timing. Updated in [`eframe::App::logic`] so it also stays
+    /// current while the window is hidden.
+    last_tick_dt: f64,
 }
 
 #[derive(Default)]
@@ -303,6 +307,7 @@ impl SdrApp {
             clip_edit_dialogs: BTreeMap::new(),
             seen_selection_revision: 0,
             document_switch_error: None,
+            last_tick_dt: 0.0,
         }
     }
 
@@ -367,6 +372,18 @@ impl SdrApp {
             self.seen_selection_revision = self.core.selection_revision;
         }
         reset
+    }
+
+    /// Drive the synchronous core: drain MCP commands, then run one tick.
+    ///
+    /// Called from [`eframe::App::logic`], which eframe invokes before every
+    /// UI pass and also while the window is hidden (minimized or occluded).
+    /// Keeping hardware polling, recording, analysis, and the spectrogram
+    /// workers' snapshot feed here means background work does not depend on
+    /// the UI being visible.
+    fn drive_core(&mut self) {
+        self.pump_document_commands();
+        self.last_tick_dt = self.core.tick();
     }
 
     fn open_preferences_window(&mut self) {
@@ -1994,10 +2011,19 @@ impl eframe::App for SdrApp {
         self.core.shutdown();
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep asking for another pass. While the window is hidden eframe runs
+        // only this logic hook and throttles hidden repaints, but this still
+        // keeps hardware capture, recording, and worker snapshots advancing.
+        ctx.request_repaint();
+        self.drive_core();
+        if self.core.shutdown_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
-        // Request continuous repaints
-        ctx.request_repaint();
 
         // Age out waterfall canvas resources once per frame, even when the
         // document draws no clip callback (for example after deleting the last
@@ -2013,11 +2039,9 @@ impl eframe::App for SdrApp {
             static_resources.begin_frame(ctx.cumulative_frame_nr());
         }
 
-        // Execute commands queued by the MCP server for this live session
-        // before ticking, then run one core tick. A command may replace the
-        // document; reset GUI state before drawing this frame's new document.
-        self.pump_document_commands();
-        let dt = self.core.tick();
+        // `App::logic` has already drained MCP commands and run this frame's
+        // core tick, so the GUI is drawing the resulting document state.
+        let dt = self.last_tick_dt;
 
         if self.core.shutdown_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2228,10 +2252,10 @@ impl eframe::App for SdrApp {
             }
         }
 
-        // The GUI frontend is the only place that computes spectrogram tiles.
-        // The core tick does not, so headless idling does no spectrogram work.
-        // Menu undo/redo and clipboard actions have run by now, so graphics
-        // sees the document that this frame will draw.
+        // Spectrogram tiles are computed by the analysis spectrogram worker on
+        // its own worker thread; this only syncs the GUI view from the shared
+        // store. Menu undo/redo and clipboard actions have run by now, so
+        // graphics sees the document that this frame will draw.
         self.document_graphics.process(&self.core.document.document);
 
         self.preferences_window(&ctx);
@@ -3366,6 +3390,7 @@ mod tests {
             clip_edit_dialogs: BTreeMap::new(),
             seen_selection_revision: 0,
             document_switch_error: None,
+            last_tick_dt: 0.0,
         }
     }
 
