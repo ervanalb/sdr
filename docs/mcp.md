@@ -127,7 +127,7 @@ and `clip_region_get` are read-only and remain available.
 | `document_zero_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Replaces the selected time/frequency region of the clip in place with zeros using a full-band STFT and returns `{ clip_id, clip, generation, edit }`. The clip descriptor, duration, chunk layout, and sample format are unchanged; the edit metadata reports kind, STFT size, bin count/width, and snapped time/frequency ranges. Active recording clips are refused. |
 | `document_noise_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Same as `document_zero_clip_region`, but fills the selected region with white noise. |
 | `document_get_processors` | none | `generation`, `processors`. |
-| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator or AM Demodulator and defaults to FM Demodulator. New processors start without an explicit name; `name` in processor results is the display title, generated from the type and current center frequency (for example `FM - 100 MHz`) unless an explicit name is set. |
+| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator, AM Demodulator, or ADSB Receiver and defaults to FM Demodulator. New processors start without an explicit name; `name` in processor results is the display title, generated from the type and current center frequency (for example `FM - 100 MHz`) unless an explicit name is set. |
 
 ### Recording, playback, and jobs
 
@@ -240,7 +240,7 @@ picker).
 
 | GUI action | Location | MCP coverage | Status |
 |---|---|---|---|
-| Add processor menu (FM Demodulator / AM Demodulator) | `src/processor_graphics.rs` | `document_set_processor` (omit `processor_id`) | Covered |
+| Add processor menu (FM Demodulator / AM Demodulator / ADSB Receiver) | `src/processor_graphics.rs` | `document_set_processor` (omit `processor_id`) | Covered |
 | Enabled checkbox | processor header | `document_set_processor.enabled` | Covered |
 | Click name, edit, Enter to accept | processor header | `document_set_processor.name` | Covered; newly added processors are not put into rename mode automatically. |
 | Escape / focus loss cancels rename | processor header | none | Intentional gap: editing gesture, not a document action. |

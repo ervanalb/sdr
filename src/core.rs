@@ -4741,6 +4741,9 @@ mod tests {
             ("am", "AM Demodulator"),
             ("AM", "AM Demodulator"),
             ("AM Demodulator", "AM Demodulator"),
+            ("adsb", "ADSB Receiver"),
+            ("ADSB", "ADSB Receiver"),
+            ("ADSB Receiver", "ADSB Receiver"),
         ] {
             let added = core
                 .execute(CoreCommand::DocumentSetProcessor {
@@ -4751,7 +4754,7 @@ mod tests {
                 .unwrap();
             assert_eq!(added["processor"]["type"], expected);
         }
-        assert_eq!(core.document.document.processors.len(), 6);
+        assert_eq!(core.document.document.processors.len(), 9);
     }
 
     #[test]

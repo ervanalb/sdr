@@ -2287,7 +2287,7 @@ pub fn tools() -> Value {
             "inputSchema": schema_object(
                 json!({
                     "processor_id": u64_property("Existing processor ID; omit to add."),
-                    "type": { "type": "string", "description": "Processor type when adding (FM Demodulator or AM Demodulator; default FM Demodulator)." },
+                    "type": { "type": "string", "description": "Processor type when adding (FM Demodulator, AM Demodulator, or ADSB Receiver; default FM Demodulator)." },
                     "name": { "type": "string", "description": "New processor name." },
                     "enabled": { "type": "boolean", "description": "Whether the processor runs." },
                     "associated_clip": {
