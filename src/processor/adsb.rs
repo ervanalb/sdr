@@ -26,7 +26,7 @@ pub const ADSB_DEFAULT_FREQUENCY_HZ: f64 = 1_090_000_000.0;
 /// Default frequency-domain upsampling factor.
 pub const ADSB_DEFAULT_UPSAMPLING_FACTOR: u32 = 8;
 /// Default preamble correlation threshold, in decibels.
-pub const ADSB_DEFAULT_THRESHOLD_DB: f32 = -6.0;
+pub const ADSB_DEFAULT_THRESHOLD_DB: f32 = -8.0;
 
 /// ADSB preamble chips (0.5 us each).
 const ADSB_PREAMBLE: &str = "1010000101000000";
@@ -44,9 +44,11 @@ const ADSB_FULL_SCALE_POWER: f32 = 2.0;
 /// Lowest squelch setting, in dBFS (`10^(-120/10)` linear power fraction).
 pub const ADSB_MIN_SQUELCH_DB: f32 = -120.0;
 const ADSB_MIN_SQUELCH_FRACTION: f32 = 1e-12;
+/// Default squelch linear power fraction, corresponding to -40 dBFS.
+const ADSB_DEFAULT_SQUELCH_FRACTION: f32 = 1e-4;
 
 fn default_squelch() -> f32 {
-    ADSB_MIN_SQUELCH_FRACTION
+    ADSB_DEFAULT_SQUELCH_FRACTION
 }
 /// Above this many received packets, packet markers are omitted from the
 /// canvas to keep overlay drawing bounded.
@@ -1529,7 +1531,8 @@ mod tests {
         assert_eq!(parameters.bandwidth(), 2_000_000.0);
         assert_eq!(parameters.upsampling_factor, 8);
         assert_eq!(parameters.threshold_db, ADSB_DEFAULT_THRESHOLD_DB);
-        assert_eq!(parameters.squelch, ADSB_MIN_SQUELCH_FRACTION);
+        assert_eq!(parameters.squelch, ADSB_DEFAULT_SQUELCH_FRACTION);
+        assert!((10.0 * parameters.squelch.log10() - (-40.0)).abs() < 1e-4);
         assert!(parameters.min_window_energy() > 0.0);
 
         let mut preset = AdsbProcessorParameters::default();
