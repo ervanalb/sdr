@@ -301,6 +301,7 @@ pub(crate) struct AdsbChannelState {
     resampled_stream_samples: u64,
     stream_start_time: Option<f64>,
     pending_packet_times: VecDeque<f64>,
+    pending_packet_strengths: VecDeque<f32>,
 
     istft: Istft,
     istft_scratch: [wgpu::Buffer; 2],
@@ -308,6 +309,7 @@ pub(crate) struct AdsbChannelState {
     resampler: RealResampler,
     correlator: CrossCorrelator,
     peak_detector: PeakDetector,
+    strength_slicer: Slicer,
     slicer: Slicer,
     decoder: CrossCorrelator,
 
@@ -319,6 +321,8 @@ pub(crate) struct AdsbChannelState {
 
     peaks_output: wgpu::Buffer,
     peak_count: wgpu::Buffer,
+    strength_output: wgpu::Buffer,
+    strength_count: wgpu::Buffer,
     slices_output: wgpu::Buffer,
     packet_count: wgpu::Buffer,
     decoder_output: wgpu::Buffer,
@@ -326,6 +330,7 @@ pub(crate) struct AdsbChannelState {
     peak_count_staging: wgpu::Buffer,
     packet_count_staging: wgpu::Buffer,
     peaks_staging: wgpu::Buffer,
+    strength_staging: wgpu::Buffer,
     slices_staging: wgpu::Buffer,
     decoder_staging: wgpu::Buffer,
 
@@ -414,12 +419,19 @@ impl AdsbChannelState {
         let slice_start = -((geometry.preamble_len - 1) as i32);
         let slice_end = slice_start + geometry.packet_len as i32;
         let offset_range = -((peak_window - 1) as i32)..(i32::MAX / 2);
-        let slicer = Slicer::new(device, offset_range, slice_start..slice_end).ok()?;
+        let slicer = Slicer::new(device, offset_range.clone(), slice_start..slice_end).ok()?;
+        let strength_slicer = Slicer::new(device, offset_range, 0..1).ok()?;
         let decoder =
             CrossCorrelator::with_decimation(device, &geometry.decoder_signal, true).ok()?;
 
         let peaks_output = storage_buffer(device, "ADSB peaks", MAX_PEAKS_PER_BATCH as u64 * 4);
         let peak_count = storage_buffer(device, "ADSB peak count", 4);
+        let strength_output = storage_buffer(
+            device,
+            "ADSB peak strengths",
+            MAX_PEAKS_PER_BATCH as u64 * 4,
+        );
+        let strength_count = storage_buffer(device, "ADSB strength count", 4);
         let slices_output = storage_buffer(
             device,
             "ADSB packet slices",
@@ -435,6 +447,11 @@ impl AdsbChannelState {
         let packet_count_staging = staging_buffer(device, "ADSB packet count staging", 4);
         let peaks_staging =
             staging_buffer(device, "ADSB peaks staging", MAX_PEAKS_PER_BATCH as u64 * 4);
+        let strength_staging = staging_buffer(
+            device,
+            "ADSB strength staging",
+            MAX_PEAKS_PER_BATCH as u64 * 4,
+        );
         let slices_staging = staging_buffer(
             device,
             "ADSB slices staging",
@@ -455,6 +472,7 @@ impl AdsbChannelState {
             resampled_stream_samples: 0,
             stream_start_time: None,
             pending_packet_times: VecDeque::new(),
+            pending_packet_strengths: VecDeque::new(),
             istft,
             istft_scratch: [
                 storage_buffer(device, "ADSB ISTFT scratch 0", 4),
@@ -464,6 +482,7 @@ impl AdsbChannelState {
             resampler,
             correlator,
             peak_detector,
+            strength_slicer,
             slicer,
             decoder,
             istft_output: storage_buffer(device, "ADSB ISTFT output", 4),
@@ -476,12 +495,15 @@ impl AdsbChannelState {
             ],
             peaks_output,
             peak_count,
+            strength_output,
+            strength_count,
             slices_output,
             packet_count,
             decoder_output,
             peak_count_staging,
             packet_count_staging,
             peaks_staging,
+            strength_staging,
             slices_staging,
             decoder_staging,
             results: Vec::new(),
@@ -534,11 +556,13 @@ impl AdsbChannelState {
         self.resampler.reset_state(encoder);
         self.correlator.reset_state(encoder);
         self.peak_detector.reset_state(encoder);
+        self.strength_slicer.reset_state(encoder);
         self.slicer.reset_state(encoder);
         self.decoder.reset_state(encoder);
         self.resampled_stream_samples = 0;
         self.stream_start_time = None;
         self.pending_packet_times.clear();
+        self.pending_packet_strengths.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -649,6 +673,25 @@ impl AdsbChannelState {
             encoder,
         )?;
 
+        self.strength_slicer.encode(
+            device,
+            TypedBufferSlice::new(
+                self.correlator_output.slice(0..corr_len * 4),
+                [corr_len, 1, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.peaks_output.slice(0..MAX_PEAKS_PER_BATCH as u64 * 4),
+                [MAX_PEAKS_PER_BATCH as u64, 1, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.strength_output
+                    .slice(0..MAX_PEAKS_PER_BATCH as u64 * 4),
+                [MAX_PEAKS_PER_BATCH as u64, 1, 1],
+            )?,
+            TypedBufferSlice::new(self.strength_count.slice(..4), [1, 1, 1])?,
+            encoder,
+        )?;
+
         let slices_bytes = (MAX_PACKETS_PER_BATCH * self.geometry.packet_len * 4) as u64;
         self.slicer.encode(
             device,
@@ -698,6 +741,13 @@ impl AdsbChannelState {
             MAX_PEAKS_PER_BATCH as u64 * 4,
         );
         encoder.copy_buffer_to_buffer(
+            &self.strength_output,
+            0,
+            &self.strength_staging,
+            0,
+            MAX_PEAKS_PER_BATCH as u64 * 4,
+        );
+        encoder.copy_buffer_to_buffer(
             &self.decoder_output,
             0,
             &self.decoder_staging,
@@ -734,6 +784,11 @@ impl AdsbChannelState {
                 buffer: self.peaks_staging.clone(),
                 bytes: MAX_PEAKS_PER_BATCH as u64 * 4,
                 kind: ReadbackKind::U32,
+            },
+            ReadbackSpec {
+                buffer: self.strength_staging.clone(),
+                bytes: MAX_PEAKS_PER_BATCH as u64 * 4,
+                kind: ReadbackKind::F32,
             },
             ReadbackSpec {
                 buffer: self.decoder_staging.clone(),
@@ -774,6 +829,10 @@ impl AdsbChannelState {
             .pop_front()
             .unwrap_or_else(ReadbackData::empty_u32)
             .into_u32();
+        let peak_strengths = data
+            .pop_front()
+            .unwrap_or_else(ReadbackData::empty_f32)
+            .into_f32();
         let decoded_values = data
             .pop_front()
             .unwrap_or_else(ReadbackData::empty_f32)
@@ -796,6 +855,8 @@ impl AdsbChannelState {
             let time =
                 stream_start_time - self.fft_chunk_duration + slice_start as f64 / self.target_rate;
             self.pending_packet_times.push_back(time);
+            self.pending_packet_strengths
+                .push_back(peak_strengths.get(index).copied().unwrap_or(0.0));
         }
 
         let symbols_per_packet = self.geometry.decoded_per_packet;
@@ -821,8 +882,10 @@ impl AdsbChannelState {
                 .pending_packet_times
                 .pop_front()
                 .unwrap_or(stream_start_time);
+            let strength = self.pending_packet_strengths.pop_front().unwrap_or(0.0);
             self.results.push(RawPacket {
                 time,
+                strength,
                 samples,
                 bits: bits.into_boxed_slice(),
             });
@@ -836,6 +899,7 @@ impl AdsbChannelState {
 
 pub(crate) struct RawPacket {
     pub(crate) time: f64,
+    pub(crate) strength: f32,
     pub(crate) samples: Box<[f32]>,
     pub(crate) bits: Box<[u8]>,
 }
@@ -963,6 +1027,7 @@ impl Processor for AdsbProcessor {
                     clip_name: clip_name.clone(),
                     upsampling_factor: self.parameters.upsampling_factor,
                     time: packet.time,
+                    strength: packet.strength,
                     samples: packet.samples,
                     bits: packet.bits,
                 })
@@ -984,6 +1049,7 @@ enum AdsbMessage {
         clip_name: String,
         upsampling_factor: u32,
         time: f64,
+        strength: f32,
         samples: Box<[f32]>,
         bits: Box<[u8]>,
     },
@@ -995,6 +1061,8 @@ pub struct AdsbPacket {
     pub clip_name: String,
     pub upsampling_factor: u32,
     pub time: f64,
+    /// Peak cross-correlation value of the preamble match.
+    pub strength: f32,
     pub samples: Box<[f32]>,
     pub bits: Box<[u8]>,
 }
@@ -1075,6 +1143,7 @@ impl ProcessorHistory for AdsbHistory {
                     clip_name,
                     upsampling_factor,
                     time,
+                    strength,
                     samples,
                     bits,
                 } => {
@@ -1086,6 +1155,7 @@ impl ProcessorHistory for AdsbHistory {
                             clip_name,
                             upsampling_factor,
                             time,
+                            strength,
                             samples,
                             bits,
                         },
@@ -1229,9 +1299,10 @@ impl crate::processor::ProcessorUi for AdsbUi {
                 for (&packet_id, packet) in &history.packets {
                     let is_current = self.selected == Some(packet_id);
                     let label = format!(
-                        "{} | #{} | {}",
+                        "{} | #{} | {:.1} | {}",
                         packet.clip_name,
                         packet_id,
+                        packet.strength,
                         packet.hex_string()
                     );
                     if ui
@@ -1245,6 +1316,15 @@ impl crate::processor::ProcessorUi for AdsbUi {
 
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
+            let strength_db = if packet.strength > 0.0 {
+                format!("{:.1} dB", 20.0 * packet.strength.log10())
+            } else {
+                "-inf dB".to_string()
+            };
+            ui.label(format!(
+                "Preamble strength: {:.3} ({})",
+                packet.strength, strength_db
+            ));
             ui.label(format!("Bits: {}", packet.bit_string()));
             ui.separator();
             let reference = packet.reference_signal();
@@ -1416,6 +1496,7 @@ mod tests {
             clip_name: "test".into(),
             upsampling_factor: 8,
             time: 0.0,
+            strength: 0.0,
             samples: Box::new([]),
             bits: (0..ADSB_DATA_BITS).map(|i| u8::from(i % 2 == 0)).collect(),
         };
@@ -1511,17 +1592,31 @@ mod tests {
                 samples,
                 bits,
                 time,
+                strength,
                 ..
             } = message
             {
-                packets.push((samples, bits, time));
+                packets.push((samples, bits, time, strength));
             }
         }
         assert!(!packets.is_empty(), "expected at least one decoded packet");
-        let matches = packets.iter().any(|(samples, decoded, time)| {
-            samples.len() == 240 * 8
-                && decoded.as_ref() == bits.as_slice()
-                && (time - packet_offset as f64 / clip_rate).abs() < 1e-4
+        let geometry = AdsbGeometry::new(&AdsbProcessorParameters::default()).unwrap();
+        let matches = packets.iter().any(|(samples, decoded, time, strength)| {
+            if samples.len() != 240 * 8
+                || decoded.as_ref() != bits.as_slice()
+                || (time - packet_offset as f64 / clip_rate).abs() >= 1e-4
+            {
+                return false;
+            }
+            let expected_strength: f32 = geometry
+                .preamble_signal
+                .iter()
+                .zip(samples.iter())
+                .map(|(tap, sample)| tap * sample)
+                .sum();
+            strength.is_finite()
+                && *strength > threshold_from_db(0.0).unwrap()
+                && (*strength - expected_strength).abs() <= 1e-2 * expected_strength.abs().max(1.0)
         });
         assert!(
             matches,
@@ -1529,7 +1624,7 @@ mod tests {
             packets.len(),
             packets
                 .iter()
-                .map(|(_, decoded, _)| decoded
+                .map(|(_, decoded, _, _)| decoded
                     .iter()
                     .map(|bit| char::from(b'0' + bit))
                     .collect::<String>())
