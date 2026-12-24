@@ -125,8 +125,8 @@ pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use slice::{TypedBufferSlice, TypedElement};
 pub use stages::{
-    AmDemodulator, ByteCopy, DcBlocker, FmDemodulator, IqConvert, IqPowerPeak, Istft, RealGain,
-    RealIstft, RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum,
+    AmDemodulator, ByteCopy, ComplexPower, DcBlocker, FmDemodulator, IqConvert, IqPowerPeak, Istft,
+    RealGain, RealIstft, RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum,
     RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, SpectrumEditConfig,
     SpectrumEditKind, SpectrumRegionEdit, Stft,
 };

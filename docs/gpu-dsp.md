@@ -32,6 +32,7 @@ cargo build --lib --no-default-features
 | `FmDemodulator` | complex `f32` baseband | real frequency-deviation samples |
 | `AmDemodulator` | complex `f32` baseband | real magnitude samples |
 | `RealGain` | real `f32` samples | automatic gain control and DC-removed real `f32` |
+| `ComplexPower` | complex `f32` samples | real squared magnitude `|x|^2` per sample |
 | `ByteCopy` | byte-typed slices at arbitrary offsets | the same bytes at a destination offset |
 | `IqConvert<T>` | complex `f32` samples | complex `i8`, `i16`, or `f32` storage samples |
 | `SpectrumRegionEdit` | complex `f32` spectra | spectra with a row/bin region zeroed or noised |
