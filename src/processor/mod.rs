@@ -1,5 +1,6 @@
 pub mod adsb;
 pub mod am;
+mod clip_chain;
 mod demod;
 pub mod fm;
 use adsb::AdsbProcessorParameters;

@@ -1,19 +1,22 @@
 //! ADS-B receiver processor parameters and pipeline.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::batch::{IqFormat, fm_stft_fft_size};
+use crate::batch::fm_stft_fft_size;
 use crate::document::{ClipDescriptor, ClipId};
 use crate::id_factory::IdFactory;
-use crate::processor::{BatchInput, Processor, ProcessorHistory};
+use crate::processor::clip_chain::{
+    self, ChannelId, ClipChain, ReadbackData, ReadbackKind, ReadbackSpec,
+};
+use crate::processor::{BatchInput, Processor, ProcessorGroup, ProcessorHistory};
 use crate::slice::TypedBufferSlice;
 use crate::stages::{
-    ComplexPower, CrossCorrelator, Istft, PeakDetector, RealResampler, Slicer, Stft,
-    normalized_signal,
+    ComplexPower, CrossCorrelator, Istft, PeakDetector, RealResampler, Slicer, normalized_signal,
 };
 
 /// Fixed ADS-B receiver bandwidth, in Hz.
@@ -175,88 +178,6 @@ impl Default for AdsbChannelPresetSettings {
     }
 }
 
-/// A complex STFT selected by the input sample format.
-enum StftKind {
-    I8(Stft<i8>),
-    I16(Stft<i16>),
-    F32(Stft<f32>),
-}
-
-impl StftKind {
-    fn new(device: &wgpu::Device, chunk_size: usize, format: IqFormat) -> crate::Result<Self> {
-        Ok(match format {
-            IqFormat::Cs8 => StftKind::I8(Stft::<i8>::new(device, chunk_size)?),
-            IqFormat::Cs16 { .. } => {
-                StftKind::I16(Stft::<i16>::new(device, chunk_size, format.full_scale())?)
-            }
-            IqFormat::F32 => StftKind::F32(Stft::<f32>::new(device, chunk_size)?),
-        })
-    }
-
-    fn scratch_size(&self, chunks: u64) -> u64 {
-        match self {
-            StftKind::I8(stft) => stft.scratch_size(chunks),
-            StftKind::I16(stft) => stft.scratch_size(chunks),
-            StftKind::F32(stft) => stft.scratch_size(chunks),
-        }
-    }
-
-    fn reset_state(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        match self {
-            StftKind::I8(stft) => stft.reset_state(encoder),
-            StftKind::I16(stft) => stft.reset_state(encoder),
-            StftKind::F32(stft) => stft.reset_state(encoder),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        chunk_size: u64,
-        input: &wgpu::Buffer,
-        chunks: u64,
-        output: &wgpu::Buffer,
-        scratch: wgpu::BufferSlice<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> crate::Result<()> {
-        let frames = 2 * chunks;
-        let output_bytes = frames * chunk_size * 8;
-        match self {
-            StftKind::I8(stft) => stft.encode(
-                device,
-                TypedBufferSlice::new(
-                    input.slice(0..chunks * stft.chunk_bytes()),
-                    [chunks, chunk_size, 1],
-                )?,
-                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
-                scratch,
-                encoder,
-            ),
-            StftKind::I16(stft) => stft.encode(
-                device,
-                TypedBufferSlice::new(
-                    input.slice(0..chunks * stft.chunk_bytes()),
-                    [chunks, chunk_size, 1],
-                )?,
-                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
-                scratch,
-                encoder,
-            ),
-            StftKind::F32(stft) => stft.encode(
-                device,
-                TypedBufferSlice::new(
-                    input.slice(0..chunks * stft.chunk_bytes()),
-                    [chunks, chunk_size, 1],
-                )?,
-                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
-                scratch,
-                encoder,
-            ),
-        }
-    }
-}
-
 fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -343,27 +264,18 @@ impl AdsbGeometry {
     }
 }
 
-struct PendingBatch {
-    input: wgpu::Buffer,
-    format: IqFormat,
-    chunks: usize,
-    reset_front_end: bool,
+/// Output sizes of one active ADS-B channel batch.
+pub(crate) struct AdsbEncoded {
+    decode_bytes: u64,
+    slices_bytes: u64,
 }
 
-/// One clip's complete ADS-B GPU chain, from shared STFT to decoded bits.
-struct AdsbClipChain {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    fft_size: usize,
+/// One clip's ADS-B channel stages and buffers after the shared front-end
+/// STFT.
+pub(crate) struct AdsbChannelState {
     synthesis_len: usize,
     geometry: AdsbGeometry,
-
-    format: Option<IqFormat>,
-    stft: Option<StftKind>,
-    stft_output: wgpu::Buffer,
-    stft_scratch: wgpu::Buffer,
     allocated_chunks: usize,
-    pending: Option<PendingBatch>,
 
     istft: Istft,
     istft_scratch: [wgpu::Buffer; 2],
@@ -390,21 +302,22 @@ struct AdsbClipChain {
     packet_count_staging: wgpu::Buffer,
     slices_staging: wgpu::Buffer,
     decoder_staging: wgpu::Buffer,
+
+    results: Vec<RawPacket>,
 }
 
-impl AdsbClipChain {
-    fn new(
+impl AdsbChannelState {
+    pub(crate) fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         descriptor: &ClipDescriptor,
         parameters: &AdsbProcessorParameters,
     ) -> Option<Self> {
         let geometry = AdsbGeometry::new(parameters)?;
         let upsampling = geometry.upsampling_factor as usize;
-        let fft_size = fm_stft_fft_size(descriptor.sample_rate);
         if !descriptor.sample_rate.is_finite() || descriptor.sample_rate <= 0.0 {
             return None;
         }
+        let fft_size = fm_stft_fft_size(descriptor.sample_rate);
 
         let signal_bin_count_f = fft_size as f64 * ADSB_BANDWIDTH_HZ / descriptor.sample_rate;
         if !signal_bin_count_f.is_finite() {
@@ -505,18 +418,10 @@ impl AdsbClipChain {
             (MAX_PACKETS_PER_BATCH * geometry.decoded_per_packet * 4) as u64,
         );
 
-        let mut chain = Self {
-            device: device.clone(),
-            queue: queue.clone(),
-            fft_size,
+        let mut channel = Self {
             synthesis_len,
             geometry,
-            format: None,
-            stft: None,
-            stft_output: storage_buffer(device, "ADSB shared STFT output", 4),
-            stft_scratch: storage_buffer(device, "ADSB shared STFT scratch", 4),
             allocated_chunks: 0,
-            pending: None,
             istft,
             istft_scratch: [
                 storage_buffer(device, "ADSB ISTFT scratch 0", 4),
@@ -545,12 +450,13 @@ impl AdsbClipChain {
             packet_count_staging,
             slices_staging,
             decoder_staging,
+            results: Vec::new(),
         };
-        chain.reserve(device, 1);
-        Some(chain)
+        channel.reserve(device, 1);
+        Some(channel)
     }
 
-    fn reserve(&mut self, device: &wgpu::Device, chunks: usize) {
+    pub(crate) fn reserve(&mut self, device: &wgpu::Device, chunks: usize) {
         let chunks = chunks.max(1);
         if chunks <= self.allocated_chunks {
             return;
@@ -562,17 +468,6 @@ impl AdsbClipChain {
             (chunks as u64 * synthesis_len as u64).div_ceil(OUTPUT_CHUNK as u64) as usize + 4;
         let max_istft_samples = max_istft_rows * OUTPUT_CHUNK;
         let max_resampled = self.resampler.output_len(max_istft_samples as u64) as usize + 32;
-
-        let stft_output_size = 2u64
-            .saturating_mul(chunks as u64)
-            .saturating_mul(self.fft_size as u64)
-            .saturating_mul(8);
-        let stft_scratch_size = self
-            .stft
-            .as_ref()
-            .map_or(stft_output_size, |stft| stft.scratch_size(chunks as u64));
-        self.stft_output = storage_buffer(device, "ADSB shared STFT output", stft_output_size);
-        self.stft_scratch = storage_buffer(device, "ADSB shared STFT scratch", stft_scratch_size);
 
         let istft_scratch_size = self.istft.scratch_size(2 * chunks as u64);
         self.istft_scratch = std::array::from_fn(|index| {
@@ -600,36 +495,7 @@ impl AdsbClipChain {
         ];
     }
 
-    fn queue_batch(&mut self, batch: &BatchInput<'_>) {
-        let format = batch.format;
-        match self.format {
-            Some(existing) if existing != format => {
-                log::error!("ADSB chain received a different IQ sample format");
-                return;
-            }
-            None => self.format = Some(format),
-            _ => {}
-        }
-        let chunks = usize::try_from(batch.samples / self.fft_size as u64).unwrap_or(usize::MAX);
-        if chunks == 0 {
-            return;
-        }
-        if chunks > u32::MAX as usize / 2 {
-            log::error!("ADSB chain batch has too many FFT frames: {chunks}");
-            return;
-        }
-        self.pending = Some(PendingBatch {
-            input: batch.buffer.clone(),
-            format,
-            chunks,
-            reset_front_end: batch.reset_front_end,
-        });
-    }
-
-    fn reset_all(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(stft) = &mut self.stft {
-            stft.reset_state(encoder);
-        }
+    fn reset_stages(&mut self, encoder: &mut wgpu::CommandEncoder) {
         self.istft.reset_state(encoder);
         self.resampler.reset_state(encoder);
         self.correlator.reset_state(encoder);
@@ -638,267 +504,229 @@ impl AdsbClipChain {
         self.decoder.reset_state(encoder);
     }
 
-    fn flush_batch(&mut self) -> Vec<RawPacket> {
-        let Some(pending) = self.pending.take() else {
-            return Vec::new();
-        };
-        if self.stft.is_none() {
-            match StftKind::new(&self.device, self.fft_size, pending.format) {
-                Ok(stft) => self.stft = Some(stft),
-                Err(error) => {
-                    log::error!("Could not create ADSB STFT: {error}");
-                    return Vec::new();
-                }
-            }
-        }
-        let device = self.device.clone();
-        self.reserve(&device, pending.chunks);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ADSB composite GPU chain"),
-            });
-        if pending.reset_front_end {
-            self.reset_all(&mut encoder);
-        }
-
-        let chunks_u64 = pending.chunks as u64;
-        let frames = 2 * chunks_u64;
-        let mut stft = self.stft.take().expect("created above");
-        let scratch_bytes = stft.scratch_size(chunks_u64);
-        let stft_result = stft.encode(
-            &self.device,
-            self.fft_size as u64,
-            &pending.input,
-            chunks_u64,
-            &self.stft_output,
-            self.stft_scratch.slice(0..scratch_bytes),
-            &mut encoder,
-        );
-        self.stft = Some(stft);
-        if let Err(error) = stft_result {
-            log::error!("ADSB shared STFT encode failed: {error}");
-            return Vec::new();
+    pub(crate) fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        reset_front_end: bool,
+        stft_output: &wgpu::Buffer,
+        fft_size: u64,
+        frames: u64,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> crate::Result<Option<AdsbEncoded>> {
+        if reset_front_end {
+            self.reset_stages(encoder);
         }
 
         let istft_rows = self.istft.output_chunks(frames);
         let istft_bytes = istft_rows * OUTPUT_CHUNK as u64 * 8;
-        let istft_result = self.istft.encode(
-            &self.device,
+        self.istft.encode(
+            device,
             TypedBufferSlice::new(
-                self.stft_output.slice(0..frames * self.fft_size as u64 * 8),
-                [frames, self.fft_size as u64, 1],
-            )
-            .unwrap(),
+                stft_output.slice(0..frames * fft_size * 8),
+                [frames, fft_size, 1],
+            )?,
             TypedBufferSlice::new(
                 self.istft_output.slice(0..istft_bytes),
                 [istft_rows, OUTPUT_CHUNK as u64, 1],
-            )
-            .unwrap(),
+            )?,
             [
                 self.istft_scratch[0].slice(..),
                 self.istft_scratch[1].slice(..),
             ],
-            &mut encoder,
-        );
-        if let Err(error) = istft_result {
-            log::error!("ADSB ISTFT encode failed: {error}");
-            self.queue.submit([encoder.finish()]);
-            return Vec::new();
-        }
-
+            encoder,
+        )?;
         if istft_rows == 0 {
-            self.queue.submit([encoder.finish()]);
-            return Vec::new();
+            return Ok(None);
         }
 
         let power_bytes = istft_rows * OUTPUT_CHUNK as u64 * 4;
-        if let Err(error) = self.power.encode(
-            &self.device,
+        self.power.encode(
+            device,
             TypedBufferSlice::new(
                 self.istft_output.slice(0..istft_bytes),
                 [istft_rows, OUTPUT_CHUNK as u64, 1],
-            )
-            .unwrap(),
+            )?,
             TypedBufferSlice::new(
                 self.power_output.slice(0..power_bytes),
                 [istft_rows, OUTPUT_CHUNK as u64, 1],
-            )
-            .unwrap(),
-            &mut encoder,
-        ) {
-            log::error!("ADSB complex power encode failed: {error}");
-            self.queue.submit([encoder.finish()]);
-            return Vec::new();
-        }
+            )?,
+            encoder,
+        )?;
 
         let istft_samples = istft_rows * OUTPUT_CHUNK as u64;
         let resampled_len = self.resampler.output_len(istft_samples);
-        let mut decode_bytes = 0u64;
-        let mut slices_bytes = 0u64;
-        if resampled_len > 0 {
-            let resampled_bytes = resampled_len * 4;
-            if let Err(error) = self.resampler.encode(
-                &self.device,
-                TypedBufferSlice::new(
-                    self.power_output.slice(0..power_bytes),
-                    [istft_rows, OUTPUT_CHUNK as u64, 1],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(
-                    self.resampler_output.slice(0..resampled_bytes),
-                    [resampled_len, 1, 1],
-                )
-                .unwrap(),
-                &mut encoder,
-            ) {
-                log::error!("ADSB resampler encode failed: {error}");
-                self.queue.submit([encoder.finish()]);
-                return Vec::new();
-            }
-
-            let corr_len = self.correlator.output_len(resampled_len);
-            if let Err(error) = self.correlator.encode(
-                &self.device,
-                TypedBufferSlice::new(
-                    self.resampler_output.slice(0..resampled_bytes),
-                    [resampled_len, 1, 1],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(
-                    self.correlator_output.slice(0..corr_len * 4),
-                    [corr_len, 1, 1],
-                )
-                .unwrap(),
-                &mut encoder,
-            ) {
-                log::error!("ADSB correlator encode failed: {error}");
-                self.queue.submit([encoder.finish()]);
-                return Vec::new();
-            }
-
-            let peak_scratch_bytes = self.peak_detector.scratch_sizes(corr_len);
-            if let Err(error) = self.peak_detector.encode(
-                &self.device,
-                TypedBufferSlice::new(
-                    self.correlator_output.slice(0..corr_len * 4),
-                    [corr_len, 1, 1],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(
-                    self.peaks_output.slice(0..MAX_PEAKS_PER_BATCH as u64 * 4),
-                    [MAX_PEAKS_PER_BATCH as u64, 1, 1],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(self.peak_count.slice(..4), [1, 1, 1]).unwrap(),
-                [
-                    self.peak_scratch[0].slice(0..peak_scratch_bytes[0]),
-                    self.peak_scratch[1].slice(0..peak_scratch_bytes[1]),
-                ],
-                &mut encoder,
-            ) {
-                log::error!("ADSB peak detector encode failed: {error}");
-                self.queue.submit([encoder.finish()]);
-                return Vec::new();
-            }
-
-            let slices_bytes_expected =
-                (MAX_PACKETS_PER_BATCH * self.geometry.packet_len * 4) as u64;
-            if let Err(error) = self.slicer.encode(
-                &self.device,
-                TypedBufferSlice::new(
-                    self.resampler_output.slice(0..resampled_bytes),
-                    [resampled_len, 1, 1],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(
-                    self.peaks_output.slice(0..MAX_PEAKS_PER_BATCH as u64 * 4),
-                    [MAX_PEAKS_PER_BATCH as u64, 1, 1],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(
-                    self.slices_output.slice(0..slices_bytes_expected),
-                    [
-                        MAX_PACKETS_PER_BATCH as u64,
-                        self.geometry.packet_len as u64,
-                        1,
-                    ],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(self.packet_count.slice(..4), [1, 1, 1]).unwrap(),
-                &mut encoder,
-            ) {
-                log::error!("ADSB slicer encode failed: {error}");
-                self.queue.submit([encoder.finish()]);
-                return Vec::new();
-            }
-            slices_bytes = slices_bytes_expected;
-
-            let decoder_input_elements = (MAX_PACKETS_PER_BATCH * self.geometry.packet_len) as u64;
-            let decoded_len = self.decoder.output_len(decoder_input_elements);
-            decode_bytes = decoded_len * 4;
-            if let Err(error) = self.decoder.encode(
-                &self.device,
-                TypedBufferSlice::new(
-                    self.slices_output.slice(0..slices_bytes),
-                    [decoder_input_elements, 1, 1],
-                )
-                .unwrap(),
-                TypedBufferSlice::new(
-                    self.decoder_output.slice(0..decode_bytes),
-                    [decoded_len, 1, 1],
-                )
-                .unwrap(),
-                &mut encoder,
-            ) {
-                log::error!("ADSB decoder encode failed: {error}");
-                self.queue.submit([encoder.finish()]);
-                return Vec::new();
-            }
-            encoder.copy_buffer_to_buffer(&self.peak_count, 0, &self.peak_count_staging, 0, 4);
-            encoder.copy_buffer_to_buffer(&self.packet_count, 0, &self.packet_count_staging, 0, 4);
-            encoder.copy_buffer_to_buffer(
-                &self.decoder_output,
-                0,
-                &self.decoder_staging,
-                0,
-                decode_bytes,
-            );
-            encoder.copy_buffer_to_buffer(
-                &self.slices_output,
-                0,
-                &self.slices_staging,
-                0,
-                slices_bytes,
-            );
-        }
-
-        self.queue.submit([encoder.finish()]);
         if resampled_len == 0 {
-            return Vec::new();
+            return Ok(None);
         }
-        let buffers: [(&wgpu::Buffer, u64); 4] = [
-            (&self.peak_count_staging, 4),
-            (&self.packet_count_staging, 4),
-            (&self.decoder_staging, decode_bytes),
-            (&self.slices_staging, slices_bytes),
-        ];
-        let data = read_back_buffers(&self.device, &buffers);
-        if data.len() != 4 {
-            return Vec::new();
-        }
-        let peak_total = bytemuck::cast_slice::<u8, u32>(&data[0])[0];
+        let resampled_bytes = resampled_len * 4;
+        self.resampler.encode(
+            device,
+            TypedBufferSlice::new(
+                self.power_output.slice(0..power_bytes),
+                [istft_rows, OUTPUT_CHUNK as u64, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.resampler_output.slice(0..resampled_bytes),
+                [resampled_len, 1, 1],
+            )?,
+            encoder,
+        )?;
+
+        let corr_len = self.correlator.output_len(resampled_len);
+        self.correlator.encode(
+            device,
+            TypedBufferSlice::new(
+                self.resampler_output.slice(0..resampled_bytes),
+                [resampled_len, 1, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.correlator_output.slice(0..corr_len * 4),
+                [corr_len, 1, 1],
+            )?,
+            encoder,
+        )?;
+
+        let peak_scratch_bytes = self.peak_detector.scratch_sizes(corr_len);
+        self.peak_detector.encode(
+            device,
+            TypedBufferSlice::new(
+                self.correlator_output.slice(0..corr_len * 4),
+                [corr_len, 1, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.peaks_output.slice(0..MAX_PEAKS_PER_BATCH as u64 * 4),
+                [MAX_PEAKS_PER_BATCH as u64, 1, 1],
+            )?,
+            TypedBufferSlice::new(self.peak_count.slice(..4), [1, 1, 1])?,
+            [
+                self.peak_scratch[0].slice(0..peak_scratch_bytes[0]),
+                self.peak_scratch[1].slice(0..peak_scratch_bytes[1]),
+            ],
+            encoder,
+        )?;
+
+        let slices_bytes = (MAX_PACKETS_PER_BATCH * self.geometry.packet_len * 4) as u64;
+        self.slicer.encode(
+            device,
+            TypedBufferSlice::new(
+                self.resampler_output.slice(0..resampled_bytes),
+                [resampled_len, 1, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.peaks_output.slice(0..MAX_PEAKS_PER_BATCH as u64 * 4),
+                [MAX_PEAKS_PER_BATCH as u64, 1, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.slices_output.slice(0..slices_bytes),
+                [
+                    MAX_PACKETS_PER_BATCH as u64,
+                    self.geometry.packet_len as u64,
+                    1,
+                ],
+            )?,
+            TypedBufferSlice::new(self.packet_count.slice(..4), [1, 1, 1])?,
+            encoder,
+        )?;
+
+        let decoder_input_elements = (MAX_PACKETS_PER_BATCH * self.geometry.packet_len) as u64;
+        let decoded_len = self.decoder.output_len(decoder_input_elements);
+        let decode_bytes = decoded_len * 4;
+        self.decoder.encode(
+            device,
+            TypedBufferSlice::new(
+                self.slices_output.slice(0..slices_bytes),
+                [decoder_input_elements, 1, 1],
+            )?,
+            TypedBufferSlice::new(
+                self.decoder_output.slice(0..decode_bytes),
+                [decoded_len, 1, 1],
+            )?,
+            encoder,
+        )?;
+
+        encoder.copy_buffer_to_buffer(&self.peak_count, 0, &self.peak_count_staging, 0, 4);
+        encoder.copy_buffer_to_buffer(&self.packet_count, 0, &self.packet_count_staging, 0, 4);
+        encoder.copy_buffer_to_buffer(
+            &self.decoder_output,
+            0,
+            &self.decoder_staging,
+            0,
+            decode_bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.slices_output,
+            0,
+            &self.slices_staging,
+            0,
+            slices_bytes,
+        );
+        Ok(Some(AdsbEncoded {
+            decode_bytes,
+            slices_bytes,
+        }))
+    }
+
+    pub(crate) fn readback_specs(&self, encoded: &AdsbEncoded) -> Vec<ReadbackSpec> {
+        vec![
+            ReadbackSpec {
+                buffer: self.peak_count_staging.clone(),
+                bytes: 4,
+                kind: ReadbackKind::U32,
+            },
+            ReadbackSpec {
+                buffer: self.packet_count_staging.clone(),
+                bytes: 4,
+                kind: ReadbackKind::U32,
+            },
+            ReadbackSpec {
+                buffer: self.decoder_staging.clone(),
+                bytes: encoded.decode_bytes,
+                kind: ReadbackKind::F32,
+            },
+            ReadbackSpec {
+                buffer: self.slices_staging.clone(),
+                bytes: encoded.slices_bytes,
+                kind: ReadbackKind::F32,
+            },
+        ]
+    }
+
+    pub(crate) fn finish_readback(
+        &mut self,
+        _encoded: &AdsbEncoded,
+        data: &mut VecDeque<ReadbackData>,
+    ) {
+        let peak_total = data
+            .pop_front()
+            .unwrap_or_else(ReadbackData::empty_u32)
+            .into_u32()
+            .first()
+            .copied()
+            .unwrap_or(0);
         if peak_total as usize > MAX_PEAKS_PER_BATCH {
             log::warn!("ADSB peak detector overflowed its per-batch capacity: {peak_total} peaks");
         }
-        let packet_total = bytemuck::cast_slice::<u8, u32>(&data[1])[0];
-        let rows = (packet_total as usize).min(MAX_PACKETS_PER_BATCH);
-        let decoded_values: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&data[2]).to_vec();
-        let slice_values: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&data[3]).to_vec();
+        let packet_total = data
+            .pop_front()
+            .unwrap_or_else(ReadbackData::empty_u32)
+            .into_u32()
+            .first()
+            .copied()
+            .unwrap_or(0);
+        let decoded_values = data
+            .pop_front()
+            .unwrap_or_else(ReadbackData::empty_f32)
+            .into_f32();
+        let slice_values = data
+            .pop_front()
+            .unwrap_or_else(ReadbackData::empty_f32)
+            .into_f32();
+
         let symbols_per_packet = self.geometry.decoded_per_packet;
         let preamble_symbols = self.geometry.preamble_len / self.geometry.bit_len;
-        let mut packets = Vec::with_capacity(rows);
+        let mut rows = (packet_total as usize).min(MAX_PACKETS_PER_BATCH);
+        rows = rows.min(slice_values.len() / self.geometry.packet_len);
+        rows = rows.min(decoded_values.len() / symbols_per_packet.max(1));
         for row in 0..rows {
             let sample_start = row * self.geometry.packet_len;
             let samples = slice_values[sample_start..sample_start + self.geometry.packet_len]
@@ -913,56 +741,21 @@ impl AdsbClipChain {
                     .unwrap_or(0.0);
                 *bit = u8::from(correlation > 0.0);
             }
-            packets.push(RawPacket {
+            self.results.push(RawPacket {
                 samples,
                 bits: bits.into_boxed_slice(),
             });
         }
-        packets
+    }
+
+    pub(crate) fn take_results(&mut self) -> Vec<RawPacket> {
+        std::mem::take(&mut self.results)
     }
 }
 
-struct RawPacket {
-    samples: Box<[f32]>,
-    bits: Box<[u8]>,
-}
-
-fn read_back_buffers(device: &wgpu::Device, buffers: &[(&wgpu::Buffer, u64)]) -> Vec<Vec<u8>> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    for (index, &(buffer, bytes)) in buffers.iter().enumerate() {
-        let sender = sender.clone();
-        buffer
-            .slice(0..bytes)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                sender.send((index, result)).ok();
-            });
-    }
-    drop(sender);
-    if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
-        return Vec::new();
-    }
-    let mut mapped: Vec<Option<Result<(), wgpu::BufferAsyncError>>> = vec![None; buffers.len()];
-    for _ in 0..buffers.len() {
-        match receiver.recv() {
-            Ok((index, result)) => mapped[index] = Some(result),
-            Err(_) => break,
-        }
-    }
-    let mut results = Vec::with_capacity(buffers.len());
-    for (index, &(buffer, bytes)) in buffers.iter().enumerate() {
-        let data = if let Some(Ok(())) = mapped[index].take() {
-            let slice = buffer.slice(0..bytes);
-            let view = slice.get_mapped_range().expect("readback mapped range");
-            let bytes = view.to_vec();
-            drop(view);
-            buffer.unmap();
-            bytes
-        } else {
-            Vec::new()
-        };
-        results.push(data);
-    }
-    results
+pub(crate) struct RawPacket {
+    pub(crate) samples: Box<[f32]>,
+    pub(crate) bits: Box<[u8]>,
 }
 
 pub struct AdsbProcessor {
@@ -972,13 +765,21 @@ pub struct AdsbProcessor {
     packet_id_factory: IdFactory,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    _group: crate::processor::ProcessorGroup,
+    group: ProcessorGroup,
 }
 
 struct AdsbClipProcessor {
     clip_id: ClipId,
     clip_name: String,
-    chain: AdsbClipChain,
+    group: ProcessorGroup,
+    channel_id: ChannelId,
+    chain: Arc<Mutex<ClipChain>>,
+}
+
+impl Drop for AdsbClipProcessor {
+    fn drop(&mut self) {
+        clip_chain::unregister_channel(self.group, self.clip_id, self.channel_id);
+    }
 }
 
 impl AdsbProcessor {
@@ -987,7 +788,7 @@ impl AdsbProcessor {
         sender: Sender<AdsbMessage>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        group: crate::processor::ProcessorGroup,
+        group: ProcessorGroup,
     ) -> Self {
         Self {
             parameters,
@@ -996,7 +797,7 @@ impl AdsbProcessor {
             packet_id_factory: IdFactory::default(),
             device: device.clone(),
             queue: queue.clone(),
-            _group: group,
+            group,
         }
     }
 }
@@ -1015,19 +816,38 @@ impl Processor for AdsbProcessor {
     fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
         match self.clips.entry(clip_id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                if let Some(chain) =
-                    AdsbClipChain::new(&self.device, &self.queue, descriptor, &self.parameters)
-                {
-                    entry.insert(AdsbClipProcessor {
-                        clip_id,
-                        clip_name: descriptor.name.clone(),
-                        chain,
-                    });
-                } else {
+                let fft_size = fm_stft_fft_size(descriptor.sample_rate);
+                let Some(channel) =
+                    AdsbChannelState::new(&self.device, descriptor, &self.parameters)
+                else {
                     log::error!(
                         "failed to create GPU state for the ADSB processor on clip {clip_id}"
                     );
-                }
+                    return;
+                };
+                let Some(chain) = clip_chain::clip_chain(
+                    &self.device,
+                    &self.queue,
+                    self.group,
+                    clip_id,
+                    fft_size,
+                ) else {
+                    log::error!(
+                        "failed to create shared GPU chain for the ADSB processor on clip {clip_id}"
+                    );
+                    return;
+                };
+                let channel_id = {
+                    let mut chain = chain.lock().unwrap();
+                    chain.register_adsb(channel)
+                };
+                entry.insert(AdsbClipProcessor {
+                    clip_id,
+                    clip_name: descriptor.name.clone(),
+                    group: self.group,
+                    channel_id,
+                    chain,
+                });
             }
             std::collections::btree_map::Entry::Occupied(_) => {
                 panic!("start_clip() called with a clip that already exists");
@@ -1037,26 +857,33 @@ impl Processor for AdsbProcessor {
 
     fn begin_batch(&mut self, clip_id: ClipId, batch: &BatchInput<'_>) {
         if let Some(clip) = self.clips.get_mut(&clip_id) {
-            clip.chain.queue_batch(batch);
+            let channel_id = clip.channel_id;
+            clip.chain.lock().unwrap().begin_batch(channel_id, batch);
         }
     }
 
     fn flush_clip(&mut self, clip_id: ClipId) {
-        if let Some(clip) = self.clips.get_mut(&clip_id) {
-            let packets = clip.chain.flush_batch();
-            for packet in packets {
-                let packet_id = self.packet_id_factory.create();
-                self.sender
-                    .send(AdsbMessage::Packet {
-                        packet_id,
-                        clip_id: clip.clip_id,
-                        clip_name: clip.clip_name.clone(),
-                        upsampling_factor: self.parameters.upsampling_factor,
-                        samples: packet.samples,
-                        bits: packet.bits,
-                    })
-                    .ok();
-            }
+        let Some(clip) = self.clips.get_mut(&clip_id) else {
+            return;
+        };
+        let clip_name = clip.clip_name.clone();
+        let packets = {
+            let mut chain = clip.chain.lock().unwrap();
+            chain.flush_batch();
+            chain.take_adsb_results(clip.channel_id)
+        };
+        for packet in packets {
+            let packet_id = self.packet_id_factory.create();
+            self.sender
+                .send(AdsbMessage::Packet {
+                    packet_id,
+                    clip_id,
+                    clip_name: clip_name.clone(),
+                    upsampling_factor: self.parameters.upsampling_factor,
+                    samples: packet.samples,
+                    bits: packet.bits,
+                })
+                .ok();
         }
     }
 
@@ -1323,6 +1150,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::batch::IqFormat;
 
     #[test]
     fn default_parameters_and_presets_match_the_adsb_band() {
@@ -1488,5 +1316,137 @@ mod tests {
                     .collect::<String>())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn adsb_and_demod_share_one_front_end_stft() {
+        use super::super::demod::{
+            DemodChannelParameters, DemodMessage, DemodProcessor, DemodulatorSpec,
+        };
+        use crate::processor::clip_chain::clip_chains;
+        use crate::processor::new_processor_group;
+
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping ADSB shared STFT test");
+            return;
+        };
+        let clip_rate = 8_000_000.0;
+        let descriptor = ClipDescriptor {
+            name: "Shared chain test".into(),
+            frequency: ADSB_DEFAULT_FREQUENCY_HZ,
+            sample_rate: clip_rate,
+            reference_time: 0.0,
+            chunk_size: 12_000,
+            fft_size: 8192,
+            averaging_count: 8,
+        };
+        let bits: Vec<u8> = (0..ADSB_DATA_BITS)
+            .map(|index| u8::from((index * 7 + 3) % 2 == 0))
+            .collect();
+        let envelope = synth_packet_signal(&bits, clip_rate);
+        let packet_offset = 32_000usize;
+        let total_samples = 65_536usize;
+        let mut envelope_stream = vec![0.0f32; total_samples];
+        envelope_stream[packet_offset..packet_offset + envelope.len()].copy_from_slice(&envelope);
+        let mut interleaved = Vec::with_capacity(total_samples * 2);
+        for value in envelope_stream {
+            interleaved.push(value);
+            interleaved.push(0.0);
+        }
+
+        let group = new_processor_group();
+        let (adsb_sender, adsb_receiver) = channel();
+        let mut adsb = AdsbProcessor::new(
+            AdsbProcessorParameters::default(),
+            adsb_sender,
+            &device,
+            &queue,
+            group,
+        );
+        let (fm_sender, fm_receiver) = channel();
+        let mut fm = DemodProcessor::new(
+            &DemodChannelParameters {
+                frequency: ADSB_DEFAULT_FREQUENCY_HZ,
+                bandwidth: 200e3,
+                squelch_db: -200.0,
+                squelch_hysteresis_db: 0.0,
+                demodulator: DemodulatorSpec::Fm {
+                    omega_max: std::f32::consts::PI,
+                },
+                gain: None,
+            },
+            fm_sender,
+            &device,
+            &queue,
+            group,
+        );
+        adsb.start_clip(1, &descriptor);
+        fm.start_clip(1, &descriptor);
+
+        let batch_samples = 16_384usize;
+        let batch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shared chain test batch"),
+            size: batch_samples as u64 * 8,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let batch_count = interleaved.len() / (batch_samples * 2);
+        for (batch_index, chunk) in interleaved.chunks(batch_samples * 2).enumerate() {
+            queue.write_buffer(&batch_buffer, 0, bytemuck::cast_slice(chunk));
+            let samples = (chunk.len() / 2) as u64;
+            let batch = BatchInput {
+                buffer: &batch_buffer,
+                format: IqFormat::F32,
+                samples,
+                start_time: (batch_index * batch_samples) as f64 / clip_rate,
+                reset_front_end: false,
+            };
+            adsb.begin_batch(1, &batch);
+            fm.begin_batch(1, &batch);
+            adsb.flush_clip(1);
+            fm.flush_clip(1);
+        }
+
+        let (stft_passes, submissions) = {
+            let chains = clip_chains().lock().unwrap();
+            let chain = chains.get(&(group, 1)).and_then(std::sync::Weak::upgrade);
+            chain.map_or((0, 0), |chain| {
+                let chain = chain.lock().unwrap();
+                (chain.stft_passes, chain.submissions)
+            })
+        };
+        assert_eq!(stft_passes, batch_count as u64);
+        assert_eq!(submissions, batch_count as u64);
+
+        let mut decoded_match = false;
+        for message in adsb_receiver.try_iter() {
+            if let AdsbMessage::Packet {
+                samples,
+                bits: decoded,
+                ..
+            } = message
+            {
+                decoded_match |= samples.len() == 240 * 8 && decoded.as_ref() == bits.as_slice();
+            }
+        }
+        assert!(decoded_match, "ADSB packet should still decode");
+
+        let mut fm_started = false;
+        let mut fm_chunks = 0usize;
+        for message in fm_receiver.try_iter() {
+            match message {
+                DemodMessage::StartTransmission { .. } => fm_started = true,
+                DemodMessage::PushChunk { .. } => fm_chunks += 1,
+                _ => {}
+            }
+        }
+        assert!(
+            fm_started,
+            "FM processor should still decode the same batch"
+        );
+        assert!(fm_chunks > 0);
+
+        adsb.end_clip(1);
+        fm.end_clip(1);
     }
 }

@@ -1,14 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex,
         mpsc::{Receiver, Sender},
     },
 };
 
 use crate::{
     AmDemodulator, FmDemodulator, Istft, RealGain, RealIstft, RealResampler, RealStft, RowPowerSum,
-    Stft, TypedBufferSlice,
+    TypedBufferSlice,
 };
 #[cfg(feature = "ui")]
 use egui::{Align, Layout};
@@ -16,7 +16,7 @@ use num_complex::Complex;
 
 use crate::{
     audio,
-    batch::{IqFormat, fm_stft_fft_size},
+    batch::fm_stft_fft_size,
     chunked_deque::ChunkedDeque,
     document::{ClipDescriptor, ClipId},
     fm_perf::{self, Counter, Field},
@@ -52,6 +52,7 @@ pub const DEFAULT_SQUELCH_DB: f64 = -100.0;
 pub const DEFAULT_SQUELCH_HYSTERESIS_DB: f64 = 3.0;
 
 use super::ProcessorKind as DemodKind;
+use super::clip_chain::{self, ChannelId, ClipChain, ReadbackData, ReadbackKind, ReadbackSpec};
 
 /// Demodulator-specific configuration applied to each channel's baseband.
 #[derive(Clone, Copy, Debug)]
@@ -86,88 +87,6 @@ pub struct DemodChannelParameters {
     pub demodulator: DemodulatorSpec,
     /// Post-resampling audio gain stage, when present.
     pub gain: Option<GainParameters>,
-}
-
-/// A complex STFT selected by the input sample format.
-enum StftKind {
-    I8(Stft<i8>),
-    I16(Stft<i16>),
-    F32(Stft<f32>),
-}
-
-impl StftKind {
-    fn new(device: &wgpu::Device, chunk_size: usize, format: IqFormat) -> crate::Result<Self> {
-        Ok(match format {
-            IqFormat::Cs8 => StftKind::I8(Stft::<i8>::new(device, chunk_size)?),
-            IqFormat::Cs16 { .. } => {
-                StftKind::I16(Stft::<i16>::new(device, chunk_size, format.full_scale())?)
-            }
-            IqFormat::F32 => StftKind::F32(Stft::<f32>::new(device, chunk_size)?),
-        })
-    }
-
-    fn scratch_size(&self, chunks: u64) -> u64 {
-        match self {
-            StftKind::I8(processor) => processor.scratch_size(chunks),
-            StftKind::I16(processor) => processor.scratch_size(chunks),
-            StftKind::F32(processor) => processor.scratch_size(chunks),
-        }
-    }
-
-    fn reset_state(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        match self {
-            StftKind::I8(processor) => processor.reset_state(encoder),
-            StftKind::I16(processor) => processor.reset_state(encoder),
-            StftKind::F32(processor) => processor.reset_state(encoder),
-        }
-    }
-
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        chunk_size: u64,
-        input: &wgpu::Buffer,
-        input_offset: u64,
-        chunks: u64,
-        output: &wgpu::Buffer,
-        scratch: wgpu::BufferSlice<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> crate::Result<()> {
-        let frames = 2 * chunks;
-        let output_bytes = frames * chunk_size * 8;
-        match self {
-            StftKind::I8(processor) => processor.encode(
-                device,
-                TypedBufferSlice::new(
-                    input.slice(input_offset..input_offset + chunks * processor.chunk_bytes()),
-                    [chunks, chunk_size, 1],
-                )?,
-                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
-                scratch,
-                encoder,
-            ),
-            StftKind::I16(processor) => processor.encode(
-                device,
-                TypedBufferSlice::new(
-                    input.slice(input_offset..input_offset + chunks * processor.chunk_bytes()),
-                    [chunks, chunk_size, 1],
-                )?,
-                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
-                scratch,
-                encoder,
-            ),
-            StftKind::F32(processor) => processor.encode(
-                device,
-                TypedBufferSlice::new(
-                    input.slice(input_offset..input_offset + chunks * processor.chunk_bytes()),
-                    [chunks, chunk_size, 1],
-                )?,
-                TypedBufferSlice::new(output.slice(0..output_bytes), [frames, chunk_size, 1])?,
-                scratch,
-                encoder,
-            ),
-        }
-    }
 }
 
 pub struct DemodProcessor {
@@ -257,12 +176,9 @@ impl Processor for DemodProcessor {
     }
 }
 
-/// One processor's channel in a clip's composite GPU chain.
-type ChannelId = u64;
-
 /// Parsed per-channel output waiting to be delivered by that channel's
 /// processor on its next flush.
-struct ChannelResult {
+pub(crate) struct ChannelResult {
     start_time: f64,
     energy: f32,
     iq: Box<[Complex<f32>]>,
@@ -282,7 +198,7 @@ impl ChannelResult {
 
 /// Sizes and counts of one channel's contribution to a submitted chunk.
 #[derive(Clone, Copy, Debug)]
-struct ChannelEncoded {
+pub(crate) struct ChannelEncoded {
     istft_rows: u64,
     iq_bytes: u64,
     power_bytes: u64,
@@ -298,7 +214,7 @@ struct GainStage {
 
 /// The GPU state for one processor channel. A clip owns one front-end STFT,
 /// while every channel owns its own ISTFT and follow-on chain.
-struct ChannelState {
+pub(crate) struct ChannelState {
     output_sample_rate: f64,
     demod_chunk: usize,
     audio_chunk: usize,
@@ -633,7 +549,7 @@ impl ChannelState {
     /// Only the processor-owned state buffers carry DSP state; every buffer
     /// recreated here is scratch, output, or staging, so growing never resets
     /// the chain.
-    fn reserve(&mut self, device: &wgpu::Device, batch_fft_chunks: usize) {
+    pub(crate) fn reserve(&mut self, device: &wgpu::Device, batch_fft_chunks: usize) {
         let max_fft_chunks = batch_fft_chunks.max(1);
         if max_fft_chunks <= self.allocated_fft_chunks {
             return;
@@ -741,7 +657,7 @@ impl ChannelState {
     /// Record this channel's ISTFT and follow-on stages into `encoder`, and
     /// copy its readback outputs to staging. Returns `None` when the inverse
     /// transform produced no rows yet (it still advanced its state).
-    fn encode(
+    pub(crate) fn encode(
         &mut self,
         device: &wgpu::Device,
         stft_output: &wgpu::Buffer,
@@ -945,403 +861,81 @@ impl ChannelState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ChannelOutcome {
-    NoneRows,
-    Encoded(ChannelEncoded),
-    Error,
-}
-
-/// One externally uploaded batch waiting to be encoded through the shared
-/// front-end STFT and the participating channels.
-struct PendingBatch {
-    input: wgpu::Buffer,
-    format: IqFormat,
-    chunks: usize,
-    start_time: f64,
-    reset_front_end: bool,
-    participants: Vec<ChannelId>,
-}
-
-/// A clip's shared GPU chain: one front-end STFT and its overlap state,
-/// shared by every processor channel attached to the clip, plus the channels'
-/// own ISTFT state.
-///
-/// Input samples are uploaded once by the clip's processor stream into its
-/// batch input buffer; this chain binds slices of that buffer directly, so it
-/// never owns or uploads a second copy of the clip samples.
-struct ClipChain {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    fft_size: usize,
-    format: Option<IqFormat>,
-    stft: Option<StftKind>,
-    stft_output: wgpu::Buffer,
-    stft_scratch: wgpu::Buffer,
-    allocated_chunks: usize,
-    channels: BTreeMap<ChannelId, ChannelState>,
-    next_channel_id: ChannelId,
-    pending: Option<PendingBatch>,
-    /// Diagnostics: batch submissions and shared STFT passes since creation.
-    submissions: u64,
-    stft_passes: u64,
-}
-
-impl ClipChain {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, fft_size: usize) -> ClipChain {
-        ClipChain {
-            device: device.clone(),
-            queue: queue.clone(),
-            fft_size,
-            format: None,
-            stft: None,
-            stft_output: storage_buffer(device, "Demod shared STFT output", 4),
-            stft_scratch: storage_buffer(device, "Demod shared STFT scratch", 4),
-            allocated_chunks: 0,
-            channels: BTreeMap::new(),
-            next_channel_id: 0,
-            pending: None,
-            submissions: 0,
-            stft_passes: 0,
-        }
+impl ChannelState {
+    pub(crate) fn push_empty_result(&mut self, start_time: f64) {
+        self.push_result(ChannelResult::empty(start_time));
     }
 
-    fn register(&mut self, mut channel: ChannelState) -> ChannelId {
-        channel.reserve(&self.device, self.allocated_chunks.max(1));
-        let id = self.next_channel_id;
-        self.next_channel_id += 1;
-        self.channels.insert(id, channel);
-        id
-    }
-
-    fn unregister(&mut self, id: ChannelId) {
-        self.channels.remove(&id);
-        if let Some(pending) = &mut self.pending {
-            pending
-                .participants
-                .retain(|participant| *participant != id);
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.channels.is_empty()
-    }
-
-    /// Register `channel_id` as a participant in the shared batch.
-    fn begin_batch(&mut self, channel_id: ChannelId, batch: &BatchInput<'_>) {
-        if !self.channels.contains_key(&channel_id) {
-            return;
-        }
-        let format = batch.format;
-        match self.format {
-            Some(existing) if existing != format => {
-                log::error!("demod chain received a different IQ sample format");
-                return;
-            }
-            None => self.format = Some(format),
-            _ => {}
-        }
-        let chunks = usize::try_from(batch.samples / self.fft_size as u64).unwrap_or(usize::MAX);
-        if chunks > u32::MAX as usize / 2 {
-            log::error!("demod chain batch has too many FFT frames: {chunks}");
-            return;
-        }
-        match &mut self.pending {
-            Some(pending) => {
-                if pending.reset_front_end != batch.reset_front_end
-                    || pending.start_time != batch.start_time
-                    || pending.chunks != chunks
-                {
-                    log::error!("demod chain received mismatched participants for one batch");
-                }
-                if !pending.participants.contains(&channel_id) {
-                    pending.participants.push(channel_id);
-                }
-            }
-            None => {
-                self.pending = Some(PendingBatch {
-                    input: batch.buffer.clone(),
-                    format,
-                    chunks,
-                    start_time: batch.start_time,
-                    reset_front_end: batch.reset_front_end,
-                    participants: vec![channel_id],
-                });
-            }
-        }
-    }
-
-    fn ensure_capacity(&mut self, chunks: usize) {
-        let chunks = chunks.max(1);
-        if chunks <= self.allocated_chunks {
-            return;
-        }
-        self.allocated_chunks = chunks;
-        let output_size = 2u64
-            .saturating_mul(chunks as u64)
-            .saturating_mul(self.fft_size as u64)
-            .saturating_mul(8);
-        let scratch_size = self
-            .stft
-            .as_ref()
-            .map_or(output_size, |stft| stft.scratch_size(chunks as u64));
-        self.stft_output = storage_buffer(&self.device, "Demod shared STFT output", output_size);
-        self.stft_scratch = storage_buffer(&self.device, "Demod shared STFT scratch", scratch_size);
-    }
-
-    /// Submit the pending batch through the shared STFT and every
-    /// participating channel, then wait for and distribute the readbacks.
-    fn flush_batch(&mut self) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        if pending.chunks == 0 || pending.participants.is_empty() {
-            return;
-        }
-        if self.stft.is_none() {
-            match StftKind::new(&self.device, self.fft_size, pending.format) {
-                Ok(stft) => self.stft = Some(stft),
-                Err(error) => {
-                    log::error!("Could not create shared STFT for demod clip: {error}");
-                    for channel_id in &pending.participants {
-                        if let Some(channel) = self.channels.get_mut(channel_id) {
-                            channel.push_result(ChannelResult::empty(pending.start_time));
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-        self.ensure_capacity(pending.chunks);
-        for channel_id in &pending.participants {
-            if let Some(channel) = self.channels.get_mut(channel_id) {
-                channel.reserve(&self.device, pending.chunks);
-            }
-        }
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Demod composite GPU chain"),
+    pub(crate) fn readback_specs(&self, encoded: &ChannelEncoded) -> Vec<ReadbackSpec> {
+        let mut specs = Vec::new();
+        if encoded.iq_bytes > 0 {
+            specs.push(ReadbackSpec {
+                buffer: self.iq_staging.clone(),
+                bytes: encoded.iq_bytes,
+                kind: ReadbackKind::Iq,
             });
-        let chunks_u64 = pending.chunks as u64;
-        let frames = 2 * chunks_u64;
-        let mut stft = self.stft.take().expect("created above");
-        if pending.reset_front_end {
-            stft.reset_state(&mut encoder);
         }
-        let scratch_bytes = stft.scratch_size(chunks_u64);
-        let encode_start = fm_perf::span();
-        let stft_result = stft.encode(
-            &self.device,
-            self.fft_size as u64,
-            &pending.input,
-            0,
-            chunks_u64,
-            &self.stft_output,
-            self.stft_scratch.slice(0..scratch_bytes),
-            &mut encoder,
-        );
-        fm_perf::add(Field::EncodeStft, encode_start);
-        self.stft = Some(stft);
-        self.stft_passes += 1;
-        fm_perf::bump(Counter::SharedStftPasses);
-        if let Err(error) = stft_result {
-            log::error!("demod shared STFT encode failed: {error}");
-            for channel_id in &pending.participants {
-                if let Some(channel) = self.channels.get_mut(channel_id) {
-                    channel.push_result(ChannelResult::empty(pending.start_time));
-                }
-            }
-            return;
+        if encoded.resampled_bytes > 0 {
+            specs.push(ReadbackSpec {
+                buffer: self.audio_staging.clone(),
+                bytes: encoded.resampled_bytes,
+                kind: ReadbackKind::F32,
+            });
         }
-
-        let mut outcomes = Vec::with_capacity(pending.participants.len());
-        for channel_id in &pending.participants {
-            let Some(channel) = self.channels.get_mut(channel_id) else {
-                continue;
-            };
-            let outcome = match channel.encode(
-                &self.device,
-                &self.stft_output,
-                self.fft_size as u64,
-                frames,
-                &mut encoder,
-            ) {
-                Ok(Some(encoded)) => ChannelOutcome::Encoded(encoded),
-                Ok(None) => ChannelOutcome::NoneRows,
-                Err(error) => {
-                    log::error!("demod channel encode failed: {error}");
-                    ChannelOutcome::Error
-                }
-            };
-            outcomes.push((*channel_id, outcome));
+        if encoded.power_bytes > 0 {
+            specs.push(ReadbackSpec {
+                buffer: self.power_staging.clone(),
+                bytes: encoded.power_bytes,
+                kind: ReadbackKind::F32,
+            });
         }
+        specs
+    }
 
-        let submit_start = fm_perf::span();
-        self.queue.submit([encoder.finish()]);
-        fm_perf::add(Field::Submit, submit_start);
-        self.submissions += 1;
-        fm_perf::bump(Counter::Submissions);
-        fm_perf::bump(Counter::Batches);
-        fm_perf::add_to(Counter::FftChunks, chunks_u64);
-        fm_perf::add_to(
-            Counter::InputBytes,
-            chunks_u64 * self.fft_size as u64 * pending.format.bytes_per_sample() as u64,
-        );
-        fm_perf::max_of(Counter::MaxFftChunksPerSubmission, chunks_u64);
-
-        let mut data = {
-            let mut buffers: Vec<(&wgpu::Buffer, u64, ReadbackKind)> = Vec::new();
-            for (channel_id, outcome) in &outcomes {
-                if let ChannelOutcome::Encoded(encoded) = outcome
-                    && let Some(channel) = self.channels.get(channel_id)
-                {
-                    if encoded.iq_bytes > 0 {
-                        buffers.push((&channel.iq_staging, encoded.iq_bytes, ReadbackKind::Iq));
-                    }
-                    if encoded.resampled_bytes > 0 {
-                        buffers.push((
-                            &channel.audio_staging,
-                            encoded.resampled_bytes,
-                            ReadbackKind::F32,
-                        ));
-                    }
-                    if encoded.power_bytes > 0 {
-                        buffers.push((
-                            &channel.power_staging,
-                            encoded.power_bytes,
-                            ReadbackKind::F32,
-                        ));
-                    }
-                }
-            }
-            read_back_many(&self.device, &buffers)
+    pub(crate) fn finish_readback(
+        &mut self,
+        start_time: f64,
+        encoded: &ChannelEncoded,
+        data: &mut VecDeque<ReadbackData>,
+    ) {
+        let iq_data = if encoded.iq_bytes > 0 {
+            data.pop_front()
+                .unwrap_or_else(ReadbackData::empty_iq)
+                .into_iq()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
         };
-        let mut data_index = 0usize;
-        for (channel_id, outcome) in outcomes {
-            match outcome {
-                ChannelOutcome::NoneRows => {}
-                ChannelOutcome::Error => {
-                    if let Some(channel) = self.channels.get_mut(&channel_id) {
-                        channel.push_result(ChannelResult::empty(pending.start_time));
-                    }
-                }
-                ChannelOutcome::Encoded(encoded) => {
-                    let iq_data = if encoded.iq_bytes > 0 {
-                        let item =
-                            std::mem::replace(&mut data[data_index], ReadbackData::empty_iq());
-                        data_index += 1;
-                        match item {
-                            ReadbackData::Iq(data) => data.into_boxed_slice(),
-                            ReadbackData::F32(_) => Box::new([]),
-                        }
-                    } else {
-                        Box::new([])
-                    };
-                    let audio_data = if encoded.resampled_bytes > 0 {
-                        let item =
-                            std::mem::replace(&mut data[data_index], ReadbackData::empty_f32());
-                        data_index += 1;
-                        match item {
-                            ReadbackData::F32(data) => data.into_boxed_slice(),
-                            ReadbackData::Iq(_) => Box::new([]),
-                        }
-                    } else {
-                        Box::new([])
-                    };
-                    let power_data = if encoded.power_bytes > 0 {
-                        let item =
-                            std::mem::replace(&mut data[data_index], ReadbackData::empty_f32());
-                        data_index += 1;
-                        match item {
-                            ReadbackData::F32(data) => data,
-                            ReadbackData::Iq(_) => Vec::new(),
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    let energy = if power_data.is_empty() {
-                        0.0
-                    } else {
-                        power_data.iter().sum::<f32>()
-                            / (encoded.istft_rows as f32 * DEMOD_CHUNK as f32)
-                    };
-                    if let Some(channel) = self.channels.get_mut(&channel_id) {
-                        channel.push_result(ChannelResult {
-                            start_time: pending.start_time,
-                            energy,
-                            iq: iq_data,
-                            audio: audio_data,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    fn take_results(&mut self, channel_id: ChannelId) -> Vec<ChannelResult> {
-        self.channels
-            .get_mut(&channel_id)
-            .map(|channel| std::mem::take(&mut channel.results))
-            .unwrap_or_default()
-    }
-}
-
-type ChainKey = (crate::processor::ProcessorGroup, ClipId);
-
-/// Clip chains are shared by every processor instance attached to the same
-/// clip and device. The analysis worker creates one processor instance per
-/// user processor, so the registry is what composes them into a single chain.
-fn clip_chains() -> &'static Mutex<HashMap<ChainKey, Weak<Mutex<ClipChain>>>> {
-    static CHAINS: OnceLock<Mutex<HashMap<ChainKey, Weak<Mutex<ClipChain>>>>> = OnceLock::new();
-    CHAINS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn clip_chain(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    group: crate::processor::ProcessorGroup,
-    clip_id: ClipId,
-    fft_size: usize,
-) -> Option<Arc<Mutex<ClipChain>>> {
-    let key = (group, clip_id);
-    let mut chains = clip_chains().lock().unwrap();
-    if let Some(chain) = chains.get(&key).and_then(Weak::upgrade) {
-        if chain.lock().unwrap().fft_size != fft_size {
-            log::error!("demod processors for clip {clip_id} require different shared STFT sizes");
-            return None;
-        }
-        return Some(chain);
-    }
-    chains.remove(&key);
-    let chain = Arc::new(Mutex::new(ClipChain::new(device, queue, fft_size)));
-    chains.insert(key, Arc::downgrade(&chain));
-    Some(chain)
-}
-
-fn unregister_channel(
-    group: crate::processor::ProcessorGroup,
-    clip_id: ClipId,
-    channel_id: ChannelId,
-) {
-    let key = (group, clip_id);
-    let mut chains = clip_chains().lock().unwrap();
-    let Some(chain) = chains.get(&key).and_then(Weak::upgrade) else {
-        chains.remove(&key);
-        return;
-    };
-    let empty = {
-        // A drop must not panic even if an earlier panic poisoned the lock.
-        let mut chain = match chain.lock() {
-            Ok(chain) => chain,
-            Err(poisoned) => poisoned.into_inner(),
+        let audio_data = if encoded.resampled_bytes > 0 {
+            data.pop_front()
+                .unwrap_or_else(ReadbackData::empty_f32)
+                .into_f32()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
         };
-        chain.unregister(channel_id);
-        chain.is_empty()
-    };
-    if empty {
-        chains.remove(&key);
+        let power_data = if encoded.power_bytes > 0 {
+            data.pop_front()
+                .unwrap_or_else(ReadbackData::empty_f32)
+                .into_f32()
+        } else {
+            Vec::new()
+        };
+        let energy = if power_data.is_empty() {
+            0.0
+        } else {
+            power_data.iter().sum::<f32>() / (encoded.istft_rows as f32 * DEMOD_CHUNK as f32)
+        };
+        self.push_result(ChannelResult {
+            start_time,
+            energy,
+            iq: iq_data,
+            audio: audio_data,
+        });
+    }
+
+    pub(crate) fn take_results(&mut self) -> Vec<ChannelResult> {
+        std::mem::take(&mut self.results)
     }
 }
 
@@ -1392,13 +986,10 @@ impl ClipProcessor {
         let fft_size = fm_stft_fft_size(descriptor.sample_rate);
         let channel = ChannelState::new(device, descriptor, parameters, fft_size, 1)?;
         let output_sample_rate = channel.output_sample_rate;
-        let chain = clip_chain(device, queue, group, clip_id, fft_size)?;
+        let chain = clip_chain::clip_chain(device, queue, group, clip_id, fft_size)?;
         let channel_id = {
             let mut chain = chain.lock().unwrap();
-            if !chain.channels.is_empty() && chain.fft_size != fft_size {
-                return None;
-            }
-            chain.register(channel)
+            chain.register_demod(channel)
         };
 
         Some(ClipProcessor {
@@ -1433,7 +1024,7 @@ impl ClipProcessor {
         let results = {
             let mut chain = self.chain.lock().unwrap();
             chain.flush_batch();
-            chain.take_results(self.channel_id)
+            chain.take_demod_results(self.channel_id)
         };
         for result in results {
             self.update_transmission(
@@ -1516,122 +1107,8 @@ impl ClipProcessor {
 
 impl Drop for ClipProcessor {
     fn drop(&mut self) {
-        unregister_channel(self.group, self.clip_id, self.channel_id);
+        clip_chain::unregister_channel(self.group, self.clip_id, self.channel_id);
     }
-}
-
-/// Element type of one staging readback.
-#[derive(Clone, Copy)]
-enum ReadbackKind {
-    Iq,
-    F32,
-}
-
-/// A mapped staging buffer copied into its native element type.
-enum ReadbackData {
-    Iq(Vec<Complex<f32>>),
-    F32(Vec<f32>),
-}
-
-impl ReadbackData {
-    fn empty_iq() -> Self {
-        Self::Iq(Vec::new())
-    }
-
-    fn empty_f32() -> Self {
-        Self::F32(Vec::new())
-    }
-
-    fn empty(kind: ReadbackKind) -> Self {
-        match kind {
-            ReadbackKind::Iq => Self::empty_iq(),
-            ReadbackKind::F32 => Self::empty_f32(),
-        }
-    }
-}
-
-/// Map every buffer, wait once for the submission that produced them, then
-/// copy each result into its typed element view.
-fn read_back_many(
-    device: &wgpu::Device,
-    buffers: &[(&wgpu::Buffer, u64, ReadbackKind)],
-) -> Vec<ReadbackData> {
-    if buffers.is_empty() {
-        return Vec::new();
-    }
-    // One channel per batch rather than per buffer: a 5-channel batch maps 15
-    // staging buffers, and per-buffer channels meant 15 allocations per batch.
-    let (sender, receiver) = std::sync::mpsc::channel();
-    for (index, &(buffer, bytes, _)) in buffers.iter().enumerate() {
-        let sender = sender.clone();
-        let map_start = fm_perf::span();
-        buffer
-            .slice(0..bytes)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                sender.send((index, result)).ok();
-            });
-        fm_perf::add(Field::ReadbackMapAsync, map_start);
-    }
-    drop(sender);
-
-    let poll_start = fm_perf::span();
-    let poll_result = device.poll(wgpu::PollType::wait_indefinitely());
-    fm_perf::add(Field::ReadbackPollFirst, poll_start);
-    if let Err(ref error) = poll_result {
-        log::error!("demodulator readback poll failed: {error}");
-        return buffers
-            .iter()
-            .map(|&(_, _, kind)| ReadbackData::empty(kind))
-            .collect();
-    }
-
-    let mut mapped: Vec<Option<Result<(), wgpu::BufferAsyncError>>> = vec![None; buffers.len()];
-    for _ in 0..buffers.len() {
-        match receiver.recv() {
-            Ok((index, result)) => mapped[index] = Some(result),
-            Err(error) => {
-                log::error!("demodulator readback callback dropped: {error}");
-                break;
-            }
-        }
-    }
-
-    let mut results = Vec::with_capacity(buffers.len());
-    for (index, &(buffer, bytes, kind)) in buffers.iter().enumerate() {
-        let copy_start = fm_perf::span();
-        let data = match mapped[index].take() {
-            Some(Ok(())) => {
-                let slice = buffer.slice(0..bytes);
-                let view = slice
-                    .get_mapped_range()
-                    .expect("demodulator readback mapped range unavailable");
-                // wgpu maps staging ranges at `COPY_BUFFER_ALIGNMENT`, and
-                // every staged element is written whole, so the byte range
-                // is a valid typed view of the element type.
-                let data = match kind {
-                    ReadbackKind::Iq => {
-                        ReadbackData::Iq(bytemuck::cast_slice::<u8, Complex<f32>>(&view).to_vec())
-                    }
-                    ReadbackKind::F32 => {
-                        ReadbackData::F32(bytemuck::cast_slice::<u8, f32>(&view).to_vec())
-                    }
-                };
-                drop(view);
-                buffer.unmap();
-                fm_perf::bump(Counter::Readbacks);
-                fm_perf::add_to(Counter::ReadbackBytes, bytes);
-                data
-            }
-            Some(Err(error)) => {
-                log::error!("demodulator readback map failed: {error}");
-                ReadbackData::empty(kind)
-            }
-            None => ReadbackData::empty(kind),
-        };
-        fm_perf::add(Field::ReadbackCopy, copy_start);
-        results.push(data);
-    }
-    results
 }
 
 pub enum DemodMessage {
@@ -2769,6 +2246,8 @@ struct Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::batch::IqFormat;
+    use crate::processor::clip_chain::clip_chains;
     use crate::{batch::BatchCadence, hardware::RawIqSamples};
     use std::sync::Weak;
     use std::sync::mpsc::channel;
