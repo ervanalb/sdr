@@ -34,6 +34,16 @@ impl TypedElement for u8 {
     const BYTE_SIZE: u64 = 1;
 }
 
+impl TypedElement for i32 {
+    /// One signed 32-bit integer, used for sample offsets and indices.
+    const BYTE_SIZE: u64 = core::mem::size_of::<i32>() as u64;
+}
+
+impl TypedElement for u32 {
+    /// One unsigned 32-bit integer, used for counts and indices.
+    const BYTE_SIZE: u64 = core::mem::size_of::<u32>() as u64;
+}
+
 /// A [`wgpu::BufferSlice`] of `T` with a three-dimensional shape.
 ///
 /// The shape is `[rows, columns, channels]`; the number of elements is the

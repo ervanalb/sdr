@@ -34,6 +34,7 @@ cargo build --lib --no-default-features
 | `RealGain` | real `f32` samples | automatic gain control and DC-removed real `f32` |
 | `ComplexPower` | complex `f32` samples | real squared magnitude `|x|^2` per sample |
 | `CrossCorrelator` | real `f32` samples | streaming correlation with a fixed test signal |
+| `PeakDetector` | real `f32` samples | indices of threshold-triggered window maxima |
 | `ByteCopy` | byte-typed slices at arbitrary offsets | the same bytes at a destination offset |
 | `IqConvert<T>` | complex `f32` samples | complex `i8`, `i16`, or `f32` storage samples |
 | `SpectrumRegionEdit` | complex `f32` spectra | spectra with a row/bin region zeroed or noised |
