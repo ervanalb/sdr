@@ -52,6 +52,11 @@ pub struct AdsbProcessorParameters {
     /// Preamble correlation threshold in decibels: `20 * log10` of the
     /// linear normalized-correlation threshold.
     pub threshold_db: f32,
+    /// Squelch control. The minimum window energy passed to the correlator is
+    /// `squelch / 4`, accounting for only one quarter of the preamble chips
+    /// being high. Zero disables the gate.
+    #[serde(default)]
+    pub squelch: f32,
 }
 
 impl Default for AdsbProcessorParameters {
@@ -60,6 +65,7 @@ impl Default for AdsbProcessorParameters {
             frequency: ADSB_DEFAULT_FREQUENCY_HZ,
             upsampling_factor: ADSB_DEFAULT_UPSAMPLING_FACTOR,
             threshold_db: ADSB_DEFAULT_THRESHOLD_DB,
+            squelch: 0.0,
         }
     }
 }
@@ -68,6 +74,11 @@ impl AdsbProcessorParameters {
     /// The fixed target bandwidth, in Hz.
     pub fn bandwidth(&self) -> f64 {
         ADSB_BANDWIDTH_HZ
+    }
+
+    /// Minimum correlation window energy derived from the squelch knob.
+    pub fn min_window_energy(&self) -> f32 {
+        self.squelch / 4.0
     }
 
     pub fn create_processor(
@@ -123,6 +134,18 @@ impl AdsbProcessorParameters {
             .on_hover_text("20 log10 of the normalized preamble correlation threshold")
             .changed();
 
+        ui.label("Squelch:");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut self.squelch)
+                    .speed(0.01)
+                    .range(0.0..=f32::MAX as f64),
+            )
+            .on_hover_text(
+                "Minimum preamble window energy (squelch / 4); windows below this are ignored.                  0 disables.",
+            )
+            .changed();
+
         changed
     }
 
@@ -159,10 +182,14 @@ impl AdsbProcessorParameters {
         if threshold_from_db(settings.threshold_db).is_none() {
             return Err("ADSB threshold_db must be finite and representable".to_string());
         }
+        if !settings.squelch.is_finite() || settings.squelch < 0.0 {
+            return Err("ADSB squelch must be finite and non-negative".to_string());
+        }
 
         self.frequency = frequency;
         self.upsampling_factor = settings.upsampling_factor;
         self.threshold_db = settings.threshold_db;
+        self.squelch = settings.squelch;
         Ok(())
     }
 }
@@ -173,6 +200,7 @@ impl AdsbProcessorParameters {
 struct AdsbChannelPresetSettings {
     upsampling_factor: u32,
     threshold_db: f32,
+    squelch: f32,
 }
 
 impl Default for AdsbChannelPresetSettings {
@@ -181,6 +209,7 @@ impl Default for AdsbChannelPresetSettings {
         Self {
             upsampling_factor: defaults.upsampling_factor,
             threshold_db: defaults.threshold_db,
+            squelch: defaults.squelch,
         }
     }
 }
@@ -254,6 +283,8 @@ impl AdsbGeometry {
         let upsampling_factor = parameters.upsampling_factor;
         if !(1..=32).contains(&upsampling_factor)
             || threshold_from_db(parameters.threshold_db).is_none()
+            || !parameters.squelch.is_finite()
+            || parameters.squelch < 0.0
         {
             return None;
         }
@@ -406,9 +437,14 @@ impl AdsbChannelState {
         let power = ComplexPower::new(device).ok()?;
         let target_rate = 2_000_000.0 * upsampling as f64;
         let resampler = RealResampler::new(device, output_sample_rate / target_rate).ok()?;
-        let correlator =
-            CrossCorrelator::with_energy_normalization(device, &geometry.preamble_signal, true)
-                .ok()?;
+        let correlator = CrossCorrelator::with_options(
+            device,
+            &geometry.preamble_signal,
+            false,
+            true,
+            parameters.min_window_energy(),
+        )
+        .ok()?;
         let peak_window = geometry.preamble_len;
         let peak_detector = PeakDetector::new(
             device,
@@ -1442,17 +1478,25 @@ mod tests {
         assert_eq!(parameters.bandwidth(), 2_000_000.0);
         assert_eq!(parameters.upsampling_factor, 8);
         assert_eq!(parameters.threshold_db, ADSB_DEFAULT_THRESHOLD_DB);
+        assert_eq!(parameters.squelch, 0.0);
+        assert_eq!(parameters.min_window_energy(), 0.0);
 
         let mut preset = AdsbProcessorParameters::default();
         preset
             .apply_channel_preset(
                 1_090_000_000.0,
                 2_000_000.0,
-                &serde_json::json!({ "upsampling_factor": 4, "threshold_db": -3.0 }),
+                &serde_json::json!({
+                    "upsampling_factor": 4,
+                    "threshold_db": -3.0,
+                    "squelch": 2.0,
+                }),
             )
             .unwrap();
         assert_eq!(preset.upsampling_factor, 4);
         assert_eq!(preset.threshold_db, -3.0);
+        assert_eq!(preset.squelch, 2.0);
+        assert_eq!(preset.min_window_energy(), 0.5);
         assert!(
             preset
                 .apply_channel_preset(1_090_000_000.0, 200_000.0, &serde_json::json!({}))
@@ -1464,6 +1508,15 @@ mod tests {
                     1_090_000_000.0,
                     2_000_000.0,
                     &serde_json::json!({ "unknown": 1 }),
+                )
+                .is_err()
+        );
+        assert!(
+            preset
+                .apply_channel_preset(
+                    1_090_000_000.0,
+                    2_000_000.0,
+                    &serde_json::json!({ "squelch": -1.0 }),
                 )
                 .is_err()
         );

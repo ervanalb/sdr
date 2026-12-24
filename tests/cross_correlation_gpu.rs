@@ -159,6 +159,8 @@ fn cross_correlation_validates_parameters_and_shapes() {
     assert!(CrossCorrelator::new(&device, &[]).is_err());
     assert!(CrossCorrelator::new(&device, &[1.0, f32::NAN]).is_err());
     assert!(CrossCorrelator::new(&device, &[0.0, 0.0]).is_err());
+    assert!(CrossCorrelator::with_options(&device, &[1.0, 0.0], false, true, -1.0).is_err());
+    assert!(CrossCorrelator::with_options(&device, &[1.0, 0.0], false, true, f32::NAN).is_err());
     let mut correlator = CrossCorrelator::new(&device, &[1.0, 0.0]).unwrap();
     let input = storage_buffer(&device, 4 * 4, "input");
     let output = storage_buffer(&device, 3 * 4, "output");
@@ -346,14 +348,15 @@ fn energy_normalization_options_compose_with_decimation() {
     for scale in [2.0f32, -3.0, 5.0] {
         input.extend(unit.iter().map(|value| value * scale));
     }
-    let mut correlator = CrossCorrelator::with_options(&device, &template, true, true).unwrap();
+    let mut correlator =
+        CrossCorrelator::with_options(&device, &template, true, true, 0.0).unwrap();
     let output = run_chunked(&device, &queue, &mut correlator, &input, &[3, 5, 4]);
     assert_eq!(output.len(), 3);
     assert!((output[0] - 1.0).abs() < 1e-4);
     assert!((output[1] + 1.0).abs() < 1e-4);
     assert!((output[2] - 1.0).abs() < 1e-4);
 
-    let mut raw = CrossCorrelator::with_options(&device, &template, true, false).unwrap();
+    let mut raw = CrossCorrelator::with_options(&device, &template, true, false, 0.0).unwrap();
     let raw_output = run_chunked(&device, &queue, &mut raw, &input, &[12]);
     let expected = reference_decimated(&input, &template);
     for (index, (&actual, &expected)) in raw_output.iter().zip(&expected).enumerate() {
@@ -378,4 +381,33 @@ fn unit_energy_test_signal_scores_unity_without_energy_normalization() {
     let output = run_chunked(&device, &queue, &mut correlator, &input, &[20]);
     let peak = output[match_start + unit.len() - 1];
     assert!((peak - 1.0).abs() < 1e-4, "peak {peak}");
+}
+
+#[test]
+fn min_window_energy_gates_low_energy_windows() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let template = normalized_signal(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]).unwrap();
+    let unit = unit_energy_signal(&template);
+    let low_start = 3usize;
+    let high_start = 20usize;
+    let mut input = vec![0.0f32; 40];
+    for (index, &value) in unit.iter().enumerate() {
+        input[low_start + index] = value * 0.1;
+        input[high_start + index] = value * 2.0;
+    }
+    let low_peak_index = low_start + unit.len() - 1;
+    let high_peak_index = high_start + unit.len() - 1;
+
+    let mut normalized =
+        CrossCorrelator::with_options(&device, &template, false, true, 1.0).unwrap();
+    let output = run_chunked(&device, &queue, &mut normalized, &input, &[11, 17, 12]);
+    assert_eq!(output[low_peak_index], 0.0);
+    assert!((output[high_peak_index] - 1.0).abs() < 1e-4);
+
+    let mut raw = CrossCorrelator::with_options(&device, &template, false, false, 1.0).unwrap();
+    let output = run_chunked(&device, &queue, &mut raw, &input, &[40]);
+    assert_eq!(output[low_peak_index], 0.0);
+    assert!((output[high_peak_index] - 2.0).abs() < 1e-4);
 }

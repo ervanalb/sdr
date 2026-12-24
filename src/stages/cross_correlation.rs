@@ -37,6 +37,13 @@
 //! construction when only the sign or relative magnitude of the raw
 //! correlation is needed, such as the Manchester decoder.
 //!
+//! Energy normalization and a minimum window energy can both be passed to
+//! [`CrossCorrelator::with_options`]. A non-zero `min_window_energy` gates
+//! out windows whose energy is below the threshold by emitting zero, so they
+//! cannot pass a positive score threshold. A value of zero disables the gate,
+//! and the energy accumulation is only compiled in when normalization or the
+//! gate needs it.
+//!
 //! # Decimation
 //!
 //! [`CrossCorrelator::with_decimation`] enables decimation by the test signal
@@ -183,7 +190,7 @@ impl CrossCorrelator {
     /// and fit in 32 bits; callers normally normalize it first with
     /// [`normalized_signal`].
     pub fn new(device: &wgpu::Device, test_signal: &[f32]) -> Result<Self> {
-        Self::with_options(device, test_signal, false, false)
+        Self::with_options(device, test_signal, false, false, 0.0)
     }
 
     /// Build a cross-correlator that either emits every output sample or
@@ -197,7 +204,7 @@ impl CrossCorrelator {
         test_signal: &[f32],
         decimation: bool,
     ) -> Result<Self> {
-        Self::with_options(device, test_signal, decimation, false)
+        Self::with_options(device, test_signal, decimation, false, 0.0)
     }
 
     /// Build a cross-correlator with optional energy normalization (and no
@@ -207,23 +214,26 @@ impl CrossCorrelator {
         test_signal: &[f32],
         energy_normalized: bool,
     ) -> Result<Self> {
-        Self::with_options(device, test_signal, false, energy_normalized)
+        Self::with_options(device, test_signal, false, energy_normalized, 0.0)
     }
 
-    /// Build a cross-correlator with explicit decimation and energy
-    /// normalization options.
+    /// Build a cross-correlator with explicit decimation, energy
+    /// normalization, and minimum-window-energy options.
     ///
     /// The test signal is scaled to unit L2 energy before being compiled into
     /// the shader, so a perfect match with a unit-energy test signal scores
     /// unity. With `energy_normalized` enabled, each output is also divided by
     /// the square root of its window energy (cosine similarity), so a perfect
-    /// match scores unity at any positive input scale. See the [module
+    /// match scores unity at any positive input scale. A non-zero
+    /// `min_window_energy` emits zero for windows whose energy is below the
+    /// threshold; zero disables the gate. See the [module
     /// documentation](self).
     pub fn with_options(
         device: &wgpu::Device,
         test_signal: &[f32],
         decimation: bool,
         energy_normalized: bool,
+        min_window_energy: f32,
     ) -> Result<Self> {
         if test_signal.is_empty() {
             return Err(Error::InvalidParameter {
@@ -235,6 +245,12 @@ impl CrossCorrelator {
             return Err(Error::InvalidParameter {
                 name: "test_signal",
                 reason: "must contain only finite values",
+            });
+        }
+        if !min_window_energy.is_finite() || min_window_energy < 0.0 {
+            return Err(Error::InvalidParameter {
+                name: "min_window_energy",
+                reason: "must be finite and non-negative",
             });
         }
         let energy = test_signal
@@ -292,7 +308,12 @@ impl CrossCorrelator {
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
-            &cross_correlation_shader(&scaled_signal, decimation, energy_normalized),
+            &cross_correlation_shader(
+                &scaled_signal,
+                decimation,
+                energy_normalized,
+                min_window_energy,
+            ),
             "cross-correlator",
         );
 
@@ -460,6 +481,7 @@ fn cross_correlation_shader(
     test_signal: &[f32],
     decimation: bool,
     energy_normalized: bool,
+    min_window_energy: f32,
 ) -> String {
     let len = test_signal.len();
     let literals = test_signal
@@ -468,23 +490,32 @@ fn cross_correlation_shader(
         .collect::<Vec<_>>()
         .join(", ");
     let decimate = if decimation { "true" } else { "false" };
-    let correlate_fn = if energy_normalized {
-        r#"fn correlate(i: u32) -> f32 {
+    let accumulate_energy = energy_normalized || min_window_energy > 0.0;
+    let correlate_fn = if accumulate_energy {
+        let gate = if min_window_energy > 0.0 {
+            "    if (energy < MIN_WINDOW_ENERGY) {\n        return 0.0;\n    }\n"
+        } else {
+            ""
+        };
+        let output = if energy_normalized {
+            "    if (energy > 0.0) {\n        return acc / sqrt(energy);\n    }\n    return 0.0;\n"
+        } else {
+            "    return acc;\n"
+        };
+        format!(
+            r#"fn correlate(i: u32) -> f32 {{
     var acc = 0.0;
     var energy = 0.0;
     var k = 0u;
-    loop {
-        if (k >= LEN) { break; }
+    loop {{
+        if (k >= LEN) {{ break; }}
         let value = sample(i + 1u + k);
         acc = acc + TEST[k] * value;
         energy = energy + value * value;
         k = k + 1u;
-    }
-    if (energy > 0.0) {
-        return acc / sqrt(energy);
-    }
-    return 0.0;
-}"#
+    }}
+{gate}{output}}}"#
+        )
     } else {
         r#"fn correlate(i: u32) -> f32 {
     var acc = 0.0;
@@ -496,12 +527,14 @@ fn cross_correlation_shader(
     }
     return acc;
 }"#
+        .to_owned()
     };
     format!(
         r#"
 const LEN: u32 = {len}u;
 const TEST: array<f32, {len}> = array<f32, {len}>({literals});
 const DECIMATE: bool = {decimate};
+const MIN_WINDOW_ENERGY: f32 = {min_window_energy:.9e};
 
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read> history_previous: array<f32>;
@@ -548,6 +581,7 @@ fn main(
         len = len,
         literals = literals,
         decimate = decimate,
+        min_window_energy = min_window_energy,
         correlate_fn = correlate_fn,
         workgroup_size = WORKGROUP_SIZE,
     )
@@ -567,11 +601,14 @@ mod tests {
         ] {
             for decimation in [false, true] {
                 for energy_normalized in [false, true] {
-                    crate::stages::shared::validate_wgsl(&cross_correlation_shader(
-                        &signal,
-                        decimation,
-                        energy_normalized,
-                    ));
+                    for min_window_energy in [0.0f32, 0.5] {
+                        crate::stages::shared::validate_wgsl(&cross_correlation_shader(
+                            &signal,
+                            decimation,
+                            energy_normalized,
+                            min_window_energy,
+                        ));
+                    }
                 }
             }
         }
