@@ -41,6 +41,13 @@ const MAX_PACKETS_PER_BATCH: usize = 32;
 /// Full-scale complex power convention `|1 + 1i|^2 = 2`, matching the
 /// receive meter's dBFS reference.
 const ADSB_FULL_SCALE_POWER: f32 = 2.0;
+/// Lowest squelch setting, in dBFS (`10^(-120/10)` linear power fraction).
+pub const ADSB_MIN_SQUELCH_DB: f32 = -120.0;
+const ADSB_MIN_SQUELCH_FRACTION: f32 = 1e-12;
+
+fn default_squelch() -> f32 {
+    ADSB_MIN_SQUELCH_FRACTION
+}
 /// Above this many received packets, packet markers are omitted from the
 /// canvas to keep overlay drawing bounded.
 #[cfg(feature = "ui")]
@@ -57,9 +64,9 @@ pub struct AdsbProcessorParameters {
     pub threshold_db: f32,
     /// Squelch as a linear fraction of full-scale complex power
     /// (`|1 + 1i|^2 = 2`) that, if present on the preamble's 1 chips, meets
-    /// the window-energy gate. Zero disables the gate. The setup UI displays
-    /// this value in dBFS.
-    #[serde(default)]
+    /// the window-energy gate. The setup UI displays this value in dBFS; it
+    /// is always active and cannot be disabled.
+    #[serde(default = "default_squelch")]
     pub squelch: f32,
 }
 
@@ -69,7 +76,7 @@ impl Default for AdsbProcessorParameters {
             frequency: ADSB_DEFAULT_FREQUENCY_HZ,
             upsampling_factor: ADSB_DEFAULT_UPSAMPLING_FACTOR,
             threshold_db: ADSB_DEFAULT_THRESHOLD_DB,
-            squelch: 0.0,
+            squelch: default_squelch(),
         }
     }
 }
@@ -87,9 +94,6 @@ impl AdsbProcessorParameters {
     /// `f * ADSB_FULL_SCALE_POWER`, so the window energy over the high chips is
     /// `(preamble_len / 4) * (f * ADSB_FULL_SCALE_POWER)^2 = f^2 * preamble_len`.
     pub fn min_window_energy(&self) -> f32 {
-        if self.squelch <= 0.0 {
-            return 0.0;
-        }
         let preamble_len = ADSB_PREAMBLE.len() as f32 * self.upsampling_factor as f32;
         let high_samples = preamble_len / 4.0;
         let high_power = self.squelch * ADSB_FULL_SCALE_POWER;
@@ -139,44 +143,21 @@ impl AdsbProcessorParameters {
             .changed();
 
         ui.label("Squelch (dBFS):");
-        const SQUELCH_DB_FLOOR: f32 = -120.0;
-        let mut squelch_db = if self.squelch > 0.0 {
-            10.0 * self.squelch.log10()
-        } else {
-            SQUELCH_DB_FLOOR
-        };
+        let mut squelch_db = 10.0 * self.squelch.max(ADSB_MIN_SQUELCH_FRACTION).log10();
         let squelch_response = ui
             .add(
                 egui::DragValue::new(&mut squelch_db)
                     .speed(0.1)
-                    .range(SQUELCH_DB_FLOOR..=120.0)
-                    .custom_formatter(move |value, _| {
-                        if value <= f64::from(SQUELCH_DB_FLOOR) {
-                            "off".to_string()
-                        } else {
-                            format!("{value:.1} dB")
-                        }
-                    })
-                    .custom_parser(|text| {
-                        let text = text.trim().trim_end_matches("dB").trim();
-                        if text.eq_ignore_ascii_case("off") {
-                            Some(f64::from(SQUELCH_DB_FLOOR))
-                        } else {
-                            text.parse::<f64>().ok()
-                        }
-                    }),
+                    .range(ADSB_MIN_SQUELCH_DB..=120.0)
+                    .suffix(" dB"),
             )
             .on_hover_text(
                 "Approximate full-scale power fraction present on the 1 bits, in dBFS \
                  relative to full-scale complex power |1+1i|^2 = 2 (assumes unity \
-                 resampling gain). Set to off to disable.",
+                 resampling gain).",
             );
         if squelch_response.changed() {
-            self.squelch = if squelch_db <= SQUELCH_DB_FLOOR {
-                0.0
-            } else {
-                10_f32.powf(squelch_db / 10.0)
-            };
+            self.squelch = 10_f32.powf(squelch_db / 10.0);
             changed = true;
         }
 
@@ -228,10 +209,11 @@ impl AdsbProcessorParameters {
             return Err("ADSB threshold_db must be finite and representable".to_string());
         }
         if !settings.squelch.is_finite()
-            || settings.squelch < 0.0
+            || settings.squelch <= 0.0
             || !(settings.squelch * settings.squelch).is_finite()
+            || (settings.squelch * settings.squelch) <= 0.0
         {
-            return Err("ADSB squelch must be finite and non-negative".to_string());
+            return Err("ADSB squelch must be finite and positive".to_string());
         }
 
         self.frequency = frequency;
@@ -332,8 +314,9 @@ impl AdsbGeometry {
         if !(1..=32).contains(&upsampling_factor)
             || threshold_from_db(parameters.threshold_db).is_none()
             || !parameters.squelch.is_finite()
-            || parameters.squelch < 0.0
+            || parameters.squelch <= 0.0
             || !parameters.min_window_energy().is_finite()
+            || parameters.min_window_energy() <= 0.0
         {
             return None;
         }
@@ -1527,8 +1510,8 @@ mod tests {
         assert_eq!(parameters.bandwidth(), 2_000_000.0);
         assert_eq!(parameters.upsampling_factor, 8);
         assert_eq!(parameters.threshold_db, ADSB_DEFAULT_THRESHOLD_DB);
-        assert_eq!(parameters.squelch, 0.0);
-        assert_eq!(parameters.min_window_energy(), 0.0);
+        assert_eq!(parameters.squelch, ADSB_MIN_SQUELCH_FRACTION);
+        assert!(parameters.min_window_energy() > 0.0);
 
         let mut preset = AdsbProcessorParameters::default();
         preset
@@ -1569,6 +1552,15 @@ mod tests {
                 )
                 .is_err()
         );
+        assert!(
+            preset
+                .apply_channel_preset(
+                    1_090_000_000.0,
+                    2_000_000.0,
+                    &serde_json::json!({ "squelch": 0.0 }),
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -1582,8 +1574,8 @@ mod tests {
             parameters.min_window_energy(),
             high_samples * high_power * high_power
         );
-        parameters.squelch = 0.0;
-        assert_eq!(parameters.min_window_energy(), 0.0);
+        parameters.squelch = ADSB_MIN_SQUELCH_FRACTION;
+        assert!(parameters.min_window_energy() > 0.0);
     }
 
     #[test]
