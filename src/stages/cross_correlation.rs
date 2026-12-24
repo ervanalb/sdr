@@ -16,6 +16,16 @@
 //! [`normalize_signal_in_place`] and [`normalized_signal`] prepare a test
 //! signal by subtracting its mean and scaling it to unit mean-square power.
 //!
+//! # Decimation
+//!
+//! [`CrossCorrelator::with_decimation`] enables decimation by the test signal
+//! length `D = L`: the stage computes and emits only the output at every `D`-th
+//! input sample, producing fixed blocks of `D` samples starting at stream
+//! position zero. The emitted output `m` is the correlation of the test signal
+//! with input block `x[m*D .. (m+1)*D]`. With a normalized `"10"` Manchester
+//! test signal (each chip repeated by the upsampling factor), the emitted
+//! value is positive for a `"10"` block and negative for a `"01"` block.
+//!
 //! # Example
 //!
 //! ```rust,no_run
@@ -48,10 +58,12 @@
 //! # Streaming
 //!
 //! Input is processed as a flat stream in raveled order, and output is a flat
-//! stream shaped `[output_len(n), 1, 1]`. The stage retains the last `L` input
-//! samples across calls, so splitting a stream into any number of calls gives
-//! the same result as one call. [`CrossCorrelator::reset_state`] clears the
-//! retained input and starts a new stream.
+//! stream shaped `[output_len(n), 1, 1]`. Without decimation `output_len(n)`
+//! is `n`; with decimation it is the number of complete `D`-sample blocks
+//! finished by the call. The stage retains the last `L` input samples across
+//! calls, so splitting a stream into any number of calls gives the same result
+//! as one call. [`CrossCorrelator::reset_state`] clears the retained input and
+//! starts a new stream.
 //!
 //! The test signal must be non-empty and contain only finite values.
 //!
@@ -129,8 +141,12 @@ pub struct CrossCorrelator {
     /// Ping-pong history buffers holding the last `test_len` input samples.
     history: [wgpu::Buffer; 2],
     active: usize,
-    /// Index of the active history buffer after the last submitted call.
     test_len: u32,
+    decimation: bool,
+    /// Total input samples consumed before the next call.
+    processed: u64,
+    /// Destination used when a decimating call produces no output samples.
+    dummy_output: wgpu::Buffer,
 
     bind_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
@@ -146,6 +162,20 @@ impl CrossCorrelator {
     /// and fit in 32 bits; callers normally normalize it first with
     /// [`normalized_signal`].
     pub fn new(device: &wgpu::Device, test_signal: &[f32]) -> Result<Self> {
+        Self::with_decimation(device, test_signal, false)
+    }
+
+    /// Build a cross-correlator that either emits every output sample or
+    /// decimates by the test signal length.
+    ///
+    /// With `decimation` enabled the stage computes one output per complete
+    /// `test_signal.len()`-sample input block; see the [module
+    /// documentation](self).
+    pub fn with_decimation(
+        device: &wgpu::Device,
+        test_signal: &[f32],
+        decimation: bool,
+    ) -> Result<Self> {
         if test_signal.is_empty() {
             return Err(Error::InvalidParameter {
                 name: "test_signal",
@@ -176,10 +206,16 @@ impl CrossCorrelator {
 
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let write = wgpu::BufferBindingType::Storage { read_only: false };
+        let dummy_output = shared::storage_buffer(
+            device,
+            "cross-correlator dummy output",
+            &[0u8; 4],
+            wgpu::BufferUsages::STORAGE,
+        );
         let bind_layout = shared::create_bind_group_layout(
             device,
             "cross-correlator bind group layout",
-            &[read, read, write, write],
+            &[read, read, write, write, read],
         );
         let pipeline_layout = shared::create_pipeline_layout(
             device,
@@ -189,7 +225,7 @@ impl CrossCorrelator {
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
-            &cross_correlation_shader(test_signal),
+            &cross_correlation_shader(test_signal, decimation),
             "cross-correlator",
         );
 
@@ -197,6 +233,9 @@ impl CrossCorrelator {
             history,
             active: 0,
             test_len,
+            decimation,
+            processed: 0,
+            dummy_output,
             bind_layout,
             pipeline,
             bind: limits.bind,
@@ -206,7 +245,12 @@ impl CrossCorrelator {
 
     /// Number of output samples produced for `input_elements` input samples.
     pub fn output_len(&self, input_elements: u64) -> u64 {
-        input_elements
+        if !self.decimation {
+            return input_elements;
+        }
+        let stride = u64::from(self.test_len);
+        let end = self.processed.saturating_add(input_elements);
+        (end / stride).saturating_sub(self.processed / stride)
     }
 
     /// Bytes produced for `input_elements` real input samples.
@@ -221,6 +265,7 @@ impl CrossCorrelator {
         encoder.clear_buffer(&self.history[0], 0, None);
         encoder.clear_buffer(&self.history[1], 0, None);
         self.active = 0;
+        self.processed = 0;
     }
 
     /// Record a cross-correlation call into `encoder`.
@@ -277,6 +322,28 @@ impl CrossCorrelator {
             self.bind.check("output", &output, output_bytes)?;
         }
 
+        let first_output = if self.decimation {
+            let stride = u64::from(self.test_len);
+            let remainder = (self.processed % stride + 1) % stride;
+            ((stride - remainder) % stride) as u32
+        } else {
+            0
+        };
+        let params = shared::storage_buffer(
+            device,
+            "cross-correlator params",
+            &first_output.to_le_bytes(),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let output_binding = if count > 0 {
+            shared::bind_slice(&output, output_bytes)
+        } else {
+            wgpu::BufferBinding {
+                buffer: &self.dummy_output,
+                offset: 0,
+                size: std::num::NonZeroU64::new(4),
+            }
+        };
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_layout,
@@ -285,7 +352,8 @@ impl CrossCorrelator {
                 wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
                 self.history[self.active].as_entire_binding(),
                 self.history[1 - self.active].as_entire_binding(),
-                wgpu::BindingResource::Buffer(shared::bind_slice(&output, output_bytes)),
+                wgpu::BindingResource::Buffer(output_binding),
+                params.as_entire_binding(),
             ],
         );
 
@@ -311,6 +379,7 @@ impl CrossCorrelator {
             pass.dispatch_workgroups(x, y, 1);
         }
         self.active = 1 - self.active;
+        self.processed = self.processed.saturating_add(elements);
         Ok(())
     }
 }
@@ -320,30 +389,42 @@ impl CrossCorrelator {
 /// The combined stream `z` is the retained history followed by the current
 /// input. Output `i` correlates `z[i + 1 .. i + 1 + L]`, and the next history
 /// is the last `L` samples of `z`.
-fn cross_correlation_shader(test_signal: &[f32]) -> String {
+fn cross_correlation_shader(test_signal: &[f32], decimation: bool) -> String {
     let len = test_signal.len();
-    let mut literals = String::new();
-    for (index, &value) in test_signal.iter().enumerate() {
-        if index > 0 {
-            literals.push_str(", ");
-        }
-        literals.push_str(&format!("{value:.9e}"));
-    }
+    let literals = test_signal
+        .iter()
+        .map(|value| format!("{value:.9e}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let decimate = if decimation { "true" } else { "false" };
     format!(
         r#"
 const LEN: u32 = {len}u;
 const TEST: array<f32, {len}> = array<f32, {len}>({literals});
+const DECIMATE: bool = {decimate};
 
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read> history_previous: array<f32>;
 @group(0) @binding(2) var<storage, read_write> history_next: array<f32>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<storage, read> params: array<u32>;
 
 fn sample(index: u32) -> f32 {{
     if (index < LEN) {{
         return history_previous[index];
     }}
     return input[index - LEN];
+}}
+
+fn correlate(i: u32) -> f32 {{
+    var acc = 0.0;
+    var k = 0u;
+    loop {{
+        if (k >= LEN) {{ break; }}
+        acc = acc + TEST[k] * sample(i + 1u + k);
+        k = k + 1u;
+    }}
+    return acc;
 }}
 
 @compute @workgroup_size({workgroup_size}, 1, 1)
@@ -355,14 +436,17 @@ fn main(
     let n = arrayLength(&input);
 
     if (i < n) {{
-        var acc = 0.0;
-        var k = 0u;
-        loop {{
-            if (k >= LEN) {{ break; }}
-            acc = acc + TEST[k] * sample(i + 1u + k);
-            k = k + 1u;
+        if (DECIMATE) {{
+            let first = params[0];
+            if (i >= first && ((i - first) % LEN) == 0u) {{
+                let index = (i - first) / LEN;
+                if (index < arrayLength(&output)) {{
+                    output[index] = correlate(i);
+                }}
+            }}
+        }} else {{
+            output[i] = correlate(i);
         }}
-        output[i] = acc;
     }}
 
     if (i < LEN) {{
@@ -372,6 +456,7 @@ fn main(
 "#,
         len = len,
         literals = literals,
+        decimate = decimate,
         workgroup_size = WORKGROUP_SIZE,
     )
 }
@@ -388,7 +473,8 @@ mod tests {
             vec![0.25, -0.5, 0.75, 0.0],
             (0..128).map(|index| (index as f32).sin()).collect(),
         ] {
-            crate::stages::shared::validate_wgsl(&cross_correlation_shader(&signal));
+            crate::stages::shared::validate_wgsl(&cross_correlation_shader(&signal, false));
+            crate::stages::shared::validate_wgsl(&cross_correlation_shader(&signal, true));
         }
     }
 

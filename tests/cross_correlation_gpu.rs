@@ -154,3 +154,112 @@ fn cross_correlation_validates_parameters_and_shapes() {
         .unwrap_err();
     assert!(matches!(error, sdr::Error::InvalidShape { .. }));
 }
+
+fn reference_decimated(input: &[f32], test_signal: &[f32]) -> Vec<f32> {
+    let len = test_signal.len();
+    (0..input.len() / len)
+        .map(|block| {
+            let mut sum = 0.0f64;
+            for k in 0..len {
+                sum += f64::from(test_signal[k]) * f64::from(input[block * len + k]);
+            }
+            sum as f32
+        })
+        .collect()
+}
+
+#[test]
+fn decimation_matches_block_reference_across_chunkings() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let template = normalized_signal(&[1.0, -0.5, 2.0, 0.25]).unwrap();
+    let input = f32_samples(413);
+    let expected = reference_decimated(&input, &template);
+
+    let chunkings: &[Vec<usize>] = &[
+        vec![413],
+        vec![1, 2, 3, 4, 5, 60, 7, 200, 131],
+        vec![3; 137].into_iter().chain([2]).collect(),
+    ];
+    for parts in chunkings {
+        assert_eq!(parts.iter().sum::<usize>(), input.len());
+        let mut correlator = CrossCorrelator::with_decimation(&device, &template, true).unwrap();
+        let actual = run_chunked(&device, &queue, &mut correlator, &input, parts);
+        assert_eq!(actual.len(), expected.len());
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 1e-4,
+                "chunking {parts:?}, block {index}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decimation_decodes_manchester_symbols_by_sign() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let upsampling = 4usize;
+    let mut raw = Vec::new();
+    for chip in [1.0f32, 0.0] {
+        for _ in 0..upsampling {
+            raw.push(chip);
+        }
+    }
+    let template = normalized_signal(&raw).unwrap();
+
+    let bits = [1u8, 0, 1, 1, 0, 1, 0, 0];
+    let mut input = Vec::new();
+    for bit in bits {
+        let chips = if bit == 1 { [1.0, 0.0] } else { [0.0, 1.0] };
+        for chip in chips {
+            for _ in 0..upsampling {
+                input.push(chip * 2.5);
+            }
+        }
+    }
+    // Leave a trailing partial block to verify it is withheld.
+    input.extend_from_slice(&[0.5, 0.25, 0.125]);
+
+    let mut correlator = CrossCorrelator::with_decimation(&device, &template, true).unwrap();
+    let output = run_chunked(
+        &device,
+        &queue,
+        &mut correlator,
+        &input,
+        &[7, 5, 11, 9, 7, 28],
+    );
+    assert_eq!(output.len(), bits.len());
+    for (index, (bit, &value)) in bits.iter().zip(&output).enumerate() {
+        if *bit == 1 {
+            assert!(value > 0.0, "bit {index} should be positive, got {value}");
+        } else {
+            assert!(value < 0.0, "bit {index} should be negative, got {value}");
+        }
+    }
+}
+
+#[test]
+fn decimation_reset_restarts_block_alignment() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let template = normalized_signal(&[1.0, 0.0, -1.0]).unwrap();
+    let input = f32_samples(61);
+    let expected = reference_decimated(&input, &template);
+    let mut correlator = CrossCorrelator::with_decimation(&device, &template, true).unwrap();
+    let _ = run_chunked(&device, &queue, &mut correlator, &input, &[61]);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    correlator.reset_state(&mut encoder);
+    submit(&device, &queue, encoder);
+    let actual = run_chunked(&device, &queue, &mut correlator, &input, &[4, 9, 48]);
+    assert_eq!(actual.len(), expected.len());
+    for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1e-4,
+            "block {index}: {actual} vs {expected}"
+        );
+    }
+}
