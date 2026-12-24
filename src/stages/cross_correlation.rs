@@ -8,13 +8,34 @@
 //! ```
 //!
 //! where `h` is the test signal of length `L` and `x[m] = 0` for `m < 0`.
-//! A match starting at input sample `s` produces its correlation peak at
-//! output sample `s + L - 1`, so the stage introduces a delay of `L` samples
-//! from the start of the matched window to the following output sample. The
-//! test signal is compiled into the shader at construction.
+//! The test signal is scaled at construction to unit L2 energy
+//! (`sum h[k]^2 = 1`), so correlating it with a matching unit-energy signal
+//! scores exactly unity. A match starting at input sample `s` produces its
+//! correlation peak at output sample `s + L - 1`, so the stage introduces a
+//! delay of `L` samples from the start of the matched window to the following
+//! output sample. The scaled test signal is compiled into the shader.
 //!
 //! [`normalize_signal_in_place`] and [`normalized_signal`] prepare a test
-//! signal by subtracting its mean and scaling it to unit mean-square power.
+//! signal by subtracting its mean and scaling it to unit mean-square power;
+//! the stage then applies its own unit-energy scaling.
+//!
+//! # Energy normalization
+//!
+//! [`CrossCorrelator::with_options`] (and the convenience
+//! [`CrossCorrelator::with_energy_normalization`]) can optionally divide each
+//! output by the square root of the window energy:
+//!
+//! ```text
+//! y[n] = sum_{k=0}^{L-1} h[k] * x[n - L + 1 + k]
+//!        / sqrt(sum_{k=0}^{L-1} x[n - L + 1 + k]^2)
+//! ```
+//!
+//! Because `h` has unit energy, this is the cosine similarity between the test
+//! signal and the window: a perfect match (up to any positive scale) scores
+//! unity, while a large constant or high zero-level baseline lowers the score.
+//! An all-zero window scores zero. The energy accumulation can be disabled at
+//! construction when only the sign or relative magnitude of the raw
+//! correlation is needed, such as the Manchester decoder.
 //!
 //! # Decimation
 //!
@@ -65,7 +86,7 @@
 //! as one call. [`CrossCorrelator::reset_state`] clears the retained input and
 //! starts a new stream.
 //!
-//! The test signal must be non-empty and contain only finite values.
+//! The test signal must be non-empty, finite, and have non-zero energy.
 //!
 //! # Buffer contract
 //!
@@ -162,7 +183,7 @@ impl CrossCorrelator {
     /// and fit in 32 bits; callers normally normalize it first with
     /// [`normalized_signal`].
     pub fn new(device: &wgpu::Device, test_signal: &[f32]) -> Result<Self> {
-        Self::with_decimation(device, test_signal, false)
+        Self::with_options(device, test_signal, false, false)
     }
 
     /// Build a cross-correlator that either emits every output sample or
@@ -176,6 +197,34 @@ impl CrossCorrelator {
         test_signal: &[f32],
         decimation: bool,
     ) -> Result<Self> {
+        Self::with_options(device, test_signal, decimation, false)
+    }
+
+    /// Build a cross-correlator with optional energy normalization (and no
+    /// decimation).
+    pub fn with_energy_normalization(
+        device: &wgpu::Device,
+        test_signal: &[f32],
+        energy_normalized: bool,
+    ) -> Result<Self> {
+        Self::with_options(device, test_signal, false, energy_normalized)
+    }
+
+    /// Build a cross-correlator with explicit decimation and energy
+    /// normalization options.
+    ///
+    /// The test signal is scaled to unit L2 energy before being compiled into
+    /// the shader, so a perfect match with a unit-energy test signal scores
+    /// unity. With `energy_normalized` enabled, each output is also divided by
+    /// the square root of its window energy (cosine similarity), so a perfect
+    /// match scores unity at any positive input scale. See the [module
+    /// documentation](self).
+    pub fn with_options(
+        device: &wgpu::Device,
+        test_signal: &[f32],
+        decimation: bool,
+        energy_normalized: bool,
+    ) -> Result<Self> {
         if test_signal.is_empty() {
             return Err(Error::InvalidParameter {
                 name: "test_signal",
@@ -188,10 +237,28 @@ impl CrossCorrelator {
                 reason: "must contain only finite values",
             });
         }
+        let energy = test_signal
+            .iter()
+            .map(|value| {
+                let value = f64::from(*value);
+                value * value
+            })
+            .sum::<f64>();
+        if !(energy > 0.0) || !energy.is_finite() {
+            return Err(Error::InvalidParameter {
+                name: "test_signal",
+                reason: "must have non-zero finite energy",
+            });
+        }
         let test_len = u32::try_from(test_signal.len()).map_err(|_| Error::InvalidParameter {
             name: "test_signal",
             reason: "length must fit in 32 bits",
         })?;
+        let scale = 1.0 / energy.sqrt();
+        let scaled_signal: Vec<f32> = test_signal
+            .iter()
+            .map(|value| (f64::from(*value) * scale) as f32)
+            .collect();
 
         let limits = shared::kernel_limits(device)?;
         let history_bytes = u64::from(test_len) * F32_BYTES;
@@ -225,7 +292,7 @@ impl CrossCorrelator {
         let pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
-            &cross_correlation_shader(test_signal, decimation),
+            &cross_correlation_shader(&scaled_signal, decimation, energy_normalized),
             "cross-correlator",
         );
 
@@ -389,7 +456,11 @@ impl CrossCorrelator {
 /// The combined stream `z` is the retained history followed by the current
 /// input. Output `i` correlates `z[i + 1 .. i + 1 + L]`, and the next history
 /// is the last `L` samples of `z`.
-fn cross_correlation_shader(test_signal: &[f32], decimation: bool) -> String {
+fn cross_correlation_shader(
+    test_signal: &[f32],
+    decimation: bool,
+    energy_normalized: bool,
+) -> String {
     let len = test_signal.len();
     let literals = test_signal
         .iter()
@@ -397,6 +468,35 @@ fn cross_correlation_shader(test_signal: &[f32], decimation: bool) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let decimate = if decimation { "true" } else { "false" };
+    let correlate_fn = if energy_normalized {
+        r#"fn correlate(i: u32) -> f32 {
+    var acc = 0.0;
+    var energy = 0.0;
+    var k = 0u;
+    loop {
+        if (k >= LEN) { break; }
+        let value = sample(i + 1u + k);
+        acc = acc + TEST[k] * value;
+        energy = energy + value * value;
+        k = k + 1u;
+    }
+    if (energy > 0.0) {
+        return acc / sqrt(energy);
+    }
+    return 0.0;
+}"#
+    } else {
+        r#"fn correlate(i: u32) -> f32 {
+    var acc = 0.0;
+    var k = 0u;
+    loop {
+        if (k >= LEN) { break; }
+        acc = acc + TEST[k] * sample(i + 1u + k);
+        k = k + 1u;
+    }
+    return acc;
+}"#
+    };
     format!(
         r#"
 const LEN: u32 = {len}u;
@@ -416,16 +516,7 @@ fn sample(index: u32) -> f32 {{
     return input[index - LEN];
 }}
 
-fn correlate(i: u32) -> f32 {{
-    var acc = 0.0;
-    var k = 0u;
-    loop {{
-        if (k >= LEN) {{ break; }}
-        acc = acc + TEST[k] * sample(i + 1u + k);
-        k = k + 1u;
-    }}
-    return acc;
-}}
+{correlate_fn}
 
 @compute @workgroup_size({workgroup_size}, 1, 1)
 fn main(
@@ -457,6 +548,7 @@ fn main(
         len = len,
         literals = literals,
         decimate = decimate,
+        correlate_fn = correlate_fn,
         workgroup_size = WORKGROUP_SIZE,
     )
 }
@@ -473,8 +565,15 @@ mod tests {
             vec![0.25, -0.5, 0.75, 0.0],
             (0..128).map(|index| (index as f32).sin()).collect(),
         ] {
-            crate::stages::shared::validate_wgsl(&cross_correlation_shader(&signal, false));
-            crate::stages::shared::validate_wgsl(&cross_correlation_shader(&signal, true));
+            for decimation in [false, true] {
+                for energy_normalized in [false, true] {
+                    crate::stages::shared::validate_wgsl(&cross_correlation_shader(
+                        &signal,
+                        decimation,
+                        energy_normalized,
+                    ));
+                }
+            }
         }
     }
 

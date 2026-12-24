@@ -26,7 +26,7 @@ pub const ADSB_DEFAULT_FREQUENCY_HZ: f64 = 1_090_000_000.0;
 /// Default frequency-domain upsampling factor.
 pub const ADSB_DEFAULT_UPSAMPLING_FACTOR: u32 = 8;
 /// Default preamble correlation threshold, in decibels.
-pub const ADSB_DEFAULT_THRESHOLD_DB: f32 = 0.0;
+pub const ADSB_DEFAULT_THRESHOLD_DB: f32 = -6.0;
 
 /// ADSB preamble chips (0.5 us each).
 const ADSB_PREAMBLE: &str = "1010000101000000";
@@ -406,7 +406,9 @@ impl AdsbChannelState {
         let power = ComplexPower::new(device).ok()?;
         let target_rate = 2_000_000.0 * upsampling as f64;
         let resampler = RealResampler::new(device, output_sample_rate / target_rate).ok()?;
-        let correlator = CrossCorrelator::new(device, &geometry.preamble_signal).ok()?;
+        let correlator =
+            CrossCorrelator::with_energy_normalization(device, &geometry.preamble_signal, true)
+                .ok()?;
         let peak_window = geometry.preamble_len;
         let peak_detector = PeakDetector::new(
             device,
@@ -1439,7 +1441,7 @@ mod tests {
         assert_eq!(parameters.frequency, 1_090_000_000.0);
         assert_eq!(parameters.bandwidth(), 2_000_000.0);
         assert_eq!(parameters.upsampling_factor, 8);
-        assert_eq!(parameters.threshold_db, 0.0);
+        assert_eq!(parameters.threshold_db, ADSB_DEFAULT_THRESHOLD_DB);
 
         let mut preset = AdsbProcessorParameters::default();
         preset
@@ -1601,6 +1603,8 @@ mod tests {
         }
         assert!(!packets.is_empty(), "expected at least one decoded packet");
         let geometry = AdsbGeometry::new(&AdsbProcessorParameters::default()).unwrap();
+        let template_energy: f32 = geometry.preamble_signal.iter().map(|tap| tap * tap).sum();
+        let template_scale = template_energy.sqrt().recip();
         let matches = packets.iter().any(|(samples, decoded, time, strength)| {
             if samples.len() != 240 * 8
                 || decoded.as_ref() != bits.as_slice()
@@ -1608,15 +1612,25 @@ mod tests {
             {
                 return false;
             }
-            let expected_strength: f32 = geometry
+            let numerator: f32 = geometry
                 .preamble_signal
                 .iter()
                 .zip(samples.iter())
-                .map(|(tap, sample)| tap * sample)
+                .map(|(tap, sample)| tap * template_scale * sample)
                 .sum();
+            let window_energy: f32 = samples
+                .iter()
+                .take(geometry.preamble_len)
+                .map(|sample| sample * sample)
+                .sum();
+            let expected_strength = if window_energy > 0.0 {
+                numerator / window_energy.sqrt()
+            } else {
+                0.0
+            };
             strength.is_finite()
-                && *strength > threshold_from_db(0.0).unwrap()
-                && (*strength - expected_strength).abs() <= 1e-2 * expected_strength.abs().max(1.0)
+                && *strength > threshold_from_db(ADSB_DEFAULT_THRESHOLD_DB).unwrap()
+                && (*strength - expected_strength).abs() <= 1e-2 * expected_strength.abs().max(1e-3)
         });
         assert!(
             matches,

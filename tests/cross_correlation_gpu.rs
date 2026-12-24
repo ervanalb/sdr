@@ -13,8 +13,21 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     gpu
 }
 
+fn unit_energy_signal(signal: &[f32]) -> Vec<f32> {
+    let energy = signal
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum::<f64>();
+    let scale = 1.0 / energy.sqrt();
+    signal
+        .iter()
+        .map(|value| (f64::from(*value) * scale) as f32)
+        .collect()
+}
+
 fn reference(input: &[f32], test_signal: &[f32]) -> Vec<f32> {
     let len = test_signal.len();
+    let test_signal = unit_energy_signal(test_signal);
     (0..input.len())
         .map(|n| {
             let mut sum = 0.0f64;
@@ -108,7 +121,12 @@ fn cross_correlation_detects_a_delayed_impulse() {
         .map(|(index, _)| index)
         .unwrap();
     assert_eq!(peak, match_start + template.len() - 1);
-    assert!((output[peak] - template.len() as f32).abs() < 1e-3);
+    let expected_peak = template
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    assert!((output[peak] - expected_peak).abs() < 1e-3);
 }
 
 #[test]
@@ -140,6 +158,7 @@ fn cross_correlation_validates_parameters_and_shapes() {
     };
     assert!(CrossCorrelator::new(&device, &[]).is_err());
     assert!(CrossCorrelator::new(&device, &[1.0, f32::NAN]).is_err());
+    assert!(CrossCorrelator::new(&device, &[0.0, 0.0]).is_err());
     let mut correlator = CrossCorrelator::new(&device, &[1.0, 0.0]).unwrap();
     let input = storage_buffer(&device, 4 * 4, "input");
     let output = storage_buffer(&device, 3 * 4, "output");
@@ -157,6 +176,7 @@ fn cross_correlation_validates_parameters_and_shapes() {
 
 fn reference_decimated(input: &[f32], test_signal: &[f32]) -> Vec<f32> {
     let len = test_signal.len();
+    let test_signal = unit_energy_signal(test_signal);
     (0..input.len() / len)
         .map(|block| {
             let mut sum = 0.0f64;
@@ -262,4 +282,100 @@ fn decimation_reset_restarts_block_alignment() {
             "block {index}: {actual} vs {expected}"
         );
     }
+}
+
+#[test]
+fn energy_normalization_scores_unity_and_rejects_high_baseline() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let template = normalized_signal(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]).unwrap();
+    let unit = unit_energy_signal(&template);
+
+    for scale in [1.0f32, 7.0] {
+        let match_start = 5usize;
+        let mut input = vec![0.0f32; 32];
+        for (index, &value) in unit.iter().enumerate() {
+            input[match_start + index] = value * scale;
+        }
+        let mut correlator =
+            CrossCorrelator::with_energy_normalization(&device, &template, true).unwrap();
+        let output = run_chunked(&device, &queue, &mut correlator, &input, &[3, 10, 19]);
+        let peak_index = match_start + unit.len() - 1;
+        assert!(
+            (output[peak_index] - 1.0).abs() < 1e-4,
+            "scale {scale}: score {}",
+            output[peak_index]
+        );
+    }
+
+    // A constant baseline cancels from the zero-mean template numerator but
+    // raises window energy, so the normalized score drops.
+    let baseline = 2.0f32;
+    let window: Vec<f32> = unit.iter().map(|value| value + baseline).collect();
+    let match_start = 4usize;
+    let mut input = vec![0.0f32; 24];
+    input[match_start..match_start + window.len()].copy_from_slice(&window);
+    let mut correlator =
+        CrossCorrelator::with_energy_normalization(&device, &template, true).unwrap();
+    let output = run_chunked(&device, &queue, &mut correlator, &input, &[24]);
+    let peak_index = match_start + unit.len() - 1;
+    let expected = 1.0 / (1.0 + baseline * baseline * unit.len() as f32).sqrt();
+    assert!(
+        (output[peak_index] - expected).abs() < 1e-2,
+        "baseline score {} vs expected {expected}",
+        output[peak_index]
+    );
+    assert!(output[peak_index] < 0.25);
+
+    // An all-zero window produces zero rather than NaN.
+    let mut correlator =
+        CrossCorrelator::with_energy_normalization(&device, &template, true).unwrap();
+    let output = run_chunked(&device, &queue, &mut correlator, &vec![0.0f32; 16], &[16]);
+    assert!(output.iter().all(|&value| value == 0.0));
+}
+
+#[test]
+fn energy_normalization_options_compose_with_decimation() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let template = normalized_signal(&[1.0, 0.0, -1.0, 0.5]).unwrap();
+    let unit = unit_energy_signal(&template);
+    let mut input = Vec::new();
+    for scale in [2.0f32, -3.0, 5.0] {
+        input.extend(unit.iter().map(|value| value * scale));
+    }
+    let mut correlator = CrossCorrelator::with_options(&device, &template, true, true).unwrap();
+    let output = run_chunked(&device, &queue, &mut correlator, &input, &[3, 5, 4]);
+    assert_eq!(output.len(), 3);
+    assert!((output[0] - 1.0).abs() < 1e-4);
+    assert!((output[1] + 1.0).abs() < 1e-4);
+    assert!((output[2] - 1.0).abs() < 1e-4);
+
+    let mut raw = CrossCorrelator::with_options(&device, &template, true, false).unwrap();
+    let raw_output = run_chunked(&device, &queue, &mut raw, &input, &[12]);
+    let expected = reference_decimated(&input, &template);
+    for (index, (&actual, &expected)) in raw_output.iter().zip(&expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1e-4,
+            "raw block {index}: {actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn unit_energy_test_signal_scores_unity_without_energy_normalization() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let template = normalized_signal(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]).unwrap();
+    let unit = unit_energy_signal(&template);
+    let match_start = 4usize;
+    let mut input = vec![0.0f32; 20];
+    input[match_start..match_start + unit.len()].copy_from_slice(&unit);
+    let mut correlator = CrossCorrelator::new(&device, &template).unwrap();
+    let output = run_chunked(&device, &queue, &mut correlator, &input, &[20]);
+    let peak = output[match_start + unit.len() - 1];
+    assert!((peak - 1.0).abs() < 1e-4, "peak {peak}");
 }
