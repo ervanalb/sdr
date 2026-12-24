@@ -530,6 +530,7 @@ impl ClipChain {
                 ChainChannel::Adsb(channel) => match channel.encode(
                     &self.device,
                     pending.reset_front_end,
+                    pending.start_time,
                     &self.stft_output,
                     self.fft_size as u64,
                     frames,

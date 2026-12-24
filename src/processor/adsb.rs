@@ -38,6 +38,10 @@ const OUTPUT_CHUNK: usize = 1024;
 const MAX_PEAKS_PER_BATCH: usize = 64;
 /// Packet slices kept per batch.
 const MAX_PACKETS_PER_BATCH: usize = 32;
+/// Above this many received packets, packet markers are omitted from the
+/// canvas to keep overlay drawing bounded.
+#[cfg(feature = "ui")]
+const MAX_CANVAS_PACKET_MARKERS: usize = 10_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AdsbProcessorParameters {
@@ -80,7 +84,7 @@ impl AdsbProcessorParameters {
             queue,
             group,
         ));
-        let history = Box::new(AdsbHistory::new(receiver));
+        let history = Box::new(AdsbHistory::new(receiver, self.frequency, self.bandwidth()));
         (processor, history)
     }
 
@@ -283,6 +287,7 @@ impl AdsbGeometry {
 pub(crate) struct AdsbEncoded {
     decode_bytes: u64,
     slices_bytes: u64,
+    resampled_base: u64,
 }
 
 /// One clip's ADS-B channel stages and buffers after the shared front-end
@@ -291,6 +296,11 @@ pub(crate) struct AdsbChannelState {
     synthesis_len: usize,
     geometry: AdsbGeometry,
     allocated_chunks: usize,
+    target_rate: f64,
+    fft_chunk_duration: f64,
+    resampled_stream_samples: u64,
+    stream_start_time: Option<f64>,
+    pending_packet_times: VecDeque<f64>,
 
     istft: Istft,
     istft_scratch: [wgpu::Buffer; 2],
@@ -315,6 +325,7 @@ pub(crate) struct AdsbChannelState {
 
     peak_count_staging: wgpu::Buffer,
     packet_count_staging: wgpu::Buffer,
+    peaks_staging: wgpu::Buffer,
     slices_staging: wgpu::Buffer,
     decoder_staging: wgpu::Buffer,
 
@@ -422,6 +433,8 @@ impl AdsbChannelState {
         );
         let peak_count_staging = staging_buffer(device, "ADSB peak count staging", 4);
         let packet_count_staging = staging_buffer(device, "ADSB packet count staging", 4);
+        let peaks_staging =
+            staging_buffer(device, "ADSB peaks staging", MAX_PEAKS_PER_BATCH as u64 * 4);
         let slices_staging = staging_buffer(
             device,
             "ADSB slices staging",
@@ -437,6 +450,11 @@ impl AdsbChannelState {
             synthesis_len,
             geometry,
             allocated_chunks: 0,
+            target_rate,
+            fft_chunk_duration: fft_size as f64 / descriptor.sample_rate,
+            resampled_stream_samples: 0,
+            stream_start_time: None,
+            pending_packet_times: VecDeque::new(),
             istft,
             istft_scratch: [
                 storage_buffer(device, "ADSB ISTFT scratch 0", 4),
@@ -463,6 +481,7 @@ impl AdsbChannelState {
             decoder_output,
             peak_count_staging,
             packet_count_staging,
+            peaks_staging,
             slices_staging,
             decoder_staging,
             results: Vec::new(),
@@ -517,12 +536,17 @@ impl AdsbChannelState {
         self.peak_detector.reset_state(encoder);
         self.slicer.reset_state(encoder);
         self.decoder.reset_state(encoder);
+        self.resampled_stream_samples = 0;
+        self.stream_start_time = None;
+        self.pending_packet_times.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &mut self,
         device: &wgpu::Device,
         reset_front_end: bool,
+        start_time: f64,
         stft_output: &wgpu::Buffer,
         fft_size: u64,
         frames: u64,
@@ -531,6 +555,10 @@ impl AdsbChannelState {
         if reset_front_end {
             self.reset_stages(encoder);
         }
+        if self.stream_start_time.is_none() {
+            self.stream_start_time = Some(start_time);
+        }
+        let resampled_base = self.resampled_stream_samples;
 
         let istft_rows = self.istft.output_chunks(frames);
         let istft_bytes = istft_rows * OUTPUT_CHUNK as u64 * 8;
@@ -586,6 +614,7 @@ impl AdsbChannelState {
             )?,
             encoder,
         )?;
+        self.resampled_stream_samples = self.resampled_stream_samples.saturating_add(resampled_len);
 
         let corr_len = self.correlator.output_len(resampled_len);
         self.correlator.encode(
@@ -662,6 +691,13 @@ impl AdsbChannelState {
         encoder.copy_buffer_to_buffer(&self.peak_count, 0, &self.peak_count_staging, 0, 4);
         encoder.copy_buffer_to_buffer(&self.packet_count, 0, &self.packet_count_staging, 0, 4);
         encoder.copy_buffer_to_buffer(
+            &self.peaks_output,
+            0,
+            &self.peaks_staging,
+            0,
+            MAX_PEAKS_PER_BATCH as u64 * 4,
+        );
+        encoder.copy_buffer_to_buffer(
             &self.decoder_output,
             0,
             &self.decoder_staging,
@@ -678,6 +714,7 @@ impl AdsbChannelState {
         Ok(Some(AdsbEncoded {
             decode_bytes,
             slices_bytes,
+            resampled_base,
         }))
     }
 
@@ -691,6 +728,11 @@ impl AdsbChannelState {
             ReadbackSpec {
                 buffer: self.packet_count_staging.clone(),
                 bytes: 4,
+                kind: ReadbackKind::U32,
+            },
+            ReadbackSpec {
+                buffer: self.peaks_staging.clone(),
+                bytes: MAX_PEAKS_PER_BATCH as u64 * 4,
                 kind: ReadbackKind::U32,
             },
             ReadbackSpec {
@@ -708,7 +750,7 @@ impl AdsbChannelState {
 
     pub(crate) fn finish_readback(
         &mut self,
-        _encoded: &AdsbEncoded,
+        encoded: &AdsbEncoded,
         data: &mut VecDeque<ReadbackData>,
     ) {
         let peak_total = data
@@ -728,6 +770,10 @@ impl AdsbChannelState {
             .first()
             .copied()
             .unwrap_or(0);
+        let peak_offsets = data
+            .pop_front()
+            .unwrap_or_else(ReadbackData::empty_u32)
+            .into_u32();
         let decoded_values = data
             .pop_front()
             .unwrap_or_else(ReadbackData::empty_f32)
@@ -736,6 +782,21 @@ impl AdsbChannelState {
             .pop_front()
             .unwrap_or_else(ReadbackData::empty_f32)
             .into_f32();
+
+        let valid_peaks = (peak_total as usize).min(MAX_PEAKS_PER_BATCH);
+        let preamble_len = self.geometry.preamble_len as i64;
+        let base = encoded.resampled_base as i64;
+        let stream_start_time = self.stream_start_time.unwrap_or(0.0);
+        for index in 0..valid_peaks {
+            let offset = peak_offsets.get(index).copied().unwrap_or(i32::MIN as u32) as i32;
+            if offset == i32::MIN {
+                break;
+            }
+            let slice_start = base + i64::from(offset) - (preamble_len - 1);
+            let time =
+                stream_start_time - self.fft_chunk_duration + slice_start as f64 / self.target_rate;
+            self.pending_packet_times.push_back(time);
+        }
 
         let symbols_per_packet = self.geometry.decoded_per_packet;
         let preamble_symbols = self.geometry.preamble_len / self.geometry.bit_len;
@@ -756,7 +817,12 @@ impl AdsbChannelState {
                     .unwrap_or(0.0);
                 *bit = u8::from(correlation > 0.0);
             }
+            let time = self
+                .pending_packet_times
+                .pop_front()
+                .unwrap_or(stream_start_time);
             self.results.push(RawPacket {
+                time,
                 samples,
                 bits: bits.into_boxed_slice(),
             });
@@ -769,6 +835,7 @@ impl AdsbChannelState {
 }
 
 pub(crate) struct RawPacket {
+    pub(crate) time: f64,
     pub(crate) samples: Box<[f32]>,
     pub(crate) bits: Box<[u8]>,
 }
@@ -895,6 +962,7 @@ impl Processor for AdsbProcessor {
                     clip_id,
                     clip_name: clip_name.clone(),
                     upsampling_factor: self.parameters.upsampling_factor,
+                    time: packet.time,
                     samples: packet.samples,
                     bits: packet.bits,
                 })
@@ -915,6 +983,7 @@ enum AdsbMessage {
         clip_id: ClipId,
         clip_name: String,
         upsampling_factor: u32,
+        time: f64,
         samples: Box<[f32]>,
         bits: Box<[u8]>,
     },
@@ -925,6 +994,7 @@ pub struct AdsbPacket {
     pub clip_id: ClipId,
     pub clip_name: String,
     pub upsampling_factor: u32,
+    pub time: f64,
     pub samples: Box<[f32]>,
     pub bits: Box<[u8]>,
 }
@@ -974,13 +1044,19 @@ impl AdsbPacket {
 pub struct AdsbHistory {
     receiver: Receiver<AdsbMessage>,
     pub packets: BTreeMap<usize, AdsbPacket>,
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
+    frequency: f64,
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
+    bandwidth: f64,
 }
 
 impl AdsbHistory {
-    fn new(receiver: Receiver<AdsbMessage>) -> Self {
+    fn new(receiver: Receiver<AdsbMessage>, frequency: f64, bandwidth: f64) -> Self {
         Self {
             receiver,
             packets: BTreeMap::new(),
+            frequency,
+            bandwidth,
         }
     }
 }
@@ -998,6 +1074,7 @@ impl ProcessorHistory for AdsbHistory {
                     clip_id,
                     clip_name,
                     upsampling_factor,
+                    time,
                     samples,
                     bits,
                 } => {
@@ -1008,6 +1085,7 @@ impl ProcessorHistory for AdsbHistory {
                             clip_id,
                             clip_name,
                             upsampling_factor,
+                            time,
                             samples,
                             bits,
                         },
@@ -1044,16 +1122,73 @@ struct AdsbUi {
 impl crate::processor::ProcessorUi for AdsbUi {
     fn draw_clip(
         &mut self,
-        _history: &mut Box<dyn ProcessorHistory>,
-        _ui: &mut egui::Ui,
-        _figure_painter: &egui::Painter,
-        _figure_rect: egui::Rect,
-        _viewport: &crate::viewport::Viewport,
+        history: &mut Box<dyn ProcessorHistory>,
+        ui: &mut egui::Ui,
+        figure_painter: &egui::Painter,
+        figure_rect: egui::Rect,
+        viewport: &crate::viewport::Viewport,
         _dt: f64,
-        _clip_id: ClipId,
-        _clip_response: &mut egui::Response,
+        clip_id: ClipId,
+        clip_response: &mut egui::Response,
         _region_menu: &mut dyn FnMut(&mut egui::Ui, Option<f64>),
     ) {
+        let history = history
+            .as_any_mut()
+            .downcast_mut::<AdsbHistory>()
+            .expect("AdsbUi should only be used with AdsbHistory");
+        if history.packets.len() > MAX_CANVAS_PACKET_MARKERS {
+            return;
+        }
+        let freq_min = history.frequency - 0.5 * history.bandwidth;
+        let freq_max = history.frequency + 0.5 * history.bandwidth;
+        let top = figure_rect.top() + viewport.screen_space_y(freq_max);
+        let bottom = figure_rect.top() + viewport.screen_space_y(freq_min);
+        let (line_top, line_bottom) = (top.min(bottom), top.max(bottom));
+        if !line_top.is_finite()
+            || !line_bottom.is_finite()
+            || line_bottom <= figure_rect.top()
+            || line_top >= figure_rect.bottom()
+        {
+            return;
+        }
+        let visible_top = line_top.max(figure_rect.top());
+        let visible_bottom = line_bottom.min(figure_rect.bottom());
+        for (&packet_id, packet) in &history.packets {
+            if packet.clip_id != clip_id || !packet.time.is_finite() {
+                continue;
+            }
+            let x = figure_rect.left() + viewport.screen_space_x(packet.time);
+            if !x.is_finite() || x < figure_rect.left() - 4.0 || x > figure_rect.right() + 4.0 {
+                continue;
+            }
+            let selected = self.selected == Some(packet_id);
+            let stroke_color = if selected {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_rgb(255, 150, 40)
+            };
+            figure_painter.line_segment(
+                [egui::pos2(x, line_top), egui::pos2(x, line_bottom)],
+                egui::Stroke::new(if selected { 2.5 } else { 1.5 }, stroke_color),
+            );
+            let hit_rect = egui::Rect::from_min_max(
+                egui::pos2(x - 4.0, visible_top),
+                egui::pos2(x + 4.0, visible_bottom),
+            )
+            .intersect(figure_rect);
+            if hit_rect.width() <= 0.0 || hit_rect.height() <= 0.0 {
+                continue;
+            }
+            let response = ui.interact(
+                hit_rect,
+                ui.scope_id().with(("adsb_packet_marker", packet_id)),
+                egui::Sense::click(),
+            );
+            if response.clicked() {
+                self.selected = Some(packet_id);
+            }
+            *clip_response = clip_response.union(response.clone());
+        }
     }
 
     fn on_processor_replaced(&mut self) {
@@ -1280,6 +1415,7 @@ mod tests {
             clip_id: 0,
             clip_name: "test".into(),
             upsampling_factor: 8,
+            time: 0.0,
             samples: Box::new([]),
             bits: (0..ADSB_DATA_BITS).map(|i| u8::from(i % 2 == 0)).collect(),
         };
@@ -1371,13 +1507,21 @@ mod tests {
 
         let mut packets = Vec::new();
         for message in receiver.try_iter() {
-            if let AdsbMessage::Packet { samples, bits, .. } = message {
-                packets.push((samples, bits));
+            if let AdsbMessage::Packet {
+                samples,
+                bits,
+                time,
+                ..
+            } = message
+            {
+                packets.push((samples, bits, time));
             }
         }
         assert!(!packets.is_empty(), "expected at least one decoded packet");
-        let matches = packets.iter().any(|(samples, decoded)| {
-            samples.len() == 240 * 8 && decoded.as_ref() == bits.as_slice()
+        let matches = packets.iter().any(|(samples, decoded, time)| {
+            samples.len() == 240 * 8
+                && decoded.as_ref() == bits.as_slice()
+                && (time - packet_offset as f64 / clip_rate).abs() < 1e-4
         });
         assert!(
             matches,
@@ -1385,7 +1529,7 @@ mod tests {
             packets.len(),
             packets
                 .iter()
-                .map(|(_, decoded)| decoded
+                .map(|(_, decoded, _)| decoded
                     .iter()
                     .map(|bit| char::from(b'0' + bit))
                     .collect::<String>())
