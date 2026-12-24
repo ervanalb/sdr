@@ -127,7 +127,7 @@ pub use slice::{TypedBufferSlice, TypedElement};
 pub use stages::{
     AmDemodulator, ByteCopy, ComplexPower, CrossCorrelator, DcBlocker, FmDemodulator, IqConvert,
     IqPowerPeak, Istft, PeakDetector, RealGain, RealIstft, RealResampler, RealStft,
-    ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Spectrogram, SpectrogramPipelines,
-    SpectrumAverager, SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit, Stft,
-    normalize_signal_in_place, normalized_signal,
+    ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Slicer, Spectrogram,
+    SpectrogramPipelines, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind,
+    SpectrumRegionEdit, Stft, normalize_signal_in_place, normalized_signal,
 };

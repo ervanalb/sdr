@@ -4,8 +4,8 @@
 //! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
 //! [`RowQuantiles`], [`IqPowerPeak`], [`FmDemodulator`], [`AmDemodulator`],
-//! [`RealGain`], [`ComplexPower`], [`CrossCorrelator`], [`PeakDetector`], [`ByteCopy`],
-//! [`IqConvert`], [`SpectrumRegionEdit`], and [`DcBlocker`].
+//! [`RealGain`], [`ComplexPower`], [`CrossCorrelator`], [`PeakDetector`], [`Slicer`],
+//! [`ByteCopy`], [`IqConvert`], [`SpectrumRegionEdit`], and [`DcBlocker`].
 //! They share FFT stage rendering, input readers, buffer validation, and other
 //! low-level plumbing through the private helpers in this module.
 //!
@@ -35,6 +35,7 @@
 //! | [`ComplexPower`]         | complex `f32`                  | real squared magnitude per sample |
 //! | [`CrossCorrelator`]      | real `f32`                     | correlation against a fixed test signal |
 //! | [`PeakDetector`]         | real `f32`                     | indices of threshold-triggered window maxima |
+//! | [`Slicer`]               | real `f32` + `i32` offsets     | fixed-length slices at those offsets |
 //! | [`DcBlocker`]            | complex `i8`, `i16`, or `f32`  | complex samples with tracked DC removed |
 //!
 //! Complex input stages accept `f32`, `i8` (two bytes per sample,
@@ -116,6 +117,7 @@ pub mod resampler;
 pub mod row_power;
 pub mod row_quantiles;
 mod shared;
+pub mod slicer;
 pub mod spectrogram;
 pub mod spectrum_average;
 pub mod spectrum_edit;
@@ -138,6 +140,7 @@ pub use reassigned::ReassignedSpectrogram;
 pub use resampler::{RealResampler, Resampler};
 pub use row_power::RowPowerSum;
 pub use row_quantiles::RowQuantiles;
+pub use slicer::Slicer;
 pub use spectrogram::{Spectrogram, SpectrogramPipelines};
 pub use spectrum_average::SpectrumAverager;
 pub use spectrum_edit::{SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit};
