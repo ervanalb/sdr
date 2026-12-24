@@ -1306,7 +1306,7 @@ impl Default for AdsbUi {
             selected: None,
             last_plotted_packet: None,
             show_bad_crc: false,
-            visible_kinds: [true; MessageKind::ALL.len()],
+            visible_kinds: [true, true, true, true, false],
         }
     }
 }
@@ -1469,17 +1469,16 @@ impl crate::processor::ProcessorUi for AdsbUi {
                     }
                     visible_packets += 1;
                     let is_current = self.selected == Some(packet_id);
-                    let label = if packet.decoded.summary.is_empty() {
-                        format!(
-                            "{} | #{} | DF{}",
-                            packet.clip_name, packet_id, packet.decoded.df
-                        )
-                    } else {
-                        format!(
-                            "{} | #{} | DF{} | {}",
-                            packet.clip_name, packet_id, packet.decoded.df, packet.decoded.summary
-                        )
-                    };
+                    let mut label = format!(
+                        "{} | #{} | DF{}",
+                        packet.clip_name, packet_id, packet.decoded.df
+                    );
+                    if let Some(icao) = packet.decoded.icao {
+                        label.push_str(&format!(" | ICAO {icao:06X}"));
+                    }
+                    if !packet.decoded.summary.is_empty() {
+                        label.push_str(&format!(" | {}", packet.decoded.summary));
+                    }
                     if ui
                         .add(egui::Button::new(label).selected(is_current))
                         .clicked()
@@ -1500,7 +1499,6 @@ impl crate::processor::ProcessorUi for AdsbUi {
                 packet.decoded.summary.clone()
             };
             ui.label(egui::RichText::new(title).strong());
-            ui.strong("Decoded fields");
             for field in &packet.decoded.fields {
                 let color = if field.invalid {
                     ui.visuals().error_fg_color
