@@ -1312,6 +1312,19 @@ impl Default for AdsbUi {
 }
 
 #[cfg(feature = "ui")]
+fn packet_title(packet: &AdsbPacket) -> String {
+    let mut label = format!("{} | #{}", packet.clip_name, packet.packet_id);
+    if let Some(icao) = packet.decoded.icao {
+        label.push_str(&format!(" | {icao:06X}"));
+    }
+    label.push_str(&format!(" | DF{}", packet.decoded.df));
+    if !packet.decoded.summary.is_empty() {
+        label.push_str(&format!(" | {}", packet.decoded.summary));
+    }
+    label
+}
+
+#[cfg(feature = "ui")]
 impl AdsbUi {
     fn packet_visible(&self, packet: &AdsbPacket) -> bool {
         (self.show_bad_crc || packet.decoded.crc_status != CrcStatus::Invalid)
@@ -1469,14 +1482,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
                     }
                     visible_packets += 1;
                     let is_current = self.selected == Some(packet_id);
-                    let mut label = format!("{} | #{}", packet.clip_name, packet_id);
-                    if let Some(icao) = packet.decoded.icao {
-                        label.push_str(&format!(" | {icao:06X}"));
-                    }
-                    label.push_str(&format!(" | DF{}", packet.decoded.df));
-                    if !packet.decoded.summary.is_empty() {
-                        label.push_str(&format!(" | {}", packet.decoded.summary));
-                    }
+                    let label = packet_title(packet);
                     if ui
                         .add(egui::Button::new(label).selected(is_current))
                         .clicked()
@@ -1491,12 +1497,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
 
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
-            let title = if packet.decoded.summary.is_empty() {
-                format!("DF{} {}", packet.decoded.df, packet.decoded.df_name)
-            } else {
-                packet.decoded.summary.clone()
-            };
-            ui.label(egui::RichText::new(title).strong());
+            ui.label(egui::RichText::new(packet_title(packet)).strong());
             for field in &packet.decoded.fields {
                 let color = if field.invalid {
                     ui.visuals().error_fg_color
