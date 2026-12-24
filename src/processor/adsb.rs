@@ -49,8 +49,8 @@ pub struct AdsbProcessorParameters {
     pub frequency: f64,
     /// Frequency-domain upsampling factor applied before the inverse STFT.
     pub upsampling_factor: u32,
-    /// Preamble correlation threshold in decibels: `20 * log10` of the
-    /// linear normalized-correlation threshold.
+    /// Preamble match threshold in decibels: `20 * log10` of the
+    /// normalized cross-correlation coefficient threshold.
     pub threshold_db: f32,
     /// Squelch control. The minimum window energy passed to the correlator is
     /// `squelch / 4`, accounting for only one quarter of the preamble chips
@@ -123,7 +123,7 @@ impl AdsbProcessorParameters {
             )
             .changed();
 
-        ui.label("Threshold (dB):");
+        ui.label("Preamble Match Threshold:");
         changed |= ui
             .add(
                 egui::DragValue::new(&mut self.threshold_db)
@@ -131,7 +131,7 @@ impl AdsbProcessorParameters {
                     .range(-120.0..=120.0)
                     .suffix(" dB"),
             )
-            .on_hover_text("20 log10 of the normalized preamble correlation threshold")
+            .on_hover_text("Normalized cross-correlation coefficient")
             .changed();
 
         ui.label("Squelch:");
