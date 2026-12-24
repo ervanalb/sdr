@@ -16,7 +16,7 @@ use crate::processor::clip_chain::{
 use crate::processor::{BatchInput, Processor, ProcessorGroup, ProcessorHistory};
 use crate::slice::TypedBufferSlice;
 use crate::stages::{
-    ComplexPower, CrossCorrelator, Istft, PeakDetector, RealResampler, Slicer, normalized_signal,
+    AmDemodulator, CrossCorrelator, Istft, PeakDetector, RealResampler, Slicer, normalized_signal,
 };
 
 /// Fixed ADS-B receiver bandwidth, in Hz.
@@ -91,13 +91,14 @@ impl AdsbProcessorParameters {
     ///
     /// The preamble has 16 upsample-factor chips, one quarter of which are
     /// high. A high-chip power fraction `f` corresponds to normalized power
-    /// `f * ADSB_FULL_SCALE_POWER`, so the window energy over the high chips is
-    /// `(preamble_len / 4) * (f * ADSB_FULL_SCALE_POWER)^2 = f^2 * preamble_len`.
+    /// `f * ADSB_FULL_SCALE_POWER`, and the correlator's magnitude input has
+    /// energy equal to that power, so the window energy over the high chips is
+    /// `(preamble_len / 4) * (f * ADSB_FULL_SCALE_POWER) = preamble_len * f / 2`.
     pub fn min_window_energy(&self) -> f32 {
         let preamble_len = ADSB_PREAMBLE.len() as f32 * self.upsampling_factor as f32;
         let high_samples = preamble_len / 4.0;
         let high_power = self.squelch * ADSB_FULL_SCALE_POWER;
-        high_samples * high_power * high_power
+        high_samples * high_power
     }
 
     pub fn create_processor(
@@ -368,7 +369,7 @@ pub(crate) struct AdsbChannelState {
 
     istft: Istft,
     istft_scratch: [wgpu::Buffer; 2],
-    power: ComplexPower,
+    magnitude: AmDemodulator,
     resampler: RealResampler,
     correlator: CrossCorrelator,
     peak_detector: PeakDetector,
@@ -377,7 +378,7 @@ pub(crate) struct AdsbChannelState {
     decoder: CrossCorrelator,
 
     istft_output: wgpu::Buffer,
-    power_output: wgpu::Buffer,
+    magnitude_output: wgpu::Buffer,
     resampler_output: wgpu::Buffer,
     correlator_output: wgpu::Buffer,
     peak_scratch: [wgpu::Buffer; 2],
@@ -466,7 +467,7 @@ impl AdsbChannelState {
             omega_e,
         )
         .ok()?;
-        let power = ComplexPower::new(device).ok()?;
+        let magnitude = AmDemodulator::new(device).ok()?;
         let target_rate = 2_000_000.0 * upsampling as f64;
         let resampler = RealResampler::new(device, output_sample_rate / target_rate).ok()?;
         let correlator = CrossCorrelator::with_options(
@@ -548,7 +549,7 @@ impl AdsbChannelState {
                 storage_buffer(device, "ADSB ISTFT scratch 0", 4),
                 storage_buffer(device, "ADSB ISTFT scratch 1", 4),
             ],
-            power,
+            magnitude,
             resampler,
             correlator,
             peak_detector,
@@ -556,7 +557,7 @@ impl AdsbChannelState {
             slicer,
             decoder,
             istft_output: storage_buffer(device, "ADSB ISTFT output", 4),
-            power_output: storage_buffer(device, "ADSB power output", 4),
+            magnitude_output: storage_buffer(device, "ADSB magnitude output", 4),
             resampler_output: storage_buffer(device, "ADSB resampled output", 4),
             correlator_output: storage_buffer(device, "ADSB correlator output", 4),
             peak_scratch: [
@@ -608,8 +609,11 @@ impl AdsbChannelState {
             "ADSB ISTFT output",
             max_istft_rows as u64 * OUTPUT_CHUNK as u64 * 8,
         );
-        self.power_output =
-            storage_buffer(device, "ADSB power output", max_istft_samples as u64 * 4);
+        self.magnitude_output = storage_buffer(
+            device,
+            "ADSB magnitude output",
+            max_istft_samples as u64 * 4,
+        );
         self.resampler_output =
             storage_buffer(device, "ADSB resampled output", max_resampled as u64 * 4);
         self.correlator_output =
@@ -676,15 +680,15 @@ impl AdsbChannelState {
             return Ok(None);
         }
 
-        let power_bytes = istft_rows * OUTPUT_CHUNK as u64 * 4;
-        self.power.encode(
+        let magnitude_bytes = istft_rows * OUTPUT_CHUNK as u64 * 4;
+        self.magnitude.encode(
             device,
             TypedBufferSlice::new(
                 self.istft_output.slice(0..istft_bytes),
                 [istft_rows, OUTPUT_CHUNK as u64, 1],
             )?,
             TypedBufferSlice::new(
-                self.power_output.slice(0..power_bytes),
+                self.magnitude_output.slice(0..magnitude_bytes),
                 [istft_rows, OUTPUT_CHUNK as u64, 1],
             )?,
             encoder,
@@ -699,7 +703,7 @@ impl AdsbChannelState {
         self.resampler.encode(
             device,
             TypedBufferSlice::new(
-                self.power_output.slice(0..power_bytes),
+                self.magnitude_output.slice(0..magnitude_bytes),
                 [istft_rows, OUTPUT_CHUNK as u64, 1],
             )?,
             TypedBufferSlice::new(
@@ -1164,7 +1168,7 @@ impl AdsbPacket {
         out
     }
 
-    /// The expected real power waveform for this packet: the preamble plus
+    /// The expected magnitude waveform for this packet: the preamble plus
     /// Manchester-encoded data, as 0/1 chips repeated by the upsampling factor.
     pub fn reference_signal(&self) -> Vec<f32> {
         let repeats = self.upsampling_factor.max(1) as usize;
@@ -1570,10 +1574,7 @@ mod tests {
         let preamble_len = 16.0 * parameters.upsampling_factor as f32;
         let high_samples = preamble_len / 4.0;
         let high_power = parameters.squelch * 2.0;
-        assert_eq!(
-            parameters.min_window_energy(),
-            high_samples * high_power * high_power
-        );
+        assert_eq!(parameters.min_window_energy(), high_samples * high_power);
         parameters.squelch = ADSB_MIN_SQUELCH_FRACTION;
         assert!(parameters.min_window_energy() > 0.0);
     }
