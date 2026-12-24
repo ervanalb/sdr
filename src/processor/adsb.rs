@@ -1469,13 +1469,11 @@ impl crate::processor::ProcessorUi for AdsbUi {
                     }
                     visible_packets += 1;
                     let is_current = self.selected == Some(packet_id);
-                    let mut label = format!(
-                        "{} | #{} | DF{}",
-                        packet.clip_name, packet_id, packet.decoded.df
-                    );
+                    let mut label = format!("{} | #{}", packet.clip_name, packet_id);
                     if let Some(icao) = packet.decoded.icao {
-                        label.push_str(&format!(" | ICAO {icao:06X}"));
+                        label.push_str(&format!(" | {icao:06X}"));
                     }
+                    label.push_str(&format!(" | DF{}", packet.decoded.df));
                     if !packet.decoded.summary.is_empty() {
                         label.push_str(&format!(" | {}", packet.decoded.summary));
                     }
