@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::fm_stft_fft_size;
 use crate::document::{ClipDescriptor, ClipId};
 use crate::id_factory::IdFactory;
-use crate::processor::adsb_decode::{self, CrcStatus, DecodedPacket};
+use crate::processor::adsb_decode::{self, CrcStatus, DecodedPacket, MessageKind};
 use crate::processor::clip_chain::{
     self, ChannelId, ClipChain, ReadbackData, ReadbackKind, ReadbackSpec,
 };
@@ -1292,11 +1292,35 @@ impl ProcessorHistory for AdsbHistory {
 }
 
 #[cfg(feature = "ui")]
-#[derive(Default)]
 struct AdsbUi {
     selected: Option<usize>,
     last_plotted_packet: Option<usize>,
     show_bad_crc: bool,
+    visible_kinds: [bool; MessageKind::ALL.len()],
+}
+
+#[cfg(feature = "ui")]
+impl Default for AdsbUi {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            last_plotted_packet: None,
+            show_bad_crc: false,
+            visible_kinds: [true; MessageKind::ALL.len()],
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+impl AdsbUi {
+    fn packet_visible(&self, packet: &AdsbPacket) -> bool {
+        (self.show_bad_crc || packet.decoded.crc_status != CrcStatus::Invalid)
+            && self
+                .visible_kinds
+                .get(packet.decoded.kind.index())
+                .copied()
+                .unwrap_or(true)
+    }
 }
 
 #[cfg(feature = "ui")]
@@ -1335,9 +1359,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
         let visible_top = line_top.max(figure_rect.top());
         let visible_bottom = line_bottom.min(figure_rect.bottom());
         for (&packet_id, packet) in &history.packets {
-            if packet.clip_id != clip_id
-                || !packet.time.is_finite()
-                || (!self.show_bad_crc && packet.decoded.crc_status == CrcStatus::Invalid)
+            if packet.clip_id != clip_id || !packet.time.is_finite() || !self.packet_visible(packet)
             {
                 continue;
             }
@@ -1404,15 +1426,20 @@ impl crate::processor::ProcessorUi for AdsbUi {
             .filter(|packet| packet.decoded.crc_status == CrcStatus::Invalid)
             .count();
         let unverified_crc = total_matches - valid_crc - bad_crc;
-        ui.label(format!("Matches generated: {total_matches}"));
+        ui.label(format!(
+            "{valid_crc} valid CRC, {bad_crc} bad CRC, {unverified_crc} unverified CRC"
+        ));
+        ui.horizontal_wrapped(|ui| {
+            for (kind, visible) in MessageKind::ALL.iter().zip(self.visible_kinds.iter_mut()) {
+                ui.checkbox(visible, kind.label());
+            }
+        });
+        ui.checkbox(&mut self.show_bad_crc, "Show bad CRCs");
+
         if total_matches == 0 {
             ui.label("No ADSB packets received.");
             return;
         }
-        ui.label(format!(
-            "{valid_crc} valid CRC, {bad_crc} bad CRC, {unverified_crc} unverified CRC"
-        ));
-        ui.checkbox(&mut self.show_bad_crc, "Show bad CRCs");
 
         if self
             .selected
@@ -1421,9 +1448,10 @@ impl crate::processor::ProcessorUi for AdsbUi {
             self.selected = None;
         }
         if self.selected.is_some_and(|selected| {
-            history.packets.get(&selected).is_some_and(|packet| {
-                !self.show_bad_crc && packet.decoded.crc_status == CrcStatus::Invalid
-            })
+            history
+                .packets
+                .get(&selected)
+                .is_some_and(|packet| !self.packet_visible(packet))
         }) {
             self.selected = None;
         }
@@ -1436,20 +1464,22 @@ impl crate::processor::ProcessorUi for AdsbUi {
             .show(ui, |ui| {
                 let mut visible_packets = 0usize;
                 for (&packet_id, packet) in &history.packets {
-                    if !self.show_bad_crc && packet.decoded.crc_status == CrcStatus::Invalid {
+                    if !self.packet_visible(packet) {
                         continue;
                     }
                     visible_packets += 1;
                     let is_current = self.selected == Some(packet_id);
-                    let label = format!(
-                        "{} | #{} | DF{} | {:.2} | E={:.2e} | {}",
-                        packet.clip_name,
-                        packet_id,
-                        packet.decoded.df,
-                        packet.strength,
-                        packet.window_energy,
-                        packet.hex_string()
-                    );
+                    let label = if packet.decoded.summary.is_empty() {
+                        format!(
+                            "{} | #{} | DF{}",
+                            packet.clip_name, packet_id, packet.decoded.df
+                        )
+                    } else {
+                        format!(
+                            "{} | #{} | DF{} | {}",
+                            packet.clip_name, packet_id, packet.decoded.df, packet.decoded.summary
+                        )
+                    };
                     if ui
                         .add(egui::Button::new(label).selected(is_current))
                         .clicked()
@@ -1458,44 +1488,34 @@ impl crate::processor::ProcessorUi for AdsbUi {
                     }
                 }
                 if visible_packets == 0 {
-                    ui.label("No packets match the CRC filter.");
+                    ui.label("No packets match the current filters.");
                 }
             });
 
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
-            let crc_color = match packet.decoded.crc_status {
-                CrcStatus::Valid => ui.visuals().text_color(),
-                CrcStatus::Invalid => ui.visuals().error_fg_color,
-                CrcStatus::Unverified => ui.visuals().weak_text_color(),
+            let title = if packet.decoded.summary.is_empty() {
+                format!("DF{} {}", packet.decoded.df, packet.decoded.df_name)
+            } else {
+                packet.decoded.summary.clone()
             };
-            ui.colored_label(
-                crc_color,
-                format!(
-                    "CRC: {} (0x{:06X})",
-                    packet.decoded.crc_status.label(),
-                    packet.decoded.crc_remainder
-                ),
-            );
-            if !packet.decoded.summary.is_empty() {
-                ui.label(format!("Decoded: {}", packet.decoded.summary));
+            ui.label(egui::RichText::new(title).strong());
+            ui.strong("Decoded fields");
+            for field in &packet.decoded.fields {
+                let color = if field.invalid {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.colored_label(color, format!("{}: {}", field.label, field.value));
             }
-            egui::CollapsingHeader::new("Decoded fields")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for field in &packet.decoded.fields {
-                        ui.label(format!("{}: {}", field.label, field.value));
-                    }
-                });
+            ui.separator();
             let strength_db = if packet.strength > 0.0 {
                 format!("{:.1} dB", 20.0 * packet.strength.log10())
             } else {
                 "-inf dB".to_string()
             };
-            ui.label(format!(
-                "Preamble strength: {:.3} ({})",
-                packet.strength, strength_db
-            ));
+            ui.label(format!("Preamble strength: {strength_db}"));
             ui.label(format!("Window energy: {:.6}", packet.window_energy));
             ui.label(format!("Bits: {}", packet.bit_string()));
             ui.separator();
@@ -1751,6 +1771,7 @@ mod tests {
                 parity: 0,
                 crc_remainder: 0,
                 icao: None,
+                kind: MessageKind::Other,
                 summary: String::new(),
                 fields: Vec::new(),
             },
