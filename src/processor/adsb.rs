@@ -957,9 +957,15 @@ impl AdsbChannelState {
                 .pop_front()
                 .unwrap_or(stream_start_time);
             let strength = self.pending_packet_strengths.pop_front().unwrap_or(0.0);
+            let preamble_samples = self.geometry.preamble_len.min(samples.len());
+            let window_energy = samples[..preamble_samples]
+                .iter()
+                .map(|sample| sample * sample)
+                .sum();
             self.results.push(RawPacket {
                 time,
                 strength,
+                window_energy,
                 samples,
                 bits: bits.into_boxed_slice(),
             });
@@ -974,6 +980,7 @@ impl AdsbChannelState {
 pub(crate) struct RawPacket {
     pub(crate) time: f64,
     pub(crate) strength: f32,
+    pub(crate) window_energy: f32,
     pub(crate) samples: Box<[f32]>,
     pub(crate) bits: Box<[u8]>,
 }
@@ -1102,6 +1109,7 @@ impl Processor for AdsbProcessor {
                     upsampling_factor: self.parameters.upsampling_factor,
                     time: packet.time,
                     strength: packet.strength,
+                    window_energy: packet.window_energy,
                     samples: packet.samples,
                     bits: packet.bits,
                 })
@@ -1124,6 +1132,7 @@ enum AdsbMessage {
         upsampling_factor: u32,
         time: f64,
         strength: f32,
+        window_energy: f32,
         samples: Box<[f32]>,
         bits: Box<[u8]>,
     },
@@ -1137,6 +1146,8 @@ pub struct AdsbPacket {
     pub time: f64,
     /// Peak cross-correlation value of the preamble match.
     pub strength: f32,
+    /// Energy (`sum of squares`) of the correlator window over the preamble.
+    pub window_energy: f32,
     pub samples: Box<[f32]>,
     pub bits: Box<[u8]>,
 }
@@ -1218,6 +1229,7 @@ impl ProcessorHistory for AdsbHistory {
                     upsampling_factor,
                     time,
                     strength,
+                    window_energy,
                     samples,
                     bits,
                 } => {
@@ -1230,6 +1242,7 @@ impl ProcessorHistory for AdsbHistory {
                             upsampling_factor,
                             time,
                             strength,
+                            window_energy,
                             samples,
                             bits,
                         },
@@ -1373,10 +1386,11 @@ impl crate::processor::ProcessorUi for AdsbUi {
                 for (&packet_id, packet) in &history.packets {
                     let is_current = self.selected == Some(packet_id);
                     let label = format!(
-                        "{} | #{} | {:.1} | {}",
+                        "{} | #{} | {:.2} | E={:.2e} | {}",
                         packet.clip_name,
                         packet_id,
                         packet.strength,
+                        packet.window_energy,
                         packet.hex_string()
                     );
                     if ui
@@ -1399,6 +1413,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
                 "Preamble strength: {:.3} ({})",
                 packet.strength, strength_db
             ));
+            ui.label(format!("Window energy: {:.6}", packet.window_energy));
             ui.label(format!("Bits: {}", packet.bit_string()));
             ui.separator();
             let reference = packet.reference_signal();
@@ -1609,6 +1624,7 @@ mod tests {
             upsampling_factor: 8,
             time: 0.0,
             strength: 0.0,
+            window_energy: 0.0,
             samples: Box::new([]),
             bits: (0..ADSB_DATA_BITS).map(|i| u8::from(i % 2 == 0)).collect(),
         };
@@ -1617,6 +1633,13 @@ mod tests {
         assert_eq!(packet.bits.len(), 112);
         assert_eq!(packet.bit_string().len(), 112);
         assert_eq!(packet.hex_string().len(), 28);
+    }
+
+    fn window_energy_expected(samples: &[f32], preamble_len: usize) -> f32 {
+        samples[..preamble_len.min(samples.len())]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum()
     }
 
     fn synth_packet_signal(bits: &[u8], clip_sample_rate: f64) -> Vec<f32> {
@@ -1705,50 +1728,52 @@ mod tests {
                 bits,
                 time,
                 strength,
+                window_energy,
                 ..
             } = message
             {
-                packets.push((samples, bits, time, strength));
+                packets.push((samples, bits, time, strength, window_energy));
             }
         }
         assert!(!packets.is_empty(), "expected at least one decoded packet");
         let geometry = AdsbGeometry::new(&AdsbProcessorParameters::default()).unwrap();
         let template_energy: f32 = geometry.preamble_signal.iter().map(|tap| tap * tap).sum();
         let template_scale = template_energy.sqrt().recip();
-        let matches = packets.iter().any(|(samples, decoded, time, strength)| {
-            if samples.len() != 240 * 8
-                || decoded.as_ref() != bits.as_slice()
-                || (time - packet_offset as f64 / clip_rate).abs() >= 1e-4
-            {
-                return false;
-            }
-            let numerator: f32 = geometry
-                .preamble_signal
-                .iter()
-                .zip(samples.iter())
-                .map(|(tap, sample)| tap * template_scale * sample)
-                .sum();
-            let window_energy: f32 = samples
-                .iter()
-                .take(geometry.preamble_len)
-                .map(|sample| sample * sample)
-                .sum();
-            let expected_strength = if window_energy > 0.0 {
-                numerator / window_energy.sqrt()
-            } else {
-                0.0
-            };
-            strength.is_finite()
-                && *strength > threshold_from_db(ADSB_DEFAULT_THRESHOLD_DB).unwrap()
-                && (*strength - expected_strength).abs() <= 1e-2 * expected_strength.abs().max(1e-3)
-        });
+        let matches = packets
+            .iter()
+            .any(|(samples, decoded, time, strength, window_energy)| {
+                if samples.len() != 240 * 8
+                    || decoded.as_ref() != bits.as_slice()
+                    || (time - packet_offset as f64 / clip_rate).abs() >= 1e-4
+                {
+                    return false;
+                }
+                let numerator: f32 = geometry
+                    .preamble_signal
+                    .iter()
+                    .zip(samples.iter())
+                    .map(|(tap, sample)| tap * template_scale * sample)
+                    .sum();
+                let expected_window_energy = window_energy_expected(samples, geometry.preamble_len);
+                let expected_strength = if expected_window_energy > 0.0 {
+                    numerator / expected_window_energy.sqrt()
+                } else {
+                    0.0
+                };
+                strength.is_finite()
+                    && *strength > threshold_from_db(ADSB_DEFAULT_THRESHOLD_DB).unwrap()
+                    && (*strength - expected_strength).abs()
+                        <= 1e-2 * expected_strength.abs().max(1e-3)
+                    && (*window_energy - expected_window_energy).abs()
+                        <= 1e-2 * expected_window_energy.abs().max(1e-3)
+            });
         assert!(
             matches,
             "no decoded packet matched the transmitted bits; decoded {} packets: {:?}",
             packets.len(),
             packets
                 .iter()
-                .map(|(_, decoded, _, _)| decoded
+                .map(|(_, decoded, _, _, _)| decoded
                     .iter()
                     .map(|bit| char::from(b'0' + bit))
                     .collect::<String>())
