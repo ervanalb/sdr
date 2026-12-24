@@ -40,6 +40,7 @@ pub struct RxStreamState {
     pub gains: BTreeMap<String, f64>,
     pub sample_format: Option<crate::hardware::IqSampleFormat>,
     pub full_scale: Option<f64>,
+    pub dc_block: bool,
 }
 
 impl Default for RxStreamState {
@@ -52,6 +53,7 @@ impl Default for RxStreamState {
             gains: BTreeMap::new(),
             sample_format: None,
             full_scale: None,
+            dc_block: false,
         }
     }
 }
@@ -71,6 +73,7 @@ impl RxStreamState {
                 .collect(),
             sample_format: params.sample_format,
             full_scale: params.full_scale,
+            dc_block: params.dc_block,
         }
     }
 
@@ -99,6 +102,7 @@ impl RxStreamState {
                 .collect(),
             sample_format: self.sample_format,
             full_scale: self.full_scale,
+            dc_block: self.dc_block,
             ..Default::default()
         }
     }
@@ -477,6 +481,7 @@ mod tests {
                     gains: BTreeMap::from([("LNA".to_string(), 21.0)]),
                     sample_format: Some(IqSampleFormat::I16),
                     full_scale: Some(2048.0),
+                    dc_block: false,
                 }],
             },
         );
@@ -608,6 +613,7 @@ mod tests {
             gains: BTreeMap::from([("VGA".to_string(), 12.0)]),
             sample_format: Some(IqSampleFormat::I8),
             full_scale: Some(128.0),
+            dc_block: true,
         };
         let params = saved.to_params();
         assert!(!params.active);
@@ -617,6 +623,7 @@ mod tests {
         assert_eq!(params.gains["VGA"].value, 12.0);
         assert_eq!(params.sample_format, Some(IqSampleFormat::I8));
         assert_eq!(params.full_scale, Some(128.0));
+        assert!(params.dc_block);
         assert_eq!(RxStreamState::from_params(&params), saved);
     }
 }

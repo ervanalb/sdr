@@ -35,14 +35,17 @@ cargo build --lib --no-default-features
 | `ByteCopy` | byte-typed slices at arbitrary offsets | the same bytes at a destination offset |
 | `IqConvert<T>` | complex `f32` samples | complex `i8`, `i16`, or `f32` storage samples |
 | `SpectrumRegionEdit` | complex `f32` spectra | spectra with a row/bin region zeroed or noised |
+| `DcBlocker<T>` | complex `i8`, `i16`, or `f32` samples | complex samples with tracked DC offset removed |
 
 Complex input stages take `f32`, `i8` (two bytes per sample, divided by
 128), or `i16` (four bytes per sample, divided by a caller-supplied
 `full_scale` at construction). `IqConvert<T>` performs the inverse storage
 conversion; `ByteCopy` handles arbitrary byte ranges including the two-byte
 alignment of complex `i8` sample ranges that `copy_buffer_to_buffer` cannot
-express; and `SpectrumRegionEdit` streams spectra with consecutive row
-numbering across calls to zero or noise a selected time/frequency region.
+express; `SpectrumRegionEdit` streams spectra with consecutive row
+numbering across calls to zero or noise a selected time/frequency region; and
+`DcBlocker<T>` subtracts a leaky-integrator DC estimate from a complex stream,
+adding 1 LSB peak-to-peak uniform dithering for integer sample formats.
 
 Each stage's module documentation contains an overview, a complete example,
 and its exact buffer contract. Run `cargo doc --open` to read it.

@@ -62,6 +62,8 @@ pub mod processor;
 #[cfg(feature = "ui")]
 pub mod processor_graphics;
 #[cfg(feature = "app")]
+pub mod receive_dc_block;
+#[cfg(feature = "app")]
 pub mod receive_meter;
 #[cfg(feature = "app")]
 pub mod spectrogram_config;
@@ -123,8 +125,8 @@ pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use slice::{TypedBufferSlice, TypedElement};
 pub use stages::{
-    AmDemodulator, ByteCopy, FmDemodulator, IqConvert, IqPowerPeak, Istft, RealGain, RealIstft,
-    RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles,
-    Spectrogram, SpectrogramPipelines, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind,
-    SpectrumRegionEdit, Stft,
+    AmDemodulator, ByteCopy, DcBlocker, FmDemodulator, IqConvert, IqPowerPeak, Istft, RealGain,
+    RealIstft, RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum,
+    RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, SpectrumEditConfig,
+    SpectrumEditKind, SpectrumRegionEdit, Stft,
 };

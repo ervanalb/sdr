@@ -34,6 +34,7 @@ use crate::hardware::{
 use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
+use crate::receive_dc_block::{DcBlockStreamConfig, ReceiveDcBlocker};
 use crate::spectrogram_config::retained_row_mb_per_s_per_msps;
 use crate::state::{DeviceState, State, StateStore};
 use crate::viewport::Viewport;
@@ -41,7 +42,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -165,6 +166,7 @@ pub enum CoreCommand {
         gains: Option<BTreeMap<String, f64>>,
         sample_format: Option<IqSampleFormat>,
         full_scale: Option<f64>,
+        dc_block: Option<bool>,
         active: Option<bool>,
     },
     /// Activate or deactivate a device, or one of its receive streams.
@@ -402,6 +404,7 @@ pub struct HardwareStreamPatch {
     pub gains: Option<BTreeMap<String, f64>>,
     pub sample_format: Option<IqSampleFormat>,
     pub full_scale: Option<f64>,
+    pub dc_block: Option<bool>,
     pub active: Option<bool>,
 }
 
@@ -414,6 +417,7 @@ impl HardwareStreamPatch {
             || self.gains.is_some()
             || self.sample_format.is_some()
             || self.full_scale.is_some()
+            || self.dc_block.is_some()
     }
 
     /// Whether the patch requests no change at all.
@@ -618,6 +622,9 @@ pub struct Core {
     /// GPU-assisted receive-level meter, present in GUI mode when a GPU is
     /// available. Headless mode does no meter work.
     pub receive_meter: Option<crate::receive_meter::ReceiveMeter>,
+    /// Per-stream GPU DC blockers applied to captured chunks when a stream
+    /// enables DC blocking.
+    pub receive_dc_block: Option<ReceiveDcBlocker>,
     /// Clip count at the end of the previous tick. A live recording adds
     /// clips without a command, so a change bumps the generation.
     last_clip_count: usize,
@@ -701,6 +708,7 @@ impl Core {
         } else {
             None
         };
+        let receive_dc_block = analysis.as_ref().map(|_| ReceiveDcBlocker::new());
 
         Core {
             mode,
@@ -730,6 +738,7 @@ impl Core {
             last_analysis_error: None,
             last_active_streams: Vec::new(),
             receive_meter,
+            receive_dc_block,
             last_clip_count: 0,
             max_storage_buffer_binding_size,
             analysis_wait: None,
@@ -794,8 +803,27 @@ impl Core {
                     }
                     PlaybackAction::Play => None,
                 });
+            let dc_block_configs: HashMap<StreamId, DcBlockStreamConfig> = hardware_results
+                .active_streams
+                .iter()
+                .map(|(stream_id, descriptor)| {
+                    let enabled = self
+                        .hardware_params
+                        .devices
+                        .get(&descriptor.device_id)
+                        .and_then(|device| device.rx_streams.get(descriptor.stream_index))
+                        .is_some_and(|stream| stream.dc_block);
+                    (
+                        *stream_id,
+                        DcBlockStreamConfig {
+                            enabled,
+                            sample_rate: descriptor.sample_rate,
+                        },
+                    )
+                })
+                .collect();
             let needs_chunks = self.receive_meter.is_some() || recording_id.is_some();
-            let uploaded_chunks = if needs_chunks && !hardware_results.chunks.is_empty() {
+            let mut uploaded_chunks = if needs_chunks && !hardware_results.chunks.is_empty() {
                 match &self.analysis {
                     Some(analysis) => hardware_results
                         .chunks
@@ -815,6 +843,16 @@ impl Core {
             } else {
                 Vec::new()
             };
+            if let Some(analysis) = &self.analysis
+                && let Some(blocker) = &mut self.receive_dc_block
+            {
+                blocker.process(
+                    analysis.device(),
+                    analysis.queue(),
+                    &mut uploaded_chunks,
+                    &dc_block_configs,
+                );
+            }
             if let Some(meter) = &mut self.receive_meter {
                 meter.push_chunks(&uploaded_chunks);
             }
@@ -1648,6 +1686,7 @@ impl Core {
                 gains,
                 sample_format,
                 full_scale,
+                dc_block,
                 active,
             } => self.configure_hardware(
                 device_id,
@@ -1659,6 +1698,7 @@ impl Core {
                     gains,
                     sample_format,
                     full_scale,
+                    dc_block,
                     active,
                 },
             ),
@@ -2875,6 +2915,7 @@ impl Core {
             gains,
             sample_format,
             full_scale,
+            dc_block,
             active,
         } = patch;
         let stream_index = if stream_index.is_some() || has_stream_fields {
@@ -2988,6 +3029,9 @@ impl Core {
             }
             if let Some(value) = full_scale {
                 stream.full_scale = Some(value);
+            }
+            if let Some(value) = dc_block {
+                stream.dc_block = value;
             }
             for (name, value) in validated_gains {
                 if let Some(gain) = stream.gains.get_mut(&name) {
@@ -3431,6 +3475,7 @@ impl Core {
                             "gains": gains,
                             "sample_format": selected_format.map(IqSampleFormat::as_str),
                             "full_scale": full_scale,
+                            "dc_block": stream.dc_block,
                             "native_sample_format": stream
                                 .native_sample_format
                                 .map(IqSampleFormat::as_str),
@@ -3775,6 +3820,7 @@ mod tests {
                 gains: Some(gain_map(&[("LNA", 24.0), ("VGA", 30.0), ("AMP", 10.0)])),
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: Some(true),
             })
             .unwrap();
@@ -3807,6 +3853,7 @@ mod tests {
             gains: Some(gain_map(&[("LNA", 24.0)])),
             sample_format: None,
             full_scale: None,
+            dc_block: None,
             active: Some(true),
         })
         .unwrap();
@@ -3822,6 +3869,7 @@ mod tests {
                 gains: None,
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -3833,6 +3881,7 @@ mod tests {
                 gains: None,
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -3844,6 +3893,7 @@ mod tests {
                 gains: Some(gain_map(&[("NOT_A_GAIN", 1.0)])),
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -3855,6 +3905,7 @@ mod tests {
                 gains: None,
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -3866,6 +3917,7 @@ mod tests {
                 gains: None,
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -3877,6 +3929,7 @@ mod tests {
                 gains: Some(gain_map(&[("LNA", 100.0)])),
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: None,
             },
             CoreCommand::HardwareConfigure {
@@ -3888,6 +3941,7 @@ mod tests {
                 gains: None,
                 sample_format: None,
                 full_scale: None,
+                dc_block: None,
                 active: None,
             },
         ];
@@ -3961,6 +4015,7 @@ mod tests {
                             gains: BTreeMap::from([("LNA".to_string(), 25.0)]),
                             sample_format: Some(IqSampleFormat::F32),
                             full_scale: Some(1.0),
+                            dc_block: true,
                         }],
                     },
                 )]),
@@ -3988,6 +4043,7 @@ mod tests {
         assert_eq!(stream["sample_rate"], 1_200_000.0);
         assert_eq!(stream["bandwidth"], 1_000_000.0);
         assert_eq!(stream["sample_format"], "f32");
+        assert_eq!(stream["dc_block"], true);
         assert_eq!(stream["gains"]["LNA"]["value"], 25.0);
         assert_eq!(state["devices"][0]["active"], true);
 
@@ -4034,6 +4090,7 @@ mod tests {
             gains: Some(gain_map(&[("LNA", 33.0)])),
             sample_format: None,
             full_scale: None,
+            dc_block: None,
             active: None,
         })
         .unwrap();
@@ -4110,6 +4167,7 @@ mod tests {
                             gains: BTreeMap::new(),
                             sample_format: Some(IqSampleFormat::F32),
                             full_scale: None,
+                            dc_block: false,
                         }],
                     },
                 )]),
@@ -4179,6 +4237,7 @@ mod tests {
             gains: None,
             sample_format: None,
             full_scale: None,
+            dc_block: None,
             active: None,
         })
         .unwrap();

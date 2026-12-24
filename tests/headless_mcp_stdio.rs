@@ -475,6 +475,15 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
     assert_eq!(stream["sample_format"], "i16");
     assert_eq!(stream["full_scale"], 2048.0);
     assert_eq!(stream["native_sample_format"], "f32");
+    assert_eq!(stream["dc_block"], false);
+
+    // Enable GPU DC blocking for the recording below.
+    let blocked = headless.call("hardware_configure", json!({ "dc_block": true }), SHORT);
+    assert_eq!(blocked["isError"], false, "dc_block: {blocked}");
+    assert_eq!(
+        blocked["structuredContent"]["devices"][0]["rx_streams"][0]["dc_block"],
+        true
+    );
 
     let early_status = headless.call("app_status", json!({}), SHORT);
     if early_status["structuredContent"]["analysis"]["status"] != "running" {

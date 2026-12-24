@@ -1300,6 +1300,7 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 None => None,
             },
             full_scale: optional_f64(arguments, "full_scale")?,
+            dc_block: optional_bool(arguments, "dc_block")?,
             active: optional_bool(arguments, "active")?,
         },
         "hardware_set_active" => CoreCommand::HardwareSetActive {
@@ -1732,7 +1733,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "hardware_configure",
-            "description": "Tune a receive stream (frequency, sample rate, bandwidth, gains, sample format and full scale) and optionally activate it. Returns the updated hardware state; invalid or out-of-range values leave it unchanged.",
+            "description": "Tune a receive stream (frequency, sample rate, bandwidth, gains, sample format and full scale, DC block) and optionally activate it. Returns the updated hardware state; invalid or out-of-range values leave it unchanged.",
             "inputSchema": schema_object(
                 json!({
                     "device_id": {
@@ -1757,6 +1758,10 @@ pub fn tools() -> Value {
                         "type": "number",
                         "exclusiveMinimum": 0,
                         "description": "Positive normalization full scale for i16 samples (for example 32768 for 16-bit, 2048 for 12-bit, 512 for 10-bit data).",
+                    },
+                    "dc_block": {
+                        "type": "boolean",
+                        "description": "Track and subtract the stream's DC offset on the GPU with a leaky integrator. Integer sample formats add 1 LSB peak-to-peak dithering before rounding; f32 is not dithered.",
                     },
                     "active": {
                         "type": "boolean",
@@ -2482,6 +2487,7 @@ mod tests {
         );
         assert_eq!(properties["full_scale"]["type"], "number");
         assert_eq!(properties["full_scale"]["exclusiveMinimum"], 0);
+        assert_eq!(properties["dc_block"]["type"], "boolean");
     }
 
     #[test]

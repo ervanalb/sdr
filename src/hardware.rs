@@ -126,6 +126,24 @@ impl IqSampleFormat {
         }
     }
 
+    /// RMS noise in dB relative to full-scale amplitude added by the receive
+    /// DC blocker's 1 LSB peak-to-peak uniform dither, or `None` for `f32`
+    /// (which is not dithered).
+    ///
+    /// Uniform dither over one LSB has RMS `1 / sqrt(12)` LSB per component.
+    /// `full_scale` is the active `i16` normalization divisor; `i8` always
+    /// uses its fixed `128` full scale.
+    pub fn dc_block_dither_rms_dbfs(self, full_scale: f64) -> Option<f64> {
+        let scale = match self {
+            IqSampleFormat::I8 => 128.0,
+            IqSampleFormat::I16 if full_scale.is_finite() && full_scale > 0.0 => full_scale,
+            IqSampleFormat::I16 => 32768.0,
+            IqSampleFormat::F32 => return None,
+        };
+        let rms = (1.0 / 12.0f64.sqrt()) / scale;
+        Some(20.0 * rms.log10())
+    }
+
     #[cfg(feature = "hardware")]
     pub fn soapy_format(self) -> soapysdr::Format {
         match self {
@@ -322,6 +340,8 @@ pub struct HardwareDeviceRxStreamParams {
     /// selects the native full-scale (when the native format is selected) or
     /// the format default.
     pub full_scale: Option<f64>,
+    /// Whether captured chunks remove their tracked DC offset on the GPU.
+    pub dc_block: bool,
     /// Native transport format reported by the device.
     pub native_sample_format: Option<IqSampleFormat>,
     /// Native full-scale reported by the device.
@@ -346,6 +366,7 @@ impl Default for HardwareDeviceRxStreamParams {
             bandwidth_max: 0.,
             sample_format: None,
             full_scale: None,
+            dc_block: false,
             native_sample_format: None,
             native_full_scale: None,
             available_sample_formats: Vec::new(),

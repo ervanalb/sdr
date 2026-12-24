@@ -2419,6 +2419,52 @@ impl eframe::App for SdrApp {
                                                         ));
                                                     }
 
+                                                    let dither_scale = stream_patch
+                                                        .full_scale
+                                                        .unwrap_or_else(|| {
+                                                            effective_full_scale(
+                                                                selected_format,
+                                                                stream.full_scale,
+                                                                stream.native_sample_format,
+                                                                stream.native_full_scale,
+                                                            )
+                                                        });
+                                                    let dither_noise_db = selected_format
+                                                        .dc_block_dither_rms_dbfs(
+                                                            dither_scale,
+                                                        );
+                                                    let dc_block_label = match dither_noise_db {
+                                                        Some(db) => format!(
+                                                            "Block DC (dither {db:.1} dBFS)"
+                                                        ),
+                                                        None => {
+                                                            "Block DC (no dither)".to_string()
+                                                        }
+                                                    };
+                                                    let mut dc_block = stream.dc_block;
+                                                    let hover = match dither_noise_db {
+                                                        Some(db) => format!(
+                                                            "Track and subtract this channel's DC offset \
+                                                             on the GPU with a leaky integrator. Integer \
+                                                             samples add 1 LSB peak-to-peak uniform dither \
+                                                             (+/-0.5 LSB per component), about {db:.1} dBFS RMS \
+                                                             per component."
+                                                        ),
+                                                        None => "Track and subtract this channel's \
+                                                                 DC offset on the GPU with a leaky \
+                                                                 integrator. f32 samples need no \
+                                                                 dithering."
+                                                            .to_string(),
+                                                    };
+                                                    if ui
+                                                        .checkbox(&mut dc_block, dc_block_label)
+                                                        .on_hover_text(hover)
+                                                        .changed()
+                                                    {
+                                                        stream_patch.dc_block =
+                                                            Some(dc_block);
+                                                    }
+
                                                     let frequency_range =
                                                         stream.frequency_min..=stream.frequency_max;
                                                     let sample_rate_range = stream.sample_rate_min

@@ -33,7 +33,7 @@ Commands:
   hardware-configure [--device-id ID] [--stream-index N]
       [--frequency HZ] [--sample-rate HZ] [--bandwidth HZ]
       [--gain NAME=DB]... [--sample-format i8|i16|f32]
-      [--full-scale N] [--active true|false]
+      [--full-scale N] [--dc-block true|false] [--active true|false]
   hardware-set-active --active true|false [--device-id ID] [--stream-index N]
   preferences-get
   preferences-set [--target-bin-width-hz HZ] [--averaging-count N]
@@ -104,6 +104,7 @@ enum Command {
         gains: BTreeMap<String, f64>,
         sample_format: Option<IqSampleFormat>,
         full_scale: Option<f64>,
+        dc_block: Option<bool>,
         active: Option<bool>,
     },
     HardwareSetActive {
@@ -410,6 +411,7 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
                     .ok_or_else(|| format!("{flag} must be one of i8, i16, or f32"))
             })?;
             let full_scale = options.optional_parsed("--full-scale", parse_f64)?;
+            let dc_block = options.optional_parsed("--dc-block", parse_bool)?;
             let active = options.optional_parsed("--active", parse_bool)?;
             options.finish()?;
             Command::HardwareConfigure {
@@ -421,6 +423,7 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
                 gains,
                 sample_format,
                 full_scale,
+                dc_block,
                 active,
             }
         }
@@ -613,6 +616,7 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
             gains,
             sample_format,
             full_scale,
+            dc_block,
             active,
         } => {
             let changes = frequency.is_some()
@@ -621,6 +625,7 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
                 || !gains.is_empty()
                 || sample_format.is_some()
                 || full_scale.is_some()
+                || dc_block.is_some()
                 || active.is_some();
             if changes {
                 wait_for_hardware(
@@ -644,6 +649,7 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
                     },
                     sample_format: *sample_format,
                     full_scale: *full_scale,
+                    dc_block: *dc_block,
                     active: *active,
                 }),
                 "hardware-configure",

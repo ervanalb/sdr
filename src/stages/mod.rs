@@ -4,7 +4,7 @@
 //! [`ReassignedSpectrogram`], [`Istft`], [`RealStft`], [`RealIstft`],
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
 //! [`RowQuantiles`], [`IqPowerPeak`], [`FmDemodulator`], [`AmDemodulator`],
-//! [`RealGain`], [`ByteCopy`], [`IqConvert`], and [`SpectrumRegionEdit`].
+//! [`RealGain`], [`ByteCopy`], [`IqConvert`], [`SpectrumRegionEdit`], and [`DcBlocker`].
 //! They share FFT stage rendering, input readers, buffer validation, and other
 //! low-level plumbing through the private helpers in this module.
 //!
@@ -31,6 +31,7 @@
 //! | [`FmDemodulator`]        | complex `f32` baseband         | real frequency deviation          |
 //! | [`AmDemodulator`]        | complex `f32` baseband         | real magnitude                    |
 //! | [`RealGain`]             | real `f32`                     | real `f32` with AGC and DC removal |
+//! | [`DcBlocker`]            | complex `i8`, `i16`, or `f32`  | complex samples with tracked DC removed |
 //!
 //! Complex input stages accept `f32`, `i8` (two bytes per sample,
 //! normalized by dividing by 128), or `i16` (four bytes per sample, normalized
@@ -95,6 +96,7 @@
 
 pub mod am;
 pub mod byte_copy;
+pub mod dc_block;
 pub mod fm;
 pub mod gain;
 pub mod iq_convert;
@@ -114,6 +116,7 @@ pub mod stft;
 
 pub use am::AmDemodulator;
 pub use byte_copy::ByteCopy;
+pub use dc_block::DcBlocker;
 pub use fm::FmDemodulator;
 pub use gain::RealGain;
 pub use iq_convert::IqConvert;

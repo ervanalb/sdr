@@ -65,6 +65,8 @@ fn commands_execute_in_argument_order() {
             "110000000",
             "--sample-rate",
             "20000000",
+            "--dc-block",
+            "true",
             "--active",
             "true",
             "--stream-index",
@@ -83,13 +85,16 @@ fn commands_execute_in_argument_order() {
 
     let first = &lines[0]["devices"][0]["rx_streams"][0];
     assert_eq!(first["frequency"], 100_000_000.0);
+    assert_eq!(first["dc_block"], false);
     let configured = &lines[1]["devices"][0]["rx_streams"][0];
     assert_eq!(configured["frequency"], 110_000_000.0);
     assert_eq!(configured["sample_rate"], 20_000_000.0);
+    assert_eq!(configured["dc_block"], true);
     assert_eq!(configured["active"], true);
     let last = &lines[2]["devices"][0]["rx_streams"][0];
     assert_eq!(last["frequency"], 110_000_000.0);
     assert_eq!(last["sample_rate"], 20_000_000.0);
+    assert_eq!(last["dc_block"], true);
     assert_eq!(last["active"], true);
 
     let _ = std::fs::remove_dir_all(&config_dir);
