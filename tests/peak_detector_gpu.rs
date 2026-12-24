@@ -237,3 +237,38 @@ fn peak_detector_validates_parameters() {
     assert!(PeakDetector::new(&device, 0.5, 0, 8).is_err());
     assert!(PeakDetector::new(&device, 0.5, 4, 0).is_err());
 }
+
+#[test]
+fn peak_detector_pads_unused_output_slots_with_sentinel() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let signal = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let capacity = 6usize;
+    let mut detector = PeakDetector::new(&device, 0.5, 1, 8).unwrap();
+    let input_buffer = storage_buffer(&device, (signal.len() * 4) as u64, "input");
+    queue.write_buffer(&input_buffer, 0, bytemuck::cast_slice(&signal));
+    let peaks = storage_buffer(&device, detector.output_size(capacity as u64), "peaks");
+    let count = storage_buffer(&device, 4, "count");
+    let [trigger_bytes, offset_bytes] = detector.scratch_sizes(signal.len() as u64);
+    let trigger_scratch = storage_buffer(&device, trigger_bytes, "trigger scratch");
+    let offset_scratch = storage_buffer(&device, offset_bytes, "offset scratch");
+    let mut encoder = device.create_command_encoder(&Default::default());
+    detector
+        .encode(
+            &device,
+            TypedBufferSlice::new(input_buffer.slice(..), [signal.len() as u64, 1, 1]).unwrap(),
+            TypedBufferSlice::new(peaks.slice(..), [capacity as u64, 1, 1]).unwrap(),
+            TypedBufferSlice::new(count.slice(..), [1, 1, 1]).unwrap(),
+            [trigger_scratch.slice(..), offset_scratch.slice(..)],
+            &mut encoder,
+        )
+        .unwrap();
+    submit(&device, &queue, encoder);
+    let raw_peaks = read(&device, &queue, &peaks);
+    let values: Vec<i32> = bytemuck::cast_slice::<u8, i32>(&raw_peaks).to_vec();
+    assert_eq!(values[0], 1);
+    assert!(values[1..].iter().all(|&value| value == i32::MIN));
+    let raw_count = read(&device, &queue, &count);
+    assert_eq!(bytemuck::cast_slice::<u8, u32>(&raw_count)[0], 1);
+}

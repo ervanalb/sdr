@@ -35,7 +35,9 @@
 //! The output buffer has a caller-chosen capacity. Peaks that do not fit are
 //! discarded, but the `count` output always records the total number of peaks
 //! found in the call, so a caller can detect an overrun by comparing it with
-//! the capacity.
+//! the capacity. Unused output slots beyond the written peaks are filled with
+//! the sentinel `i32::MIN`, so callers can pass the buffer directly to a
+//! sentinel-terminated consumer such as [`super::Slicer`].
 //!
 //! # Example
 //!
@@ -565,6 +567,7 @@ fn reduce_shader(window: u32, holdoff: u32) -> String {
         r#"
 const HISTORY: u32 = {history}u;
 const HOLDOFF: u32 = {holdoff}u;
+const SENTINEL: i32 = -2147483647i - 1i;
 
 @group(0) @binding(0) var<storage, read> trigger_bits: array<u32>;
 @group(0) @binding(1) var<storage, read> peak_offsets: array<u32>;
@@ -639,6 +642,13 @@ fn main() {{
             }}
         }}
         w = w + 1u;
+    }}
+
+    var pad = written;
+    loop {{
+        if (pad >= capacity) {{ break; }}
+        peaks[pad] = SENTINEL;
+        pad = pad + 1u;
     }}
 
     count[0] = total;
