@@ -255,3 +255,18 @@ fn slicer_validates_ranges_and_shapes() {
         .unwrap_err();
     assert!(matches!(error, sdr::Error::InvalidShape { .. }));
 }
+
+#[test]
+fn slicer_grows_pending_storage_for_large_offset_batches() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let mut host = HostSlicer::new(0..256, 0..3);
+    let mut slicer = Slicer::new(&device, 0..256, 0..3).unwrap();
+    let data = ramp(0.0, 200);
+    let offsets: Vec<i32> = (0..100).map(|index| index * 2).collect();
+    let expected = host.step(&data, &offsets, 128);
+    let actual = run_stage(&device, &queue, &mut slicer, &data, &offsets, 128);
+    assert_eq!(actual, expected);
+    assert_eq!(actual.1, 99);
+}

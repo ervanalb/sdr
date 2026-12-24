@@ -22,7 +22,9 @@ fn complex_power_matches_host_reference() {
 
     let input: Vec<f32> = f32_samples(4096 * 2);
     let samples: Vec<Complex<f32>> = input
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Complex::new(pair[0], pair[1]))
         .collect();
     let expected: Vec<f32> = samples.iter().map(|value| value.norm_sqr()).collect();

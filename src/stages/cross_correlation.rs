@@ -108,7 +108,7 @@ pub fn normalize_signal_in_place(signal: &mut [f32]) -> Result<()> {
         })
         .sum::<f64>()
         / signal.len() as f64;
-    if !(power > 0.0) || !power.is_finite() {
+    if power <= 0.0 || !power.is_finite() {
         return Err(Error::InvalidParameter {
             name: "signal",
             reason: "must have non-zero variance",

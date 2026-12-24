@@ -203,7 +203,9 @@ impl Slicer {
                 device,
                 &format!("slicer pending {index}"),
                 &vec![0u8; INITIAL_PENDING_CAPACITY * 4],
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             )
         });
         let pending_count = shared::storage_buffer(
@@ -317,8 +319,10 @@ impl Slicer {
         let fresh = || {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("slicer pending"),
-                size: bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
