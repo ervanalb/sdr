@@ -25,8 +25,8 @@ pub const ADSB_BANDWIDTH_HZ: f64 = 2_000_000.0;
 pub const ADSB_DEFAULT_FREQUENCY_HZ: f64 = 1_090_000_000.0;
 /// Default frequency-domain upsampling factor.
 pub const ADSB_DEFAULT_UPSAMPLING_FACTOR: u32 = 8;
-/// Default preamble correlation threshold.
-pub const ADSB_DEFAULT_THRESHOLD: f32 = 1.0;
+/// Default preamble correlation threshold, in decibels.
+pub const ADSB_DEFAULT_THRESHOLD_DB: f32 = 0.0;
 
 /// ADSB preamble chips (0.5 us each).
 const ADSB_PREAMBLE: &str = "1010000101000000";
@@ -45,8 +45,9 @@ pub struct AdsbProcessorParameters {
     pub frequency: f64,
     /// Frequency-domain upsampling factor applied before the inverse STFT.
     pub upsampling_factor: u32,
-    /// Threshold applied to the normalized preamble correlation.
-    pub threshold: f32,
+    /// Preamble correlation threshold in decibels: `20 * log10` of the
+    /// linear normalized-correlation threshold.
+    pub threshold_db: f32,
 }
 
 impl Default for AdsbProcessorParameters {
@@ -54,7 +55,7 @@ impl Default for AdsbProcessorParameters {
         Self {
             frequency: ADSB_DEFAULT_FREQUENCY_HZ,
             upsampling_factor: ADSB_DEFAULT_UPSAMPLING_FACTOR,
-            threshold: ADSB_DEFAULT_THRESHOLD,
+            threshold_db: ADSB_DEFAULT_THRESHOLD_DB,
         }
     }
 }
@@ -107,13 +108,15 @@ impl AdsbProcessorParameters {
             )
             .changed();
 
-        ui.label("Threshold:");
+        ui.label("Threshold (dB):");
         changed |= ui
             .add(
-                egui::DragValue::new(&mut self.threshold)
-                    .speed(0.01)
-                    .range(0.0..=f32::MAX as f64),
+                egui::DragValue::new(&mut self.threshold_db)
+                    .speed(0.1)
+                    .range(-120.0..=120.0)
+                    .suffix(" dB"),
             )
+            .on_hover_text("20 log10 of the normalized preamble correlation threshold")
             .changed();
 
         changed
@@ -149,13 +152,13 @@ impl AdsbProcessorParameters {
         if !(1..=32).contains(&settings.upsampling_factor) {
             return Err("ADSB upsampling_factor must be between 1 and 32".to_string());
         }
-        if !settings.threshold.is_finite() || settings.threshold < 0.0 {
-            return Err("ADSB threshold must be finite and non-negative".to_string());
+        if threshold_from_db(settings.threshold_db).is_none() {
+            return Err("ADSB threshold_db must be finite and representable".to_string());
         }
 
         self.frequency = frequency;
         self.upsampling_factor = settings.upsampling_factor;
-        self.threshold = settings.threshold;
+        self.threshold_db = settings.threshold_db;
         Ok(())
     }
 }
@@ -165,7 +168,7 @@ impl AdsbProcessorParameters {
 #[serde(default, deny_unknown_fields)]
 struct AdsbChannelPresetSettings {
     upsampling_factor: u32,
-    threshold: f32,
+    threshold_db: f32,
 }
 
 impl Default for AdsbChannelPresetSettings {
@@ -173,7 +176,7 @@ impl Default for AdsbChannelPresetSettings {
         let defaults = AdsbProcessorParameters::default();
         Self {
             upsampling_factor: defaults.upsampling_factor,
-            threshold: defaults.threshold,
+            threshold_db: defaults.threshold_db,
         }
     }
 }
@@ -218,6 +221,19 @@ fn repeated_chips(bits: &str, repeats: usize, target: &mut Vec<f32>) {
     }
 }
 
+/// Convert a decibel threshold to the linear correlation threshold.
+fn threshold_from_db(threshold_db: f32) -> Option<f32> {
+    if !threshold_db.is_finite() {
+        return None;
+    }
+    let value = 10f64.powf(f64::from(threshold_db) / 20.0);
+    if value.is_finite() && value > 0.0 && value <= f64::from(f32::MAX) {
+        Some(value as f32)
+    } else {
+        None
+    }
+}
+
 /// Derived ADS-B geometry for one upsampling factor.
 struct AdsbGeometry {
     upsampling_factor: u32,
@@ -233,8 +249,7 @@ impl AdsbGeometry {
     fn new(parameters: &AdsbProcessorParameters) -> Option<Self> {
         let upsampling_factor = parameters.upsampling_factor;
         if !(1..=32).contains(&upsampling_factor)
-            || !parameters.threshold.is_finite()
-            || parameters.threshold < 0.0
+            || threshold_from_db(parameters.threshold_db).is_none()
         {
             return None;
         }
@@ -379,7 +394,7 @@ impl AdsbChannelState {
         let peak_window = geometry.preamble_len;
         let peak_detector = PeakDetector::new(
             device,
-            parameters.threshold,
+            threshold_from_db(parameters.threshold_db)?,
             peak_window,
             geometry.packet_len,
         )
@@ -1022,6 +1037,7 @@ impl ProcessorHistory for AdsbHistory {
 #[derive(Default)]
 struct AdsbUi {
     selected: Option<usize>,
+    last_plotted_packet: Option<usize>,
 }
 
 #[cfg(feature = "ui")]
@@ -1042,6 +1058,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
 
     fn on_processor_replaced(&mut self) {
         self.selected = None;
+        self.last_plotted_packet = None;
     }
 
     fn draw(
@@ -1066,6 +1083,9 @@ impl crate::processor::ProcessorUi for AdsbUi {
             .is_some_and(|selected| !history.packets.contains_key(&selected))
         {
             self.selected = None;
+        }
+        if self.selected.is_none() {
+            self.last_plotted_packet = None;
         }
 
         egui::ScrollArea::vertical()
@@ -1094,12 +1114,21 @@ impl crate::processor::ProcessorUi for AdsbUi {
             ui.separator();
             let reference = packet.reference_signal();
             let len = packet.samples.len().max(reference.len()).max(1);
-            let data_points: Vec<[f64; 2]> = packet
-                .samples
+            let preamble_samples = ADSB_PREAMBLE.len() * (packet.upsampling_factor.max(1) as usize);
+            let data_split = preamble_samples.min(packet.samples.len());
+            let reference_split = preamble_samples.min(reference.len());
+
+            let data_preamble_points: Vec<[f64; 2]> = packet.samples[..data_split]
                 .iter()
                 .enumerate()
                 .map(|(index, &value)| [index as f64, f64::from(value)])
                 .collect();
+            let data_payload_points: Vec<[f64; 2]> = packet.samples[data_split..]
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| [(data_split + index) as f64, f64::from(value)])
+                .collect();
+
             let data_min = packet
                 .samples
                 .iter()
@@ -1118,30 +1147,67 @@ impl crate::processor::ProcessorUi for AdsbUi {
                 (0.0, 1.0)
             };
             let span = (high - low).max(1e-6);
-            let reference_points: Vec<[f64; 2]> = reference
+            let reference_preamble_points: Vec<[f64; 2]> = reference[..reference_split]
                 .iter()
                 .enumerate()
                 .map(|(index, &value)| [index as f64, f64::from(low + value * span)])
                 .collect();
+            let reference_payload_points: Vec<[f64; 2]> = reference[reference_split..]
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| {
+                    [
+                        (reference_split + index) as f64,
+                        f64::from(low + value * span),
+                    ]
+                })
+                .collect();
 
-            use egui_plot::{Line, Plot, PlotBounds};
-            Plot::new(id.with(("adsb_packet", packet.packet_id)))
-                .allow_axis_zoom_drag(false)
-                .allow_boxed_zoom(false)
-                .allow_double_click_reset(false)
-                .allow_drag(false)
-                .allow_scroll(false)
-                .allow_zoom(false)
+            let packet_changed = self.last_plotted_packet != Some(packet.packet_id);
+            self.last_plotted_packet = Some(packet.packet_id);
+
+            const PREAMBLE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
+            const DATA_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 170, 255);
+            const REFERENCE_PREAMBLE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 215, 120);
+            const REFERENCE_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 220, 130);
+
+            use egui_plot::{Legend, Line, Plot, PlotBounds};
+            Plot::new(id.with("adsb_packet"))
                 .width(ui.available_width().max(200.0))
                 .height(220.0)
                 .auto_bounds(false)
+                .legend(Legend::default())
                 .show(ui, |plot_ui| {
-                    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                        [0.0, f64::from(low - 0.1 * span)],
-                        [len as f64, f64::from(high + 0.1 * span)],
-                    ));
-                    plot_ui.line(Line::new("upsampled", data_points));
-                    plot_ui.line(Line::new("reference", reference_points));
+                    if packet_changed {
+                        plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+                            [0.0, f64::from(low - 0.1 * span)],
+                            [len as f64, f64::from(high + 0.1 * span)],
+                        ));
+                    }
+                    if !data_preamble_points.is_empty() {
+                        plot_ui.line(
+                            Line::new("preamble", data_preamble_points)
+                                .color(PREAMBLE_COLOR)
+                                .width(1.5),
+                        );
+                    }
+                    if !data_payload_points.is_empty() {
+                        plot_ui.line(Line::new("data", data_payload_points).color(DATA_COLOR));
+                    }
+                    if !reference_preamble_points.is_empty() {
+                        plot_ui.line(
+                            Line::new("reference preamble", reference_preamble_points)
+                                .color(REFERENCE_PREAMBLE_COLOR)
+                                .width(1.0),
+                        );
+                    }
+                    if !reference_payload_points.is_empty() {
+                        plot_ui.line(
+                            Line::new("reference data", reference_payload_points)
+                                .color(REFERENCE_COLOR)
+                                .width(1.0),
+                        );
+                    }
                 });
         }
     }
@@ -1158,18 +1224,18 @@ mod tests {
         assert_eq!(parameters.frequency, 1_090_000_000.0);
         assert_eq!(parameters.bandwidth(), 2_000_000.0);
         assert_eq!(parameters.upsampling_factor, 8);
-        assert!(parameters.threshold > 0.0);
+        assert_eq!(parameters.threshold_db, 0.0);
 
         let mut preset = AdsbProcessorParameters::default();
         preset
             .apply_channel_preset(
                 1_090_000_000.0,
                 2_000_000.0,
-                &serde_json::json!({ "upsampling_factor": 4, "threshold": 2.5 }),
+                &serde_json::json!({ "upsampling_factor": 4, "threshold_db": -3.0 }),
             )
             .unwrap();
         assert_eq!(preset.upsampling_factor, 4);
-        assert_eq!(preset.threshold, 2.5);
+        assert_eq!(preset.threshold_db, -3.0);
         assert!(
             preset
                 .apply_channel_preset(1_090_000_000.0, 200_000.0, &serde_json::json!({}))
@@ -1184,6 +1250,15 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn threshold_db_converts_to_linear_threshold() {
+        assert_eq!(threshold_from_db(0.0), Some(1.0));
+        assert!((threshold_from_db(20.0).unwrap() - 10.0).abs() < 1e-5);
+        assert!((threshold_from_db(-20.0).unwrap() - 0.1).abs() < 1e-6);
+        assert!(threshold_from_db(f32::NAN).is_none());
+        assert!(threshold_from_db(1000.0).is_none());
     }
 
     #[test]
