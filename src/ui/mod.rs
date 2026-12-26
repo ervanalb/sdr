@@ -522,6 +522,63 @@ pub struct TransmissionInspectorState {
     pub play_state: PlayState,
 }
 
+/// Smallest height a resizable processor list can be dragged to, in points.
+pub const PROCESSOR_LIST_MIN_HEIGHT: f32 = 64.0;
+/// Largest height a resizable processor list can be dragged to, in points.
+pub const PROCESSOR_LIST_MAX_HEIGHT: f32 = 2000.0;
+
+/// Draw a full-width, fixed-height processor list with a drag grip along its
+/// bottom edge.
+///
+/// The list keeps `default_height` until the grip is dragged; the chosen
+/// height is stored in egui temporary data under `id`, so each processor keeps
+/// its own size while the document is open. The scroll position sticks to the
+/// bottom while the list is scrolled to the end, so entries appended during
+/// live processing remain visible.
+pub fn resizable_processor_list(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    default_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let height_id = id.with("list_height");
+    let mut height = ui
+        .data(|d| d.get_temp::<f32>(height_id))
+        .unwrap_or(default_height)
+        .clamp(PROCESSOR_LIST_MIN_HEIGHT, PROCESSOR_LIST_MAX_HEIGHT);
+
+    egui::ScrollArea::vertical()
+        .id_salt(id.with("list_scroll"))
+        .auto_shrink([false, false])
+        .max_height(height)
+        .stick_to_bottom(true)
+        .show(ui, add_contents);
+
+    let (grip_rect, grip_response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::drag());
+    if grip_response.dragged() {
+        height = (height + grip_response.drag_delta().y)
+            .clamp(PROCESSOR_LIST_MIN_HEIGHT, PROCESSOR_LIST_MAX_HEIGHT);
+    }
+    if grip_response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let grip_color = if grip_response.dragged() {
+        ui.visuals().widgets.active.bg_fill
+    } else if grip_response.hovered() {
+        ui.visuals().widgets.hovered.bg_fill
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke.color
+    };
+    let line_rect = egui::Rect::from_center_size(
+        grip_rect.center(),
+        egui::vec2((grip_rect.width() - 16.0).max(0.0), 2.0),
+    );
+    ui.painter().rect_filled(line_rect, 1.0, grip_color);
+
+    ui.data_mut(|d| d.insert_temp(height_id, height));
+}
+
 /// Response from stream_transmission_ui
 pub struct StreamTransmissionResponse {
     pub response: egui::Response,

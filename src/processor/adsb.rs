@@ -1675,29 +1675,34 @@ impl crate::processor::ProcessorUi for AdsbUi {
             self.last_plotted_packet = None;
         }
 
-        egui::ScrollArea::vertical()
-            .max_height(300.0)
-            .show(ui, |ui| {
-                let mut visible_packets = 0usize;
-                for (&packet_id, packet) in &history.packets {
-                    if !self.packet_visible(packet) {
-                        continue;
-                    }
-                    visible_packets += 1;
-                    let is_current = self.selected == Some(packet_id);
-                    let color = crc_status_color(ui, packet.decoded.crc_status);
-                    let label = egui::RichText::new(packet_title(packet)).color(color);
-                    if ui
-                        .add(egui::Button::new(label).selected(is_current))
-                        .clicked()
-                    {
-                        self.selected = Some(packet_id);
-                    }
+        crate::ui::resizable_processor_list(ui, id.with("packets"), 300.0, |ui| {
+            let mut visible_packets = 0usize;
+            for (&packet_id, packet) in &history.packets {
+                if !self.packet_visible(packet) {
+                    continue;
                 }
-                if visible_packets == 0 {
-                    ui.label("No packets match the current filters.");
+                visible_packets += 1;
+                let is_current = self.selected == Some(packet_id);
+                let color = crc_status_color(ui, packet.decoded.crc_status);
+                let label = egui::RichText::new(packet_title(packet)).color(color);
+                if ui
+                    .add(
+                        egui::Button::new(label)
+                            .selected(is_current)
+                            .min_size(egui::vec2(
+                                ui.available_width(),
+                                ui.spacing().interact_size.y,
+                            )),
+                    )
+                    .clicked()
+                {
+                    self.selected = Some(packet_id);
                 }
-            });
+            }
+            if visible_packets == 0 {
+                ui.label("No packets match the current filters.");
+            }
+        });
 
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();

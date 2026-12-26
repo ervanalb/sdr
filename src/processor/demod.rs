@@ -29,7 +29,7 @@ use crate::{
     processor::ProcessorUi,
     ui::{
         PlayState, StreamTransmissionResponse, TransmissionInspectorState, Viewport,
-        stream_transmission_ui,
+        resizable_processor_list, stream_transmission_ui,
     },
     ui_glyphs,
 };
@@ -1437,44 +1437,46 @@ impl ProcessorUi for DemodUi {
         };
 
         // Show list of available transmissions
-        egui::ScrollArea::vertical()
-            .max_height(400.0)
-            .show(ui, |ui| {
-                for &(transmission_id, transmission) in &ordered_transmissions {
-                    if transmission.chunks.is_empty() {
-                        continue;
-                    }
-                    let start_time = transmission.start_time();
-                    let end_time = transmission.end_time();
-                    let duration = end_time - start_time;
-
-                    let is_current = self
-                        .inspector_state
-                        .as_ref()
-                        .map_or(false, |s| s.transmission_id == transmission_id);
-
-                    let label = format!(
-                        "{} | {:.2}s - {:.2}s ({:.2}s)",
-                        transmission.clip_name, start_time, end_time, duration
-                    );
-
-                    let response = ui.add(
-                        egui::Button::new(label)
-                            .selected(is_current)
-                            .sense(egui::Sense::click_and_drag()),
-                    );
-
-                    // Handle click and drag behavior similar to canvas
-                    if response.hovered() && ui.ctx().input(|i| i.pointer.primary_pressed()) {
-                        Self::inspect_and_play(
-                            &mut self.inspector_state,
-                            &mut self.player,
-                            transmission_id,
-                            start_time,
-                        );
-                    }
+        resizable_processor_list(ui, id.with("transmissions"), 400.0, |ui| {
+            for &(transmission_id, transmission) in &ordered_transmissions {
+                if transmission.chunks.is_empty() {
+                    continue;
                 }
-            });
+                let start_time = transmission.start_time();
+                let end_time = transmission.end_time();
+                let duration = end_time - start_time;
+
+                let is_current = self
+                    .inspector_state
+                    .as_ref()
+                    .map_or(false, |s| s.transmission_id == transmission_id);
+
+                let label = format!(
+                    "{} | {:.2}s - {:.2}s ({:.2}s)",
+                    transmission.clip_name, start_time, end_time, duration
+                );
+
+                let response = ui.add(
+                    egui::Button::new(label)
+                        .selected(is_current)
+                        .min_size(egui::vec2(
+                            ui.available_width(),
+                            ui.spacing().interact_size.y,
+                        ))
+                        .sense(egui::Sense::click_and_drag()),
+                );
+
+                // Handle click and drag behavior similar to canvas
+                if response.hovered() && ui.ctx().input(|i| i.pointer.primary_pressed()) {
+                    Self::inspect_and_play(
+                        &mut self.inspector_state,
+                        &mut self.player,
+                        transmission_id,
+                        start_time,
+                    );
+                }
+            }
+        });
 
         // This variable is slightly different from inspector.play_state
         // because it may be set to false if the end of a transmission has been reached
