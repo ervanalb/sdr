@@ -1457,7 +1457,7 @@ fn packet_title(packet: &AdsbPacket) -> String {
 #[cfg(feature = "ui")]
 fn crc_status_color(ui: &egui::Ui, status: CrcStatus) -> egui::Color32 {
     match status {
-        CrcStatus::Valid => ui.visuals().text_color(),
+        CrcStatus::Valid => egui::Color32::WHITE,
         CrcStatus::Invalid => ui.visuals().error_fg_color,
         CrcStatus::Unverified => egui::Color32::from_rgb(190, 160, 40),
     }
