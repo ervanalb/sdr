@@ -1312,11 +1312,16 @@ impl Default for AdsbUi {
 }
 
 #[cfg(feature = "ui")]
-fn decoded_field_cells(field: &adsb_decode::DecodedField) -> (String, String) {
-    let label = if field.bits > 0 {
-        format!("{} ({}b)", field.label, field.bits)
-    } else {
+fn decoded_field_cells(field: &adsb_decode::DecodedField, prefix: &str) -> (String, String) {
+    let name = if prefix.is_empty() {
         field.label.to_string()
+    } else {
+        format!("{prefix}:{}", field.label)
+    };
+    let label = if field.bits > 0 {
+        format!("{name} ({}b)", field.bits)
+    } else {
+        name
     };
     let value = match &field.meaning {
         Some(meaning) => format!("{}: {}", field.value, meaning),
@@ -1326,9 +1331,10 @@ fn decoded_field_cells(field: &adsb_decode::DecodedField) -> (String, String) {
 }
 
 #[cfg(feature = "ui")]
-struct DecodedTableRow<'a> {
-    field: &'a adsb_decode::DecodedField,
-    include_children: bool,
+struct DecodedTableRow {
+    label: String,
+    value: String,
+    invalid: bool,
 }
 
 #[cfg(feature = "ui")]
@@ -1337,8 +1343,8 @@ const DECODED_TABLE_PAD_X: f32 = 4.0;
 const DECODED_TABLE_PAD_Y: f32 = 2.0;
 
 #[cfg(feature = "ui")]
-fn row_color(ui: &egui::Ui, field: &adsb_decode::DecodedField) -> egui::Color32 {
-    if field.invalid {
+fn row_color(ui: &egui::Ui, invalid: bool) -> egui::Color32 {
+    if invalid {
         ui.visuals().error_fg_color
     } else {
         ui.visuals().text_color()
@@ -1348,7 +1354,7 @@ fn row_color(ui: &egui::Ui, field: &adsb_decode::DecodedField) -> egui::Color32 
 #[cfg(feature = "ui")]
 fn draw_decoded_table(
     ui: &egui::Ui,
-    rows: &[DecodedTableRow<'_>],
+    rows: &[DecodedTableRow],
     left: f32,
     top: f32,
     width: f32,
@@ -1361,9 +1367,8 @@ fn draw_decoded_table(
     let mut label_galleys = Vec::with_capacity(rows.len());
     let mut max_label_width = 0.0_f32;
     for row in rows {
-        let color = row_color(ui, row.field);
-        let (label, _) = decoded_field_cells(row.field);
-        let galley = painter.layout_no_wrap(label, font_id.clone(), color);
+        let color = row_color(ui, row.invalid);
+        let galley = painter.layout_no_wrap(row.label.clone(), font_id.clone(), color);
         max_label_width = max_label_width.max(galley.size().x);
         label_galleys.push(galley);
     }
@@ -1374,10 +1379,8 @@ fn draw_decoded_table(
 
     let mut row_top = top;
     for (row, label_galley) in rows.iter().zip(label_galleys) {
-        let field = row.field;
-        let color = row_color(ui, field);
-        let (_, value_text) = decoded_field_cells(field);
-        let value_galley = painter.layout(value_text, font_id.clone(), color, wrap_width);
+        let color = row_color(ui, row.invalid);
+        let value_galley = painter.layout(row.value.clone(), font_id.clone(), color, wrap_width);
         let label_size = label_galley.size();
         let value_size = value_galley.size();
         let label_pos = egui::pos2(
@@ -1391,22 +1394,8 @@ fn draw_decoded_table(
         );
         painter.galley(value_pos, value_galley, color);
 
-        let mut right_bottom = row_top + value_size.y + 2.0 * DECODED_TABLE_PAD_Y;
-        if row.include_children && !field.children.is_empty() {
-            let children: Vec<DecodedTableRow<'_>> = field
-                .children
-                .iter()
-                .map(|child| DecodedTableRow {
-                    field: child,
-                    include_children: true,
-                })
-                .collect();
-            let nested_top = right_bottom;
-            let nested_height =
-                draw_decoded_table(ui, &children, value_left, nested_top, value_col_width);
-            right_bottom = nested_top + nested_height;
-        }
         let left_bottom = row_top + label_size.y + 2.0 * DECODED_TABLE_PAD_Y;
+        let right_bottom = row_top + value_size.y + 2.0 * DECODED_TABLE_PAD_Y;
         let row_bottom = left_bottom.max(right_bottom).max(row_top + min_row_height);
         let row_rect = egui::Rect::from_min_max(
             egui::pos2(left, row_top),
@@ -1421,19 +1410,35 @@ fn draw_decoded_table(
 
 #[cfg(feature = "ui")]
 fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField) {
-    let width = ui.available_width().max(1.0);
-    let origin = ui.cursor().min;
-    let mut rows = Vec::with_capacity(report.children.len() + 1);
+    let mut rows = Vec::new();
+    let (label, _) = decoded_field_cells(report, "");
     rows.push(DecodedTableRow {
-        field: report,
-        include_children: false,
+        label,
+        value: String::new(),
+        invalid: report.invalid,
     });
     for child in &report.children {
+        let (label, value) = decoded_field_cells(child, "");
         rows.push(DecodedTableRow {
-            field: child,
-            include_children: true,
+            label,
+            value: if child.children.is_empty() {
+                value
+            } else {
+                String::new()
+            },
+            invalid: child.invalid,
         });
+        for descendant in &child.children {
+            let (label, value) = decoded_field_cells(descendant, child.label);
+            rows.push(DecodedTableRow {
+                label,
+                value,
+                invalid: descendant.invalid,
+            });
+        }
     }
+    let width = ui.available_width().max(1.0);
+    let origin = ui.cursor().min;
     let height = draw_decoded_table(ui, &rows, origin.x, origin.y, width);
     ui.allocate_space(egui::vec2(width, height));
 }
@@ -1633,8 +1638,17 @@ impl crate::processor::ProcessorUi for AdsbUi {
                 "-inf dB".to_string()
             };
             ui.label(format!("Preamble strength: {strength_db}"));
-            ui.label(format!("Window energy: {:.6}", packet.window_energy));
-            ui.label(format!("Bits: {}", packet.bit_string()));
+            let window_energy_db = if packet.window_energy > 0.0 {
+                format!("{:.1} dB", 10.0 * packet.window_energy.log10())
+            } else {
+                "-inf dB".to_string()
+            };
+            ui.label(format!("Window energy: {window_energy_db}"));
+            ui.label(format!(
+                "Bits: {} Hex: 0x{}",
+                packet.bit_string(),
+                packet.hex_string()
+            ));
             ui.separator();
             let reference = packet.reference_signal();
             let len = packet.samples.len().max(reference.len()).max(1);
