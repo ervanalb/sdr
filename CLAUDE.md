@@ -44,8 +44,7 @@ or MCP. The application binaries declare the features they need in
 
 - Work directly on `main`; do not create feature branches or git worktrees.
   Commit changes to `main` as features are developed.
-- Use sub-agents for substantial work when helpful; they share the repository,
-  so avoid concurrent edits to the same files.
+- Do not use sub-agents; do the work directly.
 - Run `cargo fmt --all`, `cargo check --all-targets`, and the relevant tests
   before committing; also check `cargo check --lib --no-default-features` after
   feature-gated changes. Stage only the change's files; never commit `target/`,
