@@ -1367,8 +1367,8 @@ fn draw_decoded_table(
     let mut label_galleys = Vec::with_capacity(rows.len());
     let mut max_label_width = 0.0_f32;
     for row in rows {
-        let color = row_color(ui, row.invalid);
-        let galley = painter.layout_no_wrap(row.label.clone(), font_id.clone(), color);
+        let galley =
+            painter.layout_no_wrap(row.label.clone(), font_id.clone(), egui::Color32::WHITE);
         max_label_width = max_label_width.max(galley.size().x);
         label_galleys.push(galley);
     }
@@ -1379,20 +1379,21 @@ fn draw_decoded_table(
 
     let mut row_top = top;
     for (row, label_galley) in rows.iter().zip(label_galleys) {
-        let color = row_color(ui, row.invalid);
-        let value_galley = painter.layout(row.value.clone(), font_id.clone(), color, wrap_width);
+        let value_color = row_color(ui, row.invalid);
+        let value_galley =
+            painter.layout(row.value.clone(), font_id.clone(), value_color, wrap_width);
         let label_size = label_galley.size();
         let value_size = value_galley.size();
         let label_pos = egui::pos2(
             left + label_col_width - DECODED_TABLE_PAD_X - label_size.x,
             row_top + DECODED_TABLE_PAD_Y,
         );
-        painter.galley(label_pos, label_galley, color);
+        painter.galley(label_pos, label_galley, egui::Color32::WHITE);
         let value_pos = egui::pos2(
             value_left + DECODED_TABLE_PAD_X,
             row_top + DECODED_TABLE_PAD_Y,
         );
-        painter.galley(value_pos, value_galley, color);
+        painter.galley(value_pos, value_galley, value_color);
 
         let left_bottom = row_top + label_size.y + 2.0 * DECODED_TABLE_PAD_Y;
         let right_bottom = row_top + value_size.y + 2.0 * DECODED_TABLE_PAD_Y;
@@ -1411,12 +1412,6 @@ fn draw_decoded_table(
 #[cfg(feature = "ui")]
 fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField) {
     let mut rows = Vec::new();
-    let (label, _) = decoded_field_cells(report, "");
-    rows.push(DecodedTableRow {
-        label,
-        value: String::new(),
-        invalid: report.invalid,
-    });
     for child in &report.children {
         let (label, value) = decoded_field_cells(child, "");
         rows.push(DecodedTableRow {
@@ -1436,6 +1431,9 @@ fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField) {
                 invalid: descendant.invalid,
             });
         }
+    }
+    if rows.is_empty() {
+        return;
     }
     let width = ui.available_width().max(1.0);
     let origin = ui.cursor().min;
@@ -1639,11 +1637,10 @@ impl crate::processor::ProcessorUi for AdsbUi {
 
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
-            let title_color = crc_status_color(ui, packet.decoded.crc_status);
             ui.label(
                 egui::RichText::new(packet_title(packet))
                     .strong()
-                    .color(title_color),
+                    .color(egui::Color32::WHITE),
             );
             draw_decoded_report(ui, &packet.decoded.report);
             ui.separator();
