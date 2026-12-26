@@ -3,9 +3,12 @@
 //! Creates its own wgpu device without eframe/winit, owns a [`Core`] on the
 //! main thread, and serves MCP over newline-delimited JSON-RPC on stdio. The
 //! only command-line options select the input source; all document, hardware,
-//! recording, and rendering actions go through MCP tools. No window, swapchain,
-//! or spectrogram work exists in this process while idle; the core tick runs
-//! hardware, recording, document, analysis, and expiry only.
+//! recording, and rendering actions go through MCP tools. No window or
+//! swapchain exists, and the headless runtime has no spectrogram store or
+//! spectrogram worker. With a GPU, capture, recording, processor analysis,
+//! and expiry run on the background signal-processing runtime; the core tick
+//! applies its events and mirrors document edits. Without a GPU the core
+//! polls its inline source in the tick loop.
 
 use sdr::core::{AppMode, Core, CoreHandle, drain_commands};
 use sdr::hardware::{Hardware, SignalSource, SyntheticSource};

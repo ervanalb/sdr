@@ -1,9 +1,9 @@
 //! Frontend-agnostic application core.
 //!
-//! The core owns hardware, the document, processor analysis, preferences,
-//! playback/recording state, the playhead, and the tick clock. Frontends
-//! (the eframe GUI, the MCP server, and `sdr-cli`) drive it either by calling
-//! methods or by sending [`CoreCommand`]s through a [`CoreHandle`].
+//! The core owns the document, preferences, playback/recording state, the
+//! playhead, and the tick clock. Frontends (the eframe GUI, the MCP server,
+//! and `sdr-cli`) drive it either by calling methods or by sending
+//! [`CoreCommand`]s through a [`CoreHandle`].
 //!
 //! ## Threading model
 //!
@@ -20,13 +20,22 @@
 //! directly. It sends `(command, reply)` jobs over a channel and blocks on the
 //! reply. This keeps all mutations serialized without a mutex and avoids
 //! making the core `Send` (the playback state uses `Rc`).
+//!
+//! When a GPU device is available, the signal source and all signal processing
+//! live on the background runtime in `processing`: the capture
+//! thread owns the source and polls it independently, the coordinator records
+//! live chunks into its own document mirror and dispatches snapshots to
+//! independent processor, spectrogram, and meter threads. A core tick applies
+//! recording events published by that runtime, mirrors authored document and
+//! hardware-parameter changes to it, and updates the playhead; it does not
+//! time or drive capture, analysis, spectrogram generation, or metering.
+//! GPU-less cores used by tests keep the inline source-polling fallback.
 
-use crate::analysis::{Analysis, AnalysisError};
+use crate::analysis::{Analysis, AnalysisError, DocumentContext};
 use crate::clip_convert::{ClipEditKind, ClipEditRequest, ConvertPrefill};
 use crate::clipboard::{self, ClipClipboard};
 use crate::document::{
-    ActiveDocument, Clip, ClipId, Document, GpuReceiveChunk, ProcessorId, RecordingId,
-    RecordingUpdateError,
+    ActiveDocument, Clip, ClipId, Document, ProcessorId, RecordingId, RecordingUpdateError,
 };
 use crate::hardware::{
     HardwareParams, IqSampleFormat, SignalSource, StreamId, effective_full_scale,
@@ -34,7 +43,6 @@ use crate::hardware::{
 use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
 use crate::processor::{ProcessorParameters, SpecificProcessorParameters};
-use crate::receive_dc_block::{DcBlockStreamConfig, ReceiveDcBlocker};
 use crate::spectrogram_config::retained_row_mb_per_s_per_msps;
 use crate::state::{DeviceState, State, StateStore};
 use crate::viewport::Viewport;
@@ -42,7 +50,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -619,12 +627,13 @@ pub struct Core {
         usize,
         std::sync::Arc<crate::hardware::ReceiveStreamDescriptor>,
     )>,
-    /// GPU-assisted receive-level meter, present in GUI mode when a GPU is
-    /// available. Headless mode does no meter work.
-    pub receive_meter: Option<crate::receive_meter::ReceiveMeter>,
-    /// Per-stream GPU DC blockers applied to captured chunks when a stream
-    /// enables DC blocking.
-    pub receive_dc_block: Option<ReceiveDcBlocker>,
+    /// Revision of the hardware parameter snapshot sent to the capture thread.
+    hardware_revision: u64,
+    /// Last hardware parameter snapshot sent to the capture thread. Comparing
+    /// it with `hardware_params` detects both command edits and direct writes.
+    last_sent_hardware_params: Option<HardwareParams>,
+    /// Recording announced to the background processing runtime.
+    announced_recording: Option<RecordingId>,
     /// Clip count at the end of the previous tick. A live recording adds
     /// clips without a command, so a change bumps the generation.
     last_clip_count: usize,
@@ -693,22 +702,28 @@ impl Core {
         );
         let max_storage_buffer_binding_size = match &analysis {
             Some(analysis) => analysis.max_storage_buffer_binding_size(),
-            None => u64::from(wgpu::Limits::default().max_storage_buffer_binding_size),
+            None => wgpu::Limits::default().max_storage_buffer_binding_size,
         };
-        let receive_meter = if mode == AppMode::Gui {
-            analysis.as_ref().and_then(|analysis| {
-                match crate::receive_meter::ReceiveMeter::new(analysis.device(), analysis.queue()) {
-                    Ok(meter) => Some(meter),
-                    Err(error) => {
-                        log::warn!("receive meter disabled: {error}");
-                        None
+        let mut analysis = analysis;
+        let mut source = source;
+        let mut hardware_revision = 0;
+        let mut last_sent_hardware_params = None;
+        let mut initial_analysis_error = None;
+        if let Some(analysis) = analysis.as_mut() {
+            if let Some(source) = source.take() {
+                let revision = 1;
+                match analysis.attach_source(source, hardware_params.clone(), revision) {
+                    Ok(()) => {
+                        hardware_revision = revision;
+                        last_sent_hardware_params = Some(hardware_params.clone());
                     }
+                    Err(error) => initial_analysis_error = Some(error),
                 }
-            })
-        } else {
-            None
-        };
-        let receive_dc_block = analysis.as_ref().map(|_| ReceiveDcBlocker::new());
+            }
+            if mode == AppMode::Gui {
+                analysis.enable_receive_meter();
+            }
+        }
 
         Core {
             mode,
@@ -735,10 +750,11 @@ impl Core {
             document_epoch: 0,
             shutdown_requested: false,
             last_hardware_error: None,
-            last_analysis_error: None,
+            last_analysis_error: initial_analysis_error,
             last_active_streams: Vec::new(),
-            receive_meter,
-            receive_dc_block,
+            hardware_revision,
+            last_sent_hardware_params,
+            announced_recording: None,
             last_clip_count: 0,
             max_storage_buffer_binding_size,
             analysis_wait: None,
@@ -761,13 +777,11 @@ impl Core {
         self.tick_at(Utc::now())
     }
 
-    /// One core tick, preserving the GUI's previous ordering with graphics
-    /// removed:
-    ///
-    /// hardware poll -> recording/document feed -> playhead -> document update
-    /// -> processor analysis -> loop expiry.
-    ///
-    /// Returns the elapsed seconds since the previous tick.
+    /// One core tick: apply background-runtime events, mirror authored
+    /// document/hardware state to the runtime, advance the playhead, and
+    /// publish document updates for processor analysis. GPU-less cores poll
+    /// their inline source directly. Returns the elapsed seconds since the
+    /// previous tick.
     pub fn tick_at(&mut self, now: DateTime<Utc>) -> f64 {
         let dt = now.signed_duration_since(self.prev_time).as_seconds_f64();
         self.prev_time = now;
@@ -779,134 +793,67 @@ impl Core {
             self.history.clear();
         }
 
-        let mut active_stream_ids: Option<BTreeSet<StreamId>> = None;
         let tracks_state = self.state_store.is_some();
-        if tracks_state {
-            self.seed_hardware_params_from_state();
-        }
-        if let Some(source) = &mut self.source {
-            let hardware_results = source.update(&mut self.hardware_params);
-            self.last_hardware_error = source.last_error();
-            self.last_active_streams = hardware_results.active_streams.clone();
-            active_stream_ids = Some(
-                self.last_active_streams
-                    .iter()
-                    .map(|(stream_id, _)| *stream_id)
-                    .collect(),
-            );
-            let recording_id = self
-                .playback_state
-                .as_ref()
-                .and_then(|state| match &state.action {
-                    PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => {
-                        Some(Rc::clone(id))
-                    }
-                    PlaybackAction::Play => None,
-                });
-            let dc_block_configs: HashMap<StreamId, DcBlockStreamConfig> = hardware_results
-                .active_streams
-                .iter()
-                .map(|(stream_id, descriptor)| {
-                    let enabled = self
-                        .hardware_params
-                        .devices
-                        .get(&descriptor.device_id)
-                        .and_then(|device| device.rx_streams.get(descriptor.stream_index))
-                        .is_some_and(|stream| stream.dc_block);
-                    (
-                        *stream_id,
-                        DcBlockStreamConfig {
-                            enabled,
-                            sample_rate: descriptor.sample_rate,
-                        },
-                    )
-                })
-                .collect();
-            let needs_chunks = self.receive_meter.is_some() || recording_id.is_some();
-            let mut uploaded_chunks = if needs_chunks && !hardware_results.chunks.is_empty() {
-                match &self.analysis {
-                    Some(analysis) => hardware_results
-                        .chunks
-                        .iter()
-                        .map(|chunk| {
-                            GpuReceiveChunk::upload(
-                                analysis.device(),
-                                analysis.queue(),
-                                chunk.stream_id,
-                                chunk.time,
-                                &chunk.chunk,
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                    None => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
-            if let Some(analysis) = &self.analysis
-                && let Some(blocker) = &mut self.receive_dc_block
-            {
-                blocker.process(
-                    analysis.device(),
-                    analysis.queue(),
-                    &mut uploaded_chunks,
-                    &dc_block_configs,
-                );
+        let runtime_attached = self.runtime_attached();
+        if runtime_attached {
+            if tracks_state {
+                self.seed_hardware_params_from_state();
             }
-            if let Some(meter) = &mut self.receive_meter {
-                meter.push_chunks(&uploaded_chunks);
+            self.sync_runtime_hardware();
+            self.sync_runtime_recording();
+            if let Some(analysis) = &mut self.analysis {
+                let loop_active = self
+                    .playback_state
+                    .as_ref()
+                    .is_some_and(|state| state.r#loop);
+                let retain_seconds = self
+                    .preferences
+                    .effective_continuous_recording_duration_seconds();
+                analysis.set_transport(loop_active, retain_seconds);
             }
-
-            if let Some(id) = recording_id {
-                if self.analysis.is_some() {
-                    match self.document.update_recording(
-                        &id,
-                        &hardware_results.active_streams,
-                        uploaded_chunks,
-                        self.max_storage_buffer_binding_size,
-                    ) {
-                        Ok(()) => {}
-                        Err(RecordingUpdateError::UnknownRecording(_)) => {
-                            // The document no longer knows this recording (for
-                            // example, an older build replaced it mid-capture).
-                            // Drop the stale state instead of panicking.
-                            log::warn!(
-                                "recording {id} is missing from the document; stopping playback"
-                            );
-                            self.stop();
-                        }
-                        Err(RecordingUpdateError::ClipCreationFailed(message)) => {
-                            log::error!("recording {id} stopped: {message}");
-                            self.stop();
-                        }
-                    }
-                } else {
-                    log::error!(
-                        "recording {id} stopped: a GPU device is required to store IQ samples"
-                    );
-                    self.stop();
-                }
-            }
-            // Advance the playhead during any playback state.
+            self.apply_document_events();
             if self.playback_state.is_some() {
                 self.playhead += dt;
             }
-        }
-        if tracks_state {
-            // A hardware open failure turns the live device inactive for the
-            // rest of the session; keep the saved intent active so the next
-            // startup tries the radio again.
-            self.sync_and_persist_state(false);
-        }
-        self.clip_regions
-            .retain(|clip_id, _| self.document.document.clips.contains_key(clip_id));
-
-        if let Some(meter) = &mut self.receive_meter {
-            meter.poll(dt);
-            if let Some(active_stream_ids) = &active_stream_ids {
-                meter.retain_streams(active_stream_ids);
+            if tracks_state {
+                // A hardware open failure turns the live device inactive for
+                // the rest of the session; keep the saved intent active so the
+                // next startup tries the radio again.
+                self.sync_and_persist_state(false);
+            }
+        } else {
+            if tracks_state {
+                self.seed_hardware_params_from_state();
+            }
+            if let Some(source) = &mut self.source {
+                let hardware_results = source.update(&mut self.hardware_params);
+                self.last_hardware_error = source.last_error();
+                self.last_active_streams = hardware_results.active_streams.clone();
+                let recording_id =
+                    self.playback_state
+                        .as_ref()
+                        .and_then(|state| match &state.action {
+                            PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => {
+                                Some(Rc::clone(id))
+                            }
+                            PlaybackAction::Play => None,
+                        });
+                if recording_id.is_some() {
+                    log::error!("recording stopped: a GPU device is required to store IQ samples");
+                    self.stop();
+                }
+                // Advance the playhead during any playback state.
+                if self.playback_state.is_some() {
+                    self.playhead += dt;
+                }
+            }
+            if tracks_state {
+                self.sync_and_persist_state(false);
             }
         }
+
+        self.clip_regions
+            .retain(|clip_id, _| self.document.document.clips.contains_key(clip_id));
 
         self.document.update();
 
@@ -926,12 +873,18 @@ impl Core {
             }
         }
 
-        if let Some(state) = &self.playback_state {
-            if state.r#loop {
-                let retain_time = self.playhead
-                    - self
-                        .preferences
-                        .effective_continuous_recording_duration_seconds();
+        if let Some(state) = &self.playback_state
+            && state.r#loop
+        {
+            let retain_time = self.playhead
+                - self
+                    .preferences
+                    .effective_continuous_recording_duration_seconds();
+            if runtime_attached {
+                // The processing runtime trims its own live mirror and
+                // publishes trims as runtime events, so expiry no longer
+                // depends on UI tick cadence.
+            } else {
                 if self.document.expire(retain_time) {
                     // Expiry trims retained clip data, which would make an
                     // older snapshot resurrect expired chunks or drop recent
@@ -953,6 +906,162 @@ impl Core {
         }
 
         dt
+    }
+
+    /// Whether all capture and processing work runs on the background
+    /// signal-processing runtime (a GPU device plus a signal source).
+    pub(crate) fn runtime_attached(&self) -> bool {
+        self.analysis
+            .as_ref()
+            .is_some_and(|analysis| analysis.has_source())
+    }
+
+    /// Whether this core has any signal source, inline or attached to the
+    /// background runtime.
+    pub fn has_source(&self) -> bool {
+        self.source.is_some() || self.runtime_attached()
+    }
+
+    fn active_recording_id(&self) -> Option<RecordingId> {
+        self.playback_state
+            .as_ref()
+            .and_then(|state| match &state.action {
+                PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id) => Some(**id),
+                PlaybackAction::Play => None,
+            })
+    }
+
+    fn document_context(&self) -> DocumentContext {
+        DocumentContext {
+            spectrogram_targets: self.document.spectrogram_targets,
+            allocators: self.document.allocators(),
+            max_storage_buffer_binding_size: self.max_storage_buffer_binding_size,
+        }
+    }
+
+    /// Mirror hardware settings to the capture thread and read its normalized
+    /// state back.
+    fn sync_runtime_hardware(&mut self) {
+        if self.last_sent_hardware_params.as_ref() != Some(&self.hardware_params) {
+            self.hardware_revision = self.hardware_revision.wrapping_add(1).max(1);
+            let revision = self.hardware_revision;
+            let params = self.hardware_params.clone();
+            if let Some(analysis) = &mut self.analysis {
+                analysis.set_hardware_params(revision, params.clone());
+            }
+            self.last_sent_hardware_params = Some(params);
+        }
+        let Some(status) = self
+            .analysis
+            .as_ref()
+            .map(|analysis| analysis.hardware_status())
+        else {
+            return;
+        };
+        if status.revision == self.hardware_revision {
+            if self.hardware_params != status.params {
+                self.hardware_params = status.params.clone();
+            }
+            self.last_sent_hardware_params = Some(status.params);
+            self.last_hardware_error = status.last_error;
+        }
+        self.last_active_streams = status.active_streams;
+    }
+
+    /// Start/stop the runtime recording session as playback state changes.
+    fn sync_runtime_recording(&mut self) {
+        let current = self.active_recording_id();
+        if self.announced_recording == current {
+            return;
+        }
+        if let Some(old) = self.announced_recording.take() {
+            if let Some(analysis) = &mut self.analysis
+                && analysis.has_source()
+                && let Err(error) = analysis.stop_recording(old)
+            {
+                self.report_analysis_error(error);
+            }
+            self.apply_document_events();
+        }
+        if let Some(new) = current {
+            let (wall_clock_start_time, document_start_time, stream_to_clip) = self
+                .document
+                .recording_start_info(new)
+                .unwrap_or_else(|| (Utc::now(), self.playhead, BTreeMap::new()));
+            let context = self.document_context();
+            if let Some(analysis) = &mut self.analysis
+                && analysis.has_source()
+            {
+                analysis.start_recording(
+                    new,
+                    wall_clock_start_time,
+                    document_start_time,
+                    stream_to_clip,
+                    context,
+                );
+            }
+            self.announced_recording = Some(new);
+        }
+    }
+
+    /// Apply recording chunks and trims published by the processing runtime.
+    fn apply_document_events(&mut self) {
+        let events: Vec<_> = {
+            let Some(analysis) = &mut self.analysis else {
+                return;
+            };
+            let session = analysis.current_session();
+            analysis
+                .drain_events()
+                .into_iter()
+                .filter(|event| event.session() == session)
+                .collect()
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut unknown_recording = None;
+        for event in events {
+            match event {
+                crate::processing::RuntimeEvent::RecordingBatch {
+                    recording_id,
+                    updates,
+                    ..
+                } => match self.document.apply_recorded_chunks(recording_id, updates) {
+                    Ok(_) => {}
+                    Err(RecordingUpdateError::UnknownRecording(_)) => {
+                        unknown_recording = Some(recording_id);
+                    }
+                    Err(RecordingUpdateError::ClipCreationFailed(message)) => {
+                        log::error!("recording stopped: {message}");
+                        unknown_recording = Some(recording_id);
+                    }
+                },
+                crate::processing::RuntimeEvent::RecordingTrim {
+                    clip_id,
+                    start_index,
+                    ..
+                } => {
+                    if self.document.trim_recorded_clip(clip_id, start_index) {
+                        self.history.clear();
+                    }
+                }
+            }
+        }
+        if let Some(recording_id) = unknown_recording
+            && self.active_recording_id() == Some(recording_id)
+            && self.announced_recording == Some(recording_id)
+        {
+            log::warn!("recording {recording_id} is missing from the document; stopping playback");
+            self.stop();
+        }
+    }
+
+    /// Public read-only view of a receive stream's filtered meter reading.
+    pub fn meter_reading(&self, stream_id: StreamId) -> Option<crate::receive_meter::MeterReading> {
+        self.analysis
+            .as_ref()
+            .and_then(|analysis| analysis.meter_reading(stream_id))
     }
 
     pub fn tick_interval(&self) -> Duration {
@@ -1502,6 +1611,7 @@ impl Core {
         if let Some(analysis) = &mut self.analysis {
             analysis.reset();
         }
+        self.announced_recording = None;
         // Playback state referred to the old document; reset everything that
         // can outlive the swap so the next tick starts from a clean slate.
         self.playback_state = None;
@@ -1539,6 +1649,7 @@ impl Core {
         if let Some(analysis) = &mut self.analysis {
             analysis.reset();
         }
+        self.announced_recording = None;
         self.playback_state = None;
         self.playhead = 0.0;
         self.last_clip_count = 0;
@@ -1591,22 +1702,52 @@ impl Core {
     /// callers keep it alive in `playback_state`.
     pub fn start_recording(&mut self) -> Rc<RecordingId> {
         self.history.clear();
-        let recording_id = self.document.record(Utc::now(), self.playhead);
+        let now = Utc::now();
+        let recording_id = self.document.record(now, self.playhead);
+        let recording_id_value = *recording_id;
+        let (wall_clock_start_time, document_start_time, stream_to_clip) = self
+            .document
+            .recording_start_info(recording_id_value)
+            .unwrap_or_else(|| (now, self.playhead, BTreeMap::new()));
+        let context = self.document_context();
+        if let Some(analysis) = &mut self.analysis
+            && analysis.has_source()
+        {
+            analysis.start_recording(
+                recording_id_value,
+                wall_clock_start_time,
+                document_start_time,
+                stream_to_clip,
+                context,
+            );
+            self.announced_recording = Some(recording_id_value);
+        }
         self.bump_generation();
         recording_id
     }
 
     pub fn stop(&mut self) {
+        let recording_id = self.active_recording_id();
+        if let Some(recording_id) = recording_id
+            && self.announced_recording == Some(recording_id)
+        {
+            if let Some(analysis) = &mut self.analysis
+                && analysis.has_source()
+                && let Err(error) = analysis.stop_recording(recording_id)
+            {
+                self.report_analysis_error(error);
+            }
+            self.announced_recording = None;
+            // Apply the chunks committed before the stop barrier so the
+            // finalized clip ids below include every captured clip.
+            self.apply_document_events();
+        }
         // Preserve a recording's clip ids before dropping its last strong
         // reference, so a job whose recording was stopped externally can still
         // return the finalized clips.
-        let was_recording = if let Some(PlaybackState {
-            action: PlaybackAction::Record(id) | PlaybackAction::PlayAndRecord(id),
-            ..
-        }) = &self.playback_state
-        {
-            let clip_ids = self.document.recording_clip_ids(**id);
-            self.last_stopped_recording = Some((**id, clip_ids));
+        let was_recording = if let Some(recording_id) = recording_id {
+            let clip_ids = self.document.recording_clip_ids(recording_id);
+            self.last_stopped_recording = Some((recording_id, clip_ids));
             true
         } else {
             false
@@ -1641,6 +1782,9 @@ impl Core {
         if self.state_store.is_some() {
             self.sync_hardware_state(false);
             self.persist_state();
+        }
+        if let Some(analysis) = &mut self.analysis {
+            analysis.shutdown_runtime();
         }
         if let Some(source) = self.source.take() {
             source.shutdown();
@@ -3775,8 +3919,18 @@ mod tests {
 
         let generation_before = core.generation;
         let start = core.prev_time;
-        for i in 1..=5 {
-            core.tick_at(start + chrono::Duration::milliseconds(5 * i));
+        // Capture and processing run on their own threads, so tick until the
+        // background capture has delivered its first clip chunk.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut tick = 0;
+        while core.document.document.clips.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the synthetic source did not create a clip"
+            );
+            tick += 1;
+            core.tick_at(start + chrono::Duration::milliseconds(5 * tick));
+            std::thread::sleep(Duration::from_millis(5));
         }
         core.stop();
 
@@ -3794,7 +3948,7 @@ mod tests {
             clips[0].descriptor.sample_rate,
             SyntheticSource::SAMPLE_RATE
         );
-        assert_eq!(clips[0].chunks.len(), 5);
+        assert!(!clips[0].chunks.is_empty());
         assert_eq!(clips[0].descriptor.name, "Clip 1");
     }
 
@@ -4918,8 +5072,16 @@ mod tests {
         };
         start_recording(&mut core);
         let start = core.prev_time;
-        for i in 1..=3 {
-            core.tick_at(start + chrono::Duration::milliseconds(5 * i));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut tick = 0;
+        while core.document.document.clips.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the synthetic source did not create a clip"
+            );
+            tick += 1;
+            core.tick_at(start + chrono::Duration::milliseconds(5 * tick));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(core.is_recording());
         assert_eq!(core.document.document.clips.len(), 1);

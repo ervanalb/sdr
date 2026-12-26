@@ -288,7 +288,7 @@ impl RxStream {
 
 // PARAMS //
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HardwareParams {
     pub devices: HashMap<HardwareDeviceId, HardwareDeviceParams>,
     pub enumerate: bool,
@@ -303,7 +303,7 @@ impl Default for HardwareParams {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HardwareDeviceParams {
     pub active: bool,
     pub rx_streams: Vec<HardwareDeviceRxStreamParams>,
@@ -320,7 +320,7 @@ impl Default for HardwareDeviceParams {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HardwareDeviceRxStreamParams {
     pub active: bool,
     pub sample_rate: Option<f64>,
@@ -397,14 +397,14 @@ pub fn effective_full_scale(
     selected.default_full_scale()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GainParams {
     pub value: f64,
     pub min: f64,
     pub max: f64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HardwareDeviceTxStreamParams {
     pub active: bool,
     pub sample_rate: f64,
@@ -414,12 +414,26 @@ pub struct HardwareDeviceTxStreamParams {
 
 // HARDWARE //
 
+/// Latest state published by the background capture thread for the core's
+/// hardware-parameter mirror.
+#[derive(Clone, Debug)]
+pub struct HardwareStatus {
+    /// Revision of the `HardwareParams` snapshot this status reflects.
+    pub revision: u64,
+    /// Parameters after the source applied and normalized them.
+    pub params: HardwareParams,
+    /// Streams currently active at the source.
+    pub active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
+    /// Most recent source failure, if any.
+    pub last_error: Option<String>,
+}
+
 /// A source of IQ chunks that the core can poll every tick.
 ///
 /// `Hardware` is the SoapySDR-backed implementation. `SyntheticSource` is a
 /// deterministic replacement for headless tests; both feed the same document
 /// recording path, so the core does not depend on a radio being present.
-pub trait SignalSource {
+pub trait SignalSource: Send {
     fn update(&mut self, params: &mut HardwareParams) -> HardwareResult;
 
     /// Stop capture and release resources. Consumes the source so a failed
@@ -873,7 +887,7 @@ impl SignalSource for SyntheticSource {
 #[cfg(feature = "hardware")]
 struct HardwareDevice {
     device_id: HardwareDeviceId,
-    args: soapysdr::Args,
+    args: String,
     active: HardwareState<ActiveHardwareDevice>,
     receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     receive_stream_id_factory: Arc<Mutex<IdFactory>>,
@@ -920,7 +934,7 @@ impl HardwareDevice {
     ) -> Self {
         HardwareDevice {
             device_id,
-            args,
+            args: format!("{args}"),
             active: HardwareState::Inactive,
             receive_stream_sender,
             receive_stream_id_factory,
@@ -933,7 +947,7 @@ impl HardwareDevice {
     /// Any failure is returned to the caller, which reports it through the
     /// error sink and leaves the device inactive instead of panicking.
     fn open(&self) -> Result<ActiveHardwareDevice, String> {
-        let device = soapysdr::Device::new(format!("{}", self.args).as_str())
+        let device = soapysdr::Device::new(self.args.as_str())
             .map_err(|error| format!("could not open device: {error}"))?;
         let num_rx = device
             .num_channels(soapysdr::Direction::Rx)

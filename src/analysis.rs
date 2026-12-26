@@ -1,20 +1,34 @@
+//! Frontend-side handle to the background signal-processing runtime.
+//!
+//! The [`Analysis`] value owned by the core keeps processor histories and
+//! authored processor lifecycle on the core thread while the capture,
+//! coordinator, processor-engine, spectrogram-engine, and meter threads in
+//! `processing` do all capture and signal processing. The handle
+//! forwards document snapshots, hardware settings, recording sessions, and
+//! transport timing to that runtime and drains its recording events.
+
 use crate::{
-    clip_pipeline::{ProcessorPipelineEngine, SpectrogramEngine},
-    document::{ClipId, Document, ProcessorId},
-    id_factory::IdFactory,
-    processor::{Processor, ProcessorHistory, ProcessorParameters},
+    document::{ClipId, Document, DocumentAllocators, ProcessorId, RecordingId},
+    hardware::{HardwareParams, HardwareStatus, SignalSource, StreamId},
+    id_factory::{ClipNameAllocator, IdFactory},
+    processor::{Processor, ProcessorGroup, ProcessorHistory, ProcessorParameters},
+    receive_meter::MeterReading,
+    spectrogram_config::SpectrogramTargets,
     spectrogram_pipeline::SpectrogramStore,
 };
+use chrono::{DateTime, Utc};
 use std::{
-    any::Any,
     collections::{BTreeMap, BTreeSet},
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, Sender, channel},
+        mpsc,
     },
-    thread::JoinHandle,
+};
+use wgpu::{Device, Queue};
+
+use crate::processing::{
+    CaptureHandle, RuntimeCommand, RuntimeEvent, RuntimeThread, spawn_runtime,
 };
 
 pub type ProcessorInstanceId = usize;
@@ -22,16 +36,16 @@ pub type ProcessorInstanceId = usize;
 /// Shared processing epoch used to stop stale work as soon as the document
 /// changes in a way that invalidates processed history.
 #[derive(Clone, Debug, Default)]
-struct ProcessingEpoch {
+pub(crate) struct ProcessingEpoch {
     value: Arc<AtomicU64>,
 }
 
 impl ProcessingEpoch {
-    fn current(&self) -> u64 {
+    pub(crate) fn current(&self) -> u64 {
         self.value.load(Ordering::Acquire)
     }
 
-    fn bump(&self) -> u64 {
+    pub(crate) fn bump(&self) -> u64 {
         self.value.fetch_add(1, Ordering::AcqRel) + 1
     }
 }
@@ -68,203 +82,273 @@ impl std::fmt::Display for AnalysisError {
 
 impl std::error::Error for AnalysisError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AnalysisStatus {
-    Running,
-    Failed(AnalysisError),
-}
-
-/// Owns one worker thread and its input channel.
-struct WorkerConnection<M: Send + 'static> {
-    sender: Sender<M>,
-    handle: Option<JoinHandle<()>>,
-    panic_message: Arc<Mutex<Option<String>>>,
-    error: Option<AnalysisError>,
-}
-
-impl<M: Send + 'static> WorkerConnection<M> {
-    fn spawn(worker: impl FnOnce(Receiver<M>) + Send + 'static) -> Self {
-        let (sender, receiver) = channel::<M>();
-        let panic_message = Arc::new(Mutex::new(None));
-        let panic_slot = Arc::clone(&panic_message);
-
-        let handle = std::thread::Builder::new()
-            .name("sdr-analysis".to_string())
-            .spawn(move || {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| worker(receiver))) {
-                    if let Ok(mut slot) = panic_slot.lock() {
-                        *slot = Some(panic_payload_message(payload));
-                    }
-                }
-            });
-        let (handle, error) = match handle {
-            Ok(handle) => (Some(handle), None),
-            Err(error) => (
-                None,
-                Some(AnalysisError::Unavailable {
-                    message: format!("could not start analysis worker thread: {error}"),
-                }),
-            ),
-        };
-
-        WorkerConnection {
-            sender,
-            handle,
-            panic_message,
-            error,
-        }
-    }
-
-    fn status(&mut self) -> AnalysisStatus {
-        if let Some(error) = &self.error {
-            return AnalysisStatus::Failed(error.clone());
-        }
-        let finished = self
-            .handle
-            .as_ref()
-            .is_some_and(|handle| handle.is_finished());
-        if finished {
-            return AnalysisStatus::Failed(self.record_failure());
-        }
-        AnalysisStatus::Running
-    }
-
-    fn send(&mut self, message: M) -> Result<(), AnalysisError> {
-        if let AnalysisStatus::Failed(error) = self.status() {
-            return Err(error);
-        }
-        match self.sender.send(message) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(self.record_failure()),
-        }
-    }
-
-    fn shutdown(&mut self) {
-        let (sender, receiver) = channel();
-        drop(receiver);
-        let old = std::mem::replace(&mut self.sender, sender);
-        drop(old);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-
-    fn record_failure(&mut self) -> AnalysisError {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-        let error = match self.panic_message.lock() {
-            Ok(slot) => match slot.as_ref() {
-                Some(message) => AnalysisError::WorkerPanicked {
-                    message: message.clone(),
-                },
-                None => AnalysisError::WorkerDisconnected,
-            },
-            Err(_) => AnalysisError::WorkerDisconnected,
-        };
-        self.error = Some(error.clone());
-        error
-    }
-}
-
-impl<M: Send + 'static> Drop for WorkerConnection<M> {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_string()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic payload".to_string()
-    }
-}
-
 /// Progress reported by the processing worker after it has caught up with a
 /// document snapshot and finished its queued GPU work.
 #[derive(Clone, Debug, Default)]
-struct WorkerProgress {
-    generation: u64,
-    positions: BTreeMap<ProcessorInstanceId, BTreeMap<ClipId, isize>>,
+pub(crate) struct WorkerProgress {
+    pub(crate) generation: u64,
+    pub(crate) positions: BTreeMap<ProcessorInstanceId, BTreeMap<ClipId, isize>>,
+}
+
+/// Document metadata the processing runtime needs for recording clips and
+/// spectrogram creation. Updated by the document owner before each sync.
+#[derive(Clone, Debug)]
+pub(crate) struct DocumentContext {
+    pub spectrogram_targets: SpectrogramTargets,
+    pub allocators: DocumentAllocators,
+    pub max_storage_buffer_binding_size: u64,
+}
+
+impl Default for DocumentContext {
+    fn default() -> Self {
+        DocumentContext {
+            spectrogram_targets: SpectrogramTargets::default(),
+            allocators: DocumentAllocators {
+                clip_ids: IdFactory::default(),
+                clip_names: ClipNameAllocator::default(),
+            },
+            max_storage_buffer_binding_size: wgpu::Limits::default()
+                .max_storage_buffer_binding_size,
+        }
+    }
+}
+
+fn empty_hardware_status() -> HardwareStatus {
+    HardwareStatus {
+        revision: 0,
+        params: HardwareParams::default(),
+        active_streams: Vec::new(),
+        last_error: None,
+    }
 }
 
 pub struct Analysis {
+    device: Device,
+    queue: Queue,
     instance_id_factory: IdFactory,
     processors: BTreeMap<ProcessorId, MainThreadProcessorState>,
-    worker: WorkerConnection<ProcessingInputMessage>,
-    spectrogram_worker: Option<WorkerConnection<SpectrogramInputMessage>>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    processor_group: ProcessorGroup,
+    runtime: RuntimeThread,
+    capture: Option<CaptureHandle>,
+    hardware_status: Arc<Mutex<HardwareStatus>>,
+    meter_readings: Arc<Mutex<BTreeMap<StreamId, MeterReading>>>,
+    meter_enabled: bool,
+    recording_active: bool,
+    runtime_session: u64,
+    runtime_error: Arc<Mutex<Option<AnalysisError>>>,
+    epoch: ProcessingEpoch,
+    progress: Arc<Mutex<WorkerProgress>>,
     prev_document: Document,
     prev_active_clips: BTreeSet<ClipId>,
     forwarded_generation: Option<u64>,
     forwarded_epoch: u64,
     forwarded_target_ms: Option<f64>,
-    epoch: ProcessingEpoch,
-    processor_group: crate::processor::ProcessorGroup,
-    progress: Arc<Mutex<WorkerProgress>>,
     spectrogram_store: Option<SpectrogramStore>,
+    last_transport: Option<(bool, u64)>,
+    shutdown: bool,
 }
 
 impl Analysis {
-    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Analysis {
+    pub fn new(device: Device, queue: Queue) -> Analysis {
         Analysis::new_with_store(device, queue, None)
     }
 
-    /// Construct the analysis workers, with an independent spectrogram worker
-    /// publishing into `spectrogram_store` when provided.
+    /// Construct the background signal-processing runtime, with an independent
+    /// spectrogram engine publishing into `spectrogram_store` when provided.
     pub fn new_with_store(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
+        device: Device,
+        queue: Queue,
         spectrogram_store: Option<SpectrogramStore>,
     ) -> Analysis {
-        let spectrogram_store_for_reset = spectrogram_store.clone();
         let epoch = ProcessingEpoch::default();
         let progress = Arc::new(Mutex::new(WorkerProgress::default()));
-        let worker = {
-            let worker_epoch = epoch.clone();
-            let worker_progress = Arc::clone(&progress);
-            let worker_device = device.clone();
-            let worker_queue = queue.clone();
-            WorkerConnection::spawn(move |receiver| {
-                processing_thread_loop(
-                    receiver,
-                    worker_device,
-                    worker_queue,
-                    worker_epoch,
-                    worker_progress,
-                )
-            })
+        let meter_readings = Arc::new(Mutex::new(BTreeMap::new()));
+        let hardware_status = Arc::new(Mutex::new(empty_hardware_status()));
+        let runtime_error = Arc::new(Mutex::new(None));
+        let runtime = match spawn_runtime(
+            device.clone(),
+            queue.clone(),
+            spectrogram_store.clone(),
+            epoch.clone(),
+            Arc::clone(&progress),
+            Arc::clone(&meter_readings),
+            Arc::clone(&runtime_error),
+        ) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                if let Ok(mut slot) = runtime_error.lock() {
+                    *slot = Some(error);
+                }
+                // A failed thread spawn leaves a disconnected runtime handle;
+                // the error slot reports the structured failure.
+                RuntimeThread::disconnected()
+            }
         };
-        let spectrogram_worker = spectrogram_store.as_ref().map(|store| {
-            let worker_epoch = epoch.clone();
-            let worker_device = device.clone();
-            let worker_queue = queue.clone();
-            let store = store.clone();
-            WorkerConnection::spawn(move |receiver| {
-                spectrogram_thread_loop(receiver, worker_device, worker_queue, store, worker_epoch)
-            })
-        });
         Analysis {
-            instance_id_factory: IdFactory::default(),
-            processors: BTreeMap::new(),
-            worker,
-            spectrogram_worker,
             device,
             queue,
+            instance_id_factory: IdFactory::default(),
+            processors: BTreeMap::new(),
+            processor_group: crate::processor::new_processor_group(),
+            runtime,
+            capture: None,
+            hardware_status,
+            meter_readings,
+            meter_enabled: false,
+            recording_active: false,
+            runtime_session: 1,
+            runtime_error,
+            epoch,
+            progress,
             prev_document: Document::new(),
             prev_active_clips: BTreeSet::new(),
             forwarded_generation: None,
             forwarded_epoch: 0,
             forwarded_target_ms: None,
-            epoch,
-            processor_group: crate::processor::new_processor_group(),
-            progress,
-            spectrogram_store: spectrogram_store_for_reset,
+            spectrogram_store,
+            last_transport: None,
+            shutdown: false,
         }
+    }
+
+    /// Hand the signal source to the background capture thread.
+    pub(crate) fn attach_source(
+        &mut self,
+        source: Box<dyn SignalSource>,
+        params: HardwareParams,
+        revision: u64,
+    ) -> Result<(), AnalysisError> {
+        if self.capture.is_some() {
+            return Ok(());
+        }
+        let demand = self.meter_enabled || self.recording_active;
+        let capture = CaptureHandle::spawn(
+            source,
+            params,
+            revision,
+            demand,
+            self.runtime.command_sender.clone(),
+            Arc::clone(&self.hardware_status),
+            Arc::clone(&self.runtime_error),
+        )?;
+        self.capture = Some(capture);
+        Ok(())
+    }
+
+    /// Whether a background capture thread owns a signal source.
+    pub(crate) fn has_source(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    /// Forward new hardware configuration to the capture thread.
+    pub(crate) fn set_hardware_params(&mut self, revision: u64, params: HardwareParams) {
+        if let Some(capture) = &self.capture {
+            capture.set_params(revision, params);
+        }
+    }
+
+    /// Latest hardware state published by the capture thread.
+    pub(crate) fn hardware_status(&self) -> HardwareStatus {
+        self.hardware_status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_else(|_| empty_hardware_status())
+    }
+
+    /// Enable the GPU receive meter in the processing runtime.
+    pub(crate) fn enable_receive_meter(&mut self) {
+        if self.meter_enabled {
+            return;
+        }
+        self.meter_enabled = true;
+        let _ = self
+            .runtime
+            .command_sender
+            .send(RuntimeCommand::EnableMeter);
+        self.update_capture_demand();
+    }
+
+    fn update_capture_demand(&self) {
+        if let Some(capture) = &self.capture {
+            capture.set_demand(self.meter_enabled || self.recording_active);
+        }
+    }
+
+    /// Latest filtered receive-meter reading for one stream.
+    pub(crate) fn meter_reading(&self, stream_id: StreamId) -> Option<MeterReading> {
+        self.meter_readings
+            .lock()
+            .ok()
+            .and_then(|readings| readings.get(&stream_id).copied())
+    }
+
+    /// Tell the processing runtime that a recording session started (or
+    /// resumed) so captured chunks are appended to its clip mirror.
+    pub(crate) fn start_recording(
+        &mut self,
+        recording_id: RecordingId,
+        wall_clock_start_time: DateTime<Utc>,
+        document_start_time: f64,
+        stream_to_clip: BTreeMap<StreamId, ClipId>,
+        context: DocumentContext,
+    ) {
+        self.recording_active = true;
+        let _ = self
+            .runtime
+            .command_sender
+            .send(RuntimeCommand::StartRecording {
+                session: self.runtime_session,
+                recording_id,
+                wall_clock_start_time,
+                document_start_time,
+                stream_to_clip,
+                context,
+            });
+        self.update_capture_demand();
+    }
+
+    /// Stop accepting captured chunks for `recording_id` and wait until all
+    /// work queued before the stop has been committed and published as events.
+    pub(crate) fn stop_recording(
+        &mut self,
+        recording_id: RecordingId,
+    ) -> Result<(), AnalysisError> {
+        self.recording_active = false;
+        self.update_capture_demand();
+        let (sender, receiver) = mpsc::channel();
+        self.runtime
+            .command_sender
+            .send(RuntimeCommand::StopRecording {
+                session: self.runtime_session,
+                recording_id,
+                reply: sender,
+            })
+            .map_err(|_| self.runtime_failure())?;
+        receiver.recv().map_err(|_| self.runtime_failure())
+    }
+
+    pub(crate) fn set_transport(&mut self, loop_active: bool, retain_seconds: f64) {
+        let key = (loop_active, retain_seconds.to_bits());
+        if self.last_transport == Some(key) {
+            return;
+        }
+        self.last_transport = Some(key);
+        let _ = self
+            .runtime
+            .command_sender
+            .send(RuntimeCommand::SetTransport {
+                session: self.runtime_session,
+                loop_active,
+                retain_seconds,
+            });
+    }
+
+    pub(crate) fn drain_events(&mut self) -> Vec<RuntimeEvent> {
+        self.runtime.event_receiver.try_iter().collect()
+    }
+
+    pub(crate) fn current_session(&self) -> u64 {
+        self.runtime_session
     }
 
     pub fn processed_through(
@@ -299,37 +383,64 @@ impl Analysis {
     }
 
     pub fn reset(&mut self) {
-        let store = self.spectrogram_store.clone();
-        // Stop and join the old worker before starting its replacement so it
-        // cannot publish a stale snapshot after the new worker clears the
-        // shared spectrogram store.
-        self.worker.shutdown();
-        if let Some(worker) = &mut self.spectrogram_worker {
-            worker.shutdown();
+        self.epoch.bump();
+        self.runtime_session = self.runtime_session.wrapping_add(1).max(1);
+        self.processors.clear();
+        self.instance_id_factory = IdFactory::default();
+        self.prev_document = Document::new();
+        self.prev_active_clips.clear();
+        self.forwarded_generation = None;
+        self.forwarded_epoch = 0;
+        self.forwarded_target_ms = None;
+        self.recording_active = false;
+        self.last_transport = None;
+        self.update_capture_demand();
+        if let Ok(mut progress) = self.progress.lock() {
+            *progress = WorkerProgress::default();
         }
-        if let Some(store) = &store {
+        if let Some(store) = &self.spectrogram_store {
             store.clear();
         }
-        *self = Analysis::new_with_store(self.device.clone(), self.queue.clone(), store);
+        let (sender, receiver) = mpsc::channel();
+        if self
+            .runtime
+            .command_sender
+            .send(RuntimeCommand::Reset {
+                session: self.runtime_session,
+                reply: sender,
+            })
+            .is_ok()
+        {
+            let _ = receiver.recv();
+        }
+        while self.runtime.event_receiver.try_recv().is_ok() {}
     }
 
-    #[cfg(test)]
     pub fn shutdown_worker(&mut self) {
-        self.worker.shutdown();
-        if let Some(worker) = &mut self.spectrogram_worker {
-            worker.shutdown();
+        self.shutdown_runtime();
+    }
+
+    pub(crate) fn shutdown_runtime(&mut self) {
+        if self.shutdown {
+            return;
         }
+        self.shutdown = true;
+        if let Some(capture) = &mut self.capture {
+            capture.shutdown();
+        }
+        self.capture = None;
+        self.runtime.shutdown();
     }
 
     pub fn max_storage_buffer_binding_size(&self) -> u64 {
-        u64::from(self.device.limits().max_storage_buffer_binding_size)
+        self.device.limits().max_storage_buffer_binding_size
     }
 
-    pub fn device(&self) -> &wgpu::Device {
+    pub fn device(&self) -> &Device {
         &self.device
     }
 
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub fn queue(&self) -> &Queue {
         &self.queue
     }
 
@@ -338,16 +449,23 @@ impl Analysis {
         log::debug!("processing invalidated at epoch {epoch}: {reason}");
     }
 
-    fn worker_status(&mut self) -> AnalysisStatus {
-        if let AnalysisStatus::Failed(error) = self.worker.status() {
-            return AnalysisStatus::Failed(error);
+    fn runtime_error(&self) -> Option<AnalysisError> {
+        self.runtime_error.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn runtime_failure(&self) -> AnalysisError {
+        if let Some(error) = self.runtime_error() {
+            return error;
         }
-        if let Some(worker) = &mut self.spectrogram_worker
-            && let AnalysisStatus::Failed(error) = worker.status()
+        if let Some(capture) = &self.capture
+            && let Some(message) = capture.panic_message()
         {
-            return AnalysisStatus::Failed(error);
+            return AnalysisError::WorkerPanicked { message };
         }
-        AnalysisStatus::Running
+        if let Some(message) = self.runtime.panic_message() {
+            return AnalysisError::WorkerPanicked { message };
+        }
+        AnalysisError::WorkerDisconnected
     }
 
     pub fn process(
@@ -356,18 +474,20 @@ impl Analysis {
         active_clips: &BTreeSet<ClipId>,
         generation: u64,
     ) -> Result<(), AnalysisError> {
-        if let AnalysisStatus::Failed(error) = self.worker_status() {
+        if let Some(error) = self.runtime_error() {
             return Err(error);
         }
 
         let target_ms = crate::batch::processing_batch_target_ms();
-        if self.forwarded_generation == Some(generation)
+        let same = self.forwarded_generation == Some(generation)
             && self.forwarded_epoch == self.epoch.current()
             && self.forwarded_target_ms == Some(target_ms)
             && self.prev_document.processors == document.processors
-            && self.prev_document.clips_are_identical(document)
-            && &self.prev_active_clips == active_clips
-        {
+            && self
+                .prev_document
+                .clips_are_identical_ignoring_active(document, active_clips)
+            && &self.prev_active_clips == active_clips;
+        if same {
             for processor_state in self.processors.values_mut() {
                 processor_state.history.update();
             }
@@ -384,7 +504,7 @@ impl Analysis {
         self.processors.retain(|&processor_id, processor_state| {
             let keep = processor_parameters
                 .get(&processor_id)
-                .map_or(false, |p| p.enabled);
+                .is_some_and(|p| p.enabled);
             if !keep {
                 removed_processors.push(processor_state.instance_id);
             }
@@ -458,28 +578,17 @@ impl Analysis {
         }
 
         let epoch = self.epoch.current();
-        let spectrogram_msg =
-            self.spectrogram_worker
-                .as_ref()
-                .map(|_| SpectrogramInputMessage::Process {
-                    document: document.clone(),
-                    active_clips: active_clips.clone(),
-                    epoch,
-                    target_ms,
-                });
-        let msg = ProcessingInputMessage::Process {
-            removed_processors,
-            new_processors,
-            document: document.clone(),
-            active_clips: active_clips.clone(),
-            epoch,
-            generation,
-            target_ms,
-        };
-        self.worker.send(msg)?;
-        if let (Some(worker), Some(message)) = (&mut self.spectrogram_worker, spectrogram_msg) {
-            worker.send(message)?;
-        }
+        self.runtime
+            .command_sender
+            .send(RuntimeCommand::SyncDocument {
+                session: self.runtime_session,
+                document: document.clone(),
+                removed_processors,
+                new_processors,
+                generation,
+                target_ms,
+            })
+            .map_err(|_| self.runtime_failure())?;
         self.prev_document = document.clone();
         self.prev_active_clips = active_clips.clone();
         self.forwarded_generation = Some(generation);
@@ -492,10 +601,10 @@ impl Analysis {
         &mut self,
         document: &Document,
         active_clips: &BTreeSet<ClipId>,
-        retain_time: f64,
+        _retain_time: f64,
         generation: u64,
     ) -> Result<(), AnalysisError> {
-        if let AnalysisStatus::Failed(error) = self.worker_status() {
+        if let Some(error) = self.runtime_error() {
             return Err(error);
         }
         let target_ms = crate::batch::processing_batch_target_ms();
@@ -504,40 +613,29 @@ impl Analysis {
             && self.forwarded_target_ms == Some(target_ms)
             && self.prev_document.processors == document.processors
             && self.prev_document.clips_are_identical(document);
-
-        for processor_state in self.processors.values_mut() {
-            processor_state
-                .history
-                .expire_recording_clips(retain_time, active_clips);
-        }
         if unchanged {
             return Ok(());
         }
-
         if document_invalidates_processing(&self.prev_document, document) {
             self.invalidate("document expiry");
         }
-
-        let epoch = self.epoch.current();
-        let spectrogram_msg =
-            self.spectrogram_worker
-                .as_ref()
-                .map(|_| SpectrogramInputMessage::ProcessExpiry {
-                    document: document.clone(),
-                    epoch,
-                    target_ms,
-                });
-        let msg = ProcessingInputMessage::ProcessExpiry {
-            document: document.clone(),
-            epoch,
-            generation,
-            target_ms,
-        };
-        self.worker.send(msg)?;
-        if let (Some(worker), Some(message)) = (&mut self.spectrogram_worker, spectrogram_msg) {
-            worker.send(message)?;
+        for processor_state in self.processors.values_mut() {
+            processor_state.history.update();
         }
+        let epoch = self.epoch.current();
+        self.runtime
+            .command_sender
+            .send(RuntimeCommand::SyncDocument {
+                session: self.runtime_session,
+                document: document.clone(),
+                removed_processors: Vec::new(),
+                new_processors: Vec::new(),
+                generation,
+                target_ms,
+            })
+            .map_err(|_| self.runtime_failure())?;
         self.prev_document = document.clone();
+        self.prev_active_clips = active_clips.clone();
         self.forwarded_generation = Some(generation);
         self.forwarded_epoch = epoch;
         self.forwarded_target_ms = Some(target_ms);
@@ -554,10 +652,25 @@ impl Analysis {
     }
 }
 
+impl Drop for Analysis {
+    fn drop(&mut self) {
+        self.shutdown_runtime();
+    }
+}
+
 pub struct MainThreadProcessorState {
     instance_id: ProcessorInstanceId,
     last_parameters: ProcessorParameters,
     history: Box<dyn ProcessorHistory>,
+}
+
+pub(crate) struct NewProcessor {
+    pub(crate) instance_id: ProcessorInstanceId,
+    pub(crate) associated_clip: Option<ClipId>,
+    pub(crate) center_frequency: f64,
+    pub(crate) start_time: Option<f64>,
+    pub(crate) end_time: Option<f64>,
+    pub(crate) processor: Box<dyn Processor>,
 }
 
 fn parameters_require_recreation(
@@ -664,13 +777,19 @@ fn clips_requiring_reset(
 }
 
 /// Clips whose per-clip processor streams must restart.
-fn clips_requiring_processor_reset(prev: &Document, current: &Document) -> BTreeSet<ClipId> {
+pub(crate) fn clips_requiring_processor_reset(
+    prev: &Document,
+    current: &Document,
+) -> BTreeSet<ClipId> {
     clips_requiring_reset(prev, current, processor_descriptor_changed)
 }
 
 /// Clips whose spectrogram must rebuild from retained chunks. Moving or
 /// renaming a clip does not change its samples, so it is excluded.
-fn clips_requiring_spectrogram_rebuild(prev: &Document, current: &Document) -> BTreeSet<ClipId> {
+pub(crate) fn clips_requiring_spectrogram_rebuild(
+    prev: &Document,
+    current: &Document,
+) -> BTreeSet<ClipId> {
     clips_requiring_reset(prev, current, spectrogram_descriptor_changed)
 }
 
@@ -694,276 +813,12 @@ fn processors_invalidate_processing(
         })
 }
 
-struct NewProcessor {
-    instance_id: ProcessorInstanceId,
-    associated_clip: Option<ClipId>,
-    center_frequency: f64,
-    start_time: Option<f64>,
-    end_time: Option<f64>,
-    processor: Box<dyn Processor>,
-}
-
-enum ProcessingInputMessage {
-    Process {
-        removed_processors: Vec<ProcessorInstanceId>,
-        new_processors: Vec<NewProcessor>,
-        document: Document,
-        active_clips: BTreeSet<ClipId>,
-        epoch: u64,
-        generation: u64,
-        target_ms: f64,
-    },
-    ProcessExpiry {
-        document: Document,
-        epoch: u64,
-        generation: u64,
-        target_ms: f64,
-    },
-}
-
-impl ProcessingInputMessage {
-    fn epoch(&self) -> u64 {
-        match self {
-            ProcessingInputMessage::Process { epoch, .. }
-            | ProcessingInputMessage::ProcessExpiry { epoch, .. } => *epoch,
-        }
-    }
-
-    fn generation(&self) -> u64 {
-        match self {
-            ProcessingInputMessage::Process { generation, .. }
-            | ProcessingInputMessage::ProcessExpiry { generation, .. } => *generation,
-        }
-    }
-
-    fn target_ms(&self) -> f64 {
-        match self {
-            ProcessingInputMessage::Process { target_ms, .. }
-            | ProcessingInputMessage::ProcessExpiry { target_ms, .. } => *target_ms,
-        }
-    }
-}
-
-enum SpectrogramInputMessage {
-    Process {
-        document: Document,
-        active_clips: BTreeSet<ClipId>,
-        epoch: u64,
-        target_ms: f64,
-    },
-    ProcessExpiry {
-        document: Document,
-        epoch: u64,
-        target_ms: f64,
-    },
-}
-
-impl SpectrogramInputMessage {
-    fn epoch(&self) -> u64 {
-        match self {
-            SpectrogramInputMessage::Process { epoch, .. }
-            | SpectrogramInputMessage::ProcessExpiry { epoch, .. } => *epoch,
-        }
-    }
-
-    fn target_ms(&self) -> f64 {
-        match self {
-            SpectrogramInputMessage::Process { target_ms, .. }
-            | SpectrogramInputMessage::ProcessExpiry { target_ms, .. } => *target_ms,
-        }
-    }
-}
-
 fn positions_cover(positions: &BTreeMap<ClipId, isize>, ends: &BTreeMap<ClipId, isize>) -> bool {
     ends.iter().all(|(clip_id, end)| {
         positions
             .get(clip_id)
             .is_some_and(|position| position >= end)
     })
-}
-
-fn processing_thread_loop(
-    receiver: Receiver<ProcessingInputMessage>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    epoch: ProcessingEpoch,
-    progress: Arc<Mutex<WorkerProgress>>,
-) {
-    let mut engine = ProcessorPipelineEngine::new(device, queue);
-    let mut prev_document = Document::new();
-    let mut prev_active_clips = BTreeSet::new();
-
-    while let Ok(msg) = receiver.recv() {
-        let msg_epoch = msg.epoch();
-        let msg_generation = msg.generation();
-        let target_ms = msg.target_ms();
-        let stale = msg_epoch < epoch.current();
-        if stale {
-            log::debug!(
-                "discarding stale processing snapshot at epoch {msg_epoch} \
-                 (current epoch {})",
-                epoch.current()
-            );
-        }
-        match msg {
-            ProcessingInputMessage::Process {
-                removed_processors,
-                new_processors,
-                document,
-                active_clips,
-                ..
-            } => {
-                for processor_id in removed_processors {
-                    engine.remove_processor(processor_id);
-                }
-                for new_processor in new_processors {
-                    engine.add_processor(
-                        new_processor.instance_id,
-                        new_processor.associated_clip,
-                        new_processor.center_frequency,
-                        new_processor.start_time,
-                        new_processor.end_time,
-                        new_processor.processor,
-                    );
-                }
-                let changed = clips_requiring_processor_reset(&prev_document, &document);
-                engine.set_target_ms(target_ms);
-                engine.sync_document(&document, &changed);
-                prev_document = document;
-                prev_active_clips = active_clips;
-                if stale {
-                    // Keep clip/processor bookkeeping from the stale snapshot
-                    // so a following expiry message still sees every clip, but
-                    // spend no GPU time advancing its data.
-                    continue;
-                }
-                let aborted = engine.advance(&prev_document, &prev_active_clips, &|| {
-                    epoch.current() != msg_epoch
-                });
-                if aborted {
-                    log::debug!(
-                        "stopping stale processing pass at epoch {msg_epoch} \
-                         (current epoch {})",
-                        epoch.current()
-                    );
-                    continue;
-                }
-                publish_progress(&engine, &prev_document, &progress, msg_generation);
-            }
-            ProcessingInputMessage::ProcessExpiry { document, .. } => {
-                // Keep clip streams and bookkeeping current even for a stale
-                // snapshot so a later Process does not mistake expiry trims for
-                // structural clip edits.
-                engine.set_target_ms(target_ms);
-                engine.apply_expiry(&document);
-                if stale {
-                    prev_document = document;
-                    continue;
-                }
-                let aborted = engine.advance(&document, &prev_active_clips, &|| {
-                    epoch.current() != msg_epoch
-                });
-                prev_document = document;
-                if aborted {
-                    log::debug!(
-                        "stopping stale expiry pass at epoch {msg_epoch} \
-                         (current epoch {})",
-                        epoch.current()
-                    );
-                    continue;
-                }
-                publish_progress(&engine, &prev_document, &progress, msg_generation);
-            }
-        }
-    }
-}
-
-fn spectrogram_thread_loop(
-    receiver: Receiver<SpectrogramInputMessage>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    store: SpectrogramStore,
-    epoch: ProcessingEpoch,
-) {
-    let mut engine = SpectrogramEngine::new(device, queue, store);
-    let mut prev_document = Document::new();
-    let mut prev_active_clips = BTreeSet::new();
-
-    while let Ok(msg) = receiver.recv() {
-        let msg_epoch = msg.epoch();
-        let target_ms = msg.target_ms();
-        let stale = msg_epoch < epoch.current();
-        if stale {
-            log::debug!(
-                "discarding stale spectrogram snapshot at epoch {msg_epoch} \
-                 (current epoch {})",
-                epoch.current()
-            );
-        }
-        match msg {
-            SpectrogramInputMessage::Process {
-                document,
-                active_clips,
-                ..
-            } => {
-                let rebuild = clips_requiring_spectrogram_rebuild(&prev_document, &document);
-                engine.set_target_ms(target_ms);
-                engine.sync_document(&document, &rebuild);
-                prev_document = document;
-                prev_active_clips = active_clips;
-                if stale {
-                    continue;
-                }
-                let aborted = engine.advance(&prev_document, &prev_active_clips, &|| {
-                    epoch.current() != msg_epoch
-                });
-                if aborted {
-                    log::debug!(
-                        "stopping stale spectrogram pass at epoch {msg_epoch} \
-                         (current epoch {})",
-                        epoch.current()
-                    );
-                }
-            }
-            SpectrogramInputMessage::ProcessExpiry { document, .. } => {
-                if stale {
-                    continue;
-                }
-                engine.set_target_ms(target_ms);
-                engine.apply_expiry(&document);
-                prev_document = document;
-                let aborted = engine.advance(&prev_document, &prev_active_clips, &|| {
-                    epoch.current() != msg_epoch
-                });
-                if aborted {
-                    log::debug!(
-                        "stopping stale spectrogram expiry at epoch {msg_epoch} \
-                         (current epoch {})",
-                        epoch.current()
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn publish_progress(
-    engine: &ProcessorPipelineEngine,
-    document: &Document,
-    progress: &Arc<Mutex<WorkerProgress>>,
-    generation: u64,
-) {
-    let mut positions = BTreeMap::new();
-    let ends = engine.processed_ends(document);
-    for instance_id in engine.processor_ids() {
-        positions.insert(instance_id, ends.clone());
-    }
-    if let Ok(mut progress) = progress.lock()
-        && generation >= progress.generation
-    {
-        progress.generation = generation;
-        progress.positions = positions;
-    }
 }
 
 #[cfg(test)]

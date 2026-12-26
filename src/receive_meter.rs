@@ -8,7 +8,7 @@
 //! an asymmetric peak filter, and exposes it per stream for the GUI's VU
 //! meter.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::batch::IqFormat;
@@ -432,6 +432,23 @@ impl ReceiveMeter {
             })
             .collect();
         self.cs16.retain(|bits, _| live_cs16.contains(bits));
+    }
+
+    /// Number of readbacks currently in flight across all streams.
+    pub(crate) fn pending_readbacks(&self) -> usize {
+        self.streams
+            .values()
+            .map(|stream| stream.pending.len())
+            .sum()
+    }
+
+    /// Snapshot every stream that has a completed reading.
+    pub(crate) fn snapshot_readings(&self) -> BTreeMap<StreamId, MeterReading> {
+        self.streams
+            .iter()
+            .filter(|(_, stream)| stream.has_reading)
+            .map(|(stream_id, stream)| (*stream_id, stream.reading))
+            .collect()
     }
 
     /// The latest filtered reading for `stream_id`, if any batch has completed.

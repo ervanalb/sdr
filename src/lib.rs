@@ -58,6 +58,8 @@ pub mod mcp;
 #[cfg(feature = "app")]
 pub mod preferences;
 #[cfg(feature = "app")]
+pub(crate) mod processing;
+#[cfg(feature = "app")]
 pub mod processor;
 #[cfg(feature = "ui")]
 pub mod processor_graphics;

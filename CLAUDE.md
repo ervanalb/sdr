@@ -108,15 +108,21 @@ headless. `[profile.dev] opt-level = 3` makes debug builds comparatively heavy.
 
 ### Core drive model
 
-`Core` (`src/core.rs`) is the frontend-agnostic owner of the hardware source,
-`ActiveDocument`, `Analysis`, preferences, playhead/playback state, the GUI
-viewport, and revision counters. It is synchronous and single-threaded (not
+`Core` (`src/core.rs`) is the frontend-agnostic owner of the document,
+preferences, playhead/playback state, the GUI viewport, and revision counters,
+and holds the `Analysis` handle. It is synchronous and single-threaded (not
 `Send`). Every frontend drives it through `tick_at` (`Core::tick_at`), which
-runs in this order: hardware poll → recording/document feed → playhead advance
-→ document update → generation bump if the clip count changed → analysis
-processing → loop expiry.
+applies events from the background processing runtime, mirrors authored
+document/hardware-parameter changes and transport state to it, advances the
+playhead, updates the document, bumps the generation if the clip count changed,
+and publishes document updates for analysis. GPU-less cores (tests) keep an
+inline `SignalSource` poll in the tick; with a GPU the core hands its source to
+the background runtime at construction and the tick never polls hardware or
+runs GPU work.
 
-- GUI: eframe calls one `core.tick()` per frame (`src/bin/main.rs`).
+- GUI: eframe calls one `core.tick()` per frame (`src/bin/main.rs`). Capture,
+  recording, analysis, spectrogram generation, expiry, and metering run on
+  background threads independently of this hook.
 - Headless: MCP commands are drained in a loop of `drain_commands` + tick +
   sleep (`src/bin/headless.rs`). Tick cadence is 5 ms while recording and 20 ms
   idle (`RECORDING_TICK` and `IDLE_TICK` in `src/core.rs`).
@@ -139,19 +145,41 @@ processing → loop expiry.
   analysis invalidation, continuous-mode start-time rule, and hardware
   validation/defaulting for those edits.
 
-`Analysis` (`src/analysis.rs`) owns a processing worker, an optional
-independent spectrogram worker, a shared `ProcessingEpoch`, and worker
-progress. The processing worker runs `ProcessorPipelineEngine`
-(`src/clip_pipeline.rs`) over per-clip processor streams; the spectrogram
-worker runs `SpectrogramEngine` and publishes `ClipGraphics` views into the
-shared `SpectrogramStore` that the GUI reads. The owner bumps the epoch when a
-change invalidates history; workers check it between batches and abandon stale
-snapshots or work without submitting, then continue from the newest snapshot.
-Document changes are classified once in `analysis.rs`: unchanged clips and
-forward expiry trims with matching overlap keep stream state, while descriptor
-or content discontinuities, removed clips, and late-added processors restart or
-catch up. Late-joining channels replay the retained span rather than re-running
-the whole clip.
+`Analysis` (`src/analysis.rs`) is the core-side handle to the background
+signal-processing runtime (`src/processing.rs`). It keeps processor histories
+and authored processor lifecycle on the core thread, forwards document
+snapshots, hardware settings, recording sessions, and transport/expiry state
+to the runtime, and drains runtime recording events. The runtime threads are:
+
+- **capture** (`sdr-capture`): owns the `SignalSource`, polls it on its own
+  cadence (5 ms with active streams, 20 ms idle), publishes normalized
+  `HardwareStatus`, and forwards new IQ chunks;
+- **coordinator** (`sdr-processing`): owns the single incoming-work channel
+  and a live document mirror, uploads and DC-blocks captured chunks, creates
+  recording clips using shared document-scoped ID/name allocators, publishes
+  recording batches/trims as events, handles runtime-owned continuous-window
+  expiry, and dispatches snapshots to the engine threads without waiting.
+  `wait_for_work` / `handle_work_batch` mark the idle/busy boundary for later
+  fraction-of-realtime profiling;
+- **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
+  independent snapshot queues running `ProcessorPipelineEngine`
+  (`src/clip_pipeline.rs`) over per-clip processor streams and
+  `SpectrogramEngine` publishing `ClipGraphics` views into the shared
+  `SpectrogramStore` that the GUI reads. Separate queues let spectrogram
+  generation outpace a slow processor catch-up. Each loop's `recv` wait is its
+  idle window for profiling. A shared `ProcessingEpoch` lets workers abandon
+  stale snapshots or work without submitting, then continue from the newest
+  snapshot;
+- **meter** (`sdr-meter`): owns `ReceiveMeter` and consumes a short
+  drop-oldest queue of processed chunks, polling GPU readbacks and publishing
+  filtered readings to a shared store. When the queue is full it discards the
+  oldest batch instead of replaying a backlog.
+
+Document changes are classified once in `analysis.rs`: unchanged clips,
+forward expiry trims with matching overlap, and live recording clips' chunk
+appends keep stream state, while descriptor or content discontinuities,
+removed clips, and late-added processors restart or catch up. Late-joining
+channels replay the retained span rather than re-running the whole clip.
 
 ### Documents and IDs
 

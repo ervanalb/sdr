@@ -11,7 +11,7 @@ use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
     hardware::{RawIqSamples, StreamId},
-    id_factory::IdFactory,
+    id_factory::{ClipNameAllocator, IdFactory},
     processor::{ProcessorParameters, SpecificProcessorParameters},
     spectrogram_config::{
         MIN_FFT_SIZE, SpectrogramSettingError, SpectrogramTargets, resolve_fft_size,
@@ -400,6 +400,34 @@ impl Document {
                     self_id == other_id && Arc::ptr_eq(self_clip, other_clip)
                 },
             )
+    }
+
+    /// Like [`clips_are_identical`](Self::clips_are_identical), but ignores
+    /// chunk storage for clips in `active_clips`.
+    ///
+    /// The signal-processing runtime owns live chunk appends and trims for
+    /// recording clips and forwards them to the document separately, so a
+    /// live capture must not look like an authored document edit.
+    pub(crate) fn clips_are_identical_ignoring_active(
+        &self,
+        other: &Document,
+        active_clips: &BTreeSet<ClipId>,
+    ) -> bool {
+        if self.clips.len() != other.clips.len() {
+            return false;
+        }
+        self.clips.iter().zip(other.clips.iter()).all(
+            |((self_id, self_clip), (other_id, other_clip))| {
+                if self_id != other_id {
+                    return false;
+                }
+                if active_clips.contains(self_id) {
+                    self_clip.descriptor == other_clip.descriptor
+                } else {
+                    Arc::ptr_eq(self_clip, other_clip)
+                }
+            },
+        )
     }
 
     /// Remove processors bound to clips that are no longer in the document.
@@ -1044,6 +1072,23 @@ impl GpuReceiveChunk {
     }
 }
 
+/// One recording clip's newly captured chunks, produced by the signal
+/// processing runtime and applied to the document-owned copy.
+#[derive(Clone, Debug)]
+pub(crate) struct RecordingClipUpdate {
+    pub stream_id: StreamId,
+    pub clip_id: ClipId,
+    pub descriptor: ClipDescriptor,
+    pub chunks: Vec<Chunk>,
+}
+
+/// Shared clip-id and clip-name allocators for runtime-created clips.
+#[derive(Clone, Debug)]
+pub(crate) struct DocumentAllocators {
+    pub clip_ids: IdFactory,
+    pub clip_names: ClipNameAllocator,
+}
+
 /// Why [`ActiveDocument::update_recording`] rejected a hardware result batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordingUpdateError {
@@ -1052,15 +1097,6 @@ pub enum RecordingUpdateError {
     UnknownRecording(RecordingId),
     /// A newly seen stream could not be given a clip.
     ClipCreationFailed(String),
-}
-
-/// Allocate the next default clip name from `counter`, advancing it on
-/// success. Returns `None` when the counter cannot advance.
-fn next_clip_name(counter: &mut usize) -> Option<String> {
-    let next = counter.checked_add(1)?;
-    let name = format!("Clip {}", *counter);
-    *counter = next;
-    Some(name)
 }
 
 /// The active document with runtime state
@@ -1073,7 +1109,7 @@ pub struct ActiveDocument {
     next_processor_id: ProcessorId,
     recording_id_factory: IdFactory,
     recordings: BTreeMap<RecordingId, RecordingInfo>,
-    clip_name_counter: usize,
+    clip_name_counter: ClipNameAllocator,
 }
 
 #[derive(Debug)]
@@ -1094,7 +1130,7 @@ impl ActiveDocument {
             recording_id_factory: IdFactory::default(),
             recordings: BTreeMap::new(),
             active_clips: BTreeSet::new(),
-            clip_name_counter: 1,
+            clip_name_counter: ClipNameAllocator::default(),
         }
     }
 
@@ -1147,11 +1183,12 @@ impl ActiveDocument {
             })
             .max()
             .unwrap_or(0);
-        let clip_name_counter = max_clip_number
-            .checked_add(1)
-            .ok_or(LoadError::IdOverflow {
-                kind: "clip name counter",
-            })?;
+        let clip_name_counter =
+            ClipNameAllocator::starting_at(max_clip_number.checked_add(1).ok_or(
+                LoadError::IdOverflow {
+                    kind: "clip name counter",
+                },
+            )?);
 
         // Processor IDs are never reused; continue one past the largest ID in
         // the loaded document.
@@ -1320,7 +1357,90 @@ impl ActiveDocument {
     /// Allocate the next default clip name (`Clip N`). Returns `None` when the
     /// name counter has overflowed.
     pub fn allocate_clip_name(&mut self) -> Option<String> {
-        next_clip_name(&mut self.clip_name_counter)
+        self.clip_name_counter.allocate()
+    }
+
+    /// Shared allocators for runtime-created clips.
+    pub(crate) fn allocators(&self) -> DocumentAllocators {
+        DocumentAllocators {
+            clip_ids: self.clip_id_factory.clone(),
+            clip_names: self.clip_name_counter.clone(),
+        }
+    }
+
+    /// Start metadata for an active recording: wall-clock start, document
+    /// start time, and the stream-to-clip mapping created so far.
+    pub(crate) fn recording_start_info(
+        &self,
+        recording_id: RecordingId,
+    ) -> Option<(DateTime<Utc>, f64, BTreeMap<StreamId, ClipId>)> {
+        self.recordings.get(&recording_id).map(|info| {
+            (
+                info.wall_clock_start_time,
+                info.document_start_time,
+                info.stream_to_clip.clone(),
+            )
+        })
+    }
+
+    /// Apply a batch of already-created recording clips/chunks produced by the
+    /// signal-processing runtime.
+    ///
+    /// Returns whether a new clip was created. An unknown recording id means
+    /// the batch belongs to a stopped or replaced session.
+    pub(crate) fn apply_recorded_chunks(
+        &mut self,
+        recording_id: RecordingId,
+        updates: Vec<RecordingClipUpdate>,
+    ) -> Result<bool, RecordingUpdateError> {
+        let Some(recording) = self.recordings.get_mut(&recording_id) else {
+            return Err(RecordingUpdateError::UnknownRecording(recording_id));
+        };
+        let mut created = false;
+        for update in updates {
+            recording
+                .stream_to_clip
+                .entry(update.stream_id)
+                .or_insert(update.clip_id);
+            let clip_id = *recording
+                .stream_to_clip
+                .get(&update.stream_id)
+                .expect("just inserted");
+            if let Some(clip) = self.document.clips.get_mut(&clip_id) {
+                let chunks = &mut Arc::make_mut(clip).chunks;
+                for chunk in update.chunks {
+                    chunks.push_back(chunk);
+                }
+            } else {
+                created = true;
+                let mut chunks = ChunkedDeque::new();
+                for chunk in update.chunks {
+                    chunks.push_back(chunk);
+                }
+                self.document.clips.insert(
+                    clip_id,
+                    Arc::new(Clip {
+                        descriptor: update.descriptor,
+                        chunks,
+                    }),
+                );
+            }
+        }
+        Ok(created)
+    }
+
+    /// Trim an active recording clip from the front to `new_start_index`.
+    /// Returns whether any chunk was removed.
+    pub(crate) fn trim_recorded_clip(&mut self, clip_id: ClipId, new_start_index: isize) -> bool {
+        let Some(clip) = self.document.clips.get_mut(&clip_id) else {
+            return false;
+        };
+        let clip = Arc::make_mut(clip);
+        if new_start_index <= clip.chunks.start_index() {
+            return false;
+        }
+        clip.chunks.remove_front(new_start_index);
+        true
     }
 
     /// Save the document in the version 2 postcard format.
@@ -1683,13 +1803,13 @@ impl ActiveDocument {
                     // clip when the counter cannot advance instead of
                     // panicking in debug or wrapping to duplicate names in
                     // release.
-                    let clip_name = match next_clip_name(&mut self.clip_name_counter) {
+                    let clip_name = match self.clip_name_counter.allocate() {
                         Some(name) => name,
                         None => {
-                            return Err(RecordingUpdateError::ClipCreationFailed(format!(
-                                "clip name counter is {}; cannot allocate another clip name",
-                                self.clip_name_counter
-                            )));
+                            return Err(RecordingUpdateError::ClipCreationFailed(
+                                "clip name counter is exhausted; cannot allocate another clip name"
+                                    .to_string(),
+                            ));
                         }
                     };
                     self.document.clips.insert(
@@ -2250,7 +2370,10 @@ mod tests {
         // Loading `Clip usize::MAX - 1` advances the counter to `usize::MAX`,
         // so the next name cannot be allocated.
         let mut document = ActiveDocument::from_stored(loaded, None).unwrap();
-        assert_eq!(document.clip_name_counter, usize::MAX);
+        assert!(
+            document.allocators().clip_names.allocate().is_none(),
+            "an exhausted allocator must refuse to allocate"
+        );
 
         let now = Utc::now();
         let recording = document.record(now, 0.0);

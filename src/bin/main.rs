@@ -378,9 +378,9 @@ impl SdrApp {
     ///
     /// Called from [`eframe::App::logic`], which eframe invokes before every
     /// UI pass and also while the window is hidden (minimized or occluded).
-    /// Keeping hardware polling, recording, analysis, and the spectrogram
-    /// workers' snapshot feed here means background work does not depend on
-    /// the UI being visible.
+    /// The tick applies events and authored edits for the document; capture,
+    /// recording feed, analysis, spectrogram generation, and metering run on
+    /// the background processing runtime independently of this hook.
     fn drive_core(&mut self) {
         self.pump_document_commands();
         self.last_tick_dt = self.core.tick();
@@ -2005,9 +2005,10 @@ impl eframe::App for SdrApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keep asking for another pass. While the window is hidden eframe runs
-        // only this logic hook and throttles hidden repaints, but this still
-        // keeps hardware capture, recording, and worker snapshots advancing.
+        // Keep asking for another pass so the document view stays current.
+        // Signal processing runs on its own threads and does not depend on
+        // this repaint cadence; while hidden, eframe runs only this logic hook
+        // and throttles hidden repaints.
         ctx.request_repaint();
         self.drive_core();
         if self.core.shutdown_requested {
@@ -2040,7 +2041,7 @@ impl eframe::App for SdrApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if self.core.source.is_none() {
+        if !self.core.has_source() {
             return;
         }
 
@@ -2261,10 +2262,7 @@ impl eframe::App for SdrApp {
                     (
                         descriptor.device_id.clone(),
                         descriptor.stream_index,
-                        self.core
-                            .receive_meter
-                            .as_ref()
-                            .and_then(|meter| meter.reading(*stream_id)),
+                        self.core.meter_reading(*stream_id),
                     )
                 })
                 .collect();
