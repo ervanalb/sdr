@@ -68,12 +68,47 @@ impl MessageKind {
     }
 }
 
-/// One named field extracted from a packet.
+/// One field (or group of fields) extracted from a packet.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DecodedField {
+    /// Short field name such as `DF`, `CA`, or `TC`.
     pub label: &'static str,
+    /// Width of the field in bits; zero for derived values.
+    pub bits: usize,
+    /// Raw value text shown after `=`.
     pub value: String,
+    /// Decoded semantic meaning shown after `:`.
+    pub meaning: Option<String>,
     pub invalid: bool,
+    pub children: Vec<DecodedField>,
+}
+
+impl DecodedField {
+    pub(crate) fn new(label: &'static str, bits: usize, value: impl Into<String>) -> Self {
+        Self {
+            label,
+            bits,
+            value: value.into(),
+            meaning: None,
+            invalid: false,
+            children: Vec::new(),
+        }
+    }
+
+    fn with_meaning(mut self, meaning: impl Into<String>) -> Self {
+        self.meaning = Some(meaning.into());
+        self
+    }
+
+    fn mark_invalid(mut self) -> Self {
+        self.invalid = true;
+        self
+    }
+
+    fn with_children(mut self, children: Vec<DecodedField>) -> Self {
+        self.children = children;
+        self
+    }
 }
 
 /// CPU-decoded view of one Mode S frame.
@@ -89,7 +124,8 @@ pub(crate) struct DecodedPacket {
     pub kind: MessageKind,
     /// Brief human-readable semantic summary.
     pub summary: String,
-    pub fields: Vec<DecodedField>,
+    /// Bit-level report tree rooted at the complete frame.
+    pub report: DecodedField,
 }
 
 fn bit(bits: &[u8], index: usize) -> u8 {
@@ -102,6 +138,11 @@ fn get_bits(bits: &[u8], start: usize, len: usize) -> u32 {
         value = (value << 1) | u32::from(bit(bits, index));
     }
     value
+}
+
+fn bit_slice(bits: &[u8], start: usize, end: usize) -> &[u8] {
+    let end = end.min(bits.len());
+    if start < end { &bits[start..end] } else { &[] }
 }
 
 fn bits_to_hex(bits: &[u8]) -> String {
@@ -119,6 +160,10 @@ fn bits_to_hex(bits: &[u8]) -> String {
         out.push(digit);
     }
     out
+}
+
+fn hex_bits(bits: &[u8]) -> String {
+    format!("0x{}", bits_to_hex(bits))
 }
 
 /// Mode S 24-bit CRC remainder. A frame with pure CRC parity yields zero.
@@ -156,13 +201,47 @@ fn df_name(df: u8) -> &'static str {
     }
 }
 
+fn parity_label(df: u8) -> &'static str {
+    match df {
+        11 | 17 | 18 | 19 | 24 => "PI",
+        _ => "AP",
+    }
+}
+
+fn capability_name(ca: u8) -> &'static str {
+    match ca {
+        0 => "Level 1, no ADS-B",
+        1 => "Reserved",
+        2 => "Level 2+, on ground",
+        3 => "Level 2+, airborne",
+        4 => "Level 2+, on ground or airborne",
+        5 => "Level 2+, airborne",
+        6 => "Level 2+, on ground or airborne",
+        _ => "Level 2+",
+    }
+}
+
 fn type_code_name(tc: u8) -> &'static str {
     match tc {
         1..=4 => "Aircraft identification",
-        5..=8 => "Surface position",
-        9..=18 => "Airborne position (barometric)",
+        5 => "Surface position, acc <7.5 m",
+        6 => "Surface position, acc <25 m",
+        7 => "Surface position, acc <75 m",
+        8 => "Surface position, acc <0.1 NM",
+        9 => "Airborne position, barometric altitude, acc <7.5 m",
+        10 => "Airborne position, barometric altitude, acc <25 m",
+        11 => "Airborne position, barometric altitude, acc <75 m",
+        12 => "Airborne position, barometric altitude, acc <185 m",
+        13 => "Airborne position, barometric altitude, acc <370 m",
+        14 => "Airborne position, barometric altitude, acc <926 m",
+        15 => "Airborne position, barometric altitude, acc <1852 m",
+        16 => "Airborne position, barometric altitude, acc <3704 m",
+        17 => "Airborne position, barometric altitude, acc <18520 m",
+        18 => "Airborne position, barometric altitude, acc >18520 m",
         19 => "Airborne velocity",
-        20..=22 => "Airborne position (GNSS)",
+        20 => "Airborne position, GNSS altitude, acc <7.5 m",
+        21 => "Airborne position, GNSS altitude, acc <25 m",
+        22 => "Airborne position, GNSS altitude, acc <75 m",
         23 => "Test message",
         24 => "Surface system status",
         28 => "Aircraft status",
@@ -181,6 +260,67 @@ fn cf_name(cf: u8) -> &'static str {
         4 => "TIS-B management",
         5 => "TIS-B relay of ADS-B",
         6 => "ADS-B rebroadcast",
+        _ => "Reserved",
+    }
+}
+
+fn emitter_category_name(tc: u8, category: u32) -> &'static str {
+    match (tc, category) {
+        (4, 0) => "No category",
+        (4, 1) => "Light (< 15500 lbs)",
+        (4, 2) => "Small (15500 to 75000 lbs)",
+        (4, 3) => "Large (75000 to 300000 lbs)",
+        (4, 4) => "High vortex large",
+        (4, 5) => "Heavy (> 300000 lbs)",
+        (4, 6) => "High performance (> 5g and > 400 kt)",
+        (4, 7) => "Rotorcraft",
+        (3, 0) => "No category",
+        (3, 1) => "Glider/sailplane",
+        (3, 2) => "Lighter-than-air",
+        (3, 3) => "Parachutist/skydiver",
+        (3, 4) => "Ultralight/hang-glider/paraglider",
+        (3, 5) => "Reserved",
+        (3, 6) => "Unmanned aerial vehicle",
+        (3, 7) => "Space/transatmospheric vehicle",
+        (2, 0) => "No category",
+        (2, 1) => "Surface emergency vehicle",
+        (2, 2) => "Surface service vehicle",
+        (2, 3) => "Fixed ground or tethered obstruction",
+        (2, 4) => "Cluster obstacle",
+        (2, 5) => "Line obstacle",
+        (2, 6 | 7) => "Reserved",
+        _ => "No category",
+    }
+}
+
+fn surveillance_status_name(status: u32) -> &'static str {
+    match status {
+        0 => "no condition",
+        1 => "permanent alert",
+        2 => "temporary alert",
+        3 => "SPI condition",
+        _ => "",
+    }
+}
+
+fn flight_status_name(fs: u32) -> &'static str {
+    match fs {
+        0 => "airborne, no alert",
+        1 => "on ground, no alert",
+        2 => "airborne, alert",
+        3 => "on ground, alert",
+        4 => "airborne, SPI",
+        5 => "on ground, SPI",
+        _ => "reserved",
+    }
+}
+
+fn velocity_subtype_name(subtype: u32) -> &'static str {
+    match subtype {
+        1 => "Ground speed, subsonic",
+        2 => "Ground speed, supersonic",
+        3 => "Airspeed, subsonic",
+        4 => "Airspeed, supersonic",
         _ => "Reserved",
     }
 }
@@ -209,95 +349,302 @@ fn decode_altitude_code(alt_code: u32) -> String {
     }
 }
 
-fn push_field(fields: &mut Vec<DecodedField>, label: &'static str, value: impl Into<String>) {
-    fields.push(DecodedField {
-        label,
-        value: value.into(),
-        invalid: false,
-    });
-}
-
-fn push_invalid_field(
-    fields: &mut Vec<DecodedField>,
+fn parity_field(
     label: &'static str,
-    value: impl Into<String>,
-) {
-    fields.push(DecodedField {
-        label,
-        value: value.into(),
-        invalid: true,
+    parity: u32,
+    status: CrcStatus,
+    remainder: u32,
+) -> DecodedField {
+    let meaning = match status {
+        CrcStatus::Invalid => format!("{} (remainder 0x{remainder:06X})", status.label()),
+        status => status.label().to_string(),
+    };
+    let field = DecodedField::new(label, 24, format!("0x{parity:06X}")).with_meaning(meaning);
+    if status == CrcStatus::Invalid {
+        field.mark_invalid()
+    } else {
+        field
+    }
+}
+
+fn cpr_format_field(odd: bool) -> DecodedField {
+    DecodedField::new("F", 1, u8::from(odd).to_string()).with_meaning(if odd {
+        "odd"
+    } else {
+        "even"
+    })
+}
+
+fn sign_field(
+    label: &'static str,
+    sign: u8,
+    negative_meaning: &'static str,
+    positive_meaning: &'static str,
+) -> DecodedField {
+    DecodedField::new(label, 1, sign.to_string()).with_meaning(if sign != 0 {
+        negative_meaning
+    } else {
+        positive_meaning
+    })
+}
+
+fn velocity_component_field(label: &'static str, raw: u32, value: Option<f64>) -> DecodedField {
+    match value {
+        Some(value) => {
+            DecodedField::new(label, 10, raw.to_string()).with_meaning(format!("{value:+.0} kt"))
+        }
+        None => DecodedField::new(label, 10, raw.to_string())
+            .with_meaning("unavailable")
+            .mark_invalid(),
+    }
+}
+
+fn push_velocity_trailing_fields(fields: &mut Vec<DecodedField>, me: &[u8], vertical_rate: &str) {
+    let vr_source = bit(me, 35);
+    let vr_sign = bit(me, 36);
+    let vr_raw = get_bits(me, 37, 9);
+    fields.push(
+        DecodedField::new("VrSrc", 1, vr_source.to_string()).with_meaning(if vr_source != 0 {
+            "GNSS"
+        } else {
+            "barometric"
+        }),
+    );
+    fields.push(sign_field("S-Vr", vr_sign, "down", "up"));
+    fields.push(if vr_raw > 0 {
+        DecodedField::new("Vr", 9, vr_raw.to_string()).with_meaning(vertical_rate.to_string())
+    } else {
+        DecodedField::new("Vr", 9, vr_raw.to_string())
+            .with_meaning("unavailable")
+            .mark_invalid()
+    });
+    fields.push(DecodedField::new(
+        "Resv",
+        2,
+        get_bits(me, 46, 2).to_string(),
+    ));
+
+    let diff_sign = bit(me, 48);
+    let diff_raw = get_bits(me, 49, 7);
+    fields.push(sign_field("S-Dif", diff_sign, "negative", "positive"));
+    fields.push(if diff_raw > 0 {
+        let magnitude = (diff_raw as i32 - 1) * 25;
+        let signed = if diff_sign != 0 {
+            -magnitude
+        } else {
+            magnitude
+        };
+        DecodedField::new("Dif", 7, diff_raw.to_string()).with_meaning(format!("{signed:+} ft"))
+    } else {
+        DecodedField::new("Dif", 7, diff_raw.to_string())
+            .with_meaning("unavailable")
+            .mark_invalid()
     });
 }
 
-fn decode_extended_squitter(
-    bits: &[u8],
-    df: u8,
-    fields: &mut Vec<DecodedField>,
-) -> (String, MessageKind) {
-    let ca_or_cf = get_bits(bits, 5, 3) as u8;
-    if df == 17 {
-        push_field(fields, "Capability (CA)", ca_or_cf.to_string());
-        let icao = get_bits(bits, 8, 24);
-        push_field(fields, "ICAO address", format!("{icao:06X}"));
-    } else {
-        push_field(
-            fields,
-            "Control field (CF)",
-            format!("{ca_or_cf} ({})", cf_name(ca_or_cf)),
-        );
-        let address = get_bits(bits, 8, 24);
-        push_field(fields, "Address (AA)", format!("{address:06X}"));
-    }
-
-    let me = &bits[32..88.min(bits.len())];
-    push_field(fields, "ME payload", bits_to_hex(me));
-    let tc = get_bits(me, 0, 5) as u8;
-    push_field(
-        fields,
-        "Type code",
-        format!("{tc} ({})", type_code_name(tc)),
+fn decode_velocity_subtype(me: &[u8], fields: &mut Vec<DecodedField>) -> String {
+    let subtype = get_bits(me, 5, 3);
+    let intent_change = bit(me, 8);
+    let ifr_capability = bit(me, 9);
+    let nac_v = get_bits(me, 10, 3);
+    fields.push(
+        DecodedField::new("ST", 3, subtype.to_string())
+            .with_meaning(velocity_subtype_name(subtype)),
     );
+    fields.push(
+        DecodedField::new("IC", 1, intent_change.to_string()).with_meaning(if intent_change != 0 {
+            "intent change"
+        } else {
+            "no intent change"
+        }),
+    );
+    fields.push(
+        DecodedField::new("IFR", 1, ifr_capability.to_string()).with_meaning(
+            if ifr_capability != 0 {
+                "IFR capable"
+            } else {
+                "not IFR capable"
+            },
+        ),
+    );
+    fields.push(DecodedField::new("NACv", 3, nac_v.to_string()));
 
+    let vertical_rate = {
+        let vertical_rate_raw = get_bits(me, 37, 9);
+        if vertical_rate_raw > 0 {
+            let magnitude = (vertical_rate_raw as i32 - 1) * 64;
+            let signed = if bit(me, 36) != 0 {
+                -magnitude
+            } else {
+                magnitude
+            };
+            format!("{signed:+} ft/min")
+        } else {
+            "unavailable".to_string()
+        }
+    };
+
+    match subtype {
+        1 | 2 => {
+            let supersonic = subtype == 2;
+            let scale = if supersonic { 4.0 } else { 1.0 };
+            let ew_sign = bit(me, 13);
+            let ew_raw = get_bits(me, 14, 10);
+            let ns_sign = bit(me, 24);
+            let ns_raw = get_bits(me, 25, 10);
+            let ew = (ew_raw > 0)
+                .then(|| (ew_raw as f64 - 1.0) * scale * if ew_sign != 0 { -1.0 } else { 1.0 });
+            let ns = (ns_raw > 0)
+                .then(|| (ns_raw as f64 - 1.0) * scale * if ns_sign != 0 { -1.0 } else { 1.0 });
+            fields.push(sign_field("S-EW", ew_sign, "west", "east"));
+            fields.push(velocity_component_field("EW-VEL", ew_raw, ew));
+            fields.push(sign_field("S-NS", ns_sign, "south", "north"));
+            fields.push(velocity_component_field("NS-VEL", ns_raw, ns));
+            push_velocity_trailing_fields(fields, me, &vertical_rate);
+            if let (Some(ew), Some(ns)) = (ew, ns) {
+                let speed = (ew * ew + ns * ns).sqrt();
+                let track = ew.atan2(ns).to_degrees().rem_euclid(360.0);
+                fields.push(DecodedField::new(
+                    "Ground speed",
+                    0,
+                    format!("{speed:.1} kt"),
+                ));
+                fields.push(DecodedField::new("Track", 0, format!("{track:.1} deg")));
+                format!(
+                    "Airborne velocity, {speed:.1} kt, track {track:.1} deg, vertical {vertical_rate}"
+                )
+            } else {
+                fields.push(DecodedField::new("Ground speed", 0, "unavailable").mark_invalid());
+                format!("Airborne velocity, speed unavailable, vertical {vertical_rate}")
+            }
+        }
+        3 | 4 => {
+            let supersonic = subtype == 4;
+            let heading_valid = bit(me, 13) != 0;
+            let heading_raw = get_bits(me, 14, 10);
+            let airspeed_type_bit = bit(me, 24);
+            let airspeed_type = if airspeed_type_bit != 0 { "TAS" } else { "IAS" };
+            let airspeed_raw = get_bits(me, 25, 10);
+            let heading = heading_valid.then(|| f64::from(heading_raw) * 360.0 / 1024.0);
+            let airspeed = (airspeed_raw > 0)
+                .then(|| (airspeed_raw as f64 - 1.0) * if supersonic { 4.0 } else { 1.0 });
+            fields.push(
+                DecodedField::new("SH", 1, bit(me, 13).to_string()).with_meaning(
+                    if heading_valid {
+                        "heading valid"
+                    } else {
+                        "heading invalid"
+                    },
+                ),
+            );
+            fields.push(match heading {
+                Some(value) => DecodedField::new("HDG", 10, heading_raw.to_string())
+                    .with_meaning(format!("{value:.1} deg")),
+                None => DecodedField::new("HDG", 10, heading_raw.to_string())
+                    .with_meaning("unavailable")
+                    .mark_invalid(),
+            });
+            fields.push(
+                DecodedField::new("AS-T", 1, airspeed_type_bit.to_string())
+                    .with_meaning(airspeed_type),
+            );
+            fields.push(match airspeed {
+                Some(value) => DecodedField::new("AS", 10, airspeed_raw.to_string())
+                    .with_meaning(format!("{value:.1} kt")),
+                None => DecodedField::new("AS", 10, airspeed_raw.to_string())
+                    .with_meaning(format!("{airspeed_type} unavailable"))
+                    .mark_invalid(),
+            });
+            push_velocity_trailing_fields(fields, me, &vertical_rate);
+            format!(
+                "Airborne velocity, airspeed {}, heading {}, vertical {vertical_rate}",
+                airspeed.map_or_else(
+                    || "unavailable".to_string(),
+                    |value| format!("{value:.1} kt ({airspeed_type})"),
+                ),
+                heading.map_or_else(
+                    || "unavailable".to_string(),
+                    |value| format!("{value:.1} deg"),
+                )
+            )
+        }
+        _ => {
+            fields.push(
+                DecodedField::new("Payload", 43, hex_bits(bit_slice(me, 13, 56)))
+                    .with_meaning("reserved subtype")
+                    .mark_invalid(),
+            );
+            format!("Airborne velocity, reserved subtype {subtype}")
+        }
+    }
+}
+
+fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
+    let tc = get_bits(me, 0, 5) as u8;
+    let mut fields =
+        vec![DecodedField::new("TC", 5, tc.to_string()).with_meaning(type_code_name(tc))];
     match tc {
         1..=4 => {
             let category = get_bits(me, 5, 3);
             let callsign = decode_callsign(me);
-            push_field(fields, "Emitter category", category.to_string());
-            push_field(fields, "Callsign", callsign.clone());
+            fields.push(
+                DecodedField::new("CA", 3, category.to_string())
+                    .with_meaning(emitter_category_name(tc, category)),
+            );
+            fields.push(
+                DecodedField::new("Callsign", 48, hex_bits(bit_slice(me, 8, 56))).with_meaning(
+                    if callsign.is_empty() {
+                        "(empty)".to_string()
+                    } else {
+                        callsign.clone()
+                    },
+                ),
+            );
             let summary = if callsign.is_empty() {
                 format!("Aircraft identification (TC {tc})")
             } else {
                 format!("Aircraft identification, {callsign}")
             };
-            (summary, MessageKind::Identification)
+            (fields, summary, MessageKind::Identification)
         }
         5..=8 => {
             let movement = get_bits(me, 5, 7);
-            let track_valid = bit(me, 12) != 0;
+            let track_status = bit(me, 12);
             let track_raw = get_bits(me, 13, 7);
             let time_sync = bit(me, 20);
             let odd = bit(me, 21) != 0;
             let lat_cpr = get_bits(me, 22, 17);
             let lon_cpr = get_bits(me, 39, 17);
-            if movement == 0 {
-                push_invalid_field(fields, "Movement code", "unavailable");
+            fields.push(if movement == 0 {
+                DecodedField::new("MOV", 7, movement.to_string())
+                    .with_meaning("unavailable")
+                    .mark_invalid()
             } else {
-                push_field(fields, "Movement code", movement.to_string());
-            }
-            if track_valid {
-                push_field(
-                    fields,
-                    "Ground track",
-                    format!("{:.1} deg", f64::from(track_raw) * 360.0 / 128.0),
-                );
+                DecodedField::new("MOV", 7, movement.to_string())
+            });
+            fields.push(
+                DecodedField::new("S", 1, track_status.to_string()).with_meaning(
+                    if track_status != 0 {
+                        "track valid"
+                    } else {
+                        "track invalid"
+                    },
+                ),
+            );
+            fields.push(if track_status != 0 {
+                DecodedField::new("TRK", 7, track_raw.to_string())
+                    .with_meaning(format!("{:.1} deg", f64::from(track_raw) * 360.0 / 128.0))
             } else {
-                push_invalid_field(fields, "Ground track", "unavailable");
-            }
-            push_field(fields, "CPR format", if odd { "odd" } else { "even" });
-            push_field(fields, "CPR latitude", lat_cpr.to_string());
-            push_field(fields, "CPR longitude", lon_cpr.to_string());
-            push_field(fields, "UTC sync", time_sync.to_string());
+                DecodedField::new("TRK", 7, track_raw.to_string())
+                    .with_meaning("unavailable")
+                    .mark_invalid()
+            });
+            fields.push(DecodedField::new("T", 1, time_sync.to_string()).with_meaning("UTC sync"));
+            fields.push(cpr_format_field(odd));
+            fields.push(DecodedField::new("LAT-CPR", 17, lat_cpr.to_string()));
+            fields.push(DecodedField::new("LON-CPR", 17, lon_cpr.to_string()));
             (
+                fields,
                 format!(
                     "Surface position, CPR {}, movement code {movement}",
                     if odd { "odd" } else { "even" }
@@ -318,18 +665,21 @@ fn decode_extended_squitter(
             } else {
                 format!("GNSS {}", decode_altitude_code(altitude_code))
             };
-            push_field(fields, "Surveillance status", status.to_string());
-            push_field(fields, "NIC supplement B", nic_supplement.to_string());
-            if tc <= 18 {
-                push_field(fields, "Barometric altitude", altitude.clone());
-            } else {
-                push_field(fields, "GNSS altitude", altitude.clone());
-            }
-            push_field(fields, "CPR format", if odd { "odd" } else { "even" });
-            push_field(fields, "CPR latitude", lat_cpr.to_string());
-            push_field(fields, "CPR longitude", lon_cpr.to_string());
-            push_field(fields, "UTC sync", time_sync.to_string());
+            fields.push(
+                DecodedField::new("SS", 2, status.to_string())
+                    .with_meaning(surveillance_status_name(status)),
+            );
+            fields.push(DecodedField::new("NICb", 1, nic_supplement.to_string()));
+            fields.push(
+                DecodedField::new("ALT", 12, format!("0x{altitude_code:03X}"))
+                    .with_meaning(altitude.clone()),
+            );
+            fields.push(DecodedField::new("T", 1, time_sync.to_string()).with_meaning("UTC sync"));
+            fields.push(cpr_format_field(odd));
+            fields.push(DecodedField::new("LAT-CPR", 17, lat_cpr.to_string()));
+            fields.push(DecodedField::new("LON-CPR", 17, lon_cpr.to_string()));
             (
+                fields,
                 format!(
                     "Airborne position, {altitude}, CPR {}",
                     if odd { "odd" } else { "even" }
@@ -337,135 +687,31 @@ fn decode_extended_squitter(
                 MessageKind::AirbornePosition,
             )
         }
-        19 => (decode_velocity(me, fields), MessageKind::AirborneVelocity),
+        19 => {
+            let summary = decode_velocity_subtype(me, &mut fields);
+            (fields, summary, MessageKind::AirborneVelocity)
+        }
         23..=31 => {
             let subtype = get_bits(me, 5, 3);
-            push_field(fields, "Subtype", subtype.to_string());
+            fields.push(DecodedField::new("ST", 3, subtype.to_string()));
+            fields.push(DecodedField::new(
+                "Payload",
+                48,
+                hex_bits(bit_slice(me, 8, 56)),
+            ));
             (
+                fields,
                 format!("{}, subtype {subtype}", type_code_name(tc)),
                 MessageKind::Other,
             )
         }
-        _ => (format!("Type code {tc}"), MessageKind::Other),
-    }
-}
-
-fn decode_velocity(me: &[u8], fields: &mut Vec<DecodedField>) -> String {
-    let subtype = get_bits(me, 5, 3);
-    let intent_change = bit(me, 8);
-    let ifr_capability = bit(me, 9);
-    let nac_v = get_bits(me, 10, 3);
-    push_field(fields, "Subtype", subtype.to_string());
-    push_field(fields, "Intent change", intent_change.to_string());
-    push_field(fields, "IFR capability", ifr_capability.to_string());
-    push_field(fields, "NACv", nac_v.to_string());
-
-    let vertical_rate_source = if bit(me, 35) != 0 {
-        "GNSS"
-    } else {
-        "barometric"
-    };
-    let vertical_rate_raw = get_bits(me, 37, 9);
-    let vertical_rate = if vertical_rate_raw > 0 {
-        let magnitude = (vertical_rate_raw as i32 - 1) * 64;
-        let signed = if bit(me, 36) != 0 {
-            -magnitude
-        } else {
-            magnitude
-        };
-        let text = format!("{signed:+} ft/min ({vertical_rate_source})");
-        push_field(fields, "Vertical rate", text.clone());
-        text
-    } else {
-        push_invalid_field(fields, "Vertical rate", "unavailable");
-        "unavailable".to_string()
-    };
-
-    let difference_raw = get_bits(me, 49, 7);
-    if difference_raw > 0 {
-        let magnitude = (difference_raw as i32 - 1) * 25;
-        let signed = if bit(me, 48) != 0 {
-            -magnitude
-        } else {
-            magnitude
-        };
-        push_field(fields, "GNSS-baro difference", format!("{signed:+} ft"));
-    }
-
-    match subtype {
-        1 | 2 => {
-            let supersonic = subtype == 2;
-            let ew_raw = get_bits(me, 14, 10);
-            let ns_raw = get_bits(me, 25, 10);
-            let scale = if supersonic { 4.0 } else { 1.0 };
-            let ew = if ew_raw > 0 {
-                (ew_raw as f64 - 1.0) * scale * if bit(me, 13) != 0 { -1.0 } else { 1.0 }
-            } else {
-                f64::NAN
-            };
-            let ns = if ns_raw > 0 {
-                (ns_raw as f64 - 1.0) * scale * if bit(me, 24) != 0 { -1.0 } else { 1.0 }
-            } else {
-                f64::NAN
-            };
-            if ew.is_finite() && ns.is_finite() {
-                let speed = (ew * ew + ns * ns).sqrt();
-                let track = ew.atan2(ns).to_degrees().rem_euclid(360.0);
-                push_field(fields, "Ground speed", format!("{speed:.1} kt"));
-                push_field(fields, "Track", format!("{track:.1} deg"));
-                format!(
-                    "Airborne velocity, {speed:.1} kt, track {track:.1} deg, vertical {vertical_rate}"
-                )
-            } else {
-                push_invalid_field(fields, "Ground speed", "unavailable");
-                format!("Airborne velocity, speed unavailable, vertical {vertical_rate}")
-            }
-        }
-        3 | 4 => {
-            let supersonic = subtype == 4;
-            let heading_valid = bit(me, 13) != 0;
-            let heading_raw = get_bits(me, 14, 10);
-            let airspeed_type = if bit(me, 24) != 0 { "TAS" } else { "IAS" };
-            let airspeed_raw = get_bits(me, 25, 10);
-            let heading = if heading_valid {
-                Some(f64::from(heading_raw) * 360.0 / 1024.0)
-            } else {
-                None
-            };
-            let airspeed = if airspeed_raw > 0 {
-                Some((airspeed_raw as f64 - 1.0) * if supersonic { 4.0 } else { 1.0 })
-            } else {
-                None
-            };
-            if let Some(value) = heading {
-                push_field(fields, "Heading", format!("{value:.1} deg"));
-            } else {
-                push_invalid_field(fields, "Heading", "unavailable");
-            }
-            if let Some(value) = airspeed {
-                push_field(
-                    fields,
-                    "Airspeed",
-                    format!("{value:.1} kt ({airspeed_type})"),
-                );
-            } else {
-                push_invalid_field(fields, "Airspeed", format!("{airspeed_type} unavailable"));
-            }
-            format!(
-                "Airborne velocity, airspeed {}, heading {}, vertical {vertical_rate}",
-                airspeed.map_or_else(
-                    || "unavailable".to_string(),
-                    |value| format!("{value:.1} kt ({airspeed_type})"),
-                ),
-                heading.map_or_else(
-                    || "unavailable".to_string(),
-                    |value| format!("{value:.1} deg")
-                )
-            )
-        }
         _ => {
-            push_invalid_field(fields, "Velocity payload", "reserved subtype");
-            format!("Airborne velocity, reserved subtype {subtype}")
+            fields.push(DecodedField::new(
+                "Payload",
+                51,
+                hex_bits(bit_slice(me, 5, 56)),
+            ));
+            (fields, format!("Type code {tc}"), MessageKind::Other)
         }
     }
 }
@@ -500,48 +746,44 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
         _ => CrcStatus::Unverified,
     };
 
-    let mut fields = Vec::new();
-    push_field(
-        &mut fields,
-        "Downlink format",
-        format!("{df} ({})", df_name(df)),
-    );
-    push_field(
-        &mut fields,
-        "Length",
-        format!(
-            "{bit_len} bits ({})",
-            if bit_len == 56 { "short" } else { "long" }
-        ),
-    );
-    fields.push(DecodedField {
-        label: "Parity/CRC",
-        value: format!(
-            "0x{parity:06X} (remainder 0x{remainder:06X}, {})",
-            crc_status.label()
-        ),
-        invalid: crc_status == CrcStatus::Invalid,
-    });
-
+    let mut children = vec![DecodedField::new("DF", 5, df.to_string()).with_meaning(df_name(df))];
     let mut icao = None;
     let (summary, kind) = match df {
         17 | 18 => {
-            if df == 17 || matches!(get_bits(bits, 5, 3), 0 | 6) {
-                icao = Some(get_bits(bits, 8, 24));
+            let ca_or_cf = get_bits(bits, 5, 3) as u8;
+            if df == 17 {
+                children.push(
+                    DecodedField::new("CA", 3, ca_or_cf.to_string())
+                        .with_meaning(capability_name(ca_or_cf)),
+                );
+            } else {
+                children.push(
+                    DecodedField::new("CF", 3, ca_or_cf.to_string())
+                        .with_meaning(cf_name(ca_or_cf)),
+                );
             }
-            decode_extended_squitter(bits, df, &mut fields)
+            let address = get_bits(bits, 8, 24);
+            children.push(DecodedField::new("AA", 24, format!("0x{address:06X}")));
+            if df == 17 || matches!(ca_or_cf, 0 | 6) {
+                icao = Some(address);
+            }
+            let me_bits = bit_slice(frame, 32, 88);
+            let (me_fields, summary, kind) = decode_me(me_bits);
+            children.push(DecodedField::new("ME", 56, hex_bits(me_bits)).with_children(me_fields));
+            children.push(parity_field("PI", parity, crc_status, remainder));
+            (summary, kind)
         }
         11 => {
             if bit_len >= 32 {
+                let ca = get_bits(bits, 5, 3) as u8;
                 let address = get_bits(bits, 8, 24);
                 icao = Some(address);
-                push_field(
-                    &mut fields,
-                    "Capability (CA)",
-                    get_bits(bits, 5, 3).to_string(),
+                children.push(
+                    DecodedField::new("CA", 3, ca.to_string()).with_meaning(capability_name(ca)),
                 );
-                push_field(&mut fields, "ICAO address", format!("{address:06X}"));
+                children.push(DecodedField::new("AA", 24, format!("0x{address:06X}")));
             }
+            children.push(parity_field("PI", parity, crc_status, remainder));
             ("All-call reply".to_string(), MessageKind::Other)
         }
         4 | 5 | 20 | 21 => {
@@ -549,40 +791,76 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
             let dr = get_bits(bits, 8, 5);
             let um = get_bits(bits, 13, 6);
             let ac_or_id = get_bits(bits, 19, 13);
-            push_field(&mut fields, "Flight status (FS)", fs.to_string());
-            push_field(&mut fields, "Downlink request (DR)", dr.to_string());
-            push_field(&mut fields, "Utility message (UM)", um.to_string());
+            children.push(
+                DecodedField::new("FS", 3, fs.to_string()).with_meaning(flight_status_name(fs)),
+            );
+            children.push(DecodedField::new("DR", 5, dr.to_string()));
+            children.push(DecodedField::new("UM", 6, um.to_string()));
             if df == 4 || df == 20 {
-                push_field(
-                    &mut fields,
-                    "Altitude code (AC)",
-                    format!("0x{ac_or_id:04X}"),
+                children.push(
+                    DecodedField::new("AC", 13, format!("0x{ac_or_id:04X}"))
+                        .with_meaning(decode_altitude_code(ac_or_id)),
                 );
             } else {
-                push_field(
-                    &mut fields,
-                    "Identity code (ID)",
-                    format!("0x{ac_or_id:04X}"),
-                );
+                children.push(DecodedField::new("ID", 13, format!("0x{ac_or_id:04X}")));
             }
             if df == 20 || df == 21 {
-                let mb_end = 88.min(bits.len());
-                if bits.len() >= 32 && mb_end > 32 {
-                    push_field(
-                        &mut fields,
-                        "Comm-B payload",
-                        bits_to_hex(&bits[32..mb_end]),
-                    );
-                }
+                children.push(DecodedField::new(
+                    "MB",
+                    56,
+                    hex_bits(bit_slice(frame, 32, 88)),
+                ));
             }
+            children.push(parity_field("AP", parity, crc_status, remainder));
             (
                 format!("{}, unverified address parity", df_name(df)),
                 MessageKind::Other,
             )
         }
-        _ => (df_name(df).to_string(), MessageKind::Other),
+        0 | 16 => {
+            let vs = bit(bits, 5);
+            let cc = bit(bits, 6);
+            let sl = get_bits(bits, 7, 3);
+            let ri = get_bits(bits, 10, 4);
+            let spare = get_bits(bits, 14, 5);
+            let ac = get_bits(bits, 19, 13);
+            children.push(
+                DecodedField::new("VS", 1, vs.to_string()).with_meaning(if vs != 0 {
+                    "on ground"
+                } else {
+                    "airborne"
+                }),
+            );
+            children.push(DecodedField::new("CC", 1, cc.to_string()));
+            children.push(DecodedField::new("SL", 3, sl.to_string()));
+            children.push(DecodedField::new("RI", 4, ri.to_string()));
+            children.push(DecodedField::new("Reserved", 5, spare.to_string()));
+            children.push(
+                DecodedField::new("AC", 13, format!("0x{ac:04X}"))
+                    .with_meaning(decode_altitude_code(ac)),
+            );
+            if df == 16 {
+                children.push(DecodedField::new(
+                    "MV",
+                    56,
+                    hex_bits(bit_slice(frame, 32, 88)),
+                ));
+            }
+            children.push(parity_field("AP", parity, crc_status, remainder));
+            (df_name(df).to_string(), MessageKind::Other)
+        }
+        _ => {
+            children.push(parity_field(
+                parity_label(df),
+                parity,
+                crc_status,
+                remainder,
+            ));
+            (df_name(df).to_string(), MessageKind::Other)
+        }
     };
 
+    let report = DecodedField::new("Report", frame.len(), hex_bits(frame)).with_children(children);
     DecodedPacket {
         df,
         df_name: df_name(df),
@@ -593,7 +871,7 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
         icao,
         kind,
         summary,
-        fields,
+        report,
     }
 }
 
@@ -612,12 +890,30 @@ mod tests {
         bits
     }
 
-    fn field<'a>(decoded: &'a DecodedPacket, label: &str) -> Option<&'a str> {
-        decoded
-            .fields
+    fn find_field<'a>(field: &'a DecodedField, label: &str) -> Option<&'a DecodedField> {
+        if field.label == label {
+            return Some(field);
+        }
+        field
+            .children
             .iter()
-            .find(|field| field.label == label)
-            .map(|field| field.value.as_str())
+            .find_map(|child| find_field(child, label))
+    }
+
+    fn field<'a>(decoded: &'a DecodedPacket, label: &str) -> Option<&'a DecodedField> {
+        find_field(&decoded.report, label)
+    }
+
+    fn value<'a>(decoded: &'a DecodedPacket, label: &str) -> Option<&'a str> {
+        field(decoded, label).map(|field| field.value.as_str())
+    }
+
+    fn meaning<'a>(decoded: &'a DecodedPacket, label: &str) -> Option<&'a str> {
+        field(decoded, label).and_then(|field| field.meaning.as_deref())
+    }
+
+    fn all_fields_valid(field: &DecodedField) -> bool {
+        !field.invalid && field.children.iter().all(all_fields_valid)
     }
 
     #[test]
@@ -629,11 +925,22 @@ mod tests {
         assert_eq!(decoded.crc_status, CrcStatus::Valid);
         assert_eq!(decoded.icao, Some(0x40621D));
         assert_eq!(decoded.kind, MessageKind::AirbornePosition);
+        assert_eq!(decoded.report.label, "Report");
+        assert_eq!(decoded.report.bits, 112);
+        assert_eq!(value(&decoded, "DF"), Some("17"));
+        assert_eq!(meaning(&decoded, "DF"), Some("Extended squitter"));
+        assert_eq!(value(&decoded, "CA"), Some("5"));
+        assert_eq!(meaning(&decoded, "CA"), Some("Level 2+, airborne"));
+        assert_eq!(value(&decoded, "AA"), Some("0x40621D"));
+        assert_eq!(value(&decoded, "ME"), Some("0x58C382D690C8AC"));
+        assert_eq!(value(&decoded, "TC"), Some("11"));
         assert_eq!(
-            field(&decoded, "Type code"),
-            Some("11 (Airborne position (barometric))")
+            meaning(&decoded, "TC"),
+            Some("Airborne position, barometric altitude, acc <75 m")
         );
-        assert_eq!(field(&decoded, "Barometric altitude"), Some("38000 ft"));
+        assert_eq!(meaning(&decoded, "ALT"), Some("38000 ft"));
+        assert_eq!(value(&decoded, "PI"), Some("0x2863A7"));
+        assert_eq!(meaning(&decoded, "PI"), Some("valid"));
         assert!(decoded.summary.contains("38000 ft"));
     }
 
@@ -645,9 +952,11 @@ mod tests {
         assert_eq!(decoded.crc_status, CrcStatus::Valid);
         assert_eq!(decoded.icao, Some(0x4840D6));
         assert_eq!(decoded.kind, MessageKind::Identification);
-        assert_eq!(field(&decoded, "Callsign"), Some("KLM1023"));
+        assert_eq!(value(&decoded, "TC"), Some("4"));
+        assert_eq!(meaning(&decoded, "TC"), Some("Aircraft identification"));
+        assert_eq!(meaning(&decoded, "Callsign"), Some("KLM1023"));
         assert_eq!(decoded.summary, "Aircraft identification, KLM1023");
-        assert!(decoded.fields.iter().all(|field| !field.invalid));
+        assert!(all_fields_valid(&decoded.report));
     }
 
     #[test]
@@ -656,7 +965,8 @@ mod tests {
         let decoded = decode_adsb(&bits);
         assert_eq!(decoded.crc_status, CrcStatus::Valid);
         assert_eq!(decoded.kind, MessageKind::AirborneVelocity);
-        assert_eq!(field(&decoded, "Subtype"), Some("1"));
+        assert_eq!(value(&decoded, "ST"), Some("1"));
+        assert_eq!(meaning(&decoded, "ST"), Some("Ground speed, subsonic"));
         assert!(field(&decoded, "Ground speed").is_some());
         assert!(field(&decoded, "Track").is_some());
         assert!(decoded.summary.contains("Airborne velocity"));
@@ -665,9 +975,10 @@ mod tests {
         let decoded = decode_adsb(&bits);
         assert_eq!(decoded.crc_status, CrcStatus::Valid);
         assert_eq!(decoded.kind, MessageKind::AirborneVelocity);
-        assert_eq!(field(&decoded, "Subtype"), Some("3"));
-        assert!(field(&decoded, "Airspeed").is_some());
-        assert!(field(&decoded, "Heading").is_some());
+        assert_eq!(value(&decoded, "ST"), Some("3"));
+        assert_eq!(meaning(&decoded, "ST"), Some("Airspeed, subsonic"));
+        assert!(field(&decoded, "AS").is_some());
+        assert!(field(&decoded, "HDG").is_some());
     }
 
     #[test]
@@ -676,12 +987,9 @@ mod tests {
         bits[20] ^= 1;
         let decoded = decode_adsb(&bits);
         assert_eq!(decoded.crc_status, CrcStatus::Invalid);
-        let crc = decoded
-            .fields
-            .iter()
-            .find(|field| field.label == "Parity/CRC")
-            .unwrap();
+        let crc = field(&decoded, "PI").unwrap();
         assert!(crc.invalid);
+        assert!(crc.meaning.as_deref().unwrap().starts_with("invalid"));
     }
 
     #[test]
@@ -706,6 +1014,7 @@ mod tests {
         assert_eq!(decoded.bit_len, 56);
         assert_eq!(decoded.crc_status, CrcStatus::Valid);
         assert_eq!(decoded.icao, Some(address));
-        assert_eq!(field(&decoded, "ICAO address"), Some("ABC123"));
+        assert_eq!(decoded.report.bits, 56);
+        assert_eq!(value(&decoded, "AA"), Some("0xABC123"));
     }
 }

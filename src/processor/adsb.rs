@@ -1312,6 +1312,33 @@ impl Default for AdsbUi {
 }
 
 #[cfg(feature = "ui")]
+fn draw_decoded_field(ui: &mut egui::Ui, field: &adsb_decode::DecodedField, depth: usize) {
+    let mut line = ">".repeat(depth);
+    if depth > 0 {
+        line.push(' ');
+    }
+    line.push_str(field.label);
+    if field.bits > 0 {
+        line.push_str(&format!(" ({}b)", field.bits));
+    }
+    line.push_str(" = ");
+    line.push_str(&field.value);
+    if let Some(meaning) = &field.meaning {
+        line.push_str(": ");
+        line.push_str(meaning);
+    }
+    let color = if field.invalid {
+        ui.visuals().error_fg_color
+    } else {
+        ui.visuals().text_color()
+    };
+    ui.colored_label(color, line);
+    for child in &field.children {
+        draw_decoded_field(ui, child, depth + 1);
+    }
+}
+
+#[cfg(feature = "ui")]
 fn packet_title(packet: &AdsbPacket) -> String {
     let mut label = format!("{} | #{}", packet.clip_name, packet.packet_id);
     if let Some(icao) = packet.decoded.icao {
@@ -1498,14 +1525,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
             ui.label(egui::RichText::new(packet_title(packet)).strong());
-            for field in &packet.decoded.fields {
-                let color = if field.invalid {
-                    ui.visuals().error_fg_color
-                } else {
-                    ui.visuals().text_color()
-                };
-                ui.colored_label(color, format!("{}: {}", field.label, field.value));
-            }
+            draw_decoded_field(ui, &packet.decoded.report, 0);
             ui.separator();
             let strength_db = if packet.strength > 0.0 {
                 format!("{:.1} dB", 20.0 * packet.strength.log10())
@@ -1770,7 +1790,7 @@ mod tests {
                 icao: None,
                 kind: MessageKind::Other,
                 summary: String::new(),
-                fields: Vec::new(),
+                report: adsb_decode::DecodedField::new("Report", 0, ""),
             },
             samples: Box::new([]),
             bits: (0..ADSB_DATA_BITS).map(|i| u8::from(i % 2 == 0)).collect(),
