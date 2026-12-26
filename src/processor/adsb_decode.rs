@@ -6,6 +6,11 @@
 //! and decodes common ADS-B extended-squitter payloads into human-readable
 //! semantic information.
 
+#[cfg(feature = "ui")]
+const DEGREE: &str = crate::ui_glyphs::DEGREE;
+#[cfg(not(feature = "ui"))]
+const DEGREE: &str = "\u{00B0}";
+
 /// Result of checking a frame's 24-bit parity field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CrcStatus {
@@ -504,17 +509,10 @@ fn decode_velocity_subtype(me: &[u8], fields: &mut Vec<DecodedField>) -> String 
             if let (Some(ew), Some(ns)) = (ew, ns) {
                 let speed = (ew * ew + ns * ns).sqrt();
                 let track = ew.atan2(ns).to_degrees().rem_euclid(360.0);
-                fields.push(DecodedField::new(
-                    "Ground speed",
-                    0,
-                    format!("{speed:.1} kt"),
-                ));
-                fields.push(DecodedField::new("Track", 0, format!("{track:.1} deg")));
                 format!(
-                    "Airborne velocity, {speed:.1} kt, track {track:.1} deg, vertical {vertical_rate}"
+                    "Airborne velocity, {speed:.1} kt, track {track:.1}{DEGREE}, vertical {vertical_rate}"
                 )
             } else {
-                fields.push(DecodedField::new("Ground speed", 0, "unavailable").mark_invalid());
                 format!("Airborne velocity, speed unavailable, vertical {vertical_rate}")
             }
         }
@@ -539,7 +537,7 @@ fn decode_velocity_subtype(me: &[u8], fields: &mut Vec<DecodedField>) -> String 
             );
             fields.push(match heading {
                 Some(value) => DecodedField::new("HDG", 10, heading_raw.to_string())
-                    .with_meaning(format!("{value:.1} deg")),
+                    .with_meaning(format!("{value:.1}{DEGREE}")),
                 None => DecodedField::new("HDG", 10, heading_raw.to_string())
                     .with_meaning("unavailable")
                     .mark_invalid(),
@@ -564,7 +562,7 @@ fn decode_velocity_subtype(me: &[u8], fields: &mut Vec<DecodedField>) -> String 
                 ),
                 heading.map_or_else(
                     || "unavailable".to_string(),
-                    |value| format!("{value:.1} deg"),
+                    |value| format!("{value:.1}{DEGREE}"),
                 )
             )
         }
@@ -632,8 +630,10 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                 ),
             );
             fields.push(if track_status != 0 {
-                DecodedField::new("TRK", 7, track_raw.to_string())
-                    .with_meaning(format!("{:.1} deg", f64::from(track_raw) * 360.0 / 128.0))
+                DecodedField::new("TRK", 7, track_raw.to_string()).with_meaning(format!(
+                    "{:.1}{DEGREE}",
+                    f64::from(track_raw) * 360.0 / 128.0
+                ))
             } else {
                 DecodedField::new("TRK", 7, track_raw.to_string())
                     .with_meaning("unavailable")
@@ -967,9 +967,10 @@ mod tests {
         assert_eq!(decoded.kind, MessageKind::AirborneVelocity);
         assert_eq!(value(&decoded, "ST"), Some("1"));
         assert_eq!(meaning(&decoded, "ST"), Some("Ground speed, subsonic"));
-        assert!(field(&decoded, "Ground speed").is_some());
-        assert!(field(&decoded, "Track").is_some());
+        assert!(field(&decoded, "Ground speed").is_none());
+        assert!(field(&decoded, "Track").is_none());
         assert!(decoded.summary.contains("Airborne velocity"));
+        assert!(decoded.summary.contains(DEGREE));
 
         let bits = bits_from_hex("8DA05F219B06B6AF189400CBC33F");
         let decoded = decode_adsb(&bits);

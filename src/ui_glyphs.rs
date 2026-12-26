@@ -31,6 +31,7 @@ define_glyphs! {
     TAU => "τ",
     TAU_UP => "τ⬆",
     TAU_DOWN => "τ⬇",
+    DEGREE => "°",
 }
 
 #[cfg(test)]

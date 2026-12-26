@@ -1387,8 +1387,10 @@ fn draw_decoded_table(
     for (row, (bits_galley, name_galley)) in rows.iter().zip(label_galleys) {
         let (description_color, value_color) = if row.invalid {
             (error_color, error_color)
-        } else {
+        } else if row.description.is_some() {
             (DECODED_TABLE_BRIGHT_WHITE, DECODED_TABLE_DIM_WHITE)
+        } else {
+            (DECODED_TABLE_BRIGHT_WHITE, DECODED_TABLE_BRIGHT_WHITE)
         };
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = wrap_width;
@@ -1474,27 +1476,25 @@ fn draw_decoded_table(
 fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField) {
     let mut rows = Vec::new();
     for child in &report.children {
-        let (value, description) = if child.children.is_empty() {
-            (child.value.clone(), child.meaning.clone())
-        } else {
-            (String::new(), None)
-        };
+        if !child.children.is_empty() {
+            for descendant in &child.children {
+                rows.push(DecodedTableRow {
+                    name: decoded_field_name(descendant, child.label),
+                    bits: descendant.bits,
+                    value: descendant.value.clone(),
+                    description: descendant.meaning.clone(),
+                    invalid: descendant.invalid,
+                });
+            }
+            continue;
+        }
         rows.push(DecodedTableRow {
             name: decoded_field_name(child, ""),
             bits: child.bits,
-            value,
-            description,
+            value: child.value.clone(),
+            description: child.meaning.clone(),
             invalid: child.invalid,
         });
-        for descendant in &child.children {
-            rows.push(DecodedTableRow {
-                name: decoded_field_name(descendant, child.label),
-                bits: descendant.bits,
-                value: descendant.value.clone(),
-                description: descendant.meaning.clone(),
-                invalid: descendant.invalid,
-            });
-        }
     }
     if rows.is_empty() {
         return;
