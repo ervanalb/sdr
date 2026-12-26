@@ -1457,6 +1457,15 @@ fn packet_title(packet: &AdsbPacket) -> String {
 }
 
 #[cfg(feature = "ui")]
+fn crc_status_color(ui: &egui::Ui, status: CrcStatus) -> egui::Color32 {
+    match status {
+        CrcStatus::Valid => ui.visuals().text_color(),
+        CrcStatus::Invalid => ui.visuals().error_fg_color,
+        CrcStatus::Unverified => egui::Color32::from_rgb(190, 160, 40),
+    }
+}
+
+#[cfg(feature = "ui")]
 impl AdsbUi {
     fn packet_visible(&self, packet: &AdsbPacket) -> bool {
         (self.show_bad_crc || packet.decoded.crc_status != CrcStatus::Invalid)
@@ -1614,7 +1623,8 @@ impl crate::processor::ProcessorUi for AdsbUi {
                     }
                     visible_packets += 1;
                     let is_current = self.selected == Some(packet_id);
-                    let label = packet_title(packet);
+                    let color = crc_status_color(ui, packet.decoded.crc_status);
+                    let label = egui::RichText::new(packet_title(packet)).color(color);
                     if ui
                         .add(egui::Button::new(label).selected(is_current))
                         .clicked()
@@ -1629,7 +1639,12 @@ impl crate::processor::ProcessorUi for AdsbUi {
 
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
-            ui.label(egui::RichText::new(packet_title(packet)).strong());
+            let title_color = crc_status_color(ui, packet.decoded.crc_status);
+            ui.label(
+                egui::RichText::new(packet_title(packet))
+                    .strong()
+                    .color(title_color),
+            );
             draw_decoded_report(ui, &packet.decoded.report);
             ui.separator();
             let strength_db = if packet.strength > 0.0 {
