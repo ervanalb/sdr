@@ -1312,28 +1312,20 @@ impl Default for AdsbUi {
 }
 
 #[cfg(feature = "ui")]
-fn decoded_field_cells(field: &adsb_decode::DecodedField, prefix: &str) -> (String, String) {
-    let name = if prefix.is_empty() {
+fn decoded_field_name(field: &adsb_decode::DecodedField, prefix: &str) -> String {
+    if prefix.is_empty() {
         field.label.to_string()
     } else {
         format!("{prefix}:{}", field.label)
-    };
-    let label = if field.bits > 0 {
-        format!("{name} ({}b)", field.bits)
-    } else {
-        name
-    };
-    let value = match &field.meaning {
-        Some(meaning) => format!("{}: {}", field.value, meaning),
-        None => field.value.clone(),
-    };
-    (label, value)
+    }
 }
 
 #[cfg(feature = "ui")]
 struct DecodedTableRow {
-    label: String,
+    name: String,
+    bits: usize,
     value: String,
+    description: Option<String>,
     invalid: bool,
 }
 
@@ -1341,15 +1333,12 @@ struct DecodedTableRow {
 const DECODED_TABLE_PAD_X: f32 = 4.0;
 #[cfg(feature = "ui")]
 const DECODED_TABLE_PAD_Y: f32 = 2.0;
-
 #[cfg(feature = "ui")]
-fn row_color(ui: &egui::Ui, invalid: bool) -> egui::Color32 {
-    if invalid {
-        ui.visuals().error_fg_color
-    } else {
-        ui.visuals().text_color()
-    }
-}
+const DECODED_TABLE_BITS_GAP: f32 = 3.0;
+#[cfg(feature = "ui")]
+const DECODED_TABLE_BRIGHT_WHITE: egui::Color32 = egui::Color32::WHITE;
+#[cfg(feature = "ui")]
+const DECODED_TABLE_DIM_WHITE: egui::Color32 = egui::Color32::from_gray(170);
 
 #[cfg(feature = "ui")]
 fn draw_decoded_table(
@@ -1363,14 +1352,31 @@ fn draw_decoded_table(
     let font_id = egui::TextStyle::Body.resolve(ui.style());
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let min_row_height = ui.spacing().interact_size.y;
+    let error_color = ui.visuals().error_fg_color;
 
     let mut label_galleys = Vec::with_capacity(rows.len());
     let mut max_label_width = 0.0_f32;
     for row in rows {
-        let galley =
-            painter.layout_no_wrap(row.label.clone(), font_id.clone(), egui::Color32::WHITE);
-        max_label_width = max_label_width.max(galley.size().x);
-        label_galleys.push(galley);
+        let bits_galley = (row.bits > 0).then(|| {
+            painter.layout_no_wrap(
+                format!("({}b)", row.bits),
+                font_id.clone(),
+                DECODED_TABLE_DIM_WHITE,
+            )
+        });
+        let name_galley = painter.layout_no_wrap(
+            row.name.clone(),
+            font_id.clone(),
+            DECODED_TABLE_BRIGHT_WHITE,
+        );
+        let bits_width = bits_galley.as_ref().map_or(0.0, |galley| galley.size().x);
+        let gap = if bits_galley.is_some() {
+            DECODED_TABLE_BITS_GAP
+        } else {
+            0.0
+        };
+        max_label_width = max_label_width.max(bits_width + gap + name_galley.size().x);
+        label_galleys.push((bits_galley, name_galley));
     }
     let label_col_width = (max_label_width + 2.0 * DECODED_TABLE_PAD_X).min(width);
     let value_col_width = (width - label_col_width).max(0.0);
@@ -1378,24 +1384,79 @@ fn draw_decoded_table(
     let wrap_width = (value_col_width - 2.0 * DECODED_TABLE_PAD_X).max(1.0);
 
     let mut row_top = top;
-    for (row, label_galley) in rows.iter().zip(label_galleys) {
-        let value_color = row_color(ui, row.invalid);
-        let value_galley =
-            painter.layout(row.value.clone(), font_id.clone(), value_color, wrap_width);
-        let label_size = label_galley.size();
-        let value_size = value_galley.size();
-        let label_pos = egui::pos2(
-            left + label_col_width - DECODED_TABLE_PAD_X - label_size.x,
-            row_top + DECODED_TABLE_PAD_Y,
-        );
-        painter.galley(label_pos, label_galley, egui::Color32::WHITE);
-        let value_pos = egui::pos2(
-            value_left + DECODED_TABLE_PAD_X,
-            row_top + DECODED_TABLE_PAD_Y,
-        );
-        painter.galley(value_pos, value_galley, value_color);
+    for (row, (bits_galley, name_galley)) in rows.iter().zip(label_galleys) {
+        let (description_color, value_color) = if row.invalid {
+            (error_color, error_color)
+        } else {
+            (DECODED_TABLE_BRIGHT_WHITE, DECODED_TABLE_DIM_WHITE)
+        };
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        let has_value = row.description.is_some() || !row.value.is_empty();
+        if has_value {
+            if let Some(description) = &row.description {
+                job.append(
+                    description,
+                    0.0,
+                    egui::text::TextFormat::simple(font_id.clone(), description_color),
+                );
+                if !row.value.is_empty() {
+                    job.append(
+                        &format!(" ({})", row.value),
+                        0.0,
+                        egui::text::TextFormat::simple(font_id.clone(), value_color),
+                    );
+                }
+            } else {
+                job.append(
+                    &row.value,
+                    0.0,
+                    egui::text::TextFormat::simple(font_id.clone(), value_color),
+                );
+            }
+        }
+        let value_galley = has_value.then(|| painter.layout_job(job));
 
-        let left_bottom = row_top + label_size.y + 2.0 * DECODED_TABLE_PAD_Y;
+        let bits_size = bits_galley
+            .as_ref()
+            .map_or(egui::Vec2::ZERO, |galley| galley.size());
+        let gap = if bits_galley.is_some() {
+            DECODED_TABLE_BITS_GAP
+        } else {
+            0.0
+        };
+        let name_size = name_galley.size();
+        let label_width = bits_size.x + gap + name_size.x;
+        let label_x = left + label_col_width - DECODED_TABLE_PAD_X - label_width;
+        let label_y = row_top + DECODED_TABLE_PAD_Y;
+        if let Some(bits_galley) = bits_galley {
+            painter.galley(
+                egui::pos2(label_x, label_y),
+                bits_galley,
+                DECODED_TABLE_DIM_WHITE,
+            );
+        }
+        painter.galley(
+            egui::pos2(label_x + bits_size.x + gap, label_y),
+            name_galley,
+            DECODED_TABLE_BRIGHT_WHITE,
+        );
+
+        let value_size = value_galley
+            .as_ref()
+            .map_or(egui::Vec2::ZERO, |galley| galley.size());
+        if let Some(value_galley) = value_galley {
+            painter.galley(
+                egui::pos2(
+                    value_left + DECODED_TABLE_PAD_X,
+                    row_top + DECODED_TABLE_PAD_Y,
+                ),
+                value_galley,
+                DECODED_TABLE_BRIGHT_WHITE,
+            );
+        }
+
+        let left_bottom = row_top + bits_size.y.max(name_size.y) + 2.0 * DECODED_TABLE_PAD_Y;
         let right_bottom = row_top + value_size.y + 2.0 * DECODED_TABLE_PAD_Y;
         let row_bottom = left_bottom.max(right_bottom).max(row_top + min_row_height);
         let row_rect = egui::Rect::from_min_max(
@@ -1413,21 +1474,24 @@ fn draw_decoded_table(
 fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField) {
     let mut rows = Vec::new();
     for child in &report.children {
-        let (label, value) = decoded_field_cells(child, "");
+        let (value, description) = if child.children.is_empty() {
+            (child.value.clone(), child.meaning.clone())
+        } else {
+            (String::new(), None)
+        };
         rows.push(DecodedTableRow {
-            label,
-            value: if child.children.is_empty() {
-                value
-            } else {
-                String::new()
-            },
+            name: decoded_field_name(child, ""),
+            bits: child.bits,
+            value,
+            description,
             invalid: child.invalid,
         });
         for descendant in &child.children {
-            let (label, value) = decoded_field_cells(descendant, child.label);
             rows.push(DecodedTableRow {
-                label,
-                value,
+                name: decoded_field_name(descendant, child.label),
+                bits: descendant.bits,
+                value: descendant.value.clone(),
+                description: descendant.meaning.clone(),
                 invalid: descendant.invalid,
             });
         }
