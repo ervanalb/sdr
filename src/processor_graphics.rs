@@ -496,11 +496,6 @@ impl ProcessorGraphics {
 
                             ui.data_mut(|d| d.insert_temp(setup_id, show_setup));
 
-                            // Clip association applies to every processor type.
-                            if clip_association_ui(ui, id, &mut parameters, clips) {
-                                processor_changed = true;
-                            }
-
                             // Draw setup UI if toggle is on
                             if show_setup {
                                 egui::Frame::new()
@@ -511,6 +506,11 @@ impl ProcessorGraphics {
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
+                                        // Clip association applies to every processor type.
+                                        if clip_association_ui(ui, id, &mut parameters, clips) {
+                                            processor_changed = true;
+                                        }
+                                        ui.separator();
                                         if parameters.specific_parameters.draw_setup(ui) {
                                             processor_changed = true;
                                         }
@@ -1088,6 +1088,8 @@ fn clip_association_ui(
                     }
                 }
             });
+    });
+    ui.horizontal(|ui| {
         ui.label("Time range:");
         if ui
             .add(optional_duration_drag_value(
