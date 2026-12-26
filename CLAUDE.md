@@ -42,11 +42,10 @@ or MCP. The application binaries declare the features they need in
 
 ## How work is done in this repository
 
-- Use sub-agents for substantial work, each isolated in its own git worktree
-  (Claude Code keeps these under `.claude/worktrees/`, which is ignored).
-- One ticket per branch, named `ticket/<id>-<slug>`, branched from `main` and
-  merged back with a merge commit (see `git log --first-parent`). Keep a
-  worktree to one coherent ticket; do not mix unrelated changes.
+- Work directly on `main`; do not create feature branches or git worktrees.
+  Commit changes to `main` as features are developed.
+- Use sub-agents for substantial work when helpful; they share the repository,
+  so avoid concurrent edits to the same files.
 - Run `cargo fmt --all`, `cargo check --all-targets`, and the relevant tests
   before committing; also check `cargo check --lib --no-default-features` after
   feature-gated changes. Stage only the change's files; never commit `target/`,
