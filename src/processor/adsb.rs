@@ -1312,30 +1312,63 @@ impl Default for AdsbUi {
 }
 
 #[cfg(feature = "ui")]
-fn draw_decoded_field(ui: &mut egui::Ui, field: &adsb_decode::DecodedField, depth: usize) {
-    let mut line = ">".repeat(depth);
-    if depth > 0 {
-        line.push(' ');
-    }
-    line.push_str(field.label);
-    if field.bits > 0 {
-        line.push_str(&format!(" ({}b)", field.bits));
-    }
-    line.push_str(" = ");
-    line.push_str(&field.value);
-    if let Some(meaning) = &field.meaning {
-        line.push_str(": ");
-        line.push_str(meaning);
-    }
+fn decoded_field_cells(field: &adsb_decode::DecodedField) -> (String, String) {
+    let label = if field.bits > 0 {
+        format!("{} ({}b)", field.label, field.bits)
+    } else {
+        field.label.to_string()
+    };
+    let value = match &field.meaning {
+        Some(meaning) => format!("{}: {}", field.value, meaning),
+        None => field.value.clone(),
+    };
+    (label, value)
+}
+
+#[cfg(feature = "ui")]
+fn draw_decoded_field_row(
+    ui: &mut egui::Ui,
+    field: &adsb_decode::DecodedField,
+    table_id: egui::Id,
+    include_children: bool,
+) {
     let color = if field.invalid {
         ui.visuals().error_fg_color
     } else {
         ui.visuals().text_color()
     };
-    ui.colored_label(color, line);
-    for child in &field.children {
-        draw_decoded_field(ui, child, depth + 1);
+    let (label, value) = decoded_field_cells(field);
+    ui.colored_label(color, label);
+    if include_children && !field.children.is_empty() {
+        let subtable_id = table_id.with(("subtable", field.label));
+        ui.vertical(|ui| {
+            ui.colored_label(color, value);
+            egui::Grid::new(subtable_id)
+                .num_columns(2)
+                .spacing([8.0, 2.0])
+                .show(ui, |ui| {
+                    for child in &field.children {
+                        draw_decoded_field_row(ui, child, subtable_id, true);
+                    }
+                });
+        });
+    } else {
+        ui.colored_label(color, value);
     }
+    ui.end_row();
+}
+
+#[cfg(feature = "ui")]
+fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField, id: egui::Id) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            draw_decoded_field_row(ui, report, id, false);
+            for child in &report.children {
+                draw_decoded_field_row(ui, child, id, true);
+            }
+        });
 }
 
 #[cfg(feature = "ui")]
@@ -1525,7 +1558,11 @@ impl crate::processor::ProcessorUi for AdsbUi {
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
             ui.label(egui::RichText::new(packet_title(packet)).strong());
-            draw_decoded_field(ui, &packet.decoded.report, 0);
+            draw_decoded_report(
+                ui,
+                &packet.decoded.report,
+                id.with(("adsb_report_table", packet.packet_id)),
+            );
             ui.separator();
             let strength_db = if packet.strength > 0.0 {
                 format!("{:.1} dB", 20.0 * packet.strength.log10())
