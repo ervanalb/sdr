@@ -1434,17 +1434,10 @@ fn apply_clip_settings_edits(
     (changed_any, error)
 }
 
-/// Apply widget-requested document edits through Core, opening newly added
-/// processors' Setup panels in the sidebar.
-fn apply_document_edits(
-    core: &mut Core,
-    processor_graphics: &mut ProcessorGraphics,
-    edits: Vec<DocumentEditIntent>,
-) {
+/// Apply widget-requested document edits through Core.
+fn apply_document_edits(core: &mut Core, edits: Vec<DocumentEditIntent>) {
     for edit in edits {
-        if let Some(processor_id) = core.apply_document_edit(edit) {
-            processor_graphics.request_focus(processor_id);
-        }
+        let _ = core.apply_document_edit(edit);
     }
 }
 
@@ -2690,7 +2683,7 @@ impl eframe::App for SdrApp {
                         continuous_start_time,
                     )
                 };
-                apply_document_edits(core, processor_graphics, edits);
+                apply_document_edits(core, edits);
             });
 
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
@@ -2942,7 +2935,7 @@ impl eframe::App for SdrApp {
                 canvas_output.figure_size.x,
                 canvas_output.figure_size.y,
             );
-            apply_document_edits(core, processor_graphics, canvas_output.document_edits);
+            apply_document_edits(core, canvas_output.document_edits);
             apply_hardware_edits(core, canvas_output.hardware_edits);
             if canvas_output.delete_selected_clips {
                 core.delete_selected_clips(&mut document_graphics.selected);

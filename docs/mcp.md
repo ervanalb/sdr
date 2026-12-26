@@ -223,7 +223,7 @@ picker).
 | Right-click clip outside its ROI | canvas | `clip_region_get` | Covered; the clip context menu offers Cut clip / Copy clip, and right-clicking outside the persisted ROI clears it. Right-clicking the ROI offers Copy region with no Cut entry. |
 | Right-click clip > Zero... / Noise... | canvas | `document_zero_clip_region`, `document_noise_clip_region`, `clip_edit_dialog_get_state` | Covered for in-place region edits and dialog state; the GUI dialogs pre-fill from the clip's persisted region. |
 | Right-click clip > Spectrogram settings... | canvas | none | Gap: same per-clip settings gap as above. |
-| Right-click canvas, clip, or region > channel preset entry (creates a processor) | `src/ui/canvas.rs` | none | Gap: channel plans create an FM/AM processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. Region menus offer every plan center inside the region's frequency range. |
+| Right-click canvas, clip, or region > channel preset entry (creates a processor) | `src/ui/canvas.rs` | none | Gap: channel plans create an FM/AM/ADSB processor with plan frequency, bandwidth, and type-specific settings; `document_set_processor` exposes only common processor fields. Region menus offer every plan center inside the region's frequency range. |
 | Clip head drag (move together with selection) | canvas | `document_move_clips` | Covered as a document edit; GUI drag uses the same time/frequency deltas and keeps relative offsets across the selection. |
 | Playhead click in timeline | canvas | none | Gap: no `playback_seek`; `play_for.start_time` is the closest equivalent. |
 | Delete/Backspace on selected clips | canvas | `document_delete_clips` | Covered |

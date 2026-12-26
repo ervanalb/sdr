@@ -4,14 +4,16 @@
 //! directory as `preferences.json`. It is never stored in `.sdr` documents; a
 //! plan only affects processors created after it is loaded.
 //!
-//! Matching rule: a plan matches when the clicked frequency is inside
-//! `frequency_min..=frequency_max`. Every center on the plan's grid
+//! Matching rule: every center on the plan's grid
 //! (`frequency_min + k * spacing`) whose passband (`center ± bandwidth / 2`)
 //! strictly contains the click becomes a candidate, so overlapping channels
-//! are all offered. When no passband contains the click (for example in a gap
-//! between narrower channels), it falls back to the nearest grid center with
-//! ties rounding up. For the documented 88.1-107.9 MHz / 100 kHz / 200 kHz
-//! plan, a click at 100.75 MHz offers both 100.7 and 100.8 MHz.
+//! are all offered. When no passband contains the click but the click is
+//! inside `frequency_min..=frequency_max` (for example in a gap between
+//! narrower channels), it falls back to the nearest grid center with ties
+//! rounding up. A single-center plan covers its passband: the 1090 MHz /
+//! 2 MHz ADS-B plan offers its center for clicks within ±1 MHz, and a
+//! 88.1-107.9 MHz / 200 kHz / 200 kHz plan offers 100.3 MHz but not
+//! 100.2 MHz.
 
 use crate::{format::format_freq_compact, preferences::CONFIG_DIR_NAME};
 use serde::Deserialize;
@@ -265,10 +267,10 @@ impl ChannelPlanCatalog {
 }
 
 /// Grid centers whose channel passband (`center ± bandwidth / 2`) strictly
-/// contains `frequency`. Returns an empty list when the click is outside the
-/// plan range or in a gap between channels. Strict containment keeps channels
-/// that only touch at a boundary, and the channel centered on an exact center,
-/// from adding neighbors.
+/// contains `frequency`. Returns an empty list when the click is in a gap
+/// between channels or outside every channel passband. Strict containment
+/// keeps channels that only touch at a boundary, and the channel centered on
+/// an exact center, from adding neighbors.
 pub fn channel_centers_covering(
     frequency: f64,
     frequency_min: f64,
@@ -284,8 +286,6 @@ pub fn channel_centers_covering(
         || !bandwidth.is_finite()
         || bandwidth <= 0.0
         || frequency_min > frequency_max
-        || frequency < frequency_min
-        || frequency > frequency_max
     {
         return Vec::new();
     }
@@ -641,6 +641,37 @@ mod tests {
     }
 
     #[test]
+    fn single_center_plan_covers_its_passband() {
+        let json = r#"
+        {
+          "version": 1,
+          "channels": [
+            { "processor": "adsb", "name": "ADS-B", "frequency_min": 1090e6,
+              "frequency_max": 1090e6, "spacing": 1e6, "bandwidth": 2e6 }
+          ]
+        }
+        "#;
+        let catalog = ChannelPlanCatalog::from_json_str(json, "test");
+
+        for clicked in [1089.5e6, 1090e6, 1090.5e6] {
+            let candidates = catalog.candidates(clicked);
+            assert_eq!(candidates.len(), 1, "clicked {clicked}");
+            assert_eq!(candidates[0].frequency, 1090e6);
+            assert_eq!(candidates[0].bandwidth, 2e6);
+            let parameters = candidates[0].specific_parameters().expect("preset applies");
+            match parameters {
+                crate::processor::SpecificProcessorParameters::Adsb(adsb) => {
+                    assert_eq!(adsb.frequency, 1090e6);
+                    assert_eq!(adsb.bandwidth(), 2e6);
+                }
+                _ => panic!("expected ADSB"),
+            }
+        }
+        assert!(catalog.candidates(1088.9e6).is_empty());
+        assert!(catalog.candidates(1091.1e6).is_empty());
+    }
+
+    #[test]
     fn missing_settings_keep_processor_defaults() {
         let json = r#"
         {
@@ -659,7 +690,7 @@ mod tests {
             crate::processor::SpecificProcessorParameters::Fm(fm) => {
                 assert_eq!(fm.frequency, 100e6);
                 assert_eq!(fm.bandwidth, 200e3);
-                assert_eq!(fm.squelch_db, -100.0);
+                assert_eq!(fm.squelch_db, -40.0);
                 assert_eq!(fm.squelch_hysteresis_db, 3.0);
             }
             crate::processor::SpecificProcessorParameters::Am(_)

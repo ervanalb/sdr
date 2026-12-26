@@ -47,7 +47,7 @@ const AUDIO_CUTOFF_FREQ: f64 = 22e3;
 const DEMOD_CHUNK: usize = 1024;
 
 /// Default energy squelch threshold, in dB.
-pub const DEFAULT_SQUELCH_DB: f64 = -100.0;
+pub const DEFAULT_SQUELCH_DB: f64 = -40.0;
 /// Default squelch hysteresis, in dB.
 pub const DEFAULT_SQUELCH_HYSTERESIS_DB: f64 = 3.0;
 

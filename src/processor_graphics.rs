@@ -263,9 +263,6 @@ pub struct ProcessorGraphics {
     selected: Option<ProcessorSelection>,
     /// Clip whose drawn copy of the selected band was interacted with.
     selected_clip: Option<ClipId>,
-    /// Processor created outside the sidebar that should open its name/setup
-    /// editor on the next sidebar frame.
-    pending_focus: Option<ProcessorId>,
 }
 
 impl ProcessorGraphics {
@@ -276,14 +273,7 @@ impl ProcessorGraphics {
             band_drag: None,
             selected: None,
             selected_clip: None,
-            pending_focus: None,
         }
-    }
-
-    /// Ask the sidebar to open a processor's Setup panel on its next frame.
-    /// Used by newly added processors; inline renaming is not activated.
-    pub fn request_focus(&mut self, processor_id: ProcessorId) {
-        self.pending_focus = Some(processor_id);
     }
 
     /// Clear the selected canvas band. Called when a click lands outside every
@@ -390,16 +380,6 @@ impl ProcessorGraphics {
                 let id = processor_ui_id(processors_root_ui_id, document_epoch, *processor_id);
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
-
-                // A newly added processor opens its Setup panel without
-                // activating inline renaming.
-                if self.pending_focus == Some(*processor_id) {
-                    self.pending_focus = None;
-                    ui.data_mut(|d| {
-                        d.insert_temp(setup_id, true);
-                    });
-                    show_setup = true;
-                }
 
                 // Apply "enabled" filter
                 if !show_setup && self.filter_enabled && !parameters.enabled {
@@ -1221,9 +1201,7 @@ mod tests {
         });
         let changed = !edits.is_empty();
         for edit in edits {
-            if let Some(processor_id) = core.apply_document_edit(edit) {
-                graphics.request_focus(processor_id);
-            }
+            let _ = core.apply_document_edit(edit);
         }
         // This harness never uploads textures; discard the deltas instead of
         // tripping `TexturesDelta::drop`.
