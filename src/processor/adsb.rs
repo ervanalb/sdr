@@ -1326,49 +1326,116 @@ fn decoded_field_cells(field: &adsb_decode::DecodedField) -> (String, String) {
 }
 
 #[cfg(feature = "ui")]
-fn draw_decoded_field_row(
-    ui: &mut egui::Ui,
-    field: &adsb_decode::DecodedField,
-    table_id: egui::Id,
+struct DecodedTableRow<'a> {
+    field: &'a adsb_decode::DecodedField,
     include_children: bool,
-) {
-    let color = if field.invalid {
-        ui.visuals().error_fg_color
-    } else {
-        ui.visuals().text_color()
-    };
-    let (label, value) = decoded_field_cells(field);
-    ui.colored_label(color, label);
-    if include_children && !field.children.is_empty() {
-        let subtable_id = table_id.with(("subtable", field.label));
-        ui.vertical(|ui| {
-            ui.colored_label(color, value);
-            egui::Grid::new(subtable_id)
-                .num_columns(2)
-                .spacing([8.0, 2.0])
-                .show(ui, |ui| {
-                    for child in &field.children {
-                        draw_decoded_field_row(ui, child, subtable_id, true);
-                    }
-                });
-        });
-    } else {
-        ui.colored_label(color, value);
-    }
-    ui.end_row();
 }
 
 #[cfg(feature = "ui")]
-fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField, id: egui::Id) {
-    egui::Grid::new(id)
-        .num_columns(2)
-        .spacing([12.0, 2.0])
-        .show(ui, |ui| {
-            draw_decoded_field_row(ui, report, id, false);
-            for child in &report.children {
-                draw_decoded_field_row(ui, child, id, true);
-            }
+const DECODED_TABLE_PAD_X: f32 = 4.0;
+#[cfg(feature = "ui")]
+const DECODED_TABLE_PAD_Y: f32 = 2.0;
+
+#[cfg(feature = "ui")]
+fn row_color(ui: &egui::Ui, field: &adsb_decode::DecodedField) -> egui::Color32 {
+    if field.invalid {
+        ui.visuals().error_fg_color
+    } else {
+        ui.visuals().text_color()
+    }
+}
+
+#[cfg(feature = "ui")]
+fn draw_decoded_table(
+    ui: &egui::Ui,
+    rows: &[DecodedTableRow<'_>],
+    left: f32,
+    top: f32,
+    width: f32,
+) -> f32 {
+    let painter = ui.painter();
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let border = ui.visuals().widgets.noninteractive.bg_stroke;
+    let min_row_height = ui.spacing().interact_size.y;
+
+    let mut label_galleys = Vec::with_capacity(rows.len());
+    let mut max_label_width = 0.0_f32;
+    for row in rows {
+        let color = row_color(ui, row.field);
+        let (label, _) = decoded_field_cells(row.field);
+        let galley = painter.layout_no_wrap(label, font_id.clone(), color);
+        max_label_width = max_label_width.max(galley.size().x);
+        label_galleys.push(galley);
+    }
+    let label_col_width = (max_label_width + 2.0 * DECODED_TABLE_PAD_X).min(width);
+    let value_col_width = (width - label_col_width).max(0.0);
+    let value_left = left + label_col_width;
+    let wrap_width = (value_col_width - 2.0 * DECODED_TABLE_PAD_X).max(1.0);
+
+    let mut row_top = top;
+    for (row, label_galley) in rows.iter().zip(label_galleys) {
+        let field = row.field;
+        let color = row_color(ui, field);
+        let (_, value_text) = decoded_field_cells(field);
+        let value_galley = painter.layout(value_text, font_id.clone(), color, wrap_width);
+        let label_size = label_galley.size();
+        let value_size = value_galley.size();
+        let label_pos = egui::pos2(
+            left + label_col_width - DECODED_TABLE_PAD_X - label_size.x,
+            row_top + DECODED_TABLE_PAD_Y,
+        );
+        painter.galley(label_pos, label_galley, color);
+        let value_pos = egui::pos2(
+            value_left + DECODED_TABLE_PAD_X,
+            row_top + DECODED_TABLE_PAD_Y,
+        );
+        painter.galley(value_pos, value_galley, color);
+
+        let mut right_bottom = row_top + value_size.y + 2.0 * DECODED_TABLE_PAD_Y;
+        if row.include_children && !field.children.is_empty() {
+            let children: Vec<DecodedTableRow<'_>> = field
+                .children
+                .iter()
+                .map(|child| DecodedTableRow {
+                    field: child,
+                    include_children: true,
+                })
+                .collect();
+            let nested_top = right_bottom;
+            let nested_height =
+                draw_decoded_table(ui, &children, value_left, nested_top, value_col_width);
+            right_bottom = nested_top + nested_height;
+        }
+        let left_bottom = row_top + label_size.y + 2.0 * DECODED_TABLE_PAD_Y;
+        let row_bottom = left_bottom.max(right_bottom).max(row_top + min_row_height);
+        let row_rect = egui::Rect::from_min_max(
+            egui::pos2(left, row_top),
+            egui::pos2(left + width, row_bottom),
+        );
+        painter.rect_stroke(row_rect, 0.0, border, egui::StrokeKind::Inside);
+        painter.vline(value_left, row_top..=row_bottom, border);
+        row_top = row_bottom;
+    }
+    row_top - top
+}
+
+#[cfg(feature = "ui")]
+fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField) {
+    let width = ui.available_width().max(1.0);
+    let origin = ui.cursor().min;
+    let mut rows = Vec::with_capacity(report.children.len() + 1);
+    rows.push(DecodedTableRow {
+        field: report,
+        include_children: false,
+    });
+    for child in &report.children {
+        rows.push(DecodedTableRow {
+            field: child,
+            include_children: true,
         });
+    }
+    let height = draw_decoded_table(ui, &rows, origin.x, origin.y, width);
+    ui.allocate_space(egui::vec2(width, height));
 }
 
 #[cfg(feature = "ui")]
@@ -1558,11 +1625,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
         if let Some(packet) = self.selected.and_then(|id| history.packets.get(&id)) {
             ui.separator();
             ui.label(egui::RichText::new(packet_title(packet)).strong());
-            draw_decoded_report(
-                ui,
-                &packet.decoded.report,
-                id.with(("adsb_report_table", packet.packet_id)),
-            );
+            draw_decoded_report(ui, &packet.decoded.report);
             ui.separator();
             let strength_db = if packet.strength > 0.0 {
                 format!("{:.1} dB", 20.0 * packet.strength.log10())
