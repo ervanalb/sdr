@@ -12,7 +12,7 @@ use std::collections::hash_map::Entry;
 #[cfg(feature = "hardware")]
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "hardware")]
 use std::sync::{
@@ -492,22 +492,9 @@ pub trait SignalSource: Send {
     #[doc(hidden)]
     fn set_chunk_sink(&mut self, _sink: ChunkSink) {}
 
-    /// Enable or disable chunk delivery.
-    #[doc(hidden)]
-    fn set_demand(&mut self, _demand: bool) {}
-
-    /// Install a shared demand flag updated by the owner before commands are
-    /// processed.
-    #[doc(hidden)]
-    fn set_demand_flag(&mut self, _flag: Arc<AtomicBool>) {}
-
     /// Install the processing batch target used for re-chunking.
     #[doc(hidden)]
     fn set_batch_target_ms(&mut self, _target: Arc<AtomicU64>) {}
-
-    /// Flush partial chunks to the sink.
-    #[doc(hidden)]
-    fn flush_pending(&mut self) {}
 }
 
 #[cfg(feature = "hardware")]
@@ -520,7 +507,6 @@ pub struct Hardware {
     last_error: Option<String>,
     error_sink: ErrorSink,
     chunk_sink: Option<ChunkSink>,
-    demand: Arc<AtomicBool>,
     batch_target_ms: Option<Arc<AtomicU64>>,
 }
 
@@ -538,7 +524,6 @@ impl Hardware {
             last_error: None,
             error_sink: Arc::new(Mutex::new(None)),
             chunk_sink: None,
-            demand: Arc::new(AtomicBool::new(false)),
             batch_target_ms: None,
         }
     }
@@ -568,7 +553,6 @@ impl Hardware {
                                 self.receive_stream_id_factory.clone(),
                                 self.error_sink.clone(),
                                 self.chunk_sink.clone(),
-                                Arc::clone(&self.demand),
                                 self.batch_target_ms.clone(),
                             ),
                         );
@@ -638,29 +622,6 @@ impl Hardware {
         HardwareResult { active_streams }
     }
 
-    fn flush_pending(&mut self) {
-        let mut replies = Vec::new();
-        for device in self.devices.values_mut() {
-            if let HardwareState::Active(active) = &mut device.active {
-                for stream in active.rx_streams.iter_mut() {
-                    if let HardwareState::Active(stream) = &mut stream.active {
-                        let (sender, receiver) = mpsc::channel();
-                        if stream
-                            .control_sender
-                            .send(HardwareDeviceRxStreamControlMessage::Flush(sender))
-                            .is_ok()
-                        {
-                            replies.push(receiver);
-                        }
-                    }
-                }
-            }
-        }
-        for reply in replies {
-            let _ = reply.recv_timeout(std::time::Duration::from_secs(2));
-        }
-    }
-
     pub fn shutdown(mut self) {
         let polling_period = std::time::Duration::from_secs_f64(SHUTDOWN_POLLING_PERIOD);
         let mut params = HardwareParams {
@@ -701,20 +662,8 @@ impl SignalSource for Hardware {
         self.chunk_sink = Some(sink);
     }
 
-    fn set_demand(&mut self, demand: bool) {
-        self.demand.store(demand, Ordering::Relaxed);
-    }
-
-    fn set_demand_flag(&mut self, flag: Arc<AtomicBool>) {
-        self.demand = flag;
-    }
-
     fn set_batch_target_ms(&mut self, target: Arc<AtomicU64>) {
         self.batch_target_ms = Some(target);
-    }
-
-    fn flush_pending(&mut self) {
-        Hardware::flush_pending(self);
     }
 }
 
@@ -739,14 +688,11 @@ pub struct SyntheticSource {
     sample_format: IqSampleFormat,
     full_scale: f64,
     chunk_sink: Option<ChunkSink>,
-    demand: bool,
-    demand_flag: Option<Arc<AtomicBool>>,
     batch_target_ms: Option<Arc<AtomicU64>>,
     worker: Option<SyntheticWorker>,
 }
 
 struct SyntheticWorker {
-    control_sender: mpsc::Sender<SyntheticWorkerCommand>,
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<SyntheticWorkerShared>>,
     join: Option<JoinHandle<()>>,
@@ -755,16 +701,10 @@ struct SyntheticWorker {
 impl Drop for SyntheticWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.control_sender.send(SyntheticWorkerCommand::Shutdown);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
     }
-}
-
-enum SyntheticWorkerCommand {
-    Flush(mpsc::Sender<()>),
-    Shutdown,
 }
 
 struct SyntheticWorkerShared {
@@ -775,8 +715,6 @@ struct SyntheticWorkerShared {
     active: bool,
     base_chunk_size: usize,
     realtime: bool,
-    demand: bool,
-    demand_flag: Option<Arc<AtomicBool>>,
     batch_target_ms: Option<Arc<AtomicU64>>,
     chunk_sink: Option<ChunkSink>,
 }
@@ -791,8 +729,6 @@ impl SyntheticWorkerShared {
             active: self.active,
             base_chunk_size: self.base_chunk_size,
             realtime: self.realtime,
-            demand: self.demand,
-            demand_flag: self.demand_flag.clone(),
             batch_target_ms: self.batch_target_ms.clone(),
             chunk_sink: self.chunk_sink.clone(),
         }
@@ -807,20 +743,11 @@ struct SyntheticConfig {
     active: bool,
     base_chunk_size: usize,
     realtime: bool,
-    demand: bool,
-    demand_flag: Option<Arc<AtomicBool>>,
     batch_target_ms: Option<Arc<AtomicU64>>,
     chunk_sink: Option<ChunkSink>,
 }
 
 impl SyntheticConfig {
-    fn demand_enabled(&self) -> bool {
-        match &self.demand_flag {
-            Some(flag) => flag.load(Ordering::Relaxed),
-            None => self.demand,
-        }
-    }
-
     fn target_ms(&self) -> f64 {
         resolved_batch_target_ms(&self.batch_target_ms)
     }
@@ -903,7 +830,6 @@ fn make_synthetic_chunk(
 }
 
 fn synthetic_worker_loop(
-    control_receiver: mpsc::Receiver<SyntheticWorkerCommand>,
     shared: Arc<Mutex<SyntheticWorkerShared>>,
     stop: Arc<AtomicBool>,
     stream_id: StreamId,
@@ -913,37 +839,15 @@ fn synthetic_worker_loop(
     let mut last_update = Utc::now();
     let mut pending_seconds = 0.0f64;
     let mut consolidator: Option<StreamConsolidator> = None;
-    let mut was_demand = false;
     let mut next_poll = Instant::now();
 
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let wait = next_poll.saturating_duration_since(Instant::now());
-        match control_receiver.recv_timeout(wait) {
-            Ok(SyntheticWorkerCommand::Flush(reply)) => {
-                if let Some(consolidator) = &mut consolidator {
-                    let mut emitted = Vec::new();
-                    consolidator.flush_partial(stream_id, &mut emitted);
-                    let config = shared.lock().ok().map(|shared| shared.snapshot());
-                    if let Some(config) = config {
-                        emit_chunk_events(
-                            config.chunk_sink.as_ref(),
-                            stream_id,
-                            consolidator.descriptor(),
-                            emitted,
-                        );
-                    }
-                }
-                let _ = reply.send(());
-                continue;
-            }
-            Ok(SyntheticWorkerCommand::Shutdown) => break,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        if Instant::now() < next_poll {
+        let now = Instant::now();
+        if now < next_poll {
+            std::thread::sleep(next_poll - now);
             continue;
         }
         let config = match shared.lock() {
@@ -953,7 +857,6 @@ fn synthetic_worker_loop(
         if !config.active {
             last_update = Utc::now();
             pending_seconds = 0.0;
-            was_demand = config.demand_enabled();
             consolidator = None;
             next_poll = Instant::now() + Duration::from_millis(5);
             continue;
@@ -993,19 +896,7 @@ fn synthetic_worker_loop(
                 time,
             )]
         };
-        let demand = config.demand_enabled();
-        if was_demand && !demand {
-            let mut emitted = Vec::new();
-            consolidator.flush_partial(stream_id, &mut emitted);
-            emit_chunk_events(
-                config.chunk_sink.as_ref(),
-                stream_id,
-                consolidator.descriptor(),
-                emitted,
-            );
-        }
-        was_demand = demand;
-        if demand && !raw_chunks.is_empty() {
+        if !raw_chunks.is_empty() {
             let mut emitted = Vec::new();
             for raw_chunk in raw_chunks {
                 consolidator.push(raw_chunk, &mut emitted);
@@ -1070,8 +961,6 @@ impl SyntheticSource {
             sample_format: IqSampleFormat::F32,
             full_scale: 1.0,
             chunk_sink: None,
-            demand: false,
-            demand_flag: None,
             batch_target_ms: None,
             worker: None,
         }
@@ -1181,8 +1070,6 @@ impl SyntheticSource {
             shared.active = self.active;
             shared.base_chunk_size = self.chunk_size;
             shared.realtime = self.realtime;
-            shared.demand = self.demand;
-            shared.demand_flag = self.demand_flag.clone();
             shared.batch_target_ms = self.batch_target_ms.clone();
             shared.chunk_sink = self.chunk_sink.clone();
         }
@@ -1200,13 +1087,10 @@ impl SyntheticSource {
             active: self.active,
             base_chunk_size: self.chunk_size,
             realtime: self.realtime,
-            demand: self.demand,
-            demand_flag: self.demand_flag.clone(),
             batch_target_ms: self.batch_target_ms.clone(),
             chunk_sink: self.chunk_sink.clone(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        let (control_sender, control_receiver) = mpsc::channel();
         let worker_stop = Arc::clone(&stop);
         let worker_shared = Arc::clone(&shared);
         let stream_id = self.stream_id;
@@ -1214,21 +1098,10 @@ impl SyntheticSource {
         let join = thread::Builder::new()
             .name("sdr-synthetic".to_string())
             .spawn(move || {
-                synthetic_worker_loop(
-                    control_receiver,
-                    worker_shared,
-                    worker_stop,
-                    stream_id,
-                    started_at,
-                );
+                synthetic_worker_loop(worker_shared, worker_stop, stream_id, started_at);
             })
             .ok();
-        self.worker = Some(SyntheticWorker {
-            control_sender,
-            stop,
-            shared,
-            join,
-        });
+        self.worker = Some(SyntheticWorker { stop, shared, join });
     }
 }
 
@@ -1260,30 +1133,6 @@ impl SignalSource for SyntheticSource {
         self.batch_target_ms = Some(target);
         self.sync_worker_config();
     }
-
-    fn set_demand_flag(&mut self, flag: Arc<AtomicBool>) {
-        self.demand_flag = Some(flag);
-        self.sync_worker_config();
-    }
-
-    fn set_demand(&mut self, demand: bool) {
-        self.demand = demand;
-        self.sync_worker_config();
-    }
-
-    fn flush_pending(&mut self) {
-        let Some(worker) = &self.worker else {
-            return;
-        };
-        let (reply_sender, reply_receiver) = mpsc::channel();
-        if worker
-            .control_sender
-            .send(SyntheticWorkerCommand::Flush(reply_sender))
-            .is_ok()
-        {
-            let _ = reply_receiver.recv_timeout(Duration::from_secs(2));
-        }
-    }
 }
 
 #[cfg(feature = "hardware")]
@@ -1295,7 +1144,6 @@ struct HardwareDevice {
     receive_stream_id_factory: Arc<Mutex<IdFactory>>,
     error_sink: ErrorSink,
     chunk_sink: Option<ChunkSink>,
-    demand: Arc<AtomicBool>,
     batch_target_ms: Option<Arc<AtomicU64>>,
 }
 
@@ -1338,7 +1186,6 @@ impl HardwareDevice {
         receive_stream_id_factory: Arc<Mutex<IdFactory>>,
         error_sink: ErrorSink,
         chunk_sink: Option<ChunkSink>,
-        demand: Arc<AtomicBool>,
         batch_target_ms: Option<Arc<AtomicU64>>,
     ) -> Self {
         HardwareDevice {
@@ -1349,7 +1196,6 @@ impl HardwareDevice {
             receive_stream_id_factory,
             error_sink,
             chunk_sink,
-            demand,
             batch_target_ms,
         }
     }
@@ -1379,7 +1225,6 @@ impl HardwareDevice {
                     self.receive_stream_id_factory.clone(),
                     self.error_sink.clone(),
                     self.chunk_sink.clone(),
-                    Arc::clone(&self.demand),
                     self.batch_target_ms.clone(),
                 )
                 .map_err(|error| format!("RX channel {i} setup failed: {error}"))?,
@@ -1509,7 +1354,6 @@ enum HardwareDeviceRxStreamControlMessage {
         full_scale: f64,
     },
     SetGain(String, f64),
-    Flush(mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -1548,7 +1392,6 @@ struct HardwareDeviceRxStream {
     stream_id_factory: Arc<Mutex<IdFactory>>,
     error_sink: ErrorSink,
     chunk_sink: Option<ChunkSink>,
-    demand: Arc<AtomicBool>,
     batch_target_ms: Option<Arc<AtomicU64>>,
 }
 
@@ -1563,7 +1406,6 @@ impl HardwareDeviceRxStream {
         stream_id_factory: Arc<Mutex<IdFactory>>,
         error_sink: ErrorSink,
         chunk_sink: Option<ChunkSink>,
-        demand: Arc<AtomicBool>,
         batch_target_ms: Option<Arc<AtomicU64>>,
     ) -> Result<Self, String> {
         let sample_rate_range = device
@@ -1688,7 +1530,6 @@ impl HardwareDeviceRxStream {
             stream_id_factory,
             error_sink,
             chunk_sink,
-            demand,
             batch_target_ms,
         })
     }
@@ -1747,7 +1588,6 @@ impl HardwareDeviceRxStream {
                     let stream_id_factory = self.stream_id_factory.clone();
                     let error_sink = self.error_sink.clone();
                     let chunk_sink = self.chunk_sink.clone();
-                    let demand = Arc::clone(&self.demand);
                     let batch_target_ms = self.batch_target_ms.clone();
                     let join_handle = spawn(move || {
                         Self::process(
@@ -1765,7 +1605,6 @@ impl HardwareDeviceRxStream {
                             stream_id_factory,
                             error_sink,
                             chunk_sink,
-                            demand,
                             batch_target_ms,
                         );
                     });
@@ -2017,7 +1856,6 @@ impl HardwareDeviceRxStream {
         stream_id_factory: Arc<Mutex<IdFactory>>,
         error_sink: ErrorSink,
         chunk_sink: Option<ChunkSink>,
-        demand: Arc<AtomicBool>,
         batch_target_ms: Option<Arc<AtomicU64>>,
     ) {
         let report = |message: String| report_error(&error_sink, message);
@@ -2049,7 +1887,6 @@ impl HardwareDeviceRxStream {
             report(format!("{}: {error}", describe("set bandwidth")));
             return;
         }
-        let mut was_demand = demand.load(Ordering::Relaxed);
 
         'outer: loop {
             // Apply current parameters
@@ -2200,34 +2037,11 @@ impl HardwareDeviceRxStream {
                                     }
                                     new_params = true;
                                 }
-                                HardwareDeviceRxStreamControlMessage::Flush(reply) => {
-                                    let mut emitted = Vec::new();
-                                    consolidator.flush_partial(stream_id, &mut emitted);
-                                    emit_chunk_events(
-                                        chunk_sink.as_ref(),
-                                        stream_id,
-                                        consolidator.descriptor(),
-                                        emitted,
-                                    );
-                                    let _ = reply.send(());
-                                }
                                 HardwareDeviceRxStreamControlMessage::Shutdown => {
                                     break 'outer;
                                 }
                             }
                         }
-                        let demand_now = demand.load(Ordering::Relaxed);
-                        if was_demand && !demand_now {
-                            let mut emitted = Vec::new();
-                            consolidator.flush_partial(stream_id, &mut emitted);
-                            emit_chunk_events(
-                                chunk_sink.as_ref(),
-                                stream_id,
-                                consolidator.descriptor(),
-                                emitted,
-                            );
-                        }
-                        was_demand = demand_now;
                         if restart_stream {
                             break 'middle;
                         } else if new_params {
@@ -2252,32 +2066,18 @@ impl HardwareDeviceRxStream {
                                     time,
                                     chunk,
                                 };
-                                let demand_now = demand.load(Ordering::Relaxed);
-                                if demand_now {
-                                    was_demand = true;
-                                    consolidator.update_descriptor(
-                                        Arc::clone(&descriptor),
-                                        resolved_batch_target_ms(&batch_target_ms),
-                                    );
-                                    let mut emitted = Vec::new();
-                                    consolidator.push(raw_chunk, &mut emitted);
-                                    emit_chunk_events(
-                                        chunk_sink.as_ref(),
-                                        stream_id,
-                                        consolidator.descriptor(),
-                                        emitted,
-                                    );
-                                } else if was_demand {
-                                    was_demand = false;
-                                    let mut emitted = Vec::new();
-                                    consolidator.flush_partial(stream_id, &mut emitted);
-                                    emit_chunk_events(
-                                        chunk_sink.as_ref(),
-                                        stream_id,
-                                        consolidator.descriptor(),
-                                        emitted,
-                                    );
-                                }
+                                consolidator.update_descriptor(
+                                    Arc::clone(&descriptor),
+                                    resolved_batch_target_ms(&batch_target_ms),
+                                );
+                                let mut emitted = Vec::new();
+                                consolidator.push(raw_chunk, &mut emitted);
+                                emit_chunk_events(
+                                    chunk_sink.as_ref(),
+                                    stream_id,
+                                    consolidator.descriptor(),
+                                    emitted,
+                                );
                                 buffer_ix = 0;
                             }
                         }
@@ -2401,7 +2201,6 @@ mod tests {
                 hardware.receive_stream_id_factory.clone(),
                 hardware.error_sink.clone(),
                 hardware.chunk_sink.clone(),
-                Arc::clone(&hardware.demand),
                 hardware.batch_target_ms.clone(),
             ),
         );

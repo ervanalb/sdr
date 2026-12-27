@@ -824,7 +824,6 @@ impl Core {
         let tracks_state = self.state_store.is_some();
         if self.runtime_attached() {
             self.sync_runtime_hardware();
-            self.sync_runtime_demand();
             if tracks_state {
                 self.sync_and_persist_state(false);
             }
@@ -913,7 +912,6 @@ impl Core {
         if stopped {
             self.loop_enabled = false;
         }
-        self.sync_runtime_demand();
         if let Some(analysis) = &self.analysis {
             analysis.wake_coordinator();
         }
@@ -1043,16 +1041,6 @@ impl Core {
         self.playback_state
             .as_ref()
             .and_then(|state| state.action.recording_id())
-    }
-
-    fn sync_runtime_demand(&mut self) {
-        let demand = {
-            let state = self.shared.lock();
-            state.is_recording() || state.meter_enabled
-        };
-        if let Some(analysis) = &mut self.analysis {
-            analysis.set_capture_demand(demand);
-        }
     }
 
     /// Mirror hardware settings to the coordinator and read its normalized
@@ -1792,7 +1780,6 @@ impl Core {
         };
         self.playback_state = Some(playback);
         if let Some(analysis) = &mut self.analysis {
-            analysis.set_capture_demand(true);
             analysis.wake_coordinator();
         }
         self.refresh_view();
@@ -1806,9 +1793,6 @@ impl Core {
             let runtime_attached = self.runtime_attached();
             if runtime_attached {
                 if let Some(analysis) = &mut self.analysis {
-                    if !self.shared.lock().meter_enabled {
-                        analysis.set_capture_demand(false);
-                    }
                     match analysis.stop_recording(recording_id) {
                         Ok(ids) => clip_ids = ids,
                         Err(error) => {
@@ -1839,7 +1823,6 @@ impl Core {
         self.loop_enabled = false;
         self.agent_transport = false;
         self.transport_token = self.transport_token.wrapping_add(1);
-        self.sync_runtime_demand();
         self.finish_state_change(true);
     }
 

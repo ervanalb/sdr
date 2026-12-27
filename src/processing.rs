@@ -6,7 +6,11 @@
 //! mutates the document through short state locks, submits receive-meter GPU
 //! work and blocks for each readback while advancing the meter filter
 //! continuously during housekeeping, advances the playhead, and expires
-//! continuous-mode data on a timer. Processor and spectrogram engines wait on
+//! continuous-mode data on a timer. Its message enum has three variants:
+//! `CapturedWork` (one consolidated chunk), `Wake` (reconcile shared-state
+//! control requests), and `Shutdown`; source attachment, hardware parameters,
+//! reset requests, and recording stops are handed over through
+//! [`CoordinatorControl`]. Processor and spectrogram engines wait on
 //! their own condition variables, lock state to compare the document with
 //! completed work and copy one work item's inputs, execute outside the lock,
 //! then re-lock to validate before publishing.
@@ -16,7 +20,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -57,36 +61,205 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
+/// Shared state-based control channel for the coordinator.
+///
+/// Source attachment, hardware parameter updates, and reset requests are
+/// written here by [`Analysis`] and reconciled by the coordinator on `Wake`.
+/// Completion counters let synchronous callers wait without adding control
+/// message variants.
+pub(crate) struct CoordinatorControl {
+    state: Mutex<ControlState>,
+    cv: Condvar,
+    batch_target_ms: Arc<AtomicU64>,
+}
+
+struct ControlState {
+    pending_source: Option<PendingSource>,
+    attach_requested: u64,
+    attach_completed: u64,
+    pending_params: Option<(u64, HardwareParams)>,
+    pending_reset: Option<u64>,
+    reset_completed: u64,
+    pending_stop: Option<(u64, RecordingId)>,
+    stop_requested: u64,
+    stop_completed: u64,
+    stop_result: Option<(u64, Vec<ClipId>)>,
+}
+
+pub(crate) struct PendingSource {
+    source: Box<dyn SignalSource>,
+    params: HardwareParams,
+    revision: u64,
+    status: Arc<Mutex<HardwareStatus>>,
+    request_id: u64,
+}
+
+struct PendingControl {
+    source: Option<PendingSource>,
+    params: Option<(u64, HardwareParams)>,
+    reset: Option<u64>,
+    stop: Option<(u64, RecordingId)>,
+}
+
+impl CoordinatorControl {
+    pub(crate) fn new(batch_target_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            state: Mutex::new(ControlState {
+                pending_source: None,
+                attach_requested: 0,
+                attach_completed: 0,
+                pending_params: None,
+                pending_reset: None,
+                reset_completed: 0,
+                pending_stop: None,
+                stop_requested: 0,
+                stop_completed: 0,
+                stop_result: None,
+            }),
+            cv: Condvar::new(),
+            batch_target_ms,
+        }
+    }
+
+    pub(crate) fn batch_target_ms(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.batch_target_ms)
+    }
+
+    pub(crate) fn request_attach(
+        &self,
+        source: Box<dyn SignalSource>,
+        params: HardwareParams,
+        revision: u64,
+        status: Arc<Mutex<HardwareStatus>>,
+    ) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.attach_requested = state.attach_requested.wrapping_add(1).max(1);
+        let request_id = state.attach_requested;
+        state.pending_source = Some(PendingSource {
+            source,
+            params,
+            revision,
+            status,
+            request_id,
+        });
+        request_id
+    }
+
+    pub(crate) fn wait_attach(&self, request_id: u64, timeout: Duration) -> bool {
+        self.wait_until(|state| state.attach_completed >= request_id, timeout)
+    }
+
+    pub(crate) fn request_params(&self, revision: u64, params: HardwareParams) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.pending_params = Some((revision, params));
+    }
+
+    pub(crate) fn request_reset(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let request_id = state.reset_completed.wrapping_add(1);
+        state.pending_reset = Some(request_id);
+        request_id
+    }
+
+    pub(crate) fn wait_reset(&self, request_id: u64, timeout: Duration) -> bool {
+        self.wait_until(|state| state.reset_completed >= request_id, timeout)
+    }
+
+    pub(crate) fn request_stop(&self, recording_id: RecordingId) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.stop_requested = state.stop_requested.wrapping_add(1).max(1);
+        let request_id = state.stop_requested;
+        state.pending_stop = Some((request_id, recording_id));
+        request_id
+    }
+
+    pub(crate) fn wait_stop(&self, request_id: u64, timeout: Duration) -> Option<Vec<ClipId>> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some((completed, clips)) = &state.stop_result
+                && *completed >= request_id
+            {
+                return Some(clips.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, wait) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|p| p.into_inner());
+            state = guard;
+            if wait.timed_out() {
+                return state
+                    .stop_result
+                    .as_ref()
+                    .filter(|(completed, _)| *completed >= request_id)
+                    .map(|(_, clips)| clips.clone());
+            }
+        }
+    }
+
+    fn wait_until(&self, predicate: impl Fn(&ControlState) -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if predicate(&state) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, wait) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|p| p.into_inner());
+            state = guard;
+            if wait.timed_out() {
+                return predicate(&state);
+            }
+        }
+    }
+
+    fn take_pending(&self) -> PendingControl {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        PendingControl {
+            source: state.pending_source.take(),
+            params: state.pending_params.take(),
+            reset: state.pending_reset.take(),
+            stop: state.pending_stop.take(),
+        }
+    }
+
+    fn complete_attach(&self, request_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.attach_completed = request_id;
+        self.cv.notify_all();
+    }
+
+    fn complete_reset(&self, request_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.reset_completed = request_id;
+        self.cv.notify_all();
+    }
+
+    fn complete_stop(&self, request_id: u64, clip_ids: Vec<ClipId>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.stop_completed = request_id;
+        state.stop_result = Some((request_id, clip_ids));
+        self.cv.notify_all();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Coordinator commands, runtime handle, and engine threads
 // ---------------------------------------------------------------------------
 
 pub(crate) enum RuntimeCommand {
-    AttachSource {
-        source: Box<dyn SignalSource>,
-        params: HardwareParams,
-        revision: u64,
-        demand: bool,
-        demand_flag: Arc<AtomicBool>,
-        batch_target_ms: Arc<AtomicU64>,
-        status: Arc<Mutex<HardwareStatus>>,
-        reply: Sender<Result<(), AnalysisError>>,
-    },
-    CapturedChunk(StreamChunkEvent),
-    SetParams {
-        revision: u64,
-        params: HardwareParams,
-    },
-    SetDemand(bool),
-    Barrier(Sender<()>),
-    StopRecording {
-        recording_id: RecordingId,
-        reply: Sender<Vec<ClipId>>,
-    },
+    CapturedWork(StreamChunkEvent),
     Wake,
-    Reset {
-        reply: Sender<()>,
-    },
     Shutdown,
 }
 
@@ -95,11 +268,11 @@ struct Coordinator {
     queue: Queue,
     shared: Arc<SharedState>,
     command_sender: Sender<RuntimeCommand>,
+    control: Arc<CoordinatorControl>,
     source: Option<Box<dyn SignalSource>>,
     hardware_params: HardwareParams,
     hardware_revision: u64,
     hardware_status: Option<Arc<Mutex<HardwareStatus>>>,
-    demand: Arc<AtomicBool>,
     batch_target_ms: Arc<AtomicU64>,
     source_poll_interval: Duration,
     next_source_poll: Instant,
@@ -131,13 +304,6 @@ impl Coordinator {
                     break;
                 }
             };
-            // Poll an overdue source before applying a queued command so a
-            // command that lowers demand or stops capture does not discard
-            // real-time samples accumulated since the last poll.
-            if self.source.is_some() && Instant::now() >= self.next_source_poll && command.is_some()
-            {
-                self.poll_source();
-            }
             let handled_command = match command {
                 Some(command) => {
                     if self.handle_command(command) {
@@ -166,55 +332,8 @@ impl Coordinator {
 
     fn handle_command(&mut self, command: RuntimeCommand) -> bool {
         match command {
-            RuntimeCommand::AttachSource {
-                source,
-                params,
-                revision,
-                demand,
-                demand_flag,
-                batch_target_ms,
-                status,
-                reply,
-            } => {
-                self.attach_source(
-                    source,
-                    params,
-                    revision,
-                    demand,
-                    demand_flag,
-                    batch_target_ms,
-                    status,
-                );
-                let _ = reply.send(Ok(()));
-            }
-            RuntimeCommand::CapturedChunk(event) => self.handle_chunk(event),
-            RuntimeCommand::SetParams { revision, params } => {
-                self.hardware_revision = revision;
-                self.hardware_params = params;
-                self.next_source_poll = Instant::now();
-            }
-            RuntimeCommand::SetDemand(demand) => self.set_demand(demand),
-            RuntimeCommand::Barrier(reply) => {
-                if let Some(source) = &mut self.source {
-                    source.flush_pending();
-                }
-                let _ = reply.send(());
-            }
-            RuntimeCommand::StopRecording {
-                recording_id,
-                reply,
-            } => self.capture_barrier_done(recording_id, reply),
-            RuntimeCommand::Wake => {}
-            RuntimeCommand::Reset { reply } => {
-                self.active_streams.clear();
-                self.active_stream_ids.clear();
-                self.dc_block = ReceiveDcBlocker::new();
-                if let Some(meter) = &mut self.meter {
-                    meter.retain_streams(&BTreeSet::new());
-                }
-                self.last_meter_poll = Instant::now();
-                let _ = reply.send(());
-            }
+            RuntimeCommand::CapturedWork(event) => self.handle_chunk(event),
+            RuntimeCommand::Wake => self.reconcile_control(),
             RuntimeCommand::Shutdown => {
                 self.shutdown_source();
                 return true;
@@ -223,34 +342,49 @@ impl Coordinator {
         false
     }
 
-    fn attach_source(
-        &mut self,
-        mut source: Box<dyn SignalSource>,
-        params: HardwareParams,
-        revision: u64,
-        demand: bool,
-        demand_flag: Arc<AtomicBool>,
-        batch_target_ms: Arc<AtomicU64>,
-        status: Arc<Mutex<HardwareStatus>>,
-    ) {
+    fn reconcile_control(&mut self) {
+        let pending = self.control.take_pending();
+        if let Some(request) = pending.source {
+            self.attach_source(request);
+        }
+        if let Some((revision, params)) = pending.params {
+            self.hardware_revision = revision;
+            self.hardware_params = params;
+            self.next_source_poll = Instant::now();
+        }
+        if let Some(reset_id) = pending.reset {
+            self.active_streams.clear();
+            self.active_stream_ids.clear();
+            self.dc_block = ReceiveDcBlocker::new();
+            if let Some(meter) = &mut self.meter {
+                meter.retain_streams(&BTreeSet::new());
+            }
+            self.last_meter_poll = Instant::now();
+            self.control.complete_reset(reset_id);
+        }
+        if let Some((stop_id, recording_id)) = pending.stop {
+            let clip_ids = self.shared.lock().stop_recording(recording_id);
+            self.shared.notify_all();
+            self.control.complete_stop(stop_id, clip_ids);
+        }
+    }
+
+    fn attach_source(&mut self, request: PendingSource) {
+        let mut source = request.source;
         let sender = self.command_sender.clone();
-        source.set_batch_target_ms(Arc::clone(&batch_target_ms));
-        source.set_demand_flag(Arc::clone(&demand_flag));
-        source.set_demand(demand);
+        source.set_batch_target_ms(Arc::clone(&self.batch_target_ms));
         source.set_chunk_sink(Arc::new(move |event| {
-            let _ = sender.send(RuntimeCommand::CapturedChunk(event));
+            let _ = sender.send(RuntimeCommand::CapturedWork(event));
         }));
         let last_error = source.last_error();
         self.source = Some(source);
-        self.hardware_params = params;
-        self.hardware_revision = revision;
-        demand_flag.store(demand, Ordering::Relaxed);
-        self.demand = demand_flag;
-        self.batch_target_ms = batch_target_ms;
-        self.hardware_status = Some(status);
+        self.hardware_params = request.params;
+        self.hardware_revision = request.revision;
+        self.hardware_status = Some(request.status);
         self.publish_status(Vec::new(), last_error);
         self.next_source_poll = Instant::now();
         self.poll_source();
+        self.control.complete_attach(request.request_id);
     }
 
     fn publish_status(
@@ -271,17 +405,6 @@ impl Coordinator {
         }
     }
 
-    fn set_demand(&mut self, demand: bool) {
-        self.demand.store(demand, Ordering::Relaxed);
-        if let Some(source) = &mut self.source {
-            source.set_demand(demand);
-            if !demand {
-                source.flush_pending();
-            }
-        }
-        self.next_source_poll = Instant::now();
-    }
-
     fn poll_source(&mut self) {
         let (raw_active, last_error) = {
             let Some(source) = self.source.as_mut() else {
@@ -291,33 +414,10 @@ impl Coordinator {
             (result.active_streams, source.last_error())
         };
 
-        let has_streams = !raw_active.is_empty();
-        let chunk_period = raw_active
-            .iter()
-            .filter_map(|(_, descriptor)| {
-                if descriptor.sample_rate.is_finite()
-                    && descriptor.sample_rate > 0.0
-                    && descriptor.chunk_size > 0
-                {
-                    Some(Duration::from_secs_f64(
-                        descriptor.chunk_size as f64 / descriptor.sample_rate,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .min();
-        let period = if has_streams {
-            if self.demand.load(Ordering::Relaxed) {
-                chunk_period
-                    .map(|period| period.min(ACTIVE_CAPTURE_POLL))
-                    .unwrap_or(ACTIVE_CAPTURE_POLL)
-                    .max(Duration::from_micros(50))
-            } else {
-                ACTIVE_CAPTURE_POLL
-            }
-        } else {
+        let period = if raw_active.is_empty() {
             IDLE_CAPTURE_POLL
+        } else {
+            ACTIVE_CAPTURE_POLL
         };
 
         let target_ms = f64::from_bits(self.batch_target_ms.load(Ordering::Relaxed));
@@ -549,12 +649,6 @@ impl Coordinator {
             self.shared.notify_ui();
         }
     }
-
-    fn capture_barrier_done(&mut self, recording_id: RecordingId, reply: Sender<Vec<ClipId>>) {
-        let clip_ids = self.shared.lock().stop_recording(recording_id);
-        let _ = reply.send(clip_ids);
-        self.shared.notify_all();
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,6 +656,7 @@ pub(crate) fn spawn_runtime(
     device: Device,
     queue: Queue,
     shared: Arc<SharedState>,
+    control: Arc<CoordinatorControl>,
     error_slot: Arc<Mutex<Option<AnalysisError>>>,
 ) -> Result<RuntimeThread, AnalysisError> {
     let (command_sender, command_receiver) = mpsc::channel();
@@ -688,6 +783,8 @@ pub(crate) fn spawn_runtime(
     let coordinator_device = device.clone();
     let coordinator_queue = queue.clone();
     let coordinator_command_sender = command_sender.clone();
+    let coordinator_control = Arc::clone(&control);
+    let coordinator_batch_target_ms = control.batch_target_ms();
     let handle = match thread::Builder::new()
         .name("sdr-processing".to_string())
         .spawn(move || {
@@ -697,14 +794,12 @@ pub(crate) fn spawn_runtime(
                     queue: coordinator_queue,
                     shared: coordinator_shared,
                     command_sender: coordinator_command_sender,
+                    control: coordinator_control,
                     source: None,
                     hardware_params: HardwareParams::default(),
                     hardware_revision: 0,
                     hardware_status: None,
-                    demand: Arc::new(AtomicBool::new(false)),
-                    batch_target_ms: Arc::new(AtomicU64::new(
-                        crate::batch::processing_batch_target_ms().to_bits(),
-                    )),
+                    batch_target_ms: coordinator_batch_target_ms,
                     source_poll_interval: IDLE_CAPTURE_POLL,
                     next_source_poll: Instant::now(),
                     dc_block: ReceiveDcBlocker::new(),

@@ -18,14 +18,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 use wgpu::{Device, Queue};
 
-use crate::processing::{RuntimeCommand, RuntimeThread, spawn_runtime};
+use crate::processing::{CoordinatorControl, RuntimeCommand, RuntimeThread, spawn_runtime};
 
 /// Why the analysis runtime is no longer accepting work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,12 +66,11 @@ pub struct Analysis {
     queue: Queue,
     shared: Arc<SharedState>,
     runtime: RuntimeThread,
+    control: Arc<CoordinatorControl>,
     source_attached: bool,
     hardware_status: Arc<Mutex<HardwareStatus>>,
     runtime_error: Arc<Mutex<Option<AnalysisError>>>,
     batch_target_ms: Arc<AtomicU64>,
-    capture_demand: bool,
-    capture_demand_flag: Arc<AtomicBool>,
     shutdown: bool,
 }
 
@@ -81,10 +79,15 @@ impl Analysis {
         let shared = SharedState::new(device.limits().max_storage_buffer_binding_size);
         let hardware_status = Arc::new(Mutex::new(empty_hardware_status()));
         let runtime_error = Arc::new(Mutex::new(None));
+        let batch_target_ms = Arc::new(AtomicU64::new(
+            crate::batch::processing_batch_target_ms().to_bits(),
+        ));
+        let control = Arc::new(CoordinatorControl::new(Arc::clone(&batch_target_ms)));
         let runtime = match spawn_runtime(
             device.clone(),
             queue.clone(),
             Arc::clone(&shared),
+            Arc::clone(&control),
             Arc::clone(&runtime_error),
         ) {
             Ok(runtime) => runtime,
@@ -100,14 +103,11 @@ impl Analysis {
             queue,
             shared,
             runtime,
+            control,
             source_attached: false,
             hardware_status,
             runtime_error,
-            batch_target_ms: Arc::new(AtomicU64::new(
-                crate::batch::processing_batch_target_ms().to_bits(),
-            )),
-            capture_demand: false,
-            capture_demand_flag: Arc::new(AtomicBool::new(false)),
+            batch_target_ms,
             shutdown: false,
         }
     }
@@ -126,23 +126,18 @@ impl Analysis {
         if self.source_attached {
             return Ok(());
         }
-        let (reply_sender, reply_receiver) = mpsc::channel();
+        let request_id = self.control.request_attach(
+            source,
+            params,
+            revision,
+            Arc::clone(&self.hardware_status),
+        );
         self.runtime
             .command_sender
-            .send(RuntimeCommand::AttachSource {
-                source,
-                params,
-                revision,
-                demand: self.capture_demand,
-                demand_flag: Arc::clone(&self.capture_demand_flag),
-                batch_target_ms: Arc::clone(&self.batch_target_ms),
-                status: Arc::clone(&self.hardware_status),
-                reply: reply_sender,
-            })
+            .send(RuntimeCommand::Wake)
             .map_err(|_| self.runtime_failure())?;
-        match reply_receiver.recv_timeout(Duration::from_secs(2)) {
-            Ok(result) => result?,
-            Err(_) => return Err(self.runtime_failure()),
+        if !self.control.wait_attach(request_id, Duration::from_secs(2)) {
+            return Err(self.runtime_failure());
         }
         self.source_attached = true;
         Ok(())
@@ -154,10 +149,8 @@ impl Analysis {
 
     pub(crate) fn set_hardware_params(&mut self, revision: u64, params: HardwareParams) {
         if self.source_attached {
-            let _ = self
-                .runtime
-                .command_sender
-                .send(RuntimeCommand::SetParams { revision, params });
+            self.control.request_params(revision, params);
+            let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
         }
     }
 
@@ -174,87 +167,27 @@ impl Analysis {
             .store(target_ms.to_bits(), Ordering::Relaxed);
     }
 
-    pub(crate) fn set_capture_demand(&mut self, demand: bool) {
-        if self.capture_demand == demand {
-            return;
-        }
-        self.capture_demand = demand;
-        self.capture_demand_flag.store(demand, Ordering::Relaxed);
-        if self.source_attached {
-            let _ = self
-                .runtime
-                .command_sender
-                .send(RuntimeCommand::SetDemand(demand));
-        }
-    }
-
     /// Enable the coordinator-owned receive meter.
     pub(crate) fn enable_receive_meter(&mut self) {
         self.shared.lock().meter_enabled = true;
-        self.set_capture_demand(true);
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
         self.shared.notify_ui();
     }
 
-    fn barrier_source(&self) {
-        if !self.source_attached {
-            return;
-        }
-        let (sender, receiver) = mpsc::channel();
-        if self
-            .runtime
-            .command_sender
-            .send(RuntimeCommand::Barrier(sender))
-            .is_ok()
-        {
-            let _ = receiver.recv_timeout(Duration::from_secs(2));
-        }
-    }
-
-    /// Stop a recording after all capture chunks sent before this call have
-    /// reached the coordinator. Returns the recording's clip IDs.
+    /// Stop a recording by removing its state; the coordinator observes the
+    /// absence of an active recording on subsequent chunks.
     pub(crate) fn stop_recording(
         &mut self,
         recording_id: RecordingId,
     ) -> Result<Vec<ClipId>, AnalysisError> {
-        let resume_demand = self.capture_demand;
-        if resume_demand {
-            // Pause capture delivery before the barrier so no chunk can be
-            // sent after the recording is removed. The demand is restored
-            // immediately after the synchronized stop.
-            self.capture_demand = false;
-            self.capture_demand_flag.store(false, Ordering::Relaxed);
-            if self.source_attached {
-                let _ = self
-                    .runtime
-                    .command_sender
-                    .send(RuntimeCommand::SetDemand(false));
-            }
-        }
-        self.barrier_source();
-        let result = (|| {
-            let (sender, receiver) = mpsc::channel();
-            self.runtime
-                .command_sender
-                .send(RuntimeCommand::StopRecording {
-                    recording_id,
-                    reply: sender,
-                })
-                .map_err(|_| self.runtime_failure())?;
-            receiver.recv().map_err(|_| self.runtime_failure())
-        })();
-        if resume_demand {
-            self.capture_demand = true;
-            self.capture_demand_flag.store(true, Ordering::Relaxed);
-            if self.source_attached {
-                let _ = self
-                    .runtime
-                    .command_sender
-                    .send(RuntimeCommand::SetDemand(true));
-            }
-            let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
-        }
-        result
+        let request_id = self.control.request_stop(recording_id);
+        self.runtime
+            .command_sender
+            .send(RuntimeCommand::Wake)
+            .map_err(|_| self.runtime_failure())?;
+        self.control
+            .wait_stop(request_id, Duration::from_secs(30))
+            .ok_or_else(|| self.runtime_failure())
     }
 
     /// Wake the coordinator after shared state changes.
@@ -270,15 +203,9 @@ impl Analysis {
     }
 
     pub(crate) fn reset(&mut self) {
-        let (sender, receiver) = mpsc::channel();
-        if self
-            .runtime
-            .command_sender
-            .send(RuntimeCommand::Reset { reply: sender })
-            .is_ok()
-        {
-            let _ = receiver.recv();
-        }
+        let request_id = self.control.request_reset();
+        let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
+        let _ = self.control.wait_reset(request_id, Duration::from_secs(2));
         self.shared.notify_all();
     }
 

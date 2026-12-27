@@ -2,8 +2,8 @@
 //!
 //! Hardware RX workers and synthetic sources consolidate raw sample chunks to
 //! the nearest power of two to the configured `processing_batch_target_ms`
-//! span. Consolidation preserves the original sample format and flushes any
-//! partial tail on demand changes and barriers.
+//! span. Consolidation preserves the original sample format; a partial tail is
+//! retained until enough samples arrive and is discarded if the stream ends.
 
 use std::sync::Arc;
 
@@ -244,6 +244,7 @@ impl StreamConsolidator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn flush_partial(
         &mut self,
         stream_id: StreamId,
