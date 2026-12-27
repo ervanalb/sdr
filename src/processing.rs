@@ -5,9 +5,9 @@
 //! `processing_batch_target_ms` chunks (nearest power of two), and sends work
 //! to the coordinator without taking the document lock. The coordinator
 //! uploads and DC-blocks captured chunks, mutates the document through short
-//! state locks, submits receive-meter GPU work with asynchronous readbacks
-//! polled during housekeeping, advances the playhead, and expires
-//! continuous-mode data on a timer. Processor and spectrogram
+//! state locks, submits receive-meter GPU work and blocks for each readback
+//! while advancing the meter filter continuously during housekeeping, advances
+//! the playhead, and expires continuous-mode data on a timer. Processor and spectrogram
 //! engines wait on their own condition variables, lock state to compare the
 //! document with completed work and copy one work item's inputs, execute
 //! outside the lock, then re-lock to validate before publishing.
@@ -902,13 +902,12 @@ impl Coordinator {
             &work.dc_block_configs,
         );
 
-        // Readbacks are polled asynchronously by the housekeeping pass so the
-        // coordinator never blocks on unrelated GPU queue work.
-        if meter_enabled
-            && self.ensure_meter()
-            && let Some(meter) = &mut self.meter
-        {
-            meter.push_chunks(&uploaded);
+        if meter_enabled && self.ensure_meter() {
+            if let Some(meter) = &mut self.meter {
+                meter.push_chunks(&uploaded);
+            }
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            self.poll_meter();
         }
 
         let Some(recording_id) = recording_id else {
