@@ -110,6 +110,7 @@ struct StreamMeter {
     free_stagings: Vec<wgpu::Buffer>,
     pending: Vec<PendingReadback>,
     filter: PeakFilter,
+    target_db: f32,
     reading: MeterReading,
     has_reading: bool,
     idle_seconds: f64,
@@ -131,6 +132,7 @@ impl StreamMeter {
             free_stagings: Vec::new(),
             pending: Vec::new(),
             filter: PeakFilter::new(METER_FILTER_TIME_CONSTANT_SECONDS),
+            target_db: METER_DB_FLOOR,
             reading: MeterReading::default(),
             has_reading: false,
             idle_seconds: 0.0,
@@ -365,14 +367,14 @@ impl ReceiveMeter {
         });
     }
 
-    /// Poll pending readbacks, apply the CPU peak filter, and decay idle
-    /// streams. `dt` is the elapsed wall-clock time since the previous poll.
+    /// Poll pending readbacks, advance the CPU peak filter on every call so
+    /// release moves continuously between readbacks, and decay idle streams.
+    /// `dt` is the elapsed wall-clock time since the previous poll.
     pub fn poll(&mut self, dt: f64) {
         let _ = self.device.poll(wgpu::PollType::Poll);
         let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         for stream in self.streams.values_mut() {
-            stream.idle_seconds = (stream.idle_seconds + dt).min(3600.0);
-            let mut latest: Option<f32> = None;
+            let mut newest: Option<f32> = None;
             let mut index = 0usize;
             while index < stream.pending.len() {
                 let done = stream.pending[index]
@@ -384,7 +386,9 @@ impl ReceiveMeter {
                     index += 1;
                     continue;
                 };
-                let pending = stream.pending.swap_remove(index);
+                // Remove in FIFO order so the last completed readback is the
+                // newest one applied below.
+                let pending = stream.pending.remove(index);
                 if !ok {
                     continue;
                 }
@@ -394,19 +398,35 @@ impl ReceiveMeter {
                 {
                     let value = f32::from_le_bytes([view[0], view[1], view[2], view[3]]);
                     if value.is_finite() {
-                        latest = Some(value);
+                        newest = Some(value);
                     }
                 }
                 pending.buffer.unmap();
                 stream.free_stagings.push(pending.buffer);
             }
 
-            if let Some(value) = latest {
+            let idle_before = stream.idle_seconds;
+            stream.idle_seconds = (idle_before + dt).min(3600.0);
+            if let Some(value) = newest {
                 stream.idle_seconds = 0.0;
                 stream.has_reading = true;
-                stream.filter.update(value.max(METER_DB_FLOOR), dt);
-            } else if stream.has_reading && stream.idle_seconds > METER_IDLE_DECAY_DELAY_SECONDS {
-                stream.filter.update(METER_DB_FLOOR, dt);
+                stream.target_db = value.max(METER_DB_FLOOR);
+                stream.filter.update(stream.target_db, dt);
+            } else if stream.has_reading {
+                if idle_before < METER_IDLE_DECAY_DELAY_SECONDS {
+                    let before_delay = (METER_IDLE_DECAY_DELAY_SECONDS - idle_before).min(dt);
+                    if before_delay > 0.0 {
+                        stream.filter.update(stream.target_db, before_delay);
+                    }
+                    let after_delay = dt - before_delay;
+                    if after_delay > 0.0 {
+                        stream.target_db = METER_DB_FLOOR;
+                        stream.filter.update(stream.target_db, after_delay);
+                    }
+                } else {
+                    stream.target_db = METER_DB_FLOOR;
+                    stream.filter.update(stream.target_db, dt);
+                }
             } else {
                 continue;
             }
@@ -509,14 +529,22 @@ mod tests {
         let reading = meter.reading(7).expect("reading after readback");
         assert!((reading.peak_db - expected).abs() < 1e-3);
 
-        // A lower-power batch is smoothed by the leaky integrator.
+        // A lower-power batch is smoothed by the leaky integrator, and the
+        // release advances on each poll between readbacks.
         meter.push_chunks(&[chunk(0.05)]);
         meter
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        meter.poll(0.15);
+        meter.poll(0.0);
+        let before_release = meter.reading(7).unwrap().peak_db;
+        assert!((before_release - expected).abs() < 1e-3);
+        meter.poll(0.02);
+        let first_release = meter.reading(7).unwrap().peak_db;
+        meter.poll(0.02);
         let smoothed = meter.reading(7).unwrap();
+        assert!(smoothed.peak_db < first_release);
+        assert!(first_release < before_release);
         let target = 10.0 * 0.0025f32.log10();
         assert!(smoothed.peak_db < expected - 1.0);
         assert!(smoothed.peak_db > target + 1.0);
@@ -548,5 +576,36 @@ mod tests {
         meter.poll(0.005);
         meter.retain_streams(&inactive);
         assert!(meter.reading(7).is_none());
+    }
+
+    #[test]
+    fn receive_meter_applies_the_newest_of_several_completed_readbacks() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter, skipping receive meter test");
+            return;
+        };
+        let mut meter = ReceiveMeter::new(&device, &queue).expect("meter");
+        let chunk = |amplitude: f32| {
+            GpuReceiveChunk::upload(
+                &device,
+                &queue,
+                9,
+                chrono::Utc::now(),
+                &RawIqSamples::CF32(vec![Complex::new(amplitude, 0.0); 4096].into_boxed_slice()),
+            )
+        };
+        // Submit three readbacks before polling so they complete together in
+        // one poll. The last submission is the newest sample.
+        meter.push_chunks(&[chunk(0.5)]);
+        meter.push_chunks(&[chunk(0.25)]);
+        meter.push_chunks(&[chunk(0.05)]);
+        meter
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        meter.poll(0.0);
+        let expected = 10.0 * 0.0025f32.log10();
+        let reading = meter.reading(9).expect("reading after readbacks");
+        assert!((reading.peak_db - expected).abs() < 1e-3);
     }
 }

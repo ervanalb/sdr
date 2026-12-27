@@ -5,8 +5,9 @@
 //! `processing_batch_target_ms` chunks (nearest power of two), and sends work
 //! to the coordinator without taking the document lock. The coordinator
 //! uploads and DC-blocks captured chunks, mutates the document through short
-//! state locks, runs the simple blocking receive meter, advances the playhead,
-//! and expires continuous-mode data on a timer. Processor and spectrogram
+//! state locks, submits receive-meter GPU work with asynchronous readbacks
+//! polled during housekeeping, advances the playhead, and expires
+//! continuous-mode data on a timer. Processor and spectrogram
 //! engines wait on their own condition variables, lock state to compare the
 //! document with completed work and copy one work item's inputs, execute
 //! outside the lock, then re-lock to validate before publishing.
@@ -711,7 +712,7 @@ struct Coordinator {
     meter_failed: bool,
     active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
     active_stream_ids: BTreeSet<StreamId>,
-    last_tick: Instant,
+    last_meter_poll: Instant,
 }
 
 impl Coordinator {
@@ -737,6 +738,7 @@ impl Coordinator {
                                 if let Some(meter) = &mut self.meter {
                                     meter.retain_streams(&BTreeSet::new());
                                 }
+                                self.last_meter_poll = Instant::now();
                                 let _ = reply.send(());
                             }
                             RuntimeCommand::StopRecording {
@@ -813,7 +815,7 @@ impl Coordinator {
             self.shared.notify_spectrogram();
             self.shared.notify_ui();
         }
-        self.poll_meter(dt);
+        self.poll_meter();
     }
 
     fn ensure_meter(&mut self) -> bool {
@@ -836,7 +838,10 @@ impl Coordinator {
         }
     }
 
-    fn poll_meter(&mut self, dt: f64) {
+    fn poll_meter(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_meter_poll).as_secs_f64();
+        self.last_meter_poll = now;
         let enabled = self.shared.lock().meter_enabled;
         if !enabled {
             return;
@@ -897,25 +902,13 @@ impl Coordinator {
             &work.dc_block_configs,
         );
 
+        // Readbacks are polled asynchronously by the housekeeping pass so the
+        // coordinator never blocks on unrelated GPU queue work.
         if meter_enabled
             && self.ensure_meter()
             && let Some(meter) = &mut self.meter
         {
             meter.push_chunks(&uploaded);
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-            let now = Instant::now();
-            let dt = now.duration_since(self.last_tick).as_secs_f64();
-            self.last_tick = now;
-            meter.poll(dt);
-            meter.retain_streams(&self.active_stream_ids);
-            let readings = meter.snapshot_readings();
-            {
-                let mut state = self.shared.lock();
-                if state.meter_readings != readings {
-                    state.meter_readings = readings;
-                }
-            }
-            self.shared.notify_ui();
         }
 
         let Some(recording_id) = recording_id else {
@@ -1103,7 +1096,7 @@ pub(crate) fn spawn_runtime(
                     meter_failed: false,
                     active_streams: Vec::new(),
                     active_stream_ids: BTreeSet::new(),
-                    last_tick: Instant::now(),
+                    last_meter_poll: Instant::now(),
                 };
                 coordinator.run(command_receiver);
             })) {

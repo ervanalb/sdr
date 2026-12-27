@@ -164,12 +164,12 @@ error slot. The runtime threads are:
 - **coordinator** (`sdr-processing`): consumes captured work, uploads and
   DC-blocks chunks outside the state lock, then mutates the authoritative
   document directly under short locks (creating recording clips/chunks/trims).
-  It runs `ReceiveMeter` with a simple blocking poll for now, writes filtered
-  readings and deferred GPU drops outside the lock, and on a housekeeping timer
-  advances the playhead while transport is active and performs continuous-mode
-  expiry. Stop requests use a capture barrier followed by a coordinator
-  command, so all previously captured chunks commit before the recording is
-  removed. `Analysis::reset` clears coordinator capture/tracker state after a
+  It submits `ReceiveMeter` GPU work with asynchronous readbacks polled during
+  housekeeping, writes filtered readings and deferred GPU drops outside the
+  lock, and on a housekeeping timer advances the playhead while transport is
+  active and performs continuous-mode expiry. Stop requests use a capture
+  barrier followed by a coordinator command, so all previously captured chunks
+  commit before the recording is removed. `Analysis::reset` clears coordinator capture/tracker state after a
   document replacement. `wait_for_work` / `handle_work_batch` mark the
   coordinator idle/busy boundary for later profiling;
 - **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
