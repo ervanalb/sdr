@@ -490,8 +490,15 @@ impl Coordinator {
         let mut trimmed = false;
         {
             let mut state = self.shared.lock();
-            if state.playback.is_some() {
-                state.playhead += dt;
+            match state.active_recording_id() {
+                Some(recording_id) if state.recordings.contains_key(&recording_id) => {
+                    state.playhead = state.active_clip_extent().unwrap_or(0.0);
+                }
+                Some(_) => {}
+                None if state.playback.is_some() => {
+                    state.playhead += dt;
+                }
+                None => {}
             }
             if state.transport.loop_active && !state.recordings.is_empty() {
                 let retain_time = state.playhead - state.transport.retain_seconds;
@@ -633,6 +640,9 @@ impl Coordinator {
             match state.append_recording_chunks(recording_id, &self.active_streams, recorded) {
                 Ok((clips, _effects)) => {
                     changed |= !clips.is_empty();
+                    if let Some(extent) = state.active_clip_extent() {
+                        state.playhead = extent;
+                    }
                     drops.append(&mut state.take_deferred_drops());
                 }
                 Err(RecordingUpdateError::UnknownRecording(_)) => {}

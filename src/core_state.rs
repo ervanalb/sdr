@@ -296,6 +296,15 @@ impl CoreState {
             .collect()
     }
 
+    /// Latest document-time end of the clips belonging to active recordings.
+    pub fn active_clip_extent(&self) -> Option<f64> {
+        self.active_clips()
+            .into_iter()
+            .filter_map(|clip_id| self.document.clips.get(&clip_id))
+            .map(|clip| clip.descriptor.time(clip.chunks.end_index() as f64))
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    }
+
     pub fn is_recording(&self) -> bool {
         self.playback
             .as_ref()

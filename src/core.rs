@@ -1767,6 +1767,7 @@ impl Core {
             state.history.clear();
             state.playhead = self.playhead;
             let recording_id = state.start_recording(Utc::now(), self.playhead);
+            state.playhead = 0.0;
             let playback = PlaybackState {
                 r#loop: self.loop_enabled,
                 action: PlaybackAction::Record(recording_id),
