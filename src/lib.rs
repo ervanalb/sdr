@@ -79,6 +79,8 @@ pub mod spectrogram_pipeline;
 pub mod spectrogram_render;
 #[cfg(feature = "app")]
 pub mod state;
+#[cfg(feature = "app")]
+pub(crate) mod stream_chunk;
 #[cfg(feature = "ui")]
 pub mod ui;
 #[cfg(feature = "ui")]

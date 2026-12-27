@@ -119,7 +119,7 @@ views, history handles, document ID) refreshed under a brief lock at tick and
 mutation boundaries; frontends read that snapshot without locking.
 
 A core tick mirrors direct UI/test control writes into shared state, forwards
-hardware parameter/status updates to the capture thread, updates
+hardware parameter/status updates to the coordinator, updates
 demand/transport settings, and (for GPU-less tests only) polls an inline
 source and advances the playhead. It never polls hardware, runs GPU work,
 captures, generates spectrograms, or meters when the background runtime is
@@ -151,28 +151,32 @@ error.
 
 `Analysis` (`src/analysis.rs`) is the core-side handle to the background
 runtime in `src/processing.rs`. It owns the GPU device/queue, a clone of the
-shared-state handle, the capture-thread handle, hardware status, and runtime
-error slot. The runtime threads are:
+shared-state handle, hardware status, and runtime error slot. The runtime
+threads are:
 
-- **capture** (`sdr-capture`): owns the `SignalSource` and never locks shared
-  state. It polls hardware independently (paced by the active stream's chunk
-  duration), publishes normalized `HardwareStatus`, consolidates each stream's
-  samples into approximately `processing_batch_target_ms` chunks using the
-  nearest power-of-two sample count, and forwards captured chunks plus adjusted
-  descriptors/DC configs to the coordinator. Partial chunks flush on demand
-  loss and on stop/barrier. Demand is driven by recording/meter state.
-- **coordinator** (`sdr-processing`): consumes captured work, uploads and
-  DC-blocks chunks outside the state lock, then mutates the authoritative
-  document directly under short locks (creating recording clips/chunks/trims).
-  It submits `ReceiveMeter` GPU work and blocks for each readback while
-  housekeeping advances the filter continuously between them, writes filtered
-  readings and deferred GPU drops outside the lock, and on a housekeeping timer
-  advances the playhead while transport is active and performs continuous-mode
-  expiry. Stop requests use a capture
-  barrier followed by a coordinator command, so all previously captured chunks
-  commit before the recording is removed. `Analysis::reset` clears coordinator capture/tracker state after a
-  document replacement. `wait_for_work` / `handle_work_batch` mark the
-  coordinator idle/busy boundary for later profiling;
+- **hardware RX workers**: one thread per active SoapySDR receive stream. Each
+  worker reads raw samples, consolidates them into approximately
+  `processing_batch_target_ms` chunks (nearest power of two), and delivers each
+  chunk directly to the coordinator as a single `StreamChunkEvent` through the
+  source's chunk sink. Workers track normalized active streams through the
+  source and flush partial chunks on demand loss and barriers. `SyntheticSource`
+  uses a single source worker with the same rechunking and direct delivery
+  path. Demand is driven by recording/meter state and propagated through an
+  immediate shared flag as well as coordinator commands.
+- **coordinator** (`sdr-processing`): owns the `SignalSource`, applies hardware
+  parameter updates, enumerates/activates devices, and publishes normalized
+  `HardwareStatus` on its source-poll cadence. It processes one runtime
+  command (one chunk) per loop iteration, uploads and DC-blocks that chunk
+  outside the state lock, and mutates the authoritative document directly under
+  short locks (creating recording clips/chunks/trims). It submits
+  `ReceiveMeter` GPU work and blocks for each readback while housekeeping
+  advances the filter continuously between them, writes filtered readings and
+  deferred GPU drops outside the lock, and on a housekeeping timer advances the
+  playhead while transport is active and performs continuous-mode expiry. Stop
+  requests use a source barrier followed by a coordinator command, so all
+  previously captured chunks commit before the recording is removed.
+  `Analysis::reset` clears coordinator capture/tracker state after a document
+  replacement;
 - **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
   independent change-driven engines (`ProcessorEngine`, `SpectrogramEngine` in
   `src/clip_pipeline.rs`). Each waits on its own `Condvar` while holding the

@@ -1,10 +1,11 @@
 //! Frontend handle to the background signal-processing runtime.
 //!
 //! The core owns an [`Analysis`] holding the GPU device/queue, the shared
-//! centralized state handle, and the capture-thread handle. The coordinator,
+//! centralized state handle, and the runtime command handle. The coordinator,
 //! processor engine, and spectrogram engine threads are spawned by
-//! [`Analysis::new`] and coordinate solely through [`SharedState`] condition
-//! variables. Frontends never submit document snapshots: they mutate the
+//! [`Analysis::new`] and coordinate through runtime commands and
+//! [`SharedState`] condition variables; the coordinator owns the attached
+//! `SignalSource` and its device lifecycle. Frontends never submit document snapshots: they mutate the
 //! shared document directly under short locks and notify the engines.
 
 use crate::{
@@ -17,13 +18,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 use wgpu::{Device, Queue};
 
-use crate::processing::{CaptureHandle, RuntimeCommand, RuntimeThread, spawn_runtime};
+use crate::processing::{RuntimeCommand, RuntimeThread, spawn_runtime};
 
 /// Why the analysis runtime is no longer accepting work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,11 +67,12 @@ pub struct Analysis {
     queue: Queue,
     shared: Arc<SharedState>,
     runtime: RuntimeThread,
-    capture: Option<CaptureHandle>,
+    source_attached: bool,
     hardware_status: Arc<Mutex<HardwareStatus>>,
     runtime_error: Arc<Mutex<Option<AnalysisError>>>,
     batch_target_ms: Arc<AtomicU64>,
     capture_demand: bool,
+    capture_demand_flag: Arc<AtomicBool>,
     shutdown: bool,
 }
 
@@ -97,13 +100,14 @@ impl Analysis {
             queue,
             shared,
             runtime,
-            capture: None,
+            source_attached: false,
             hardware_status,
             runtime_error,
             batch_target_ms: Arc::new(AtomicU64::new(
                 crate::batch::processing_batch_target_ms().to_bits(),
             )),
             capture_demand: false,
+            capture_demand_flag: Arc::new(AtomicBool::new(false)),
             shutdown: false,
         }
     }
@@ -112,37 +116,48 @@ impl Analysis {
         Arc::clone(&self.shared)
     }
 
-    /// Hand the signal source to the background capture thread.
+    /// Hand the signal source to the coordinator thread.
     pub(crate) fn attach_source(
         &mut self,
         source: Box<dyn SignalSource>,
         params: HardwareParams,
         revision: u64,
     ) -> Result<(), AnalysisError> {
-        if self.capture.is_some() {
+        if self.source_attached {
             return Ok(());
         }
-        let capture = CaptureHandle::spawn(
-            source,
-            params,
-            revision,
-            self.capture_demand,
-            self.runtime.command_sender.clone(),
-            Arc::clone(&self.hardware_status),
-            Arc::clone(&self.runtime_error),
-            Arc::clone(&self.batch_target_ms),
-        )?;
-        self.capture = Some(capture);
+        let (reply_sender, reply_receiver) = mpsc::channel();
+        self.runtime
+            .command_sender
+            .send(RuntimeCommand::AttachSource {
+                source,
+                params,
+                revision,
+                demand: self.capture_demand,
+                demand_flag: Arc::clone(&self.capture_demand_flag),
+                batch_target_ms: Arc::clone(&self.batch_target_ms),
+                status: Arc::clone(&self.hardware_status),
+                reply: reply_sender,
+            })
+            .map_err(|_| self.runtime_failure())?;
+        match reply_receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(result) => result?,
+            Err(_) => return Err(self.runtime_failure()),
+        }
+        self.source_attached = true;
         Ok(())
     }
 
     pub(crate) fn has_source(&self) -> bool {
-        self.capture.is_some()
+        self.source_attached
     }
 
     pub(crate) fn set_hardware_params(&mut self, revision: u64, params: HardwareParams) {
-        if let Some(capture) = &self.capture {
-            capture.set_params(revision, params);
+        if self.source_attached {
+            let _ = self
+                .runtime
+                .command_sender
+                .send(RuntimeCommand::SetParams { revision, params });
         }
     }
 
@@ -164,8 +179,12 @@ impl Analysis {
             return;
         }
         self.capture_demand = demand;
-        if let Some(capture) = &self.capture {
-            capture.set_demand(demand);
+        self.capture_demand_flag.store(demand, Ordering::Relaxed);
+        if self.source_attached {
+            let _ = self
+                .runtime
+                .command_sender
+                .send(RuntimeCommand::SetDemand(demand));
         }
     }
 
@@ -175,6 +194,21 @@ impl Analysis {
         self.set_capture_demand(true);
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
         self.shared.notify_ui();
+    }
+
+    fn barrier_source(&self) {
+        if !self.source_attached {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        if self
+            .runtime
+            .command_sender
+            .send(RuntimeCommand::Barrier(sender))
+            .is_ok()
+        {
+            let _ = receiver.recv_timeout(Duration::from_secs(2));
+        }
     }
 
     /// Stop a recording after all capture chunks sent before this call have
@@ -189,13 +223,15 @@ impl Analysis {
             // sent after the recording is removed. The demand is restored
             // immediately after the synchronized stop.
             self.capture_demand = false;
-            if let Some(capture) = &self.capture {
-                capture.set_demand(false);
+            self.capture_demand_flag.store(false, Ordering::Relaxed);
+            if self.source_attached {
+                let _ = self
+                    .runtime
+                    .command_sender
+                    .send(RuntimeCommand::SetDemand(false));
             }
         }
-        if let Some(capture) = &self.capture {
-            capture.barrier();
-        }
+        self.barrier_source();
         let result = (|| {
             let (sender, receiver) = mpsc::channel();
             self.runtime
@@ -209,8 +245,12 @@ impl Analysis {
         })();
         if resume_demand {
             self.capture_demand = true;
-            if let Some(capture) = &self.capture {
-                capture.set_demand(true);
+            self.capture_demand_flag.store(true, Ordering::Relaxed);
+            if self.source_attached {
+                let _ = self
+                    .runtime
+                    .command_sender
+                    .send(RuntimeCommand::SetDemand(true));
             }
             let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
         }
@@ -297,11 +337,8 @@ impl Analysis {
             return;
         }
         self.shutdown = true;
-        if let Some(capture) = &mut self.capture {
-            capture.shutdown();
-        }
-        self.capture = None;
         self.runtime.shutdown();
+        self.source_attached = false;
     }
 
     pub fn shutdown_worker(&mut self) {
@@ -323,11 +360,6 @@ impl Analysis {
     pub(crate) fn runtime_failure(&self) -> AnalysisError {
         if let Some(error) = self.runtime_error() {
             return error;
-        }
-        if let Some(capture) = &self.capture
-            && let Some(message) = capture.panic_message()
-        {
-            return AnalysisError::WorkerPanicked { message };
         }
         if let Some(message) = self.runtime.panic_message() {
             return AnalysisError::WorkerPanicked { message };

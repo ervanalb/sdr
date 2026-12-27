@@ -1055,7 +1055,7 @@ impl Core {
         }
     }
 
-    /// Mirror hardware settings to the capture thread and read its normalized
+    /// Mirror hardware settings to the coordinator and read its normalized
     /// state back.
     fn sync_runtime_hardware(&mut self) {
         if self.last_sent_hardware_params.as_ref() != Some(&self.hardware_params) {
@@ -1089,7 +1089,7 @@ impl Core {
             if self.hardware_params != params {
                 self.hardware_params = params;
             }
-            // Status reflects what the capture thread currently holds. A
+            // Status reflects what the coordinator currently holds. A
             // restored device differs from it and is sent on the next tick.
             self.last_sent_hardware_params = Some(status.params);
             self.last_hardware_error = status.last_error;
@@ -4053,7 +4053,7 @@ mod tests {
         );
         assert_eq!(
             clips[0].descriptor.chunk_size, 32_768,
-            "capture consolidates samples to the nearest power of two for 15 ms"
+            "capture rechunks samples to the nearest power of two for 15 ms"
         );
         assert!(!clips[0].chunks.is_empty());
         assert_eq!(clips[0].descriptor.name, "Clip 1");

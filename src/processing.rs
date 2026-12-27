@@ -1,16 +1,15 @@
-//! Background capture, coordination, and signal-processing engines.
+//! Background coordination and signal-processing engines.
 //!
-//! Centralized state behind [`SharedState`] is the single authority. Capture
-//! owns only the hardware source, consolidates samples into approximately
-//! `processing_batch_target_ms` chunks (nearest power of two), and sends work
-//! to the coordinator without taking the document lock. The coordinator
-//! uploads and DC-blocks captured chunks, mutates the document through short
-//! state locks, submits receive-meter GPU work and blocks for each readback
-//! while advancing the meter filter continuously during housekeeping, advances
-//! the playhead, and expires continuous-mode data on a timer. Processor and spectrogram
-//! engines wait on their own condition variables, lock state to compare the
-//! document with completed work and copy one work item's inputs, execute
-//! outside the lock, then re-lock to validate before publishing.
+//! Centralized state behind [`SharedState`] is the single authority. The
+//! coordinator owns the hardware source and its lifecycle, uploads and
+//! DC-blocks individual chunks delivered by RX workers or synthetic sources,
+//! mutates the document through short state locks, submits receive-meter GPU
+//! work and blocks for each readback while advancing the meter filter
+//! continuously during housekeeping, advances the playhead, and expires
+//! continuous-mode data on a timer. Processor and spectrogram engines wait on
+//! their own condition variables, lock state to compare the document with
+//! completed work and copy one work item's inputs, execute outside the lock,
+//! then re-lock to validate before publishing.
 
 use std::{
     any::Any,
@@ -25,8 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use num_complex::Complex;
 use wgpu::{Device, Queue};
 
 use crate::{
@@ -35,11 +32,12 @@ use crate::{
     core_state::{RecordedChunk, SharedState},
     document::{ClipId, GpuReceiveChunk, RecordingId, RecordingUpdateError},
     hardware::{
-        HardwareParams, HardwareStatus, RawIqSamples, ReceiveStreamChunk, ReceiveStreamDescriptor,
-        SignalSource, StreamId,
+        HardwareParams, HardwareStatus, ReceiveStreamDescriptor, SignalSource, StreamChunkEvent,
+        StreamId,
     },
     receive_dc_block::{DcBlockStreamConfig, ReceiveDcBlocker},
     receive_meter::ReceiveMeter,
+    stream_chunk::consolidated_descriptor,
 };
 
 /// Poll cadence while at least one receive stream is active.
@@ -48,10 +46,6 @@ const ACTIVE_CAPTURE_POLL: Duration = Duration::from_millis(5);
 const IDLE_CAPTURE_POLL: Duration = Duration::from_millis(20);
 /// Housekeeping wake-up for playhead advancement, expiry, and meter polling.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(10);
-/// Maximum incoming commands coalesced into one coordinator pass.
-const MAX_WORK_BATCH: usize = 256;
-
-type StreamSignature = Vec<(StreamId, u64, u64, usize, bool)>;
 
 fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
@@ -64,572 +58,241 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Sample consolidation
+// Coordinator commands, runtime handle, and engine threads
 // ---------------------------------------------------------------------------
 
-enum SampleBuffer {
-    Cs8(Vec<Complex<i8>>),
-    F32(Vec<Complex<f32>>),
-    Cs16 {
-        samples: Vec<Complex<i16>>,
-        full_scale: f32,
+pub(crate) enum RuntimeCommand {
+    AttachSource {
+        source: Box<dyn SignalSource>,
+        params: HardwareParams,
+        revision: u64,
+        demand: bool,
+        demand_flag: Arc<AtomicBool>,
+        batch_target_ms: Arc<AtomicU64>,
+        status: Arc<Mutex<HardwareStatus>>,
+        reply: Sender<Result<(), AnalysisError>>,
     },
-}
-
-impl SampleBuffer {
-    fn new(samples: &RawIqSamples) -> Self {
-        match samples {
-            RawIqSamples::CS8(_) => SampleBuffer::Cs8(Vec::new()),
-            RawIqSamples::CF32(_) => SampleBuffer::F32(Vec::new()),
-            RawIqSamples::CS16 { full_scale, .. } => SampleBuffer::Cs16 {
-                samples: Vec::new(),
-                full_scale: *full_scale,
-            },
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            SampleBuffer::Cs8(buffer) => buffer.len(),
-            SampleBuffer::F32(buffer) => buffer.len(),
-            SampleBuffer::Cs16 { samples, .. } => samples.len(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn matches(&self, samples: &RawIqSamples) -> bool {
-        matches!(
-            (self, samples),
-            (SampleBuffer::Cs8(_), RawIqSamples::CS8(_))
-                | (SampleBuffer::F32(_), RawIqSamples::CF32(_))
-                | (SampleBuffer::Cs16 { .. }, RawIqSamples::CS16 { .. })
-        )
-    }
-
-    fn append(&mut self, samples: &RawIqSamples) {
-        match (self, samples) {
-            (SampleBuffer::Cs8(buffer), RawIqSamples::CS8(input)) => {
-                buffer.extend_from_slice(input);
-            }
-            (SampleBuffer::F32(buffer), RawIqSamples::CF32(input)) => {
-                buffer.extend_from_slice(input);
-            }
-            (
-                SampleBuffer::Cs16 {
-                    samples: buffer,
-                    full_scale,
-                },
-                RawIqSamples::CS16 {
-                    samples: input,
-                    full_scale: scale,
-                },
-            ) => {
-                *full_scale = *scale;
-                buffer.extend_from_slice(input);
-            }
-            _ => {}
-        }
-    }
-
-    fn drain_prefix(&mut self, count: usize) -> RawIqSamples {
-        match self {
-            SampleBuffer::Cs8(buffer) => {
-                let drained: Vec<_> = buffer.drain(..count).collect();
-                RawIqSamples::CS8(drained.into_boxed_slice())
-            }
-            SampleBuffer::F32(buffer) => {
-                let drained: Vec<_> = buffer.drain(..count).collect();
-                RawIqSamples::CF32(drained.into_boxed_slice())
-            }
-            SampleBuffer::Cs16 {
-                samples,
-                full_scale,
-            } => {
-                let drained: Vec<_> = samples.drain(..count).collect();
-                RawIqSamples::cs16(drained.into_boxed_slice(), *full_scale)
-            }
-        }
-    }
-
-    fn take_all(&mut self) -> RawIqSamples {
-        let len = self.len();
-        self.drain_prefix(len)
-    }
-}
-
-/// Nearest power of two to the configured batch target in samples.
-fn consolidated_chunk_samples(sample_rate: f64, target_ms: f64) -> usize {
-    if !sample_rate.is_finite() || sample_rate <= 0.0 {
-        return 1;
-    }
-    let target = (target_ms / 1000.0 * sample_rate).max(1.0);
-    if !target.is_finite() {
-        return 1usize << 30;
-    }
-    let exponent = target.log2().round().clamp(0.0, 30.0) as u32;
-    1usize << exponent
-}
-
-struct StreamConsolidator {
-    descriptor: Arc<ReceiveStreamDescriptor>,
-    target_samples: usize,
-    buffer: Option<SampleBuffer>,
-    start_time: Option<DateTime<Utc>>,
-}
-
-impl StreamConsolidator {
-    fn new(descriptor: Arc<ReceiveStreamDescriptor>, target_ms: f64) -> Self {
-        let target_samples = consolidated_chunk_samples(descriptor.sample_rate, target_ms);
-        let descriptor = Arc::new(ReceiveStreamDescriptor {
-            chunk_size: target_samples,
-            ..descriptor.as_ref().clone()
-        });
-        StreamConsolidator {
-            descriptor,
-            target_samples,
-            buffer: None,
-            start_time: None,
-        }
-    }
-
-    fn update_descriptor(&mut self, descriptor: Arc<ReceiveStreamDescriptor>, target_ms: f64) {
-        let target_samples = consolidated_chunk_samples(descriptor.sample_rate, target_ms);
-        if self.descriptor.sample_rate != descriptor.sample_rate
-            || self.target_samples != target_samples
-            || self.descriptor.frequency != descriptor.frequency
-        {
-            self.buffer = None;
-            self.start_time = None;
-            self.target_samples = target_samples;
-        }
-        self.descriptor = Arc::new(ReceiveStreamDescriptor {
-            chunk_size: target_samples,
-            ..descriptor.as_ref().clone()
-        });
-    }
-
-    fn push(&mut self, chunk: ReceiveStreamChunk, emitted: &mut Vec<ReceiveStreamChunk>) {
-        if chunk.chunk.is_empty() {
-            return;
-        }
-        if self
-            .buffer
-            .as_ref()
-            .is_some_and(|b| !b.matches(&chunk.chunk))
-        {
-            // Format changed; flush what exists before switching representation.
-            if let Some(mut buffer) = self.buffer.take() {
-                let samples = buffer.take_all();
-                if let Some(time) = self.start_time.take() {
-                    emitted.push(ReceiveStreamChunk {
-                        stream_id: chunk.stream_id,
-                        time,
-                        chunk: samples,
-                    });
-                }
-            }
-        }
-        if self.buffer.is_none() {
-            self.buffer = Some(SampleBuffer::new(&chunk.chunk));
-        }
-        if self.start_time.is_none() {
-            self.start_time = Some(chunk.time);
-        }
-        self.buffer.as_mut().unwrap().append(&chunk.chunk);
-        self.flush_full(chunk.stream_id, emitted);
-    }
-
-    fn chunk_period(&self) -> ChronoDuration {
-        let seconds = self.target_samples as f64 / self.descriptor.sample_rate;
-        ChronoDuration::nanoseconds((seconds * 1e9).round().max(0.0) as i64)
-    }
-
-    fn flush_full(&mut self, stream_id: StreamId, emitted: &mut Vec<ReceiveStreamChunk>) {
-        loop {
-            let ready = self
-                .buffer
-                .as_ref()
-                .is_some_and(|buffer| buffer.len() >= self.target_samples);
-            if !ready {
-                break;
-            }
-            let Some(start_time) = self.start_time else {
-                break;
-            };
-            let samples = self
-                .buffer
-                .as_mut()
-                .unwrap()
-                .drain_prefix(self.target_samples);
-            emitted.push(ReceiveStreamChunk {
-                stream_id,
-                time: start_time,
-                chunk: samples,
-            });
-            if self.buffer.as_ref().is_some_and(SampleBuffer::is_empty) {
-                self.buffer = None;
-                self.start_time = None;
-            } else {
-                self.start_time = Some(start_time + self.chunk_period());
-            }
-        }
-    }
-
-    fn flush_partial(&mut self, stream_id: StreamId, emitted: &mut Vec<ReceiveStreamChunk>) {
-        if let Some(mut buffer) = self.buffer.take()
-            && !buffer.is_empty()
-            && let Some(time) = self.start_time.take()
-        {
-            emitted.push(ReceiveStreamChunk {
-                stream_id,
-                time,
-                chunk: buffer.take_all(),
-            });
-        }
-        self.start_time = None;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Capture thread
-// ---------------------------------------------------------------------------
-
-pub(crate) struct CapturedWork {
-    pub active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
-    pub chunks: Vec<ReceiveStreamChunk>,
-    pub dc_block_configs: HashMap<StreamId, DcBlockStreamConfig>,
-}
-
-enum CaptureCommand {
+    CapturedChunk(StreamChunkEvent),
     SetParams {
         revision: u64,
         params: HardwareParams,
     },
     SetDemand(bool),
     Barrier(Sender<()>),
+    StopRecording {
+        recording_id: RecordingId,
+        reply: Sender<Vec<ClipId>>,
+    },
+    Wake,
+    Reset {
+        reply: Sender<()>,
+    },
     Shutdown,
 }
 
-pub(crate) struct CaptureHandle {
-    sender: Option<Sender<CaptureCommand>>,
-    handle: Option<JoinHandle<()>>,
-    panic_message: Arc<Mutex<Option<String>>>,
+struct Coordinator {
+    device: Device,
+    queue: Queue,
+    shared: Arc<SharedState>,
+    command_sender: Sender<RuntimeCommand>,
+    source: Option<Box<dyn SignalSource>>,
+    hardware_params: HardwareParams,
+    hardware_revision: u64,
+    hardware_status: Option<Arc<Mutex<HardwareStatus>>>,
+    demand: Arc<AtomicBool>,
+    batch_target_ms: Arc<AtomicU64>,
+    source_poll_interval: Duration,
+    next_source_poll: Instant,
+    dc_block: ReceiveDcBlocker,
+    meter: Option<ReceiveMeter>,
+    meter_failed: bool,
+    active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
+    active_stream_ids: BTreeSet<StreamId>,
+    last_meter_poll: Instant,
 }
 
-impl CaptureHandle {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn(
-        source: Box<dyn SignalSource>,
+impl Coordinator {
+    fn run(mut self, receiver: Receiver<RuntimeCommand>) {
+        let mut last_housekeeping = Instant::now();
+        loop {
+            let now = Instant::now();
+            let next_housekeeping = last_housekeeping + HOUSEKEEPING_INTERVAL;
+            let deadline = if self.source.is_some() {
+                self.next_source_poll.min(next_housekeeping)
+            } else {
+                next_housekeeping
+            };
+            let timeout = deadline.saturating_duration_since(now);
+            let command = match receiver.recv_timeout(timeout) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.shutdown_source();
+                    break;
+                }
+            };
+            // Poll an overdue source before applying a queued command so a
+            // command that lowers demand or stops capture does not discard
+            // real-time samples accumulated since the last poll.
+            if self.source.is_some() && Instant::now() >= self.next_source_poll && command.is_some()
+            {
+                self.poll_source();
+            }
+            let handled_command = match command {
+                Some(command) => {
+                    if self.handle_command(command) {
+                        break;
+                    }
+                    true
+                }
+                None => false,
+            };
+            if handled_command
+                || Instant::now().duration_since(last_housekeeping) >= HOUSEKEEPING_INTERVAL
+            {
+                self.housekeeping(&mut last_housekeeping);
+            }
+            if self.source.is_some() && Instant::now() >= self.next_source_poll {
+                self.poll_source();
+            }
+        }
+    }
+
+    fn shutdown_source(&mut self) {
+        if let Some(source) = self.source.take() {
+            source.shutdown();
+        }
+    }
+
+    fn handle_command(&mut self, command: RuntimeCommand) -> bool {
+        match command {
+            RuntimeCommand::AttachSource {
+                source,
+                params,
+                revision,
+                demand,
+                demand_flag,
+                batch_target_ms,
+                status,
+                reply,
+            } => {
+                self.attach_source(
+                    source,
+                    params,
+                    revision,
+                    demand,
+                    demand_flag,
+                    batch_target_ms,
+                    status,
+                );
+                let _ = reply.send(Ok(()));
+            }
+            RuntimeCommand::CapturedChunk(event) => self.handle_chunk(event),
+            RuntimeCommand::SetParams { revision, params } => {
+                self.hardware_revision = revision;
+                self.hardware_params = params;
+                self.next_source_poll = Instant::now();
+            }
+            RuntimeCommand::SetDemand(demand) => self.set_demand(demand),
+            RuntimeCommand::Barrier(reply) => {
+                if let Some(source) = &mut self.source {
+                    source.flush_pending();
+                }
+                let _ = reply.send(());
+            }
+            RuntimeCommand::StopRecording {
+                recording_id,
+                reply,
+            } => self.capture_barrier_done(recording_id, reply),
+            RuntimeCommand::Wake => {}
+            RuntimeCommand::Reset { reply } => {
+                self.active_streams.clear();
+                self.active_stream_ids.clear();
+                self.dc_block = ReceiveDcBlocker::new();
+                if let Some(meter) = &mut self.meter {
+                    meter.retain_streams(&BTreeSet::new());
+                }
+                self.last_meter_poll = Instant::now();
+                let _ = reply.send(());
+            }
+            RuntimeCommand::Shutdown => {
+                self.shutdown_source();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn attach_source(
+        &mut self,
+        mut source: Box<dyn SignalSource>,
         params: HardwareParams,
         revision: u64,
         demand: bool,
-        runtime_sender: Sender<RuntimeCommand>,
-        status: Arc<Mutex<HardwareStatus>>,
-        error_slot: Arc<Mutex<Option<AnalysisError>>>,
+        demand_flag: Arc<AtomicBool>,
         batch_target_ms: Arc<AtomicU64>,
-    ) -> Result<Self, AnalysisError> {
-        let (sender, receiver) = mpsc::channel();
-        let panic_message = Arc::new(Mutex::new(None));
-        let panic_slot = Arc::clone(&panic_message);
-        let error_slot_thread = Arc::clone(&error_slot);
-        let (ready_sender, ready_receiver) = mpsc::channel();
-        if let Ok(mut slot) = status.lock() {
-            *slot = HardwareStatus {
-                revision,
-                params: params.clone(),
-                active_streams: Vec::new(),
-                last_error: source.last_error(),
-            };
-        }
-        let handle = thread::Builder::new()
-            .name("sdr-capture".to_string())
-            .spawn(move || {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                    capture_thread_loop(
-                        source,
-                        params,
-                        revision,
-                        demand,
-                        receiver,
-                        runtime_sender,
-                        status,
-                        ready_sender,
-                        batch_target_ms,
-                    );
-                })) {
-                    let message = panic_payload_message(payload);
-                    if let Ok(mut slot) = panic_slot.lock() {
-                        *slot = Some(message.clone());
-                    }
-                    if let Ok(mut slot) = error_slot_thread.lock() {
-                        *slot = Some(AnalysisError::WorkerPanicked { message });
-                    }
-                }
-            })
-            .map_err(|error| AnalysisError::Unavailable {
-                message: format!("could not start capture worker thread: {error}"),
-            })?;
-        let _ = ready_receiver.recv_timeout(Duration::from_secs(2));
-        Ok(CaptureHandle {
-            sender: Some(sender),
-            handle: Some(handle),
-            panic_message,
-        })
-    }
-
-    pub(crate) fn set_params(&self, revision: u64, params: HardwareParams) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(CaptureCommand::SetParams { revision, params });
-        }
-    }
-
-    pub(crate) fn set_demand(&self, demand: bool) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(CaptureCommand::SetDemand(demand));
-        }
-    }
-
-    /// Wait until every chunk captured before this call has been sent to the
-    /// coordinator. Commands queued before the barrier are handled first.
-    pub(crate) fn barrier(&self) -> bool {
-        let Some(sender) = &self.sender else {
-            return true;
-        };
-        let (reply_sender, reply_receiver) = mpsc::channel();
-        if sender.send(CaptureCommand::Barrier(reply_sender)).is_err() {
-            return false;
-        }
-        reply_receiver.recv_timeout(Duration::from_secs(2)).is_ok()
-    }
-
-    pub(crate) fn shutdown(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(CaptureCommand::Shutdown);
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-
-    pub(crate) fn panic_message(&self) -> Option<String> {
-        self.panic_message.lock().ok().and_then(|slot| slot.clone())
-    }
-}
-
-impl Drop for CaptureHandle {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn flush_partial_chunks(
-    consolidators: &mut HashMap<StreamId, StreamConsolidator>,
-) -> Vec<ReceiveStreamChunk> {
-    let mut chunks = Vec::new();
-    let mut ids: Vec<StreamId> = consolidators.keys().copied().collect();
-    ids.sort_unstable();
-    for stream_id in ids {
-        if let Some(consolidator) = consolidators.get_mut(&stream_id) {
-            consolidator.flush_partial(stream_id, &mut chunks);
-        }
-    }
-    chunks
-}
-
-#[allow(clippy::too_many_arguments)]
-fn capture_thread_loop(
-    mut source: Box<dyn SignalSource>,
-    mut params: HardwareParams,
-    mut revision: u64,
-    mut demand: bool,
-    receiver: Receiver<CaptureCommand>,
-    runtime_sender: Sender<RuntimeCommand>,
-    status: Arc<Mutex<HardwareStatus>>,
-    ready_sender: Sender<()>,
-    batch_target_ms: Arc<AtomicU64>,
-) {
-    let mut ready_sender = Some(ready_sender);
-    let mut next_poll = Instant::now();
-    let mut poll_now = true;
-    let mut last_streams_signature: Option<StreamSignature> = None;
-    let mut consolidators: HashMap<StreamId, StreamConsolidator> = HashMap::new();
-    let mut last_consolidated: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)> = Vec::new();
-    let mut last_configs: HashMap<StreamId, DcBlockStreamConfig> = HashMap::new();
-
-    'outer: loop {
-        let mut shutdown = false;
-        loop {
-            let wait = if poll_now {
-                Duration::ZERO
-            } else {
-                next_poll.saturating_duration_since(Instant::now())
-            };
-            let command = if wait.is_zero() && !poll_now {
-                match receiver.try_recv() {
-                    Ok(command) => Some(command),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        shutdown = true;
-                        None
-                    }
-                }
-            } else {
-                match receiver.recv_timeout(wait) {
-                    Ok(command) => Some(command),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        shutdown = true;
-                        None
-                    }
-                }
-            };
-            match command {
-                Some(CaptureCommand::SetParams {
-                    revision: new_revision,
-                    params: new_params,
-                }) => {
-                    revision = new_revision;
-                    params = new_params;
-                    poll_now = true;
-                }
-                Some(CaptureCommand::SetDemand(new_demand)) => {
-                    if demand && !new_demand {
-                        let chunks = flush_partial_chunks(&mut consolidators);
-                        if !chunks.is_empty() {
-                            let _ = runtime_sender.send(RuntimeCommand::Captured(CapturedWork {
-                                active_streams: last_consolidated.clone(),
-                                chunks,
-                                dc_block_configs: last_configs.clone(),
-                            }));
-                        }
-                    }
-                    demand = new_demand;
-                    poll_now = true;
-                    if new_demand {
-                        // Always let the source produce under the new demand
-                        // before handling a queued stop/barrier. If the
-                        // capture thread was descheduled, this captures the
-                        // accumulated real-time chunks instead of processing
-                        // demand-on and demand-off back-to-back without a poll.
-                        break;
-                    }
-                }
-                Some(CaptureCommand::Barrier(reply)) => {
-                    // Flush the partial <target chunks so a stopping recording
-                    // keeps every sample captured before the barrier.
-                    let chunks = flush_partial_chunks(&mut consolidators);
-                    if !chunks.is_empty() {
-                        let _ = runtime_sender.send(RuntimeCommand::Captured(CapturedWork {
-                            active_streams: last_consolidated.clone(),
-                            chunks,
-                            dc_block_configs: last_configs.clone(),
-                        }));
-                    }
-                    let _ = reply.send(());
-                }
-                Some(CaptureCommand::Shutdown) => {
-                    shutdown = true;
-                }
-                None => break,
-            }
-            if shutdown {
-                break;
-            }
-        }
-        if shutdown {
-            break 'outer;
-        }
-        if !poll_now && Instant::now() < next_poll {
-            continue;
-        }
-
-        poll_now = false;
-        let target_ms = f64::from_bits(batch_target_ms.load(Ordering::Relaxed));
-        let result = source.update(&mut params);
+        status: Arc<Mutex<HardwareStatus>>,
+    ) {
+        let sender = self.command_sender.clone();
+        source.set_batch_target_ms(Arc::clone(&batch_target_ms));
+        source.set_demand_flag(Arc::clone(&demand_flag));
+        source.set_demand(demand);
+        source.set_chunk_sink(Arc::new(move |event| {
+            let _ = sender.send(RuntimeCommand::CapturedChunk(event));
+        }));
         let last_error = source.last_error();
-        let has_streams = !result.active_streams.is_empty();
+        self.source = Some(source);
+        self.hardware_params = params;
+        self.hardware_revision = revision;
+        demand_flag.store(demand, Ordering::Relaxed);
+        self.demand = demand_flag;
+        self.batch_target_ms = batch_target_ms;
+        self.hardware_status = Some(status);
+        self.publish_status(Vec::new(), last_error);
+        self.next_source_poll = Instant::now();
+        self.poll_source();
+    }
 
-        let active_ids: BTreeSet<StreamId> =
-            result.active_streams.iter().map(|(id, _)| *id).collect();
-        consolidators.retain(|id, _| active_ids.contains(id));
-        let mut configs = HashMap::new();
-        let mut signature = Vec::with_capacity(result.active_streams.len());
-        for (stream_id, descriptor) in &result.active_streams {
-            let enabled = params
-                .devices
-                .get(&descriptor.device_id)
-                .and_then(|device| device.rx_streams.get(descriptor.stream_index))
-                .is_some_and(|stream| stream.dc_block);
-            configs.insert(
-                *stream_id,
-                DcBlockStreamConfig {
-                    enabled,
-                    sample_rate: descriptor.sample_rate,
-                },
-            );
-            signature.push((
-                *stream_id,
-                descriptor.frequency.to_bits(),
-                descriptor.sample_rate.to_bits(),
-                descriptor.chunk_size,
-                enabled,
-            ));
-            if let Some(consolidator) = consolidators.get_mut(stream_id) {
-                consolidator.update_descriptor(Arc::clone(descriptor), target_ms);
-            } else {
-                consolidators.insert(
-                    *stream_id,
-                    StreamConsolidator::new(Arc::clone(descriptor), target_ms),
-                );
-            }
-        }
-        let streams_changed = last_streams_signature.as_ref() != Some(&signature);
-        last_streams_signature = Some(signature);
-
+    fn publish_status(
+        &self,
+        active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
+        last_error: Option<String>,
+    ) {
+        let Some(status) = &self.hardware_status else {
+            return;
+        };
         if let Ok(mut slot) = status.lock() {
             *slot = HardwareStatus {
-                revision,
-                params: params.clone(),
-                active_streams: result.active_streams.clone(),
+                revision: self.hardware_revision,
+                params: self.hardware_params.clone(),
+                active_streams,
                 last_error,
             };
         }
-        if let Some(sender) = ready_sender.take() {
-            let _ = sender.send(());
-        }
+    }
 
-        let mut emitted = Vec::new();
-        if demand {
-            for raw_chunk in result.chunks {
-                if let Some(consolidator) = consolidators.get_mut(&raw_chunk.stream_id) {
-                    consolidator.push(raw_chunk, &mut emitted);
-                }
+    fn set_demand(&mut self, demand: bool) {
+        self.demand.store(demand, Ordering::Relaxed);
+        if let Some(source) = &mut self.source {
+            source.set_demand(demand);
+            if !demand {
+                source.flush_pending();
             }
         }
-        let active_streams_consolidated: Vec<_> = result
-            .active_streams
-            .iter()
-            .map(|(stream_id, _)| {
-                let descriptor = Arc::clone(&consolidators[stream_id].descriptor);
-                (*stream_id, descriptor)
-            })
-            .collect();
+        self.next_source_poll = Instant::now();
+    }
 
-        last_consolidated = active_streams_consolidated.clone();
-        last_configs = configs.clone();
-        if !emitted.is_empty() || streams_changed {
-            let _ = runtime_sender.send(RuntimeCommand::Captured(CapturedWork {
-                active_streams: active_streams_consolidated,
-                chunks: emitted,
-                dc_block_configs: configs,
-            }));
-        }
+    fn poll_source(&mut self) {
+        let (raw_active, last_error) = {
+            let Some(source) = self.source.as_mut() else {
+                return;
+            };
+            let result = source.update(&mut self.hardware_params);
+            (result.active_streams, source.last_error())
+        };
 
-        let chunk_period = result
-            .active_streams
+        let has_streams = !raw_active.is_empty();
+        let chunk_period = raw_active
             .iter()
             .filter_map(|(_, descriptor)| {
                 if descriptor.sample_rate.is_finite()
@@ -645,7 +308,7 @@ fn capture_thread_loop(
             })
             .min();
         let period = if has_streams {
-            if demand {
+            if self.demand.load(Ordering::Relaxed) {
                 chunk_period
                     .map(|period| period.min(ACTIVE_CAPTURE_POLL))
                     .unwrap_or(ACTIVE_CAPTURE_POLL)
@@ -656,107 +319,66 @@ fn capture_thread_loop(
         } else {
             IDLE_CAPTURE_POLL
         };
-        next_poll = Instant::now() + period;
+
+        let target_ms = f64::from_bits(self.batch_target_ms.load(Ordering::Relaxed));
+        let active: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)> = raw_active
+            .iter()
+            .map(|(stream_id, descriptor)| {
+                (
+                    *stream_id,
+                    consolidated_descriptor(Arc::clone(descriptor), target_ms),
+                )
+            })
+            .collect();
+        self.active_stream_ids = active.iter().map(|(stream_id, _)| *stream_id).collect();
+        self.active_streams = active;
+        if let Some(meter) = &mut self.meter {
+            meter.retain_streams(&self.active_stream_ids);
+        }
+        self.publish_status(raw_active, last_error);
+        self.source_poll_interval = period;
+        self.next_source_poll = Instant::now() + self.source_poll_interval;
     }
 
-    source.shutdown();
-}
-
-// ---------------------------------------------------------------------------
-// Coordinator commands, runtime handle, and engine threads
-// ---------------------------------------------------------------------------
-
-pub(crate) enum RuntimeCommand {
-    Captured(CapturedWork),
-    StopRecording {
-        recording_id: RecordingId,
-        reply: Sender<Vec<ClipId>>,
-    },
-    Wake,
-    Reset {
-        reply: Sender<()>,
-    },
-    Shutdown,
-}
-
-enum WorkWait {
-    Messages(Vec<RuntimeCommand>),
-    Housekeeping,
-    Disconnected,
-}
-
-fn wait_for_work(receiver: &Receiver<RuntimeCommand>) -> WorkWait {
-    match receiver.recv_timeout(HOUSEKEEPING_INTERVAL) {
-        Ok(first) => {
-            let mut batch = Vec::with_capacity(8);
-            batch.push(first);
-            while batch.len() < MAX_WORK_BATCH {
-                match receiver.try_recv() {
-                    Ok(command) => batch.push(command),
-                    Err(_) => break,
-                }
-            }
-            WorkWait::Messages(batch)
+    fn record_active_stream(
+        &mut self,
+        stream_id: StreamId,
+        descriptor: Arc<ReceiveStreamDescriptor>,
+    ) {
+        if let Some((_, existing)) = self
+            .active_streams
+            .iter_mut()
+            .find(|(id, _)| *id == stream_id)
+        {
+            *existing = descriptor;
+        } else {
+            self.active_streams.push((stream_id, descriptor));
+            self.active_stream_ids.insert(stream_id);
         }
-        Err(RecvTimeoutError::Timeout) => WorkWait::Housekeeping,
-        Err(RecvTimeoutError::Disconnected) => WorkWait::Disconnected,
+        if let Some(meter) = &mut self.meter {
+            meter.retain_streams(&self.active_stream_ids);
+        }
     }
-}
 
-struct Coordinator {
-    device: Device,
-    queue: Queue,
-    shared: Arc<SharedState>,
-    dc_block: ReceiveDcBlocker,
-    meter: Option<ReceiveMeter>,
-    meter_failed: bool,
-    active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
-    active_stream_ids: BTreeSet<StreamId>,
-    last_meter_poll: Instant,
-}
-
-impl Coordinator {
-    fn run(mut self, receiver: Receiver<RuntimeCommand>) {
-        let mut last_housekeeping = Instant::now();
-        loop {
-            match wait_for_work(&receiver) {
-                WorkWait::Disconnected => break,
-                WorkWait::Messages(batch) => {
-                    let mut shutdown = false;
-                    for command in batch {
-                        match command {
-                            RuntimeCommand::Shutdown => {
-                                shutdown = true;
-                                break;
-                            }
-                            RuntimeCommand::Captured(work) => self.handle_captured(work),
-                            RuntimeCommand::Wake => {}
-                            RuntimeCommand::Reset { reply } => {
-                                self.active_streams.clear();
-                                self.active_stream_ids.clear();
-                                self.dc_block = ReceiveDcBlocker::new();
-                                if let Some(meter) = &mut self.meter {
-                                    meter.retain_streams(&BTreeSet::new());
-                                }
-                                self.last_meter_poll = Instant::now();
-                                let _ = reply.send(());
-                            }
-                            RuntimeCommand::StopRecording {
-                                recording_id,
-                                reply,
-                            } => {
-                                self.capture_barrier_done(recording_id, reply);
-                            }
-                        }
-                    }
-                    if shutdown {
-                        break;
-                    }
-                    self.housekeeping(&mut last_housekeeping);
-                }
-                WorkWait::Housekeeping => self.housekeeping(&mut last_housekeeping),
-            }
-        }
+    fn dc_block_configs(&self) -> HashMap<StreamId, DcBlockStreamConfig> {
+        self.active_streams
+            .iter()
+            .map(|(stream_id, descriptor)| {
+                let enabled = self
+                    .hardware_params
+                    .devices
+                    .get(&descriptor.device_id)
+                    .and_then(|device| device.rx_streams.get(descriptor.stream_index))
+                    .is_some_and(|stream| stream.dc_block);
+                (
+                    *stream_id,
+                    DcBlockStreamConfig {
+                        enabled,
+                        sample_rate: descriptor.sample_rate,
+                    },
+                )
+            })
+            .collect()
     }
 
     fn housekeeping(&mut self, last: &mut Instant) {
@@ -863,44 +485,27 @@ impl Coordinator {
         }
     }
 
-    fn handle_captured(&mut self, work: CapturedWork) {
-        self.active_streams = work.active_streams;
-        self.active_stream_ids = self
-            .active_streams
-            .iter()
-            .map(|(stream_id, _)| *stream_id)
-            .collect();
-        if let Some(meter) = &mut self.meter {
-            meter.retain_streams(&self.active_stream_ids);
-        }
+    fn handle_chunk(&mut self, event: StreamChunkEvent) {
+        self.record_active_stream(event.stream_id, event.descriptor.clone());
 
         let (recording_id, meter_enabled) = {
             let state = self.shared.lock();
             (state.active_recording_id(), state.meter_enabled)
         };
-        if work.chunks.is_empty() || (recording_id.is_none() && !meter_enabled) {
+        if recording_id.is_none() && !meter_enabled {
             return;
         }
 
-        let mut uploaded: Vec<GpuReceiveChunk> = work
-            .chunks
-            .iter()
-            .map(|chunk| {
-                GpuReceiveChunk::upload(
-                    &self.device,
-                    &self.queue,
-                    chunk.stream_id,
-                    chunk.time,
-                    &chunk.chunk,
-                )
-            })
-            .collect();
-        self.dc_block.process(
+        let mut uploaded = vec![GpuReceiveChunk::upload(
             &self.device,
             &self.queue,
-            &mut uploaded,
-            &work.dc_block_configs,
-        );
+            event.stream_id,
+            event.chunk.time,
+            &event.chunk.chunk,
+        )];
+        let configs = self.dc_block_configs();
+        self.dc_block
+            .process(&self.device, &self.queue, &mut uploaded, &configs);
 
         if meter_enabled && self.ensure_meter() {
             if let Some(meter) = &mut self.meter {
@@ -1082,6 +687,7 @@ pub(crate) fn spawn_runtime(
     let coordinator_shared = Arc::clone(&shared);
     let coordinator_device = device.clone();
     let coordinator_queue = queue.clone();
+    let coordinator_command_sender = command_sender.clone();
     let handle = match thread::Builder::new()
         .name("sdr-processing".to_string())
         .spawn(move || {
@@ -1090,6 +696,17 @@ pub(crate) fn spawn_runtime(
                     device: coordinator_device,
                     queue: coordinator_queue,
                     shared: coordinator_shared,
+                    command_sender: coordinator_command_sender,
+                    source: None,
+                    hardware_params: HardwareParams::default(),
+                    hardware_revision: 0,
+                    hardware_status: None,
+                    demand: Arc::new(AtomicBool::new(false)),
+                    batch_target_ms: Arc::new(AtomicU64::new(
+                        crate::batch::processing_batch_target_ms().to_bits(),
+                    )),
+                    source_poll_interval: IDLE_CAPTURE_POLL,
+                    next_source_poll: Instant::now(),
                     dc_block: ReceiveDcBlocker::new(),
                     meter: None,
                     meter_failed: false,
@@ -1174,120 +791,5 @@ impl RuntimeThread {
 impl Drop for RuntimeThread {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Utc;
-
-    fn descriptor(sample_rate: f64, chunk_size: usize) -> Arc<ReceiveStreamDescriptor> {
-        Arc::new(ReceiveStreamDescriptor {
-            device_id: "test".into(),
-            stream_index: 0,
-            frequency: 100e6,
-            sample_rate,
-            start_time: Utc::now(),
-            chunk_size,
-        })
-    }
-
-    fn chunk(
-        stream_id: StreamId,
-        time: DateTime<Utc>,
-        value: f32,
-        len: usize,
-    ) -> ReceiveStreamChunk {
-        ReceiveStreamChunk {
-            stream_id,
-            time,
-            chunk: RawIqSamples::CF32(vec![Complex::new(value, 0.0); len].into_boxed_slice()),
-        }
-    }
-
-    #[test]
-    fn consolidation_rounds_to_nearest_power_of_two_from_target_ms() {
-        assert_eq!(consolidated_chunk_samples(2_400_000.0, 15.0), 32_768);
-        assert_eq!(consolidated_chunk_samples(48_000.0, 15.0), 512);
-        assert_eq!(consolidated_chunk_samples(2_400_000.0, 5.0), 16_384);
-        assert_eq!(consolidated_chunk_samples(0.0, 15.0), 1);
-    }
-
-    #[test]
-    fn consolidation_emits_target_sized_chunks_and_flushes_partial_tail() {
-        let start = Utc::now();
-        let source = descriptor(1_000.0, 100);
-        let mut consolidator = StreamConsolidator::new(source, 10.0);
-        // 10 ms at 1 kHz is 10 samples, rounded to the nearest power of two.
-        assert_eq!(consolidator.descriptor.chunk_size, 8);
-        let mut emitted = Vec::new();
-        for index in 0..17 {
-            consolidator.push(
-                chunk(
-                    1,
-                    start + ChronoDuration::milliseconds(index),
-                    index as f32,
-                    1,
-                ),
-                &mut emitted,
-            );
-        }
-        assert_eq!(emitted.len(), 2);
-        assert_eq!(emitted[0].chunk.len(), 8);
-        assert_eq!(emitted[1].chunk.len(), 8);
-        let RawIqSamples::CF32(first) = &emitted[0].chunk else {
-            panic!("expected f32");
-        };
-        assert_eq!(first[0], Complex::new(0.0, 0.0));
-        assert_eq!(emitted[1].time, start + ChronoDuration::milliseconds(8));
-        assert!(consolidator.buffer.as_ref().is_some_and(|b| b.len() == 1));
-        consolidator.flush_partial(1, &mut emitted);
-        assert_eq!(emitted.len(), 3);
-        assert_eq!(emitted[2].chunk.len(), 1);
-        let RawIqSamples::CF32(tail) = &emitted[2].chunk else {
-            panic!("expected f32");
-        };
-        assert_eq!(tail[0], Complex::new(16.0, 0.0));
-    }
-
-    #[test]
-    fn consolidation_preserves_integer_formats_and_handles_odd_i8() {
-        let start = Utc::now();
-        let mut consolidator = StreamConsolidator::new(descriptor(200.0, 3), 10.0);
-        assert_eq!(consolidator.descriptor.chunk_size, 2);
-        let mut emitted = Vec::new();
-        for index in 0..5 {
-            consolidator.push(
-                ReceiveStreamChunk {
-                    stream_id: 3,
-                    time: start + ChronoDuration::milliseconds(index),
-                    chunk: RawIqSamples::CS8(
-                        vec![Complex::new(index as i8, -(index as i8)); 1].into_boxed_slice(),
-                    ),
-                },
-                &mut emitted,
-            );
-        }
-        assert_eq!(emitted.len(), 2);
-        assert_eq!(emitted[0].chunk.len(), 2);
-        assert_eq!(emitted[1].chunk.len(), 2);
-        let RawIqSamples::CS8(samples) = &emitted[0].chunk else {
-            panic!("expected i8");
-        };
-        assert_eq!(&samples[..], &[Complex::new(0i8, 0i8), Complex::new(1, -1)]);
-        consolidator.flush_partial(3, &mut emitted);
-        assert_eq!(emitted.len(), 3);
-        assert_eq!(emitted[2].chunk.len(), 1);
-    }
-
-    #[test]
-    fn capture_pacing_uses_source_chunk_duration_for_available_data() {
-        // 256 samples at 2.4 MSPS is about 106.7 us; a real-time source chunk
-        // is 5 ms. This is the pacing basis for non-blocking sources.
-        let fast = 256.0 / 2_400_000.0;
-        let realtime = 12_000.0 / 2_400_000.0;
-        assert!(Duration::from_secs_f64(fast) < Duration::from_secs_f64(realtime));
-        assert!(Duration::from_secs_f64(fast) >= Duration::from_micros(50));
     }
 }

@@ -9,17 +9,22 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 #[cfg(feature = "hardware")]
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
 #[cfg(feature = "hardware")]
-use std::sync::Mutex;
+use std::mem;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "hardware")]
-use std::sync::Weak;
+use std::sync::{
+    Weak,
+    mpsc::{Receiver, SyncSender},
+};
 #[cfg(feature = "hardware")]
-use std::sync::mpsc::{self, Receiver, SyncSender};
-#[cfg(feature = "hardware")]
-use std::thread::{JoinHandle, spawn};
-#[cfg(feature = "hardware")]
-use std::{mem, thread};
+use std::thread::spawn;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::stream_chunk::StreamConsolidator;
 
 #[cfg(feature = "hardware")]
 const STREAM_MESSAGE_CAPACITY: usize = 1024;
@@ -77,7 +82,6 @@ pub struct ReceiveStreamDescriptor {
 #[derive(Debug)]
 pub struct HardwareResult {
     pub active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
-    pub chunks: Vec<ReceiveStreamChunk>,
 }
 
 #[derive(Debug)]
@@ -85,6 +89,44 @@ pub struct ReceiveStreamChunk {
     pub stream_id: StreamId,
     pub time: DateTime<Utc>,
     pub chunk: RawIqSamples,
+}
+
+/// One consolidated chunk delivered by a background source worker.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct StreamChunkEvent {
+    pub stream_id: StreamId,
+    pub descriptor: Arc<ReceiveStreamDescriptor>,
+    pub chunk: ReceiveStreamChunk,
+}
+
+/// Sink a background source uses to deliver consolidated chunks.
+#[doc(hidden)]
+pub type ChunkSink = Arc<dyn Fn(StreamChunkEvent) + Send + Sync>;
+
+fn emit_chunk_events(
+    sink: Option<&ChunkSink>,
+    stream_id: StreamId,
+    descriptor: Arc<ReceiveStreamDescriptor>,
+    emitted: Vec<ReceiveStreamChunk>,
+) {
+    let Some(sink) = sink else {
+        return;
+    };
+    for chunk in emitted {
+        sink(StreamChunkEvent {
+            stream_id,
+            descriptor: Arc::clone(&descriptor),
+            chunk,
+        });
+    }
+}
+
+fn resolved_batch_target_ms(target: &Option<Arc<AtomicU64>>) -> f64 {
+    match target {
+        Some(target) => f64::from_bits(target.load(Ordering::Relaxed)),
+        None => crate::batch::processing_batch_target_ms(),
+    }
 }
 
 use serde::{Deserialize, Serialize};
@@ -414,7 +456,7 @@ pub struct HardwareDeviceTxStreamParams {
 
 // HARDWARE //
 
-/// Latest state published by the background capture thread for the core's
+/// Latest state published by the coordinator for the core's
 /// hardware-parameter mirror.
 #[derive(Clone, Debug)]
 pub struct HardwareStatus {
@@ -445,6 +487,27 @@ pub trait SignalSource: Send {
     fn last_error(&self) -> Option<String> {
         None
     }
+
+    /// Install the sink that background workers use to deliver chunks.
+    #[doc(hidden)]
+    fn set_chunk_sink(&mut self, _sink: ChunkSink) {}
+
+    /// Enable or disable chunk delivery.
+    #[doc(hidden)]
+    fn set_demand(&mut self, _demand: bool) {}
+
+    /// Install a shared demand flag updated by the owner before commands are
+    /// processed.
+    #[doc(hidden)]
+    fn set_demand_flag(&mut self, _flag: Arc<AtomicBool>) {}
+
+    /// Install the processing batch target used for re-chunking.
+    #[doc(hidden)]
+    fn set_batch_target_ms(&mut self, _target: Arc<AtomicU64>) {}
+
+    /// Flush partial chunks to the sink.
+    #[doc(hidden)]
+    fn flush_pending(&mut self) {}
 }
 
 #[cfg(feature = "hardware")]
@@ -456,6 +519,9 @@ pub struct Hardware {
     active_receive_streams: BTreeMap<StreamId, (Arc<ReceiveStreamDescriptor>, WeakCanary)>,
     last_error: Option<String>,
     error_sink: ErrorSink,
+    chunk_sink: Option<ChunkSink>,
+    demand: Arc<AtomicBool>,
+    batch_target_ms: Option<Arc<AtomicU64>>,
 }
 
 #[cfg(feature = "hardware")]
@@ -471,6 +537,9 @@ impl Hardware {
             active_receive_streams: BTreeMap::new(),
             last_error: None,
             error_sink: Arc::new(Mutex::new(None)),
+            chunk_sink: None,
+            demand: Arc::new(AtomicBool::new(false)),
+            batch_target_ms: None,
         }
     }
 
@@ -498,6 +567,9 @@ impl Hardware {
                                 self.receive_stream_sender.clone(),
                                 self.receive_stream_id_factory.clone(),
                                 self.error_sink.clone(),
+                                self.chunk_sink.clone(),
+                                Arc::clone(&self.demand),
+                                self.batch_target_ms.clone(),
                             ),
                         );
                     }
@@ -542,8 +614,7 @@ impl Hardware {
         self.active_receive_streams
             .retain(|_, (_, canary)| canary.upgrade().is_some());
 
-        // Collect chunks & insert new canaries
-        let mut chunks = vec![];
+        // Track new stream descriptors and canaries.
         for msg in self.receive_stream_receiver.try_iter() {
             match msg {
                 ReceiveStreamOutputMessage::NewStream {
@@ -553,9 +624,6 @@ impl Hardware {
                 } => {
                     self.active_receive_streams
                         .insert(stream_id, (Arc::new(descriptor), canary));
-                }
-                ReceiveStreamOutputMessage::Chunk { chunk, _canary } => {
-                    chunks.push(chunk);
                 }
             }
         }
@@ -567,9 +635,29 @@ impl Hardware {
             .map(|(stream_id, (descriptor, _canary))| (*stream_id, descriptor.clone()))
             .collect();
 
-        HardwareResult {
-            active_streams,
-            chunks,
+        HardwareResult { active_streams }
+    }
+
+    fn flush_pending(&mut self) {
+        let mut replies = Vec::new();
+        for device in self.devices.values_mut() {
+            if let HardwareState::Active(active) = &mut device.active {
+                for stream in active.rx_streams.iter_mut() {
+                    if let HardwareState::Active(stream) = &mut stream.active {
+                        let (sender, receiver) = mpsc::channel();
+                        if stream
+                            .control_sender
+                            .send(HardwareDeviceRxStreamControlMessage::Flush(sender))
+                            .is_ok()
+                        {
+                            replies.push(receiver);
+                        }
+                    }
+                }
+            }
+        }
+        for reply in replies {
+            let _ = reply.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 
@@ -608,30 +696,334 @@ impl SignalSource for Hardware {
     fn last_error(&self) -> Option<String> {
         self.last_error.clone()
     }
+
+    fn set_chunk_sink(&mut self, sink: ChunkSink) {
+        self.chunk_sink = Some(sink);
+    }
+
+    fn set_demand(&mut self, demand: bool) {
+        self.demand.store(demand, Ordering::Relaxed);
+    }
+
+    fn set_demand_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.demand = flag;
+    }
+
+    fn set_batch_target_ms(&mut self, target: Arc<AtomicU64>) {
+        self.batch_target_ms = Some(target);
+    }
+
+    fn flush_pending(&mut self) {
+        Hardware::flush_pending(self);
+    }
 }
 
 /// A deterministic, file-free IQ source for headless tests and for running the
 /// core without a radio. It presents one 2.4 MSPS receive stream centered at
 /// 100 MHz.
 ///
-/// `new` emits exactly one chunk per `update` call, which keeps unit tests
-/// fast and deterministic. `realtime` instead emits chunks in proportion to
+/// `new` paces raw chunks at `chunk_size / sample_rate` and `realtime` tracks
 /// elapsed wall-clock time, so a recording's clip duration matches the
-/// requested duration even though no radio is present.
+/// requested duration even though no radio is present. Raw samples are
+/// consolidated to the processing batch target and delivered through the
+/// installed chunk sink by a source worker thread when the runtime attaches.
 pub struct SyntheticSource {
     stream_id: StreamId,
     descriptor: Arc<ReceiveStreamDescriptor>,
     started_at: DateTime<Utc>,
-    sample_index: usize,
     chunk_size: usize,
     active: bool,
     realtime: bool,
-    last_update: DateTime<Utc>,
-    pending_seconds: f64,
     frequency: f64,
     sample_rate: f64,
     sample_format: IqSampleFormat,
     full_scale: f64,
+    chunk_sink: Option<ChunkSink>,
+    demand: bool,
+    demand_flag: Option<Arc<AtomicBool>>,
+    batch_target_ms: Option<Arc<AtomicU64>>,
+    worker: Option<SyntheticWorker>,
+}
+
+struct SyntheticWorker {
+    control_sender: mpsc::Sender<SyntheticWorkerCommand>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Mutex<SyntheticWorkerShared>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for SyntheticWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.control_sender.send(SyntheticWorkerCommand::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+enum SyntheticWorkerCommand {
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+struct SyntheticWorkerShared {
+    frequency: f64,
+    sample_rate: f64,
+    sample_format: IqSampleFormat,
+    full_scale: f64,
+    active: bool,
+    base_chunk_size: usize,
+    realtime: bool,
+    demand: bool,
+    demand_flag: Option<Arc<AtomicBool>>,
+    batch_target_ms: Option<Arc<AtomicU64>>,
+    chunk_sink: Option<ChunkSink>,
+}
+
+impl SyntheticWorkerShared {
+    fn snapshot(&self) -> SyntheticConfig {
+        SyntheticConfig {
+            frequency: self.frequency,
+            sample_rate: self.sample_rate,
+            sample_format: self.sample_format,
+            full_scale: self.full_scale,
+            active: self.active,
+            base_chunk_size: self.base_chunk_size,
+            realtime: self.realtime,
+            demand: self.demand,
+            demand_flag: self.demand_flag.clone(),
+            batch_target_ms: self.batch_target_ms.clone(),
+            chunk_sink: self.chunk_sink.clone(),
+        }
+    }
+}
+
+struct SyntheticConfig {
+    frequency: f64,
+    sample_rate: f64,
+    sample_format: IqSampleFormat,
+    full_scale: f64,
+    active: bool,
+    base_chunk_size: usize,
+    realtime: bool,
+    demand: bool,
+    demand_flag: Option<Arc<AtomicBool>>,
+    batch_target_ms: Option<Arc<AtomicU64>>,
+    chunk_sink: Option<ChunkSink>,
+}
+
+impl SyntheticConfig {
+    fn demand_enabled(&self) -> bool {
+        match &self.demand_flag {
+            Some(flag) => flag.load(Ordering::Relaxed),
+            None => self.demand,
+        }
+    }
+
+    fn target_ms(&self) -> f64 {
+        resolved_batch_target_ms(&self.batch_target_ms)
+    }
+
+    fn raw_chunk_size(&self) -> usize {
+        if self.realtime {
+            (self.sample_rate * SyntheticSource::REALTIME_CHUNK_PERIOD)
+                .round()
+                .max(1.0) as usize
+        } else {
+            self.base_chunk_size.max(1)
+        }
+    }
+
+    fn descriptor(&self, started_at: DateTime<Utc>) -> Arc<ReceiveStreamDescriptor> {
+        Arc::new(ReceiveStreamDescriptor {
+            device_id: SyntheticSource::DEVICE_ID.to_string(),
+            stream_index: 0,
+            frequency: self.frequency,
+            sample_rate: self.sample_rate,
+            start_time: started_at,
+            chunk_size: self.raw_chunk_size(),
+        })
+    }
+}
+
+fn make_synthetic_chunk(
+    sample_index: &mut usize,
+    config: &SyntheticConfig,
+    stream_id: StreamId,
+    time: DateTime<Utc>,
+) -> ReceiveStreamChunk {
+    let chunk_size = config.raw_chunk_size();
+    let tone = |i: usize| {
+        let phase = (*sample_index + i) as f32 * 0.01;
+        (0.5 * phase.sin(), 0.5 * phase.cos())
+    };
+    let chunk = match config.sample_format {
+        IqSampleFormat::I8 => {
+            let samples: Box<[Complex<i8>]> = (0..chunk_size)
+                .map(|i| {
+                    let (re, im) = tone(i);
+                    Complex::new(
+                        (re * 128.0).round().clamp(-128.0, 127.0) as i8,
+                        (im * 128.0).round().clamp(-128.0, 127.0) as i8,
+                    )
+                })
+                .collect();
+            RawIqSamples::CS8(samples)
+        }
+        IqSampleFormat::I16 => {
+            let scale = config.full_scale;
+            let samples: Box<[Complex<i16>]> = (0..chunk_size)
+                .map(|i| {
+                    let (re, im) = tone(i);
+                    Complex::new(
+                        (f64::from(re) * scale).round().clamp(-32768.0, 32767.0) as i16,
+                        (f64::from(im) * scale).round().clamp(-32768.0, 32767.0) as i16,
+                    )
+                })
+                .collect();
+            RawIqSamples::cs16(samples, scale as f32)
+        }
+        IqSampleFormat::F32 => {
+            let samples: Box<[Complex<f32>]> = (0..chunk_size)
+                .map(|i| {
+                    let (re, im) = tone(i);
+                    Complex::new(re, im)
+                })
+                .collect();
+            RawIqSamples::CF32(samples)
+        }
+    };
+    *sample_index += chunk_size;
+    ReceiveStreamChunk {
+        stream_id,
+        time,
+        chunk,
+    }
+}
+
+fn synthetic_worker_loop(
+    control_receiver: mpsc::Receiver<SyntheticWorkerCommand>,
+    shared: Arc<Mutex<SyntheticWorkerShared>>,
+    stop: Arc<AtomicBool>,
+    stream_id: StreamId,
+    started_at: DateTime<Utc>,
+) {
+    let mut sample_index = 0usize;
+    let mut last_update = Utc::now();
+    let mut pending_seconds = 0.0f64;
+    let mut consolidator: Option<StreamConsolidator> = None;
+    let mut was_demand = false;
+    let mut next_poll = Instant::now();
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let wait = next_poll.saturating_duration_since(Instant::now());
+        match control_receiver.recv_timeout(wait) {
+            Ok(SyntheticWorkerCommand::Flush(reply)) => {
+                if let Some(consolidator) = &mut consolidator {
+                    let mut emitted = Vec::new();
+                    consolidator.flush_partial(stream_id, &mut emitted);
+                    let config = shared.lock().ok().map(|shared| shared.snapshot());
+                    if let Some(config) = config {
+                        emit_chunk_events(
+                            config.chunk_sink.as_ref(),
+                            stream_id,
+                            consolidator.descriptor(),
+                            emitted,
+                        );
+                    }
+                }
+                let _ = reply.send(());
+                continue;
+            }
+            Ok(SyntheticWorkerCommand::Shutdown) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if Instant::now() < next_poll {
+            continue;
+        }
+        let config = match shared.lock() {
+            Ok(shared) => shared.snapshot(),
+            Err(_) => break,
+        };
+        if !config.active {
+            last_update = Utc::now();
+            pending_seconds = 0.0;
+            was_demand = config.demand_enabled();
+            consolidator = None;
+            next_poll = Instant::now() + Duration::from_millis(5);
+            continue;
+        }
+        let target_ms = config.target_ms();
+        let descriptor = config.descriptor(started_at);
+        let consolidator = consolidator
+            .get_or_insert_with(|| StreamConsolidator::new(Arc::clone(&descriptor), target_ms));
+        consolidator.update_descriptor(Arc::clone(&descriptor), target_ms);
+        let raw_chunks = if config.realtime {
+            let now = Utc::now();
+            let elapsed = now
+                .signed_duration_since(last_update)
+                .as_seconds_f64()
+                .max(0.0);
+            last_update = now;
+            pending_seconds += elapsed;
+            let chunk_size = config.raw_chunk_size();
+            let period = chunk_size as f64 / config.sample_rate.max(1.0);
+            let mut count = (pending_seconds / period).floor() as usize;
+            if sample_index == 0 && count == 0 {
+                count = 1;
+            }
+            count = count.min(SyntheticSource::MAX_REALTIME_BURST);
+            pending_seconds = (pending_seconds - count as f64 * period).max(0.0);
+            (0..count)
+                .map(|_| make_synthetic_chunk(&mut sample_index, &config, stream_id, now))
+                .collect()
+        } else {
+            let elapsed_ns =
+                (sample_index as f64 * 1e9 / config.sample_rate.max(1.0)).round() as i64;
+            let time = started_at + chrono::Duration::nanoseconds(elapsed_ns);
+            vec![make_synthetic_chunk(
+                &mut sample_index,
+                &config,
+                stream_id,
+                time,
+            )]
+        };
+        let demand = config.demand_enabled();
+        if was_demand && !demand {
+            let mut emitted = Vec::new();
+            consolidator.flush_partial(stream_id, &mut emitted);
+            emit_chunk_events(
+                config.chunk_sink.as_ref(),
+                stream_id,
+                consolidator.descriptor(),
+                emitted,
+            );
+        }
+        was_demand = demand;
+        if demand && !raw_chunks.is_empty() {
+            let mut emitted = Vec::new();
+            for raw_chunk in raw_chunks {
+                consolidator.push(raw_chunk, &mut emitted);
+            }
+            emit_chunk_events(
+                config.chunk_sink.as_ref(),
+                stream_id,
+                consolidator.descriptor(),
+                emitted,
+            );
+        }
+        let raw_period =
+            Duration::from_secs_f64(config.raw_chunk_size() as f64 / config.sample_rate.max(1.0));
+        next_poll = Instant::now()
+            + raw_period
+                .min(Duration::from_millis(5))
+                .max(Duration::from_micros(50));
+    }
 }
 
 impl SyntheticSource {
@@ -670,16 +1062,18 @@ impl SyntheticSource {
             stream_id: 1,
             descriptor,
             started_at,
-            sample_index: 0,
             chunk_size,
             active: true,
             realtime,
-            last_update: started_at,
-            pending_seconds: 0.0,
             frequency: Self::FREQUENCY,
             sample_rate: Self::SAMPLE_RATE,
             sample_format: IqSampleFormat::F32,
             full_scale: 1.0,
+            chunk_sink: None,
+            demand: false,
+            demand_flag: None,
+            batch_target_ms: None,
+            worker: None,
         }
     }
 
@@ -772,85 +1166,69 @@ impl SyntheticSource {
             start_time: self.started_at,
             chunk_size: self.chunk_size,
         });
+        self.sync_worker_config();
     }
 
-    fn make_chunk(&mut self, time: DateTime<Utc>) -> ReceiveStreamChunk {
-        // Deterministic unit-amplitude complex tone plus a slow ramp, so tests
-        // can reproduce the same samples on every run. Converted into the
-        // selected stream format with the same normalization the GPU uses.
-        let tone = |i: usize| {
-            let phase = (self.sample_index + i) as f32 * 0.01;
-            (0.5 * phase.sin(), 0.5 * phase.cos())
+    fn sync_worker_config(&self) {
+        let Some(worker) = &self.worker else {
+            return;
         };
-        let chunk = match self.sample_format {
-            IqSampleFormat::I8 => {
-                let samples: Box<[Complex<i8>]> = (0..self.chunk_size)
-                    .map(|i| {
-                        let (re, im) = tone(i);
-                        Complex::new(
-                            (re * 128.0).round().clamp(-128.0, 127.0) as i8,
-                            (im * 128.0).round().clamp(-128.0, 127.0) as i8,
-                        )
-                    })
-                    .collect();
-                RawIqSamples::CS8(samples)
-            }
-            IqSampleFormat::I16 => {
-                let scale = self.full_scale;
-                let samples: Box<[Complex<i16>]> = (0..self.chunk_size)
-                    .map(|i| {
-                        let (re, im) = tone(i);
-                        Complex::new(
-                            (f64::from(re) * scale).round().clamp(-32768.0, 32767.0) as i16,
-                            (f64::from(im) * scale).round().clamp(-32768.0, 32767.0) as i16,
-                        )
-                    })
-                    .collect();
-                RawIqSamples::cs16(samples, scale as f32)
-            }
-            IqSampleFormat::F32 => {
-                let samples: Box<[Complex<f32>]> = (0..self.chunk_size)
-                    .map(|i| {
-                        let (re, im) = tone(i);
-                        Complex::new(re, im)
-                    })
-                    .collect();
-                RawIqSamples::CF32(samples)
-            }
-        };
-        self.sample_index += self.chunk_size;
-        ReceiveStreamChunk {
-            stream_id: self.stream_id,
-            time,
-            chunk,
+        if let Ok(mut shared) = worker.shared.lock() {
+            shared.frequency = self.frequency;
+            shared.sample_rate = self.sample_rate;
+            shared.sample_format = self.sample_format;
+            shared.full_scale = self.full_scale;
+            shared.active = self.active;
+            shared.base_chunk_size = self.chunk_size;
+            shared.realtime = self.realtime;
+            shared.demand = self.demand;
+            shared.demand_flag = self.demand_flag.clone();
+            shared.batch_target_ms = self.batch_target_ms.clone();
+            shared.chunk_sink = self.chunk_sink.clone();
         }
     }
 
-    fn chunk(&mut self) -> ReceiveStreamChunk {
-        let elapsed_ns = (self.sample_index as f64 * 1e9 / self.sample_rate).round() as i64;
-        let time = self.started_at + chrono::Duration::nanoseconds(elapsed_ns);
-        self.make_chunk(time)
-    }
-
-    /// Emit enough chunks to cover the wall-clock time since the last update.
-    fn realtime_chunks(&mut self) -> Vec<ReceiveStreamChunk> {
-        let now = Utc::now();
-        let elapsed = now
-            .signed_duration_since(self.last_update)
-            .as_seconds_f64()
-            .max(0.0);
-        self.last_update = now;
-
-        self.pending_seconds += elapsed;
-        let period = self.chunk_size as f64 / self.sample_rate;
-        let mut count = (self.pending_seconds / period).floor() as usize;
-        if self.sample_index == 0 && count == 0 {
-            // Deliver the first chunk promptly so a short capture is not empty.
-            count = 1;
+    fn ensure_worker(&mut self) {
+        if self.worker.is_some() || self.chunk_sink.is_none() {
+            return;
         }
-        count = count.min(Self::MAX_REALTIME_BURST);
-        self.pending_seconds = (self.pending_seconds - count as f64 * period).max(0.0);
-        (0..count).map(|_| self.make_chunk(now)).collect()
+        let shared = Arc::new(Mutex::new(SyntheticWorkerShared {
+            frequency: self.frequency,
+            sample_rate: self.sample_rate,
+            sample_format: self.sample_format,
+            full_scale: self.full_scale,
+            active: self.active,
+            base_chunk_size: self.chunk_size,
+            realtime: self.realtime,
+            demand: self.demand,
+            demand_flag: self.demand_flag.clone(),
+            batch_target_ms: self.batch_target_ms.clone(),
+            chunk_sink: self.chunk_sink.clone(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (control_sender, control_receiver) = mpsc::channel();
+        let worker_stop = Arc::clone(&stop);
+        let worker_shared = Arc::clone(&shared);
+        let stream_id = self.stream_id;
+        let started_at = self.started_at;
+        let join = thread::Builder::new()
+            .name("sdr-synthetic".to_string())
+            .spawn(move || {
+                synthetic_worker_loop(
+                    control_receiver,
+                    worker_shared,
+                    worker_stop,
+                    stream_id,
+                    started_at,
+                );
+            })
+            .ok();
+        self.worker = Some(SyntheticWorker {
+            control_sender,
+            stop,
+            shared,
+            join,
+        });
     }
 }
 
@@ -860,28 +1238,52 @@ impl SignalSource for SyntheticSource {
         self.sync_from_params(params);
 
         if self.active {
-            let chunks = if self.realtime {
-                self.realtime_chunks()
-            } else {
-                vec![self.chunk()]
-            };
             HardwareResult {
                 active_streams: vec![(self.stream_id, self.descriptor.clone())],
-                chunks,
             }
         } else {
-            // Reset the realtime clock so reactivation does not replay the
-            // time spent inactive as a burst.
-            self.last_update = Utc::now();
-            self.pending_seconds = 0.0;
             HardwareResult {
                 active_streams: vec![],
-                chunks: vec![],
             }
         }
     }
 
     fn shutdown(self: Box<Self>) {}
+
+    fn set_chunk_sink(&mut self, sink: ChunkSink) {
+        self.chunk_sink = Some(sink);
+        self.ensure_worker();
+        self.sync_worker_config();
+    }
+
+    fn set_batch_target_ms(&mut self, target: Arc<AtomicU64>) {
+        self.batch_target_ms = Some(target);
+        self.sync_worker_config();
+    }
+
+    fn set_demand_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.demand_flag = Some(flag);
+        self.sync_worker_config();
+    }
+
+    fn set_demand(&mut self, demand: bool) {
+        self.demand = demand;
+        self.sync_worker_config();
+    }
+
+    fn flush_pending(&mut self) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let (reply_sender, reply_receiver) = mpsc::channel();
+        if worker
+            .control_sender
+            .send(SyntheticWorkerCommand::Flush(reply_sender))
+            .is_ok()
+        {
+            let _ = reply_receiver.recv_timeout(Duration::from_secs(2));
+        }
+    }
 }
 
 #[cfg(feature = "hardware")]
@@ -892,6 +1294,9 @@ struct HardwareDevice {
     receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     receive_stream_id_factory: Arc<Mutex<IdFactory>>,
     error_sink: ErrorSink,
+    chunk_sink: Option<ChunkSink>,
+    demand: Arc<AtomicBool>,
+    batch_target_ms: Option<Arc<AtomicU64>>,
 }
 
 #[cfg(feature = "hardware")]
@@ -925,12 +1330,16 @@ struct ActiveHardwareDevice {
 
 #[cfg(feature = "hardware")]
 impl HardwareDevice {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device_id: HardwareDeviceId,
         args: soapysdr::Args,
         receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
         receive_stream_id_factory: Arc<Mutex<IdFactory>>,
         error_sink: ErrorSink,
+        chunk_sink: Option<ChunkSink>,
+        demand: Arc<AtomicBool>,
+        batch_target_ms: Option<Arc<AtomicU64>>,
     ) -> Self {
         HardwareDevice {
             device_id,
@@ -939,6 +1348,9 @@ impl HardwareDevice {
             receive_stream_sender,
             receive_stream_id_factory,
             error_sink,
+            chunk_sink,
+            demand,
+            batch_target_ms,
         }
     }
 
@@ -966,6 +1378,9 @@ impl HardwareDevice {
                     self.receive_stream_sender.clone(),
                     self.receive_stream_id_factory.clone(),
                     self.error_sink.clone(),
+                    self.chunk_sink.clone(),
+                    Arc::clone(&self.demand),
+                    self.batch_target_ms.clone(),
                 )
                 .map_err(|error| format!("RX channel {i} setup failed: {error}"))?,
             );
@@ -1094,6 +1509,7 @@ enum HardwareDeviceRxStreamControlMessage {
         full_scale: f64,
     },
     SetGain(String, f64),
+    Flush(mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -1131,10 +1547,14 @@ struct HardwareDeviceRxStream {
     stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     stream_id_factory: Arc<Mutex<IdFactory>>,
     error_sink: ErrorSink,
+    chunk_sink: Option<ChunkSink>,
+    demand: Arc<AtomicBool>,
+    batch_target_ms: Option<Arc<AtomicU64>>,
 }
 
 #[cfg(feature = "hardware")]
 impl HardwareDeviceRxStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device_id: HardwareDeviceId,
         device: soapysdr::Device,
@@ -1142,6 +1562,9 @@ impl HardwareDeviceRxStream {
         stream_sender: SyncSender<ReceiveStreamOutputMessage>,
         stream_id_factory: Arc<Mutex<IdFactory>>,
         error_sink: ErrorSink,
+        chunk_sink: Option<ChunkSink>,
+        demand: Arc<AtomicBool>,
+        batch_target_ms: Option<Arc<AtomicU64>>,
     ) -> Result<Self, String> {
         let sample_rate_range = device
             .get_sample_rate_range(soapysdr::Direction::Rx, stream_index)
@@ -1264,6 +1687,9 @@ impl HardwareDeviceRxStream {
             stream_sender,
             stream_id_factory,
             error_sink,
+            chunk_sink,
+            demand,
+            batch_target_ms,
         })
     }
 
@@ -1320,6 +1746,9 @@ impl HardwareDeviceRxStream {
                     let stream_sender = self.stream_sender.clone();
                     let stream_id_factory = self.stream_id_factory.clone();
                     let error_sink = self.error_sink.clone();
+                    let chunk_sink = self.chunk_sink.clone();
+                    let demand = Arc::clone(&self.demand);
+                    let batch_target_ms = self.batch_target_ms.clone();
                     let join_handle = spawn(move || {
                         Self::process(
                             device_id,
@@ -1335,6 +1764,9 @@ impl HardwareDeviceRxStream {
                             stream_sender,
                             stream_id_factory,
                             error_sink,
+                            chunk_sink,
+                            demand,
+                            batch_target_ms,
                         );
                     });
 
@@ -1569,6 +2001,7 @@ impl HardwareDeviceRxStream {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process(
         device_id: HardwareDeviceId,
         stream_index: usize,
@@ -1583,6 +2016,9 @@ impl HardwareDeviceRxStream {
         stream_sender: SyncSender<ReceiveStreamOutputMessage>,
         stream_id_factory: Arc<Mutex<IdFactory>>,
         error_sink: ErrorSink,
+        chunk_sink: Option<ChunkSink>,
+        demand: Arc<AtomicBool>,
+        batch_target_ms: Option<Arc<AtomicU64>>,
     ) {
         let report = |message: String| report_error(&error_sink, message);
         let describe = |action: &str| {
@@ -1613,6 +2049,7 @@ impl HardwareDeviceRxStream {
             report(format!("{}: {error}", describe("set bandwidth")));
             return;
         }
+        let mut was_demand = demand.load(Ordering::Relaxed);
 
         'outer: loop {
             // Apply current parameters
@@ -1667,19 +2104,23 @@ impl HardwareDeviceRxStream {
                 // and no more messages will be coming.
                 let canary = Arc::new(());
                 let chunk_size = (STREAM_CHUNK_PERIOD * sample_rate).round() as usize;
-                let descriptor = ReceiveStreamDescriptor {
+                let descriptor = Arc::new(ReceiveStreamDescriptor {
                     device_id: device_id.clone(),
                     stream_index,
                     frequency,
                     sample_rate,
                     start_time,
                     chunk_size,
-                };
+                });
+                let mut consolidator = StreamConsolidator::new(
+                    Arc::clone(&descriptor),
+                    resolved_batch_target_ms(&batch_target_ms),
+                );
 
                 if stream_sender
                     .send(ReceiveStreamOutputMessage::NewStream {
                         stream_id,
-                        descriptor,
+                        descriptor: descriptor.as_ref().clone(),
                         canary: Canary::downgrade(&canary),
                     })
                     .is_err()
@@ -1759,11 +2200,34 @@ impl HardwareDeviceRxStream {
                                     }
                                     new_params = true;
                                 }
+                                HardwareDeviceRxStreamControlMessage::Flush(reply) => {
+                                    let mut emitted = Vec::new();
+                                    consolidator.flush_partial(stream_id, &mut emitted);
+                                    emit_chunk_events(
+                                        chunk_sink.as_ref(),
+                                        stream_id,
+                                        consolidator.descriptor(),
+                                        emitted,
+                                    );
+                                    let _ = reply.send(());
+                                }
                                 HardwareDeviceRxStreamControlMessage::Shutdown => {
                                     break 'outer;
                                 }
                             }
                         }
+                        let demand_now = demand.load(Ordering::Relaxed);
+                        if was_demand && !demand_now {
+                            let mut emitted = Vec::new();
+                            consolidator.flush_partial(stream_id, &mut emitted);
+                            emit_chunk_events(
+                                chunk_sink.as_ref(),
+                                stream_id,
+                                consolidator.descriptor(),
+                                emitted,
+                            );
+                        }
+                        was_demand = demand_now;
                         if restart_stream {
                             break 'middle;
                         } else if new_params {
@@ -1779,24 +2243,40 @@ impl HardwareDeviceRxStream {
                         Ok(len) => {
                             buffer_ix += len;
                             if buffer_ix >= buffer_size {
-                                // TODO: peak monitoring & offset correction
                                 let chunk = mem::replace(
                                     &mut buffer,
                                     stream.create_buffer(buffer_size, full_scale as f32),
                                 );
-                                if stream_sender
-                                    .send(ReceiveStreamOutputMessage::Chunk {
-                                        chunk: ReceiveStreamChunk {
-                                            stream_id,
-                                            time,
-                                            chunk,
-                                        },
-                                        _canary: canary.clone(),
-                                    })
-                                    .is_err()
-                                {
-                                    // The consumer is gone (shutdown); stop quietly.
-                                    break 'outer;
+                                let raw_chunk = ReceiveStreamChunk {
+                                    stream_id,
+                                    time,
+                                    chunk,
+                                };
+                                let demand_now = demand.load(Ordering::Relaxed);
+                                if demand_now {
+                                    was_demand = true;
+                                    consolidator.update_descriptor(
+                                        Arc::clone(&descriptor),
+                                        resolved_batch_target_ms(&batch_target_ms),
+                                    );
+                                    let mut emitted = Vec::new();
+                                    consolidator.push(raw_chunk, &mut emitted);
+                                    emit_chunk_events(
+                                        chunk_sink.as_ref(),
+                                        stream_id,
+                                        consolidator.descriptor(),
+                                        emitted,
+                                    );
+                                } else if was_demand {
+                                    was_demand = false;
+                                    let mut emitted = Vec::new();
+                                    consolidator.flush_partial(stream_id, &mut emitted);
+                                    emit_chunk_events(
+                                        chunk_sink.as_ref(),
+                                        stream_id,
+                                        consolidator.descriptor(),
+                                        emitted,
+                                    );
                                 }
                                 buffer_ix = 0;
                             }
@@ -1839,10 +2319,6 @@ enum ReceiveStreamOutputMessage {
         stream_id: StreamId,
         descriptor: ReceiveStreamDescriptor,
         canary: WeakCanary,
-    },
-    Chunk {
-        chunk: ReceiveStreamChunk,
-        _canary: Canary, // Needed so that messages in the queue will keep the canary alive
     },
 }
 
@@ -1924,6 +2400,9 @@ mod tests {
                 hardware.receive_stream_sender.clone(),
                 hardware.receive_stream_id_factory.clone(),
                 hardware.error_sink.clone(),
+                hardware.chunk_sink.clone(),
+                Arc::clone(&hardware.demand),
+                hardware.batch_target_ms.clone(),
             ),
         );
         (hardware, device_id)
@@ -1940,7 +2419,6 @@ mod tests {
 
         let result = hardware.update(&mut params);
 
-        assert!(result.chunks.is_empty());
         assert!(result.active_streams.is_empty());
         let error = hardware
             .last_error()
