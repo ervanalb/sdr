@@ -268,7 +268,7 @@ impl CoreState {
             ids,
             spectrogram_targets: SpectrogramTargets::default(),
             max_storage_buffer_binding_size,
-            batch_target_ms: crate::batch::processing_batch_target_ms(),
+            batch_target_ms: crate::preferences::DEFAULT_PROCESSING_BATCH_TARGET_MS,
             playback: None,
             playhead: 0.0,
             loop_enabled: false,
@@ -648,8 +648,8 @@ impl CoreState {
     }
 
     /// After an undo/redo snapshot replaces the document, drop histories and
-    /// derived work for processors that no longer exist or whose processing
-    /// versions changed, and clear per-clip derived work.
+    /// derived work for entities that vanished or whose content/processing
+    /// mapping changed, keeping valid completed work for untouched clips.
     fn reconcile_after_replacement(&mut self, before: Document) {
         let old_clips = before.clips;
         let old_processors = before.processors;
@@ -678,29 +678,43 @@ impl CoreState {
         }
         self.histories
             .retain(|id, _| self.document.processors.get(id).is_some_and(|e| e.enabled));
-        // Histories holding outputs for clips whose sample mapping/content
-        // changed or vanished are no longer valid after an undo/redo swap.
+
+        let mut clear_histories_for: std::collections::HashSet<ClipId> =
+            std::collections::HashSet::new();
         for (clip_id, old_clip) in &old_clips {
-            let invalid = match self.document.clips.get(clip_id) {
-                None => true,
-                Some(new_clip) => {
-                    old_clip.versions.content != new_clip.versions.content
-                        || old_clip.versions.processing_descriptor
-                            != new_clip.versions.processing_descriptor
-                }
-            };
-            if invalid {
-                for slot in self.histories.values() {
-                    slot.history
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clear_clip(*clip_id);
-                }
+            let new_clip = self.document.clips.get(clip_id);
+            let missing = new_clip.is_none();
+            let content_changed =
+                new_clip.is_some_and(|new| old_clip.versions.content != new.versions.content);
+            let processing_changed = new_clip.is_some_and(|new| {
+                old_clip.versions.processing_descriptor != new.versions.processing_descriptor
+            });
+            let spectrogram_changed = new_clip.is_some_and(|new| {
+                old_clip.versions.spectrogram_descriptor != new.versions.spectrogram_descriptor
+            });
+            if missing || content_changed || processing_changed {
+                self.processor_work.remove(clip_id);
+                clear_histories_for.insert(*clip_id);
+            }
+            if missing || content_changed || spectrogram_changed {
+                self.spectrogram_work.remove(clip_id);
+                self.spectrogram_views.remove(clip_id);
             }
         }
-        self.processor_work.clear();
-        self.spectrogram_work.clear();
-        self.spectrogram_views.clear();
+        for clip_id in clear_histories_for {
+            for slot in self.histories.values() {
+                slot.history
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear_clip(clip_id);
+            }
+        }
+        self.processor_work
+            .retain(|clip_id, _| self.document.clips.contains_key(clip_id));
+        self.spectrogram_work
+            .retain(|clip_id, _| self.document.clips.contains_key(clip_id));
+        self.spectrogram_views
+            .retain(|clip_id, _| self.document.clips.contains_key(clip_id));
     }
 
     /// Apply an authored clip metadata update (name/move); returns whether it
@@ -1409,7 +1423,9 @@ mod tests {
         let clip = &state.document.clips[&clip_id];
         assert_eq!(clip.descriptor.name, "Original");
         assert_eq!(clip.versions.metadata, 0);
-        assert!(state.processor_work.is_empty());
+        // Rename-only history swaps keep valid processor work; histories for
+        // processors unchanged by the swap stay usable.
+        assert!(state.processor_work.contains_key(&clip_id));
         assert!(state.document.processors.contains_key(&processor_id));
 
         assert!(state.redo().unwrap());

@@ -225,7 +225,9 @@ impl BatchStream {
         let format = self
             .format
             .or_else(|| window.format_at(window.start_index))
+            .or_else(|| window.chunks.first().map(|(_, chunk)| chunk.format()))
             .ok_or_else(|| "clip batch has no sample format".to_string())?;
+        self.format = Some(format);
         self.ensure_input_capacity(device, plan.samples);
         let buffer = self
             .input_buffer
@@ -485,6 +487,7 @@ pub struct ProcessorEngine {
     needs_reset: BTreeSet<ClipId>,
     deferred_resets: Vec<(ProcessorId, ClipId)>,
     deferred_drops: Vec<Box<dyn Processor>>,
+    retired_pipelines: Vec<ProcessorClipPipeline>,
 }
 
 impl ProcessorEngine {
@@ -501,6 +504,7 @@ impl ProcessorEngine {
             needs_reset: BTreeSet::new(),
             deferred_resets: Vec::new(),
             deferred_drops: Vec::new(),
+            retired_pipelines: Vec::new(),
         }
     }
 
@@ -513,6 +517,12 @@ impl ProcessorEngine {
             }
         }
         self.deferred_drops.clear();
+        self.retired_pipelines.clear();
+        for pipeline in self.clips.values_mut() {
+            if pipeline.stream.finished {
+                pipeline.stream.release_working_buffers();
+            }
+        }
     }
 
     fn queue_pipeline_resets(
@@ -544,6 +554,7 @@ impl ProcessorEngine {
     fn reset_clip_and_invalidate(&mut self, state: &mut CoreState, clip_id: ClipId) {
         if let Some(pipeline) = self.clips.remove(&clip_id) {
             Self::queue_pipeline_resets(&pipeline, &mut self.deferred_resets);
+            self.retired_pipelines.push(pipeline);
         }
         state.invalidate_processor_clip(clip_id);
     }
@@ -653,6 +664,7 @@ impl ProcessorEngine {
             if matching.is_empty() {
                 if let Some(pipeline) = self.clips.remove(&clip_id) {
                     Self::queue_pipeline_resets(&pipeline, &mut self.deferred_resets);
+                    self.retired_pipelines.push(pipeline);
                 }
                 if state.processor_work.remove(&clip_id).is_some() {
                     state.invalidate_processor_clip(clip_id);
@@ -673,6 +685,7 @@ impl ProcessorEngine {
             if pipeline_bad {
                 if let Some(old) = self.clips.remove(&clip_id) {
                     Self::queue_pipeline_resets(&old, &mut self.deferred_resets);
+                    self.retired_pipelines.push(old);
                 }
                 if state.processor_work.remove(&clip_id).is_some() || work_missing {
                     // Hot state vanished while committed work existed, or the
@@ -885,7 +898,6 @@ impl ProcessorEngine {
                         }
                     }
                 }
-                pipeline.stream.release_working_buffers();
             }
             let _ = &shape;
         }
@@ -1345,7 +1357,6 @@ impl ProcessorEngine {
             if let Some(pipeline) = self.clips.get_mut(&item.clip_id) {
                 pipeline.stream.finished = true;
                 pipeline.stream.error = Some("processor batch execution failed".to_string());
-                pipeline.stream.release_working_buffers();
             }
             if self.validate_token_for_commit(state, &item) {
                 self.publish_work(state, item.clip_id);
@@ -1354,6 +1365,7 @@ impl ProcessorEngine {
             state.invalidate_processor_clip(item.clip_id);
             if let Some(pipeline) = self.clips.remove(&item.clip_id) {
                 Self::queue_pipeline_resets(&pipeline, &mut self.deferred_resets);
+                self.retired_pipelines.push(pipeline);
             }
             self.needs_reset.insert(item.clip_id);
             return false;
@@ -1368,6 +1380,7 @@ impl ProcessorEngine {
         state.invalidate_processor_clip(item.clip_id);
         if let Some(pipeline) = self.clips.remove(&item.clip_id) {
             Self::queue_pipeline_resets(&pipeline, &mut self.deferred_resets);
+            self.retired_pipelines.push(pipeline);
         }
         self.needs_reset.insert(item.clip_id);
         false
