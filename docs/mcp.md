@@ -13,9 +13,11 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 
 ## Conventions
 
-- Clip and processor IDs are document-scoped `u64` values. Mutating document
-  tools accept an optional `generation`; a stale value fails with
-  `stale_document` instead of touching a different object that reused the ID.
+- Clip, processor, and document IDs are monotonically allocated `u64` values
+  that are never reused; loading or creating a document allocates a fresh
+  document ID and remaps loaded clip/processor IDs to fresh IDs. Undo restores
+  previous IDs/versions; paste allocates fresh IDs. Mutating document tools act
+  on the named current entities and report `not_found` if an entity vanished.
 - Long calls (`record_for`, `play_for`, `processor_wait_until_idle`) wait for
   completion by default and return a job result. `job_status` and `job_cancel`
   poll or abort them; `notifications/cancelled` is honored.
@@ -39,7 +41,6 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 |---|---|
 | `invalid_argument` | Missing, malformed, or out-of-range argument. |
 | `not_found` | Unknown clip, processor, device, stream, or job. |
-| `stale_document` | The supplied generation is older than the document. |
 | `busy` | A transport action or another long-running job is active. |
 | `unavailable` | The requested capability is absent (for example no GPU). |
 | `hardware` | The hardware source reported a failure. |
@@ -52,7 +53,7 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `app_status` | none | `mode`, `generation`, document counts, playback, hardware, analysis, preferences, and `running_jobs`. |
+| `app_status` | none | `mode`, `document_id`, document counts, playback, hardware, analysis, preferences, and `running_jobs`. |
 | `app_shutdown` | none | Stops capture, saves preferences, and ends the session. |
 | `ping` | none | `{ "pong": true }`. |
 
@@ -97,7 +98,7 @@ and `clip_region_get` are read-only and remain available.
 | Tool | Arguments | Result |
 |---|---|---|
 | `selection_get` | none | `clip_ids`, `selection_revision`. |
-| `selection_set` | `clip_ids`, `generation?` | Replaces the selection; returns `clip_ids` and `selection_revision`. |
+| `selection_set` | `clip_ids` | Replaces the selection; returns `clip_ids` and `selection_revision`. |
 | `canvas_box_select` | `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners), `additive?` | Updates the selection with the same box-selection predicate as the canvas. A vertical-only drag ignores time, a horizontal-only drag ignores frequency; dragging down-and-right selects only fully enclosed clips, other directions select touching clips. Returns `clip_ids`, `time_range`, `frequency_range`, and `fully_inside`. |
 | `canvas_clip_box_bounds` | `clip_id`, `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners) | Computes the conversion-dialog bounds for a within-clip box drag. A vertical-only drag returns `time_range: null`; a horizontal-only drag returns `frequency_range: null`. |
 | `canvas_clip_box_select` | `clip_id`, `start_time`, `start_frequency`, `end_time`, `end_frequency` (document corners) | Applies a within-clip box drag and persists the resulting selection region on the clip; an axis-only drag uses the clip's edge for the missing axis. Returns the same bounds plus `region_set`. The region is drawn draggable on the canvas and pre-fills the clip's Convert, Zero, and Noise dialogs. |
@@ -111,31 +112,31 @@ and `clip_region_get` are read-only and remain available.
 |---|---|---|
 | `document_new` | none | New document state. |
 | `document_open` | `path` | Loaded document state. |
-| `document_save` | `path` | `{ saved, generation }`. |
-| `document_get_state` | none | `generation`, clips, processors, spectrogram targets, playback, `can_undo`, `can_redo`, `clipboard_clip_count`. |
-| `document_list_clips` | none | `generation`, `clips`. |
+| `document_save` | `path` | `{ saved }`. |
+| `document_get_state` | none | `document_id`, clips, processors, spectrogram targets, playback, `can_undo`, `can_redo`, `clipboard_clip_count`. |
+| `document_list_clips` | none | `clips`. |
 | `document_get_clip` | `clip_id` | One clip descriptor and chunk/time range. |
-| `document_delete_clips` | `clip_ids`, `generation?` | `{ deleted, generation }`. Active recording clips are refused. |
-| `document_copy_clips` | `clip_ids` | `{ copied, clipboard_count, generation }`. Copies into the session clipboard without changing the document. |
-| `document_cut_clips` | `clip_ids`, `generation?` | `{ cut, clipboard_count, generation }`. Active recording clips and stale generations are refused. |
-| `document_paste_clips` | `time?`, `generation?` | `{ pasted, clips, generation }`. Pastes the clipboard with the earliest copied clip's retained start at `time` (default: playhead), preserving relative timing. |
-| `document_undo` | none | `{ undone, generation, can_undo, can_redo }`. Reverts the previous whole-document snapshot. |
-| `document_redo` | none | `{ redone, generation, can_undo, can_redo }`. |
-| `document_set_clip_name` | `clip_id`, `name`, `generation?` | `{ clip_id, name, generation }`. |
-| `document_move_clips` | `clip_ids`, `time_delta?`, `frequency_delta?`, `generation?` | `{ moved, clips, generation }`. Moves every named clip by the same delta; active recording clips are refused. |
-| `document_convert_clip` | `clip_id`, `time_range?` (`[start?, end?]`, each entry or the whole range may be `null`), `frequency_range?` (`[low?, high?]`, same nullable bounds), `stft_size?` (power of two, defaults to the clip FFT size), `datatype?` (`i8`/`i16`/`f32`, default `f32`), `full_scale?` (for `i16`, default 32768; 2048 for 12-bit, 512 for 10-bit), `keep_original?` (default true), `delta_t?` (time offset in seconds for the new clip's placement, default 0), `generation?` | Creates a converted clip on top of the selected time/frequency range and returns `{ clip_id, clip, generation, keep_original, deleted_original, conversion }`. Conversion runs an STFT, selects the requested bins and time frames, and inverse-STFTs the selected band; the new clip's center frequency is the selected bin center, its sample rate is the selected bandwidth, and its time bounds snap to the STFT hop, with `delta_t` shifting its placement. Time/frequency bounds omitted or null extend to the clip edges; bounds may extend beyond the clip, and samples outside the retained time range or spectral bins outside the source band are zero-filled. `conversion` reports the STFT size, bin count/width, snapped ranges, output center frequency/sample rate, format, and full scale. |
-| `document_zero_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Replaces the selected time/frequency region of the clip in place with zeros using a full-band STFT and returns `{ clip_id, clip, generation, edit }`. The clip descriptor, duration, chunk layout, and sample format are unchanged; the edit metadata reports kind, STFT size, bin count/width, and snapped time/frequency ranges. Active recording clips are refused. |
-| `document_noise_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?`, `generation?` | Same as `document_zero_clip_region`, but fills the selected region with white noise. |
-| `document_get_processors` | none | `generation`, `processors`. |
-| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears), `generation?` | `{ processor_id, generation, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator, AM Demodulator, or ADSB Receiver and defaults to FM Demodulator. New processors start without an explicit name; `name` in processor results is the display title, generated from the type and current center frequency (for example `FM - 100 MHz`) unless an explicit name is set. |
+| `document_delete_clips` | `clip_ids` | `{ deleted }`. Active recording clips are refused. |
+| `document_copy_clips` | `clip_ids` | `{ copied, clipboard_count }`. Copies into the session clipboard without changing the document. |
+| `document_cut_clips` | `clip_ids` | `{ cut, clipboard_count }`. Active recording clips are refused. |
+| `document_paste_clips` | `time?` | `{ pasted, clips }`. Pastes the clipboard with the earliest copied clip's retained start at `time` (default: playhead), preserving relative timing. |
+| `document_undo` | none | `{ undone, can_undo, can_redo }`. Reverts the previous whole-document snapshot. |
+| `document_redo` | none | `{ redone, can_undo, can_redo }`. |
+| `document_set_clip_name` | `clip_id`, `name` | `{ clip_id, name }`. |
+| `document_move_clips` | `clip_ids`, `time_delta?`, `frequency_delta?` | `{ moved, clips }`. Moves every named clip by the same delta; active recording clips are refused. |
+| `document_convert_clip` | `clip_id`, `time_range?` (`[start?, end?]`, each entry or the whole range may be `null`), `frequency_range?` (`[low?, high?]`, same nullable bounds), `stft_size?` (power of two, defaults to the clip FFT size), `datatype?` (`i8`/`i16`/`f32`, default `f32`), `full_scale?` (for `i16`, default 32768; 2048 for 12-bit, 512 for 10-bit), `keep_original?` (default true), `delta_t?` (time offset in seconds for the new clip's placement, default 0) | Creates a converted clip on top of the selected time/frequency range and returns `{ clip_id, clip, keep_original, deleted_original, conversion }`. Conversion runs an STFT, selects the requested bins and time frames, and inverse-STFTs the selected band; the new clip's center frequency is the selected bin center, its sample rate is the selected bandwidth, and its time bounds snap to the STFT hop, with `delta_t` shifting its placement. Time/frequency bounds omitted or null extend to the clip edges; bounds may extend beyond the clip, and samples outside the retained time range or spectral bins outside the source band are zero-filled. `conversion` reports the STFT size, bin count/width, snapped ranges, output center frequency/sample rate, format, and full scale. |
+| `document_zero_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?` | Replaces the selected time/frequency region of the clip in place with zeros using a full-band STFT and returns `{ clip_id, clip, edit }`. The clip descriptor, duration, chunk layout, and sample format are unchanged; the edit metadata reports kind, STFT size, bin count/width, and snapped time/frequency ranges. Active recording clips are refused. |
+| `document_noise_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?` | Same as `document_zero_clip_region`, but fills the selected region with white noise. |
+| `document_get_processors` | none | `processors`. |
+| `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears) | `{ processor_id, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator, AM Demodulator, or ADSB Receiver and defaults to FM Demodulator. New processors start without an explicit name; `name` in processor results is the display title, generated from the type and current center frequency (for example `FM - 100 MHz`) unless an explicit name is set. |
 
 ### Recording, playback, and jobs
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `record_for` | `seconds`, `start_time?`, `name?`, `output?`, `wait_for_processing?`, `timeout_s?` | Job result; on completion the job result has the finalized clips, time range, generation, and saved path. |
+| `record_for` | `seconds`, `start_time?`, `name?`, `output?`, `wait_for_processing?`, `timeout_s?` | Job result; on completion the job result has the finalized clips, time range, and saved path. |
 | `play_for` | `seconds`, `start_time?`, `timeout_s?` | Job result; playback stops with the GUI stop cleanup. |
-| `processor_wait_until_idle` | `processor_id?`, `target_revision?`, `timeout_s?` | Job result; completes when cursors pass the captured target and queued GPU work is flushed. |
+| `processor_wait_until_idle` | `processor_id?`, `target_revision?` (optional tag echoed back), `timeout_s?` | Job result; completes when cursors pass the captured target and queued GPU work is flushed. |
 | `job_status` | `job_id?` | One job, or all jobs when `job_id` is omitted. |
 | `job_cancel` | `job_id` | Cancels a job; it still finalizes through the core stop path. |
 

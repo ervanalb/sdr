@@ -83,7 +83,7 @@ cargo check --lib --no-default-features --features app
 cargo test --lib --no-default-features
 cargo test --test headless_mcp_stdio
 cargo test --test cli
-cargo test --test document_format v1_empty_fixture_loads   # single test
+cargo test --test document_format header_is_magic_version_3_with_declared_payload_length
 cargo test --test stft_gpu stft_complex_f32_all_chunk_sizes # single GPU test
 cargo test --doc
 cargo doc --no-deps
@@ -106,133 +106,154 @@ headless. `[profile.dev] opt-level = 3` makes debug builds comparatively heavy.
 
 ## Architecture
 
-### Core drive model
+### Core drive model and centralized state
 
-`Core` (`src/core.rs`) is the frontend-agnostic owner of the document,
-preferences, playhead/playback state, the GUI viewport, and revision counters,
-and holds the `Analysis` handle. It is synchronous and single-threaded (not
-`Send`). Every frontend drives it through `tick_at` (`Core::tick_at`), which
-applies events from the background processing runtime, mirrors authored
-document/hardware-parameter changes and transport state to it, advances the
-playhead, updates the document, bumps the generation if the clip count changed,
-and publishes document updates for analysis. GPU-less cores (tests) keep an
-inline `SignalSource` poll in the tick; with a GPU the core hands its source to
-the background runtime at construction and the tick never polls hardware or
-runs GPU work.
+`SharedState` (`src/core_state.rs`) owns `Mutex<CoreState>` plus independent
+`Condvar`s for the processor engine, spectrogram engine, and UI notifications.
+`CoreState` is authoritative for the document, immutable chunk repository,
+undo/redo snapshots, playback/playhead/recording state, spectrogram views and
+completed work, processor histories, meter readings, and monotonic ID
+allocators. `Core` (`src/core.rs`) holds an `Arc<SharedState>` and a
+`DocumentView` frame snapshot (document metadata, active clips, spectrogram
+views, history handles, document ID) refreshed under a brief lock at tick and
+mutation boundaries; frontends read that snapshot without locking.
 
-- GUI: eframe calls one `core.tick()` per frame (`src/bin/main.rs`). Capture,
-  recording, analysis, spectrogram generation, expiry, and metering run on
-  background threads independently of this hook.
+A core tick mirrors direct UI/test control writes into shared state, forwards
+hardware parameter/status updates to the capture thread, updates
+demand/transport settings, and (for GPU-less tests only) polls an inline
+source and advances the playhead. It never polls hardware, runs GPU work,
+captures, generates spectrograms, or meters when the background runtime is
+attached. `document_id` is allocated fresh on new/open; ordinary edits keep
+it. There is no global document generation or epoch, and no `stale_document`
+error.
+
+- GUI: eframe calls one `core.tick()` per frame (`src/bin/main.rs`), then
+  renders from the `Core` frame snapshot. Canvas/processor graphics receive
+  snapshot histories/views and lock only per-history handles for drawing.
 - Headless: MCP commands are drained in a loop of `drain_commands` + tick +
   sleep (`src/bin/headless.rs`). Tick cadence is 5 ms while recording and 20 ms
-  idle (`RECORDING_TICK` and `IDLE_TICK` in `src/core.rs`).
+  idle.
 - CLI: `sdr-cli` (`src/bin/cli.rs`) executes its commands in argument order
   through `Core::execute` (and ticks during `record-for`) without using MCP.
 - MCP runs on a separate thread and never touches `Core`. It sends
   `CoreCommand` values through `CoreHandle::call`; the owner executes them in
   `drain_commands` (`src/core.rs`). A timed-out/cancelled command is not
-  applied late; the caller is told the outcome is unknown and must re-query.
-  `drain_commands` routes queued commands through `Core::execute_queued`,
-  which applies the GUI/MCP concurrency policy; direct `Core::execute` calls
-  from the owning frontend are human actions and bypass that guard.
+  applied late; a command that already started reports an unknown outcome.
 - System preferences are validated, normalized, applied, and persisted through
-  `Core::set_preferences`; both the GUI and MCP use that path.
-- GUI widgets do not edit `ActiveDocument` or `HardwareParams` directly. They
-  return typed `DocumentEditIntent` / `HardwareEditIntent` values from
-  `src/ui/canvas.rs` and `src/processor_graphics.rs`, and `src/bin/main.rs`
+  `Core::set_preferences`; both the GUI and MCP use that path, and batch target
+  changes apply to subsequent work without resetting processing.
+- GUI widgets do not mutate the document or hardware directly. They return
+  typed `DocumentEditIntent` / `HardwareEditIntent` values from
+  `src/ui/canvas.rs` and `src/processor_graphics.rs`; `src/bin/main.rs`
   applies them through `Core::apply_document_edit` /
-  `Core::apply_hardware_edit`. Core owns the undo snapshot, generation bump,
-  analysis invalidation, continuous-mode start-time rule, and hardware
-  validation/defaulting for those edits.
+  `Core::apply_hardware_edit`. Core records undo snapshots, validates edits,
+  performs localized invalidation, and notifies engines/UI.
 
 `Analysis` (`src/analysis.rs`) is the core-side handle to the background
-signal-processing runtime (`src/processing.rs`). It keeps processor histories
-and authored processor lifecycle on the core thread, forwards document
-snapshots, hardware settings, recording sessions, and transport/expiry state
-to the runtime, and drains runtime recording events. The runtime threads are:
+runtime in `src/processing.rs`. It owns the GPU device/queue, a clone of the
+shared-state handle, the capture-thread handle, hardware status, and runtime
+error slot. The runtime threads are:
 
-- **capture** (`sdr-capture`): owns the `SignalSource`, polls it on its own
-  cadence (5 ms with active streams, 20 ms idle), publishes normalized
-  `HardwareStatus`, and forwards new IQ chunks;
-- **coordinator** (`sdr-processing`): owns the single incoming-work channel
-  and a live document mirror, uploads and DC-blocks captured chunks, creates
-  recording clips using shared document-scoped ID/name allocators, publishes
-  recording batches/trims as events, handles runtime-owned continuous-window
-  expiry, and dispatches snapshots to the engine threads without waiting.
-  `wait_for_work` / `handle_work_batch` mark the idle/busy boundary for later
-  fraction-of-realtime profiling;
+- **capture** (`sdr-capture`): owns the `SignalSource` and never locks shared
+  state. It polls hardware independently (paced by the active stream's chunk
+  duration), publishes normalized `HardwareStatus`, consolidates each stream's
+  samples into approximately `processing_batch_target_ms` chunks using the
+  nearest power-of-two sample count, and forwards captured chunks plus adjusted
+  descriptors/DC configs to the coordinator. Partial chunks flush on demand
+  loss and on stop/barrier. Demand is driven by recording/meter state.
+- **coordinator** (`sdr-processing`): consumes captured work, uploads and
+  DC-blocks chunks outside the state lock, then mutates the authoritative
+  document directly under short locks (creating recording clips/chunks/trims).
+  It runs `ReceiveMeter` with a simple blocking poll for now, writes filtered
+  readings and deferred GPU drops outside the lock, and on a housekeeping timer
+  advances the playhead while transport is active and performs continuous-mode
+  expiry. Stop requests use a capture barrier followed by a coordinator
+  command, so all previously captured chunks commit before the recording is
+  removed. `Analysis::reset` clears coordinator capture/tracker state after a
+  document replacement. `wait_for_work` / `handle_work_batch` mark the
+  coordinator idle/busy boundary for later profiling;
 - **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
-  independent snapshot queues running `ProcessorPipelineEngine`
-  (`src/clip_pipeline.rs`) over per-clip processor streams and
-  `SpectrogramEngine` publishing `ClipGraphics` views into the shared
-  `SpectrogramStore` that the GUI reads. Separate queues let spectrogram
-  generation outpace a slow processor catch-up. Each loop's `recv` wait is its
-  idle window for profiling. A shared `ProcessingEpoch` lets workers abandon
-  stale snapshots or work without submitting, then continue from the newest
-  snapshot;
-- **meter** (`sdr-meter`): owns `ReceiveMeter` and consumes a short
-  drop-oldest queue of processed chunks, polling GPU readbacks and publishing
-  filtered readings to a shared store. When the queue is full it discards the
-  oldest batch instead of replaying a backlog.
+  independent change-driven engines (`ProcessorEngine`, `SpectrogramEngine` in
+  `src/clip_pipeline.rs`). Each waits on its own `Condvar` while holding the
+  state lock to compare document metadata and committed work records, copies
+  one work item's inputs (descriptor/shape plus only the immutable chunk handles
+  intersecting the item), unlocks, executes on the GPU, then re-locks to
+  validate document ID, versions, consumed chunk IDs, work record, and
+  processor/history instances before publishing. Invalidated results are
+  discarded and localized derived work is deleted so processing resumes from an
+  earlier valid point. GPU-heavy hot setup is deferred outside the lock:
+  spectrogram pipelines initialize lazily on first execution and processor
+  `start_clip`/reset/drop work is queued and flushed without the lock.
+  Separate engine threads and queues let spectrogram generation outpace a slow
+  processor catch-up. Engine waits are the idle windows for later
+  fraction-of-realtime profiling.
 
-Document changes are classified once in `analysis.rs`: unchanged clips,
-forward expiry trims with matching overlap, and live recording clips' chunk
-appends keep stream state, while descriptor or content discontinuities,
-removed clips, and late-added processors restart or catch up. Late-joining
-channels replay the retained span rather than re-running the whole clip.
+Localized invalidation is synchronous under the state lock: descriptor/content
+edits clear only affected spectrogram views/work and processor work/history for
+that clip; processor parameter processing changes replace that processor's
+history and detach its work; deletes remove linked processors and all derived
+state; undo/redo restore metadata IDs/versions and clear incompatible derived
+work. Removed GPU handles are queued and dropped after unlock.
 
-### Documents and IDs
+### Documents, IDs, and serialization
 
-`ActiveDocument` (`src/document.rs`) wraps `Document` (BTreeMaps of `Arc<Clip>`
-and processor parameters) plus runtime state: active clips, spectrogram
-targets, id factories, recording bookkeeping. Clips are copy-on-write via
-`Arc::make_mut`, so document snapshots cloned to the analysis worker share
-unchanged clips.
+`Document` (`src/document.rs`) is inline metadata: `HashMap<ClipId, Clip>` and
+`HashMap<ProcessorId, ProcessorEntry>`, not `Arc<Clip>` or chunk payloads.
+`Clip` holds a `ClipDescriptor`, a `ChunkedDeque<ChunkId>` reference list, and
+runtime-only `ClipVersions` (`metadata`, `content`,
+`processing_descriptor`, `spectrogram_descriptor`) with distinct bump
+semantics. `ProcessorEntry` wraps `ProcessorParameters` with
+`processing_version` and `display_version`; engines compare integers instead
+of deep-comparing parameters. Loaded documents reset all versions to zero.
 
-- Chunks live in `ChunkedDeque<Chunk>` (`src/chunked_deque.rs`): fixed 256-slot
-  arrays addressed by logical `isize` indices. `ClipDescriptor.chunk_size`
-  (hardware samples per chunk) is unrelated to that internal 256. Each `Chunk`
-  wraps an `Arc` holding a wgpu storage buffer with native-format IQ samples;
-  clip samples are stored in VRAM exclusively. Hardware chunks are uploaded
-  once when captured, loaded documents are uploaded once per stored chunk, and
-  saving downloads each unique chunk once. All processing reads the buffers on
-  the GPU (batch assembly, conversion, in-place edits, meter, and PNG export
-  copy from them GPU-to-GPU). The byte-copy, format-conversion, and
-  spectrum-region-edit stages are `ByteCopy`, `IqConvert`, and
-  `SpectrumRegionEdit` in `src/stages/`; `src/clip_gpu.rs` adapts clip chunks
-  to them. Runtime documents are converted to a serializable mirror only at
-  save/load boundaries.
-- Clip, processor, and recording IDs are document-scoped monotonic `usize` IDs;
-  the document loader rejects IDs above 2^24. Hardware receive-stream IDs
-  (`StreamId`) come from the hardware source. A recording is live based on an
-  `Rc` canary, not on map membership.
-- `generation` is the structural revision authority: every structural edit
-  bumps it exactly once, and no-op edits do not advance it. MCP writes carry
-  it; a mismatch returns `stale_document`. `document_epoch` bumps only when the
-  document is replaced (IDs restart), and frontends reset per-document UI state
-  on it.
-- Document format v2 is a 16-byte header (`"SDR\0"`, version 2, flags/length)
-  followed by a postcard payload, written atomically via temp file + fsync +
-  rename. v1 is legacy bincode with three probed layouts. Preferences and
-  channel plans are separate system JSON files, never stored in `.sdr`.
+`ChunkRepository` stores immutable chunks under the full hierarchy
+`(DocumentId, ChunkId)`. Chunks have no version: edits mint new chunk IDs, old
+chunks remain while referenced by the live document or undo/redo snapshots,
+and cleanup removes unreferenced handles only after history no longer
+references them. Entity IDs (document, clip, processor, chunk, recording) are
+monotonic and never reused within a process; undo restores prior IDs/versions,
+paste allocates fresh ones, and new/open allocate a fresh document ID and
+remap fresh IDs on load. Snapshot resolution (`ClipData` or engine
+`ClipWindow`) copies only immutable chunk handles and metadata, never
+`Arc<Clip>`/`Arc::make_mut`.
+
+Serialization is a separate schema (`StoredDocument`/`StoredClip`/
+`StoredChunk`) in format v3: a 16-byte `"SDR\0"` version-3 header plus a
+postcard payload, written atomically via temp file + fsync + rename. It stores
+metadata and raw chunk payloads, never runtime versions or document IDs; the
+loader validates descriptors/device limits, assigns fresh IDs, remaps
+associations, and constructs processor histories. There is no legacy v1/v2
+compatibility. Preferences and channel plans are separate system JSON files,
+never stored in `.sdr`.
 
 ### Processors and GPU work
 
+`ProcessorHistory` slots live in `CoreState` as `Arc<Mutex<Box<dyn
+ProcessorHistory>>>`; creation is synchronous when a processor is added or its
+processing version changes, and UI snapshots clone handles for drawing.
+`SpecificProcessorParameters::create_processor` runs on the engine thread
+(engine-owned hot processors), while `create_history` runs in state. Processor
+outputs are buffered during a work item and published through
+`ProcessorHistory::apply_output` only after validity checks under the state
+lock; reset/clear methods keep history consistent with localized
+invalidation.
+
 The `Processor` trait (`src/processor/mod.rs`) owns the per-clip GPU lifecycle
 (`start_clip`, `begin_batch`, `flush_clip`, `reset`, `reset_clip`,
-`end_clip`); `ProcessorHistory` and `ProcessorUi` supply per-type history and
-UI. Processor type metadata (display name, stable key, and default
-constructor) comes from one macro table in `src/processor/mod.rs`. Instances
-are recreated when `specific_parameters`, `associated_clip`, `start_time`, or
-`end_time` change; name and enabled changes keep state. A disabled processor
-has no instance and never reports idle.
+`end_clip`) and exposes `take_outputs`. `ProcessorHistory` and `ProcessorUi`
+supply per-type history/UI. Processor type metadata (display name, stable key,
+and default constructor) comes from one macro table in
+`src/processor/mod.rs`. `processing_version` changes (enabled, association,
+start/end, specific parameters) recreate the engine processor and state
+history; display-only name changes preserve state. A disabled processor has no
+instance/history and never reports idle.
 
 Clip conversion and in-place Zero/Noise region edits (`src/clip_convert.rs`)
 run entirely on the GPU: input batches are copied from stored chunk buffers,
 the spectrum mask or output sample-format conversion is a GPU kernel, and
 results are written directly into new or copied chunk buffers without host
-readbacks. Analysis batch streams (`src/clip_pipeline.rs`) assemble each
-batch directly from the clip's GPU chunks.
+readbacks. Analysis batch streams (`src/clip_pipeline.rs`) assemble each batch
+directly from the clip's GPU chunks copied through a windowed handle snapshot.
 
 The demodulation chain (`src/processor/demod.rs`, configured by parameter
 types in `fm.rs` and `am.rs`) is STFT → per-channel work → ISTFT / resample.
@@ -248,13 +269,13 @@ replay the retained span rather than re-running the whole clip.
 source of truth for time/frequency geometry (X = time, Y = negated frequency);
 all canvas, overlay, and tile geometry is in figure-local pixels.
 
-- Each GUI frame calls `DocumentGraphics::process` (`src/document_graphics.rs`)
-  to sync the GUI's view from the worker-published `SpectrogramStore`; it
-  performs no GPU compute. Spectrogram compute runs on the analysis worker's
-  independent spectrogram engine at the configured batch target. Rebuilds
-  resume across worker batches and report progress per clip; old tiles are
-  released before replacements are allocated so memory accounting sees one
-  tile set.
+- Spectrogram views (`ClipGraphics` in `src/spectrogram_pipeline.rs`) live in
+  `CoreState::spectrogram_views`; `DocumentGraphics::process` takes the frame
+  snapshot's view map and performs no GPU compute. Spectrogram compute runs on
+  the independent spectrogram engine; pipelines initialize lazily outside the
+  state lock, rebuild across batches, and publish validated views under the
+  lock. Old tiles are released before replacements are allocated so memory
+  accounting sees one tile set.
 - Live clip pipeline (`src/spectrogram_pipeline.rs`, driven by
   `SpectrogramEngine` in `src/clip_pipeline.rs`): `Spectrogram` (from `src/stages`) →
   `SpectrumAverager` → `RowQuantiles` → app-specific `SpectrogramLevels`, then
@@ -266,14 +287,14 @@ all canvas, overlay, and tile geometry is in figure-local pixels.
   per-clip adaptive levels and applies the jet colormap. Per-device pipelines
   are cached in `PipelineCache` and shared across clips; per-canvas renderer
   resources are evicted after one unused frame.
-- Headless has no spectrogram store or worker and does no spectrogram work
-  while idle. PNG export (`spectrogram_render::render_clip_png`,
-  `src/spectrogram_render.rs`) renders on demand and uses a CPU colormap that
+- Headless has no spectrogram rendering worker dependency for PNG export:
+  `spectrogram_render::render_clip_png` (`src/spectrogram_render.rs`) renders
+  on demand from a resolved `ClipData` snapshot and uses a CPU colormap that
   must match the shader jet.
 - Spectrogram FFT size/averaging are baked per clip at creation from preference
   targets and clamped by the device limit; later preference changes only affect
   new clips. Per-clip settings edits apply all-or-nothing across a selection.
-- egui temp IDs include `document_epoch` so stale drag/edit state cannot hit a
+- egui temp IDs include `document_id` so stale drag/edit state cannot hit a
   replacement document. Non-ASCII UI glyphs must come from `ui_glyphs::ALL`
   (`src/ui_glyphs.rs`); a test scans all string literals for uncovered glyphs.
 
@@ -293,26 +314,28 @@ Key conventions: long calls (`record_for`, `play_for`,
 runs or, in the GUI, while a human transport action is active (the policy
 applies to queued MCP commands, not direct GUI edits); read-only tools stay
 available; errors are `isError: true` with a stable
-`structuredContent.error.code`; `generation` guards stale writes. GUI-only
-tools such as `viewport_set`, `selection_set`, and `canvas_clip_box_select`
-return `unavailable` in headless. Headless creates its own wgpu device with no
-window/eframe; in `sdr-gui --mcp stdio`, human-readable output goes to stderr
-because stdout carries JSON-RPC.
+`structuredContent.error.code`. Mutating tools address clip/processor IDs
+directly and report `not_found` for missing entities; there is no document
+generation or `stale_document` error. `processor_wait_until_idle` accepts an
+optional caller-defined `target_revision` echoed in its result (default:
+current document ID). GUI-only tools such as `viewport_set`, `selection_set`,
+and `canvas_clip_box_select` return `unavailable` in headless. Headless
+creates its own wgpu device with no window/eframe; in `sdr-gui --mcp stdio`,
+human-readable output goes to stderr because stdout carries JSON-RPC.
 
 ## Testing and fixtures
 
 - Unit tests are inline `#[cfg(test)]` modules. Integration tests are
-  `tests/document_format.rs` (document serialization, fixtures built in memory;
-  v2 byte output is asserted deterministic), `tests/headless_mcp_stdio.rs`
+  `tests/document_format.rs` (version-3 header/validation, in-memory round trips, fresh IDs, zeroed versions, typed load errors), `tests/headless_mcp_stdio.rs`
   (spawns the real `sdr-headless` binary against `--source synthetic`, isolates
   `XDG_CONFIG_HOME`, asserts the exact tool list, then opens/renders/records),
   and `tests/cli.rs` (spawns `sdr-cli` to verify ordered command execution).
 - GPU integration tests are in `tests/` and skip without an adapter; see the
   GPU DSP section below.
-- Tracked fixtures are `testing/fixtures/v1_empty.sdr` and
-  `testing/fixtures/v1_one_cs8_clip.sdr`, loaded with `include_bytes!`. Large
-  `.raw`/`.sdr`/`.png`/`.wav` captures and notebook output in `testing/` are
-  untracked; do not commit them.
+- Tracked fixture is `testing/fixtures/v3_one_cs8_clip.sdr` (version-3 format),
+  opened by the headless integration test. v1/v2 documents are unsupported.
+  Large `.raw`/`.sdr`/`.png`/`.wav` captures and notebook output in `testing/`
+  are untracked; do not commit them.
 - `testing/*.py`, `src/bin/fm_bench.rs`, and the `tools/` directory are
   development helpers. `tools/fm_cpu_bench.rs` is a historical baseline that no
   longer compiles against this crate; do not build it.

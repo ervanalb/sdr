@@ -6,9 +6,9 @@ single crate.
 ## Layout
 
 - `src/` — the `sdr` library:
-  - application modules: `core`, `document`, `analysis`, `processing`,
-    `processor`, `ui`, `mcp`, `hardware`, `spectrogram_*`, `preferences`,
-    `state`, and helpers;
+  - application modules: `core`, `core_state`, `document`, `analysis`,
+    `processing`, `processor`, `ui`, `mcp`, `hardware`, `spectrogram_*`,
+    `preferences`, `state`, and helpers;
   - GPU DSP modules: `stages/` (the primary GPU operation API, re-exported
     from the crate root), `kernels.rs`, `fft.rs`, `slice.rs`, and `error.rs`;
   - binaries: `src/bin/main.rs` → `sdr-gui` (the default `cargo run` app),

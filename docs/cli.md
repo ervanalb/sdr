@@ -47,9 +47,9 @@ Command and flag names accept both kebab-case (`hardware-configure`,
 |---|---|---|
 | `document-new` | none | New document state. |
 | `document-open` | `--path FILE` (required) | Loaded document state. |
-| `document-save` | `--path FILE` (required) | `{ "saved": PATH, "generation": N }`. |
+| `document-save` | `--path FILE` (required) | `{ "saved": PATH }`. |
 | `document-get-state` | none | Document state JSON. |
-| `document-list-clips` | none | `{ "generation": N, "clips": [...] }`. |
+| `document-list-clips` | none | `{ "clips": [...] }`. |
 
 ### Recording and rendering
 
