@@ -759,9 +759,6 @@ impl Core {
             if state.playback != self.playback_state {
                 state.playback = self.playback_state.clone();
             }
-            if state.loop_enabled != self.loop_enabled {
-                state.loop_enabled = self.loop_enabled;
-            }
             if state.playback.is_none() && state.playhead != self.playhead {
                 state.playhead = self.playhead;
             }
@@ -865,9 +862,6 @@ impl Core {
             let mut state = self.shared.lock();
             state.playback = playback.clone();
             state.transport.loop_active = playback.as_ref().is_some_and(|p| p.r#loop);
-            if playback.is_none() {
-                state.loop_enabled = false;
-            }
         }
         let stopped = playback.is_none();
         self.playback_state = playback;
@@ -912,9 +906,6 @@ impl Core {
 
     fn mirror_controls_to_state(&self) {
         let mut state = self.shared.lock();
-        if state.loop_enabled != self.loop_enabled {
-            state.loop_enabled = self.loop_enabled;
-        }
         if state.playback.is_none() && state.playhead != self.playhead {
             state.playhead = self.playhead;
         }
@@ -922,10 +913,12 @@ impl Core {
 
     /// Refresh the frame snapshot and UI-facing mirrors under a brief lock.
     pub fn refresh_view(&mut self) {
-        let (view, document_id, playhead, loop_enabled, playback, history) = {
+        let (view, document_id, playhead, playback, history) = {
             let state = self.shared.lock();
             let active_clips = state.active_clips();
             let histories = state.history_handles();
+            let history = (state.history.revision() != self.history.revision())
+                .then(|| state.history.clone());
             (
                 DocumentView {
                     document: state.document.clone(),
@@ -938,9 +931,8 @@ impl Core {
                 },
                 state.document_id,
                 state.playhead,
-                state.loop_enabled,
                 state.playback.clone(),
-                state.history.clone(),
+                history,
             )
         };
         // Drop the previous frame snapshot outside the state lock so replaced
@@ -949,9 +941,10 @@ impl Core {
         drop(old);
         self.document_id = document_id;
         self.playhead = playhead;
-        self.loop_enabled = loop_enabled;
         self.playback_state = playback;
-        self.history = history;
+        if let Some(history) = history {
+            self.history = history;
+        }
     }
 
     /// Notify background engines plus this core's view after a shared-state
@@ -975,7 +968,11 @@ impl Core {
     /// Drop GPU resources and refresh after a localized state mutation whose
     /// lock guard has already been released.
     pub fn finish_state_change(&mut self, notify: bool) {
-        let drops = self.shared.lock().take_deferred_drops();
+        let drops = {
+            let mut state = self.shared.lock();
+            state.cleanup_unreferenced_chunks();
+            state.take_deferred_drops()
+        };
         drop(drops);
         if notify {
             if let Some(analysis) = &self.analysis {
@@ -1192,15 +1189,6 @@ impl Core {
         }
     }
 
-    /// Compatibility helper for callers that captured a pre-edit document
-    /// snapshot. The authoritative stack records the supplied snapshot.
-    pub fn record_document_change(&mut self, before: Document) {
-        let mut state = self.shared.lock();
-        state.history.record_before(before);
-        drop(state);
-        self.finish_state_change(true);
-    }
-
     /// Whether there is a document snapshot to undo right now.
     pub fn can_undo(&self) -> bool {
         !self.is_recording() && self.history.can_undo()
@@ -1218,10 +1206,7 @@ impl Core {
                 message: "cannot undo while recording".to_string(),
             });
         }
-        let undone = {
-            let mut state = self.shared.lock();
-            state.undo().unwrap_or(false)
-        };
+        let undone = self.shared.lock().undo();
         if undone {
             self.analysis_wait = None;
             self.finish_state_change(true);
@@ -1240,7 +1225,13 @@ impl Core {
 
     /// Discard every undo and redo snapshot. The live document is unchanged.
     pub fn clear_history(&mut self) {
-        self.shared.lock().history.clear();
+        let drops = {
+            let mut state = self.shared.lock();
+            state.history.clear();
+            state.cleanup_unreferenced_chunks();
+            state.take_deferred_drops()
+        };
+        drop(drops);
         self.refresh_view();
     }
 
@@ -1251,10 +1242,7 @@ impl Core {
                 message: "cannot redo while recording".to_string(),
             });
         }
-        let redone = {
-            let mut state = self.shared.lock();
-            state.redo().unwrap_or(false)
-        };
+        let redone = self.shared.lock().redo();
         if redone {
             self.analysis_wait = None;
             self.finish_state_change(true);
@@ -1272,34 +1260,6 @@ impl Core {
         self.clipboard.copy(&state.document, selection, |chunk_id| {
             state.chunks.get_cloned(state.document_id, chunk_id)
         })
-    }
-
-    /// Cut inactive selected clips into the session clipboard and remove them
-    /// from the document. Active clips stay selected and are not copied.
-    pub fn cut_selected_clips(
-        &mut self,
-        selection: &mut std::collections::BTreeSet<ClipId>,
-    ) -> bool {
-        let mut state = self.shared.lock();
-        let changed = clipboard::cut_selection(&mut state, &mut self.clipboard, selection);
-        drop(state);
-        if changed {
-            self.finish_state_change(true);
-        }
-        changed
-    }
-
-    /// Paste the session clipboard's clips with their earliest retained data
-    /// start at `at_time`. Returns the new clip IDs.
-    pub fn paste_clips_at(&mut self, at_time: f64) -> Vec<ClipId> {
-        let pasted = {
-            let mut state = self.shared.lock();
-            self.clipboard.paste(&mut state, at_time)
-        };
-        if !pasted.is_empty() {
-            self.finish_state_change(true);
-        }
-        pasted
     }
 
     /// Cut the selected inactive clips as one document revision.
@@ -1674,7 +1634,6 @@ impl Core {
             state.history.clear();
             state.playback = None;
             state.playhead = 0.0;
-            state.loop_enabled = false;
             state.transport = TransportSettings::default();
             state.cleanup_unreferenced_chunks();
             effects
@@ -1711,16 +1670,19 @@ impl Core {
                 .analysis
                 .as_ref()
                 .map(|analysis| (analysis.device(), analysis.queue()));
-            let mut effects =
-                state
-                    .load_from_stored(stored, gpu)
-                    .map_err(|error| CoreError::Io {
+            let mut effects = state
+                .load_from_stored(stored, gpu)
+                .map_err(|error| match error {
+                    crate::document::LoadError::GpuUnavailable => CoreError::Unavailable {
                         message: format!("failed to open {}: {error}", path.display()),
-                    })?;
+                    },
+                    error => CoreError::Io {
+                        message: format!("failed to open {}: {error}", path.display()),
+                    },
+                })?;
             state.spectrogram_targets = self.preferences.spectrogram_targets();
             state.playback = None;
             state.playhead = 0.0;
-            state.loop_enabled = false;
             state.transport = TransportSettings::default();
             effects
                 .deferred_drops
@@ -1766,7 +1728,6 @@ impl Core {
                 action: PlaybackAction::Record(recording_id),
             };
             state.playback = Some(playback.clone());
-            state.loop_enabled = self.loop_enabled;
             state.transport.loop_active = playback.r#loop;
             state.transport.retain_seconds = self
                 .preferences
@@ -1794,7 +1755,10 @@ impl Core {
                     }
                     match analysis.stop_recording(recording_id) {
                         Ok(ids) => clip_ids = ids,
-                        Err(error) => self.report_analysis_error(error),
+                        Err(error) => {
+                            self.report_analysis_error(error);
+                            clip_ids = self.shared.lock().stop_recording(recording_id);
+                        }
                     }
                 }
             } else {
@@ -1814,7 +1778,6 @@ impl Core {
             {
                 state.playback = None;
             }
-            state.loop_enabled = false;
         }
         self.playback_state = None;
         self.loop_enabled = false;
@@ -2033,13 +1996,14 @@ impl Core {
                 }))
             }
             CoreCommand::DocumentCopyClips { clip_ids } => {
-                let mut ids = Vec::with_capacity(clip_ids.len());
-                for clip_id in clip_ids {
-                    if !self.document.document.clips.contains_key(&clip_id) {
-                        return Err(CoreError::not_found("clip", clip_id));
+                let state = self.shared.lock();
+                for clip_id in &clip_ids {
+                    if !state.document.clips.contains_key(clip_id) {
+                        return Err(CoreError::not_found("clip", *clip_id));
                     }
-                    ids.push(clip_id);
                 }
+                drop(state);
+                let ids = clip_ids;
                 let selection: std::collections::BTreeSet<ClipId> = ids.into_iter().collect();
                 let copied = self.copy_selected_clips(&selection);
                 Ok(json!({
@@ -2264,11 +2228,12 @@ impl Core {
                     converted.descriptor.name = name;
                     let before = state.document.clone();
                     let new_clip_id = state.insert_clip_data(converted);
-                    let mut deleted_original = false;
-                    if !keep_original && state.document.clips.remove(&clip_id).is_some() {
-                        state.delete_clips(&[clip_id]);
-                        deleted_original = true;
-                    }
+                    let deleted_original = if keep_original {
+                        false
+                    } else {
+                        let (removed, _) = state.delete_clips(&[clip_id]);
+                        !removed.is_empty()
+                    };
                     state.history.record_before(before);
                     let clip_value = state
                         .document
@@ -3290,19 +3255,6 @@ impl Core {
             return Err(CoreError::invalid("a recording is already in progress"));
         }
         let recording_id = self.start_recording();
-        let playback = PlaybackState {
-            r#loop: false,
-            action: PlaybackAction::Record(recording_id),
-        };
-        {
-            let mut state = self.shared.lock();
-            state.playback = Some(playback.clone());
-            state.transport.loop_active = false;
-        }
-        self.playback_state = Some(playback);
-        if let Some(analysis) = &self.analysis {
-            analysis.wake_coordinator();
-        }
         self.agent_transport = true;
         self.transport_token = self.transport_token.wrapping_add(1);
         Ok(json!({
@@ -3352,10 +3304,12 @@ impl Core {
         }
 
         let recording_id = active_recording.expect("matched an active recording above");
-        let mut clip_ids = self.shared.lock().recording_clip_ids(recording_id);
-        clip_ids.sort_unstable();
         self.stop();
-        self.last_stopped_recording = None;
+        let mut clip_ids = match self.last_stopped_recording.take() {
+            Some((stopped_id, clip_ids)) if stopped_id == recording_id => clip_ids,
+            _ => Vec::new(),
+        };
+        clip_ids.sort_unstable();
         self.recording_result(recording_id, &clip_ids, name, path)
     }
 
@@ -3432,7 +3386,7 @@ impl Core {
     }
 
     fn set_processor(&mut self, processor_id: Option<ProcessorId>, patch: Value) -> CoreReply {
-        #[derive(Deserialize)]
+        #[derive(Deserialize, Default)]
         #[serde(default)]
         struct ProcessorPatch {
             name: Option<String>,
@@ -3447,30 +3401,9 @@ impl Core {
             end_time: Option<Option<f64>>,
             processor_type: Option<String>,
         }
-        impl Default for ProcessorPatch {
-            fn default() -> Self {
-                ProcessorPatch {
-                    name: None,
-                    enabled: None,
-                    associated_clip: None,
-                    start_time: None,
-                    end_time: None,
-                    processor_type: None,
-                }
-            }
-        }
-
         let patch: ProcessorPatch = serde_json::from_value(patch)
             .map_err(|error| CoreError::invalid(format!("invalid processor patch: {error}")))?;
 
-        // Validate the association before mutating anything. Creating the
-        // processor first and validating afterwards would leave a phantom
-        // processor and an advanced id counter when the clip is missing.
-        if let Some(Some(clip_id)) = patch.associated_clip {
-            if !self.document.document.clips.contains_key(&clip_id) {
-                return Err(CoreError::not_found("clip", clip_id));
-            }
-        }
         for (field, value) in [
             ("start_time", patch.start_time),
             ("end_time", patch.end_time),

@@ -196,15 +196,17 @@ impl Analysis {
         if let Some(capture) = &self.capture {
             capture.barrier();
         }
-        let (sender, receiver) = mpsc::channel();
-        self.runtime
-            .command_sender
-            .send(RuntimeCommand::StopRecording {
-                recording_id,
-                reply: sender,
-            })
-            .map_err(|_| self.runtime_failure())?;
-        let result = receiver.recv().map_err(|_| self.runtime_failure());
+        let result = (|| {
+            let (sender, receiver) = mpsc::channel();
+            self.runtime
+                .command_sender
+                .send(RuntimeCommand::StopRecording {
+                    recording_id,
+                    reply: sender,
+                })
+                .map_err(|_| self.runtime_failure())?;
+            receiver.recv().map_err(|_| self.runtime_failure())
+        })();
         if resume_demand {
             self.capture_demand = true;
             if let Some(capture) = &self.capture {
@@ -261,19 +263,19 @@ impl Analysis {
                 .collect(),
         };
         for (clip_id, target_end) in ends {
-            if !state.document.clips.contains_key(clip_id) {
+            let Some(clip) = state.document.clips.get(clip_id) else {
                 continue;
-            }
-            let Some(work) = state.processor_work.get(clip_id) else {
-                return false;
             };
             for pid in &processors {
                 let Some(entry) = state.document.processors.get(pid) else {
                     continue;
                 };
-                if !entry.processes_clip(*clip_id, &state.document.clips[clip_id].descriptor) {
+                if !entry.processes_clip(*clip_id, &clip.descriptor) {
                     continue;
                 }
+                let Some(work) = state.processor_work.get(clip_id) else {
+                    return false;
+                };
                 let Some(attachment) = work.attachments.get(pid) else {
                     return false;
                 };
@@ -288,13 +290,6 @@ impl Analysis {
             }
         }
         true
-    }
-
-    pub fn reset_progress(&mut self) {
-        let mut state = self.shared.lock();
-        state.processor_work.clear();
-        state.spectrogram_work.clear();
-        state.spectrogram_views.clear();
     }
 
     pub(crate) fn shutdown_runtime(&mut self) {
@@ -323,10 +318,6 @@ impl Analysis {
 
     pub fn queue(&self) -> &Queue {
         &self.queue
-    }
-
-    pub fn invalidate(&self, _reason: &str) {
-        self.shared.notify_all();
     }
 
     pub(crate) fn runtime_failure(&self) -> AnalysisError {
@@ -359,14 +350,6 @@ impl Analysis {
         &self,
     ) -> BTreeMap<ProcessorId, (usize, Arc<Mutex<Box<dyn ProcessorHistory>>>)> {
         self.shared.lock().history_handles()
-    }
-
-    pub fn history_instance_id(&self, processor_id: ProcessorId) -> Option<usize> {
-        self.shared
-            .lock()
-            .histories
-            .get(&processor_id)
-            .map(|slot| slot.instance_id)
     }
 
     pub fn enabled_processor_ids(&self) -> BTreeSet<ProcessorId> {

@@ -1027,7 +1027,7 @@ struct ClipDragState {
     clip_id: usize,
     /// All selected clips moved together by this drag, including the anchor.
     members: Vec<ClipDragMember>,
-    /// Document epoch the drag started in. A drag from a replaced document is
+    /// Document ID the drag started in. A drag from a replaced document is
     /// discarded instead of applying its delta to whichever new clip reuses
     /// the old id.
     document_id: u64,

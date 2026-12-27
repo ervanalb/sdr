@@ -51,13 +51,9 @@ impl ClipShape {
             .map(Chunk::format);
         let last_chunk_len = clip
             .chunks
-            .front()
-            .and_then(|_| {
-                clip.chunks
-                    .get(end_index - 1)
-                    .and_then(|id| state.chunks.get(state.document_id, *id))
-                    .map(Chunk::len)
-            })
+            .get(end_index - 1)
+            .and_then(|id| state.chunks.get(state.document_id, *id))
+            .map(Chunk::len)
             .unwrap_or(0);
         Some(ClipShape {
             descriptor: clip.descriptor.clone(),
@@ -114,7 +110,6 @@ struct BatchStream {
 
 impl BatchStream {
     fn new(
-        device: &Device,
         shape: &ClipShape,
         quantum_samples: usize,
         target_ms: f64,
@@ -125,7 +120,6 @@ impl BatchStream {
         let cadence = BatchCadence::new(target_ms, shape.descriptor.sample_rate, quantum_samples);
         let (clip_start, clip_end) = shape.sample_bounds();
         let start_sample = start_sample.clamp(clip_start, clip_end);
-        let _ = device;
         BatchStream {
             quantum_samples,
             cadence,
@@ -316,7 +310,7 @@ struct WorkerProcessor {
 impl WorkerProcessor {
     fn processes(&self, clip_id: ClipId, descriptor: &ClipDescriptor) -> bool {
         self.associated_clip
-            .map_or(true, |associated| associated == clip_id)
+            .is_none_or(|associated| associated == clip_id)
             && center_in_clip(self.center_frequency, descriptor)
     }
 
@@ -374,7 +368,6 @@ struct ProcessorClipPipeline {
 
 impl ProcessorClipPipeline {
     fn new(
-        device: &Device,
         state: &CoreState,
         clip_id: ClipId,
         shape: ClipShape,
@@ -397,7 +390,7 @@ impl ProcessorClipPipeline {
             .unwrap_or_else(|| shape.sample_bounds().0);
         let end_sample = stream_end_sample(processors, &shape, clip_id);
         let quantum = processor_quantum_samples(descriptor);
-        let stream = BatchStream::new(device, &shape, quantum, target_ms, start_sample, end_sample);
+        let stream = BatchStream::new(&shape, quantum, target_ms, start_sample, end_sample);
         let clip = state.document.clips.get(&clip_id);
         Some(ProcessorClipPipeline {
             clip_id,
@@ -417,6 +410,9 @@ impl ProcessorClipPipeline {
         if self.stream.end_sample != end_sample {
             self.stream.end_sample = end_sample;
             self.stream.format = self.shape.format;
+            // A changed end bound can reopen a stream that previously stopped
+            // at an earlier processor range.
+            self.stream.finished = false;
         }
     }
 
@@ -466,7 +462,7 @@ struct ProcessorToken {
     next_sample: i128,
     processed_samples: u64,
     finished: bool,
-    replay_processor: Option<(ProcessorId, usize, bool, bool)>,
+    replay_processor: Option<(ProcessorId, usize)>,
     participants: Vec<(ProcessorId, u64, usize)>,
 }
 
@@ -648,7 +644,7 @@ impl ProcessorEngine {
             let Some(shape) = ClipShape::from_state(state, clip_id) else {
                 continue;
             };
-            let matching: BTreeMap<ProcessorId, u64> = self
+            let matching: BTreeSet<ProcessorId> = self
                 .processors
                 .iter()
                 .filter(|(pid, worker)| {
@@ -658,7 +654,7 @@ impl ProcessorEngine {
                             .get(pid)
                             .is_some_and(|slot| slot.instance_id == worker.history_instance)
                 })
-                .map(|(pid, worker)| (*pid, worker.processing_version))
+                .map(|(pid, _)| *pid)
                 .collect();
 
             if matching.is_empty() {
@@ -687,14 +683,11 @@ impl ProcessorEngine {
                     Self::queue_pipeline_resets(&old, &mut self.deferred_resets);
                     self.retired_pipelines.push(old);
                 }
-                if state.processor_work.remove(&clip_id).is_some() || work_missing {
-                    // Hot state vanished while committed work existed, or the
-                    // document version no longer matches. Delete stale work
-                    // and history so this rebuild is not an orphan.
-                    state.invalidate_processor_clip(clip_id);
-                }
+                // Delete stale work and history so this rebuild is not an
+                // orphan.
+                state.processor_work.remove(&clip_id);
+                state.invalidate_processor_clip(clip_id);
                 let Some(mut pipeline) = ProcessorClipPipeline::new(
-                    &self.device,
                     state,
                     clip_id,
                     shape.clone(),
@@ -703,8 +696,7 @@ impl ProcessorEngine {
                 ) else {
                     continue;
                 };
-                let ids: Vec<ProcessorId> = matching.keys().copied().collect();
-                for processor_id in ids {
+                for processor_id in matching.iter().copied() {
                     let Some(worker) = self.processors.get(&processor_id) else {
                         continue;
                     };
@@ -743,12 +735,13 @@ impl ProcessorEngine {
                     pipeline.shape = shape.clone();
                 }
             }
+            pipeline.stream.set_target_ms(self.target_ms, &self.device);
             pipeline.processing_descriptor_version = shape_version_processing(state, clip_id);
             pipeline.content_version = shape_version_content(state, clip_id);
 
             // Attach newly matching processors.
             let to_attach: Vec<ProcessorId> = matching
-                .keys()
+                .iter()
                 .copied()
                 .filter(|id| !pipeline.processors.contains(id))
                 .collect();
@@ -757,9 +750,7 @@ impl ProcessorEngine {
                     continue;
                 };
                 let start = worker.start_sample(&shape);
-                let end = worker.end_sample(&shape);
                 let processed_end = pipeline.stream.absolute_processed_end();
-                let in_list = pipeline.stream.processed_samples == 0 || start >= processed_end;
                 if pipeline.stream.processed_samples == 0
                     && start < pipeline.stream.stream_start_sample
                 {
@@ -768,15 +759,13 @@ impl ProcessorEngine {
                 pipeline.processors.insert(processor_id);
                 pipeline.start_pending.insert(processor_id);
                 pipeline.ended_processors.remove(&processor_id);
+                pipeline.update_stream_end(&self.processors);
                 if pipeline.stream.processed_samples > 0 && start < processed_end {
                     pipeline.replay_pending.insert(processor_id);
-                } else if pipeline.stream.finished
-                    && end.is_some_and(|e| pipeline.stream.absolute_processed_end() >= e)
-                {
-                    let _ = in_list;
+                } else if pipeline.stream.finished {
+                    pipeline.start_pending.remove(&processor_id);
                     pipeline.ended_processors.insert(processor_id);
                 }
-                pipeline.update_stream_end(&self.processors);
             }
 
             // Detach processors that no longer match or whose versions changed.
@@ -784,7 +773,7 @@ impl ProcessorEngine {
                 .processors
                 .iter()
                 .copied()
-                .filter(|id| !matching.contains_key(id))
+                .filter(|id| !matching.contains(id))
                 .collect();
             for processor_id in detach {
                 pipeline.processors.remove(&processor_id);
@@ -809,7 +798,6 @@ impl ProcessorEngine {
             state.processor_work.remove(&clip_id);
             return;
         };
-        let clip_end = pipeline.shape.end_index;
         let mut attachments = BTreeMap::new();
         for processor_id in &pipeline.processors {
             let Some(worker) = self.processors.get(processor_id) else {
@@ -838,31 +826,29 @@ impl ProcessorEngine {
                 attachments,
             },
         );
-        let _ = clip_end;
     }
 
     fn select_work(&mut self, state: &mut CoreState) -> Option<ProcessorWorkItem> {
         // End processors whose ranges are complete and finish clips that have
         // no more samples. End outputs are applied immediately because they
         // correspond to a valid clip state observed under this lock.
+        let active_clips = state.active_clips();
         let clip_ids: Vec<ClipId> = self.clips.keys().copied().collect();
         for clip_id in clip_ids {
             let Some(shape) = ClipShape::from_state(state, clip_id) else {
                 continue;
             };
-            let active = state.active_clips().contains(&clip_id);
+            let active = active_clips.contains(&clip_id);
             let Some(pipeline) = self.clips.get_mut(&clip_id) else {
                 continue;
             };
-            if pipeline.stream.finished || pipeline.replay_pending.is_empty() {
-                // Update state before potential end_clip work.
-            }
             let ended_now: Vec<ProcessorId> = pipeline
                 .processors
                 .iter()
                 .copied()
                 .filter(|pid| {
                     !pipeline.ended_processors.contains(pid)
+                        && !pipeline.replay_pending.contains(pid)
                         && self.processors.get(pid).is_some_and(|w| {
                             w.end_sample(&shape)
                                 .is_some_and(|end| pipeline.stream.next_sample >= end)
@@ -871,6 +857,10 @@ impl ProcessorEngine {
                 .collect();
             for pid in ended_now {
                 pipeline.ended_processors.insert(pid);
+                let never_started = pipeline.start_pending.remove(&pid);
+                if never_started {
+                    continue;
+                }
                 if let Some(worker) = self.processors.get_mut(&pid) {
                     worker.processor.end_clip(clip_id);
                     let outputs = worker.processor.take_outputs();
@@ -887,6 +877,13 @@ impl ProcessorEngine {
             {
                 pipeline.stream.finished = true;
                 for pid in pipeline.processors.iter().copied() {
+                    if pipeline.replay_pending.contains(&pid) {
+                        continue;
+                    }
+                    if pipeline.start_pending.remove(&pid) {
+                        pipeline.ended_processors.insert(pid);
+                        continue;
+                    }
                     if pipeline.ended_processors.insert(pid)
                         && let Some(worker) = self.processors.get_mut(&pid)
                     {
@@ -899,7 +896,6 @@ impl ProcessorEngine {
                     }
                 }
             }
-            let _ = &shape;
         }
         // Publish any finish/end bookkeeping before choosing work.
         let clip_ids: Vec<ClipId> = self.clips.keys().copied().collect();
@@ -943,7 +939,8 @@ impl ProcessorEngine {
                     || end_sample.is_some_and(|end| processed_end >= end || range_start >= end);
                 if end_reached && pipeline.processors.contains(&processor_id) {
                     pipeline.ended_processors.insert(processor_id);
-                    if let Some(worker) = self.processors.get_mut(&processor_id) {
+                    let never_started = pipeline.start_pending.remove(&processor_id);
+                    if !never_started && let Some(worker) = self.processors.get_mut(&processor_id) {
                         worker.processor.end_clip(clip_id);
                         let outputs = worker.processor.take_outputs();
                         if !outputs.is_empty() {
@@ -968,12 +965,7 @@ impl ProcessorEngine {
                     continue;
                 }
             };
-            let token = self.make_token(
-                state,
-                clip_id,
-                &window,
-                Some((processor_id, range_start, range_end)),
-            );
+            let token = self.make_token(state, clip_id, &window, Some((processor_id, range_end)));
             let start_processors = self
                 .clips
                 .get_mut(&clip_id)
@@ -1060,7 +1052,7 @@ impl ProcessorEngine {
         state: &CoreState,
         clip_id: ClipId,
         window: &ClipWindow,
-        replay: Option<(ProcessorId, i128, i128)>,
+        replay: Option<(ProcessorId, i128)>,
     ) -> ProcessorToken {
         let pipeline = self.clips.get(&clip_id).expect("selected pipeline");
         let chunks: Vec<(isize, ChunkId, usize)> = window
@@ -1084,14 +1076,9 @@ impl ProcessorEngine {
                 Some((*pid, worker.processing_version, worker.history_instance))
             })
             .collect();
-        let replay_processor = replay.map(|(pid, start, end)| {
+        let replay_processor = replay.map(|(pid, _)| {
             let worker = self.processors.get(&pid);
-            (
-                pid,
-                worker.map_or(0, |w| w.history_instance),
-                worker.is_some_and(|w| w.end_sample(&pipeline.shape).is_some_and(|e| end >= e)),
-                start >= end,
-            )
+            (pid, worker.map_or(0, |w| w.history_instance))
         });
         ProcessorToken {
             document_id: state.document_id,
@@ -1149,7 +1136,6 @@ impl ProcessorEngine {
         };
         let instance_id = worker_entry.history_instance;
         let range_start = item.plan.start_sample;
-        let range_end = range_start + item.plan.samples as i128;
         let Some(pipeline) = self.clips.get_mut(&item.clip_id) else {
             return true;
         };
@@ -1212,7 +1198,6 @@ impl ProcessorEngine {
                 break;
             }
         }
-        let _ = range_end;
         if let Some(pipeline) = self.clips.get_mut(&item.clip_id) {
             pipeline.replay_pending.remove(&processor_id);
             let in_list = pipeline.processors.contains(&processor_id);
@@ -1222,8 +1207,7 @@ impl ProcessorEngine {
                     .get(&processor_id)
                     .and_then(|w| w.end_sample(&pipeline.shape))
                     .is_some_and(|end| pipeline.stream.absolute_processed_end() >= end);
-            if in_list && end_reached {
-                pipeline.ended_processors.insert(processor_id);
+            if in_list && end_reached && pipeline.ended_processors.insert(processor_id) {
                 if let Some(worker) = self.processors.get_mut(&processor_id) {
                     worker.processor.end_clip(item.clip_id);
                     produced.append(&mut worker.processor.take_outputs());
@@ -1356,7 +1340,9 @@ impl ProcessorEngine {
         if execution.failed {
             if let Some(pipeline) = self.clips.get_mut(&item.clip_id) {
                 pipeline.stream.finished = true;
-                pipeline.stream.error = Some("processor batch execution failed".to_string());
+                if pipeline.stream.error.is_none() {
+                    pipeline.stream.error = Some("processor batch execution failed".to_string());
+                }
             }
             if self.validate_token_for_commit(state, &item) {
                 self.publish_work(state, item.clip_id);
@@ -1426,7 +1412,7 @@ impl ProcessorEngine {
         {
             return false;
         }
-        if let Some((pid, instance_id, _, _)) = token.replay_processor {
+        if let Some((pid, instance_id)) = token.replay_processor {
             let Some(entry) = state.document.processors.get(&pid) else {
                 return false;
             };
@@ -1503,10 +1489,6 @@ fn shape_version_content(state: &CoreState, clip_id: ClipId) -> u64 {
         .map_or(0, |clip| clip.versions.content)
 }
 
-// ---------------------------------------------------------------------------
-// Spectrogram engine
-// ---------------------------------------------------------------------------
-
 /// One spectrogram work item copied from state under the lock.
 pub(crate) struct SpectrogramWorkItem {
     pub clip_id: ClipId,
@@ -1547,24 +1529,9 @@ pub struct SpectrogramEngine {
 }
 
 impl SpectrogramClipPipeline {
-    fn new(
-        device: &Device,
-        queue: &Queue,
-        pipelines: &Arc<PipelineCache>,
-        _clip_id: ClipId,
-        shape: ClipShape,
-        target_ms: f64,
-    ) -> SpectrogramClipPipeline {
+    fn new(shape: ClipShape, target_ms: f64) -> SpectrogramClipPipeline {
         let quantum = spectrogram_quantum_samples(&shape.descriptor);
-        let stream = BatchStream::new(
-            device,
-            &shape,
-            quantum,
-            target_ms,
-            shape.sample_bounds().0,
-            None,
-        );
-        let _ = (device, queue, pipelines);
+        let stream = BatchStream::new(&shape, quantum, target_ms, shape.sample_bounds().0, None);
         SpectrogramClipPipeline {
             shape,
             stream,
@@ -1674,6 +1641,7 @@ impl SpectrogramEngine {
     }
 
     fn retire_pipeline(&mut self, clip_id: ClipId) {
+        self.finish_pending.remove(&clip_id);
         if let Some(pipeline) = self.clips.remove(&clip_id) {
             self.retired_pipelines.push(pipeline);
         }
@@ -1756,14 +1724,7 @@ impl SpectrogramEngine {
             if pipeline_bad {
                 self.retire_pipeline(clip_id);
                 state.invalidate_spectrogram_clip(clip_id);
-                let mut pipeline = SpectrogramClipPipeline::new(
-                    &self.device,
-                    &self.queue,
-                    &self.pipelines,
-                    clip_id,
-                    shape,
-                    self.target_ms,
-                );
+                let mut pipeline = SpectrogramClipPipeline::new(shape, self.target_ms);
                 pipeline.spectrogram_descriptor_version = descriptor_version;
                 pipeline.content_version = content_version;
                 self.clips.insert(clip_id, pipeline);
@@ -1796,7 +1757,7 @@ impl SpectrogramEngine {
             {
                 pipeline.shape.end_index = shape.end_index;
                 pipeline.shape.last_chunk_len = shape.last_chunk_len;
-                pipeline.shape.format = shape.format.clone();
+                pipeline.shape.format = shape.format;
                 descriptor_changed = true;
             }
             self.publish_work(state, clip_id);
@@ -1932,13 +1893,13 @@ impl SpectrogramEngine {
         } else {
             None
         };
-        if let Some(submission) = submission {
-            if let Err(error) = self.device.poll(wgpu::PollType::Wait {
+        if let Some(submission) = submission
+            && let Err(error) = self.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
                 timeout: None,
-            }) {
-                log::debug!("spectrogram batch wait ended early: {error}");
-            }
+            })
+        {
+            log::debug!("spectrogram batch wait ended early: {error}");
         }
         pipeline.stream.drain_batch(&item.plan);
         SpectrogramExecution {
@@ -1976,7 +1937,7 @@ impl SpectrogramEngine {
         false
     }
 
-    fn validate(&self, state: &mut CoreState, item: &SpectrogramWorkItem) -> bool {
+    fn validate(&self, state: &CoreState, item: &SpectrogramWorkItem) -> bool {
         let token = &item.token;
         if state.document_id != token.document_id {
             return false;

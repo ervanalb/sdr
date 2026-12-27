@@ -402,6 +402,17 @@ fn station_frequency(descriptor: &ClipDescriptor, index: usize) -> f64 {
     descriptor.frequency + offsets[index % offsets.len()]
 }
 
+fn apply_history_outputs(
+    processors: &mut [Box<dyn Processor>],
+    histories: &mut [Box<dyn ProcessorHistory>],
+) {
+    for (processor, history) in processors.iter_mut().zip(histories.iter_mut()) {
+        for output in processor.take_outputs() {
+            history.apply_output(output);
+        }
+    }
+}
+
 fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) -> String {
     fm_perf::set_enabled(config.perf);
     fm_perf::reset();
@@ -474,8 +485,8 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
     );
     let first_flush = first_start.elapsed();
     let startup = fm_perf::snapshot();
+    apply_history_outputs(&mut processors, &mut histories);
     for history in &mut histories {
-        history.update();
         history.expire(0.0);
     }
 
@@ -499,8 +510,8 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
             &mut processors,
             Some(&mut flush_times),
         );
+        apply_history_outputs(&mut processors, &mut histories);
         for history in &mut histories {
-            history.update();
             history.expire(0.0);
         }
         next = end;

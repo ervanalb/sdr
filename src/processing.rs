@@ -612,27 +612,7 @@ fn capture_thread_loop(
             .active_streams
             .iter()
             .map(|(stream_id, _)| {
-                let descriptor = consolidators
-                    .get(stream_id)
-                    .map(|c| Arc::clone(&c.descriptor))
-                    .unwrap_or_else(|| {
-                        Arc::new(ReceiveStreamDescriptor {
-                            chunk_size: consolidated_chunk_samples(
-                                result
-                                    .active_streams
-                                    .iter()
-                                    .find(|(id, _)| id == stream_id)
-                                    .map_or(1.0, |(_, d)| d.sample_rate),
-                                target_ms,
-                            ),
-                            ..result
-                                .active_streams
-                                .iter()
-                                .find(|(id, _)| id == stream_id)
-                                .map(|(_, d)| d.as_ref().clone())
-                                .unwrap()
-                        })
-                    });
+                let descriptor = Arc::clone(&consolidators[stream_id].descriptor);
                 (*stream_id, descriptor)
             })
             .collect();
@@ -809,17 +789,8 @@ impl Coordinator {
                 }
                 let mut trimmed_any = false;
                 for (clip_id, retain_index) in trims {
-                    if let Some(clip) = state.document.clips.get_mut(&clip_id)
-                        && clip.remove_front_chunks(retain_index)
-                    {
+                    if state.trim_recording_clip(clip_id, retain_index).is_some() {
                         trimmed_any = true;
-                        let content_version = clip.versions.content;
-                        if let Some(work) = state.processor_work.get_mut(&clip_id) {
-                            work.clip_content_version = content_version;
-                        }
-                        if let Some(work) = state.spectrogram_work.get_mut(&clip_id) {
-                            work.clip_content_version = content_version;
-                        }
                     }
                 }
                 if trimmed_any {
@@ -926,24 +897,25 @@ impl Coordinator {
             &work.dc_block_configs,
         );
 
-        if meter_enabled && self.ensure_meter() {
-            if let Some(meter) = &mut self.meter {
-                meter.push_chunks(&uploaded);
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-                let now = Instant::now();
-                let dt = now.duration_since(self.last_tick).as_secs_f64();
-                self.last_tick = now;
-                meter.poll(dt);
-                meter.retain_streams(&self.active_stream_ids);
-                let readings = meter.snapshot_readings();
-                {
-                    let mut state = self.shared.lock();
-                    if state.meter_readings != readings {
-                        state.meter_readings = readings;
-                    }
+        if meter_enabled
+            && self.ensure_meter()
+            && let Some(meter) = &mut self.meter
+        {
+            meter.push_chunks(&uploaded);
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let now = Instant::now();
+            let dt = now.duration_since(self.last_tick).as_secs_f64();
+            self.last_tick = now;
+            meter.poll(dt);
+            meter.retain_streams(&self.active_stream_ids);
+            let readings = meter.snapshot_readings();
+            {
+                let mut state = self.shared.lock();
+                if state.meter_readings != readings {
+                    state.meter_readings = readings;
                 }
-                self.shared.notify_ui();
             }
+            self.shared.notify_ui();
         }
 
         let Some(recording_id) = recording_id else {
@@ -971,7 +943,6 @@ impl Coordinator {
                     log::error!("recording clip creation failed: {message}");
                 }
             }
-            state.cleanup_unreferenced_chunks();
             drops.append(&mut state.take_deferred_drops());
         }
         drop(drops);
@@ -983,11 +954,7 @@ impl Coordinator {
     }
 
     fn capture_barrier_done(&mut self, recording_id: RecordingId, reply: Sender<Vec<ClipId>>) {
-        let clip_ids = {
-            let mut state = self.shared.lock();
-            let clip_ids = state.stop_recording(recording_id);
-            clip_ids
-        };
+        let clip_ids = self.shared.lock().stop_recording(recording_id);
         let _ = reply.send(clip_ids);
         self.shared.notify_all();
     }
@@ -1012,7 +979,7 @@ pub(crate) fn spawn_runtime(
     let spectrogram_queue = queue.clone();
     let processor_error = Arc::clone(&error_slot);
     let spectrogram_error = Arc::clone(&error_slot);
-    let processor_handle = thread::Builder::new()
+    let processor_handle = match thread::Builder::new()
         .name("sdr-processor".to_string())
         .spawn(move || {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
@@ -1055,11 +1022,15 @@ pub(crate) fn spawn_runtime(
                     *slot = Some(AnalysisError::WorkerPanicked { message });
                 }
             }
-        })
-        .map_err(|error| AnalysisError::Unavailable {
-            message: format!("could not start processor engine thread: {error}"),
-        })?;
-    let spectrogram_handle = thread::Builder::new()
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return Err(AnalysisError::Unavailable {
+                message: format!("could not start processor engine thread: {error}"),
+            });
+        }
+    };
+    let spectrogram_handle = match thread::Builder::new()
         .name("sdr-spectrogram".to_string())
         .spawn(move || {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
@@ -1102,17 +1073,24 @@ pub(crate) fn spawn_runtime(
                     *slot = Some(AnalysisError::WorkerPanicked { message });
                 }
             }
-        })
-        .map_err(|error| AnalysisError::Unavailable {
-            message: format!("could not start spectrogram engine thread: {error}"),
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            engine_stop.store(true, Ordering::SeqCst);
+            shared.notify_all();
+            let _ = processor_handle.join();
+            return Err(AnalysisError::Unavailable {
+                message: format!("could not start spectrogram engine thread: {error}"),
+            });
+        }
+    };
     let panic_message = Arc::new(Mutex::new(None));
     let panic_slot = Arc::clone(&panic_message);
     let error_slot_thread = Arc::clone(&error_slot);
     let coordinator_shared = Arc::clone(&shared);
     let coordinator_device = device.clone();
     let coordinator_queue = queue.clone();
-    let handle = thread::Builder::new()
+    let handle = match thread::Builder::new()
         .name("sdr-processing".to_string())
         .spawn(move || {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
@@ -1139,10 +1117,18 @@ pub(crate) fn spawn_runtime(
                     *slot = Some(AnalysisError::WorkerPanicked { message });
                 }
             }
-        })
-        .map_err(|error| AnalysisError::Unavailable {
-            message: format!("could not start signal-processing thread: {error}"),
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            engine_stop.store(true, Ordering::SeqCst);
+            shared.notify_all();
+            let _ = processor_handle.join();
+            let _ = spectrogram_handle.join();
+            return Err(AnalysisError::Unavailable {
+                message: format!("could not start signal-processing thread: {error}"),
+            });
+        }
+    };
     Ok(RuntimeThread {
         command_sender,
         handle: Some(handle),

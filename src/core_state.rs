@@ -17,7 +17,7 @@ use crate::{
     document::{
         Chunk, ChunkId, ChunkRepository, Clip, ClipData, ClipDescriptor, ClipId, Document,
         DocumentId, LoadError, ProcessorId, RecordingId, RecordingUpdateError, SaveError,
-        StoredDocument, read_stored_document, validate_clip_descriptor, validate_stored_for_device,
+        StoredDocument, validate_clip_descriptor, validate_stored_for_device,
         write_stored_document,
     },
     hardware::{ReceiveStreamDescriptor, StreamId},
@@ -168,8 +168,6 @@ pub struct ProcessorHistorySlot {
     /// Bumped whenever the processor is removed/recreated so the UI can
     /// discard stale per-instance view state.
     pub instance_id: usize,
-    /// Processing version the history was created for.
-    pub processing_version: u64,
 }
 
 /// Stage of one processor attached to a clip's processor stream.
@@ -243,7 +241,6 @@ pub struct CoreState {
     pub batch_target_ms: f64,
     pub playback: Option<PlaybackState>,
     pub playhead: f64,
-    pub loop_enabled: bool,
     pub transport: TransportSettings,
     pub recordings: HashMap<RecordingId, RecordingState>,
     pub histories: HashMap<ProcessorId, ProcessorHistorySlot>,
@@ -271,7 +268,6 @@ impl CoreState {
             batch_target_ms: crate::preferences::DEFAULT_PROCESSING_BATCH_TARGET_MS,
             playback: None,
             playhead: 0.0,
-            loop_enabled: false,
             transport: TransportSettings::default(),
             recordings: HashMap::new(),
             histories: HashMap::new(),
@@ -367,9 +363,10 @@ impl CoreState {
         })
     }
 
-    /// Build a stored snapshot payload from the current document. GPU
-    /// readbacks happen here, so callers normally take a metadata + chunk
-    /// snapshot under the lock and serialize outside it.
+    /// Build a stored snapshot payload from the current document. The result
+    /// holds metadata plus immutable chunk handles; GPU readbacks happen in
+    /// [`SaveDocumentSnapshot::into_stored`] so callers can serialize outside
+    /// the state lock.
     pub fn snapshot_for_save(&self) -> Result<SaveDocumentSnapshot, SaveError> {
         let mut clips = HashMap::new();
         for (clip_id, clip) in &self.document.clips {
@@ -462,15 +459,7 @@ impl CoreState {
         let mut chunk_id_by_allocation: HashMap<usize, ChunkId> = HashMap::new();
         let mut new_document = Document::new();
         for (stored_clip_id, stored_clip) in stored.clips {
-            validate_clip_descriptor(stored_clip_id, &stored_clip.descriptor)?;
-            if let Some(name) = stored_clip
-                .descriptor
-                .name
-                .strip_prefix("Clip ")
-                .and_then(|value| value.parse::<usize>().ok())
-            {
-                self.ids.note_loaded_clip_name(&format!("Clip {name}"));
-            }
+            self.ids.note_loaded_clip_name(&stored_clip.descriptor.name);
             let new_clip_id = self.ids.clip();
             clip_id_map.insert(stored_clip_id, new_clip_id);
             let mut clip = Clip::new(stored_clip.descriptor);
@@ -509,17 +498,10 @@ impl CoreState {
             }
             let processor_id = self.ids.processor();
             let entry = ProcessorEntry::new(parameters);
-            let history = entry.parameters.specific_parameters.create_history();
-            let instance_id = self.next_history_instance;
-            self.next_history_instance += 1;
-            self.histories.insert(
-                processor_id,
-                ProcessorHistorySlot {
-                    history: Arc::new(Mutex::new(history)),
-                    instance_id,
-                    processing_version: 0,
-                },
-            );
+            if entry.enabled {
+                let slot = self.make_history_slot(&entry);
+                self.histories.insert(processor_id, slot);
+            }
             new_document.processors.insert(processor_id, entry);
         }
         self.document = new_document;
@@ -561,7 +543,6 @@ impl CoreState {
                 entry.parameters.specific_parameters.create_history(),
             )),
             instance_id,
-            processing_version: entry.processing_version,
         }
     }
 
@@ -569,8 +550,10 @@ impl CoreState {
     pub fn add_processor(&mut self, parameters: ProcessorParameters) -> ProcessorId {
         let processor_id = self.ids.processor();
         let entry = ProcessorEntry::new(parameters);
-        let slot = self.make_history_slot(&entry);
-        self.histories.insert(processor_id, slot);
+        if entry.enabled {
+            let slot = self.make_history_slot(&entry);
+            self.histories.insert(processor_id, slot);
+        }
         self.document.processors.insert(processor_id, entry);
         processor_id
     }
@@ -581,14 +564,11 @@ impl CoreState {
         &mut self,
         processor_id: ProcessorId,
         parameters: ProcessorParameters,
-    ) -> Result<StateEffects, ()> {
-        let Some(entry) = self.document.processors.get_mut(&processor_id) else {
-            return Err(());
-        };
+    ) -> Option<StateEffects> {
+        let entry = self.document.processors.get_mut(&processor_id)?;
         let old_version = entry.processing_version;
-        let old_enabled = entry.enabled;
         if !entry.set_parameters(parameters) {
-            return Ok(StateEffects::default());
+            return Some(StateEffects::default());
         }
         let processing_changed = entry.processing_version != old_version;
         let new_enabled = entry.enabled;
@@ -604,10 +584,9 @@ impl CoreState {
             for work in self.processor_work.values_mut() {
                 work.attachments.remove(&processor_id);
             }
-            let _ = old_enabled;
             effects.processors_changed = true;
         }
-        Ok(effects)
+        Some(effects)
     }
 
     pub fn remove_processor(&mut self, processor_id: ProcessorId) -> StateEffects {
@@ -627,24 +606,24 @@ impl CoreState {
         self.history.record_before(self.document.clone());
     }
 
-    pub fn undo(&mut self) -> Result<bool, ()> {
+    pub fn undo(&mut self) -> bool {
         let Some(previous) = self.history.undo(&self.document) else {
-            return Ok(false);
+            return false;
         };
         let before = self.document.clone();
         self.document = previous;
         self.reconcile_after_replacement(before);
-        Ok(true)
+        true
     }
 
-    pub fn redo(&mut self) -> Result<bool, ()> {
+    pub fn redo(&mut self) -> bool {
         let Some(next) = self.history.redo(&self.document) else {
-            return Ok(false);
+            return false;
         };
         let before = self.document.clone();
         self.document = next;
         self.reconcile_after_replacement(before);
-        Ok(true)
+        true
     }
 
     /// After an undo/redo snapshot replaces the document, drop histories and
@@ -672,12 +651,20 @@ impl CoreState {
                 (needs_new_history && entry.enabled).then(|| (*processor_id, entry.clone()))
             })
             .collect();
+        let mut replaced_processors: HashSet<ProcessorId> = HashSet::new();
         for (processor_id, entry) in replacements {
             let slot = self.make_history_slot(&entry);
             self.histories.insert(processor_id, slot);
+            replaced_processors.insert(processor_id);
         }
         self.histories
             .retain(|id, _| self.document.processors.get(id).is_some_and(|e| e.enabled));
+        for work in self.processor_work.values_mut() {
+            work.attachments.retain(|processor_id, _| {
+                !replaced_processors.contains(processor_id)
+                    && self.histories.contains_key(processor_id)
+            });
+        }
 
         let mut clear_histories_for: std::collections::HashSet<ClipId> =
             std::collections::HashSet::new();
@@ -755,21 +742,6 @@ impl CoreState {
         self.spectrogram_views.remove(&clip_id);
     }
 
-    pub fn invalidate_all_processor_derived(&mut self) {
-        self.processor_work.clear();
-        for slot in self.histories.values() {
-            slot.history
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
-        }
-    }
-
-    pub fn invalidate_all_spectrogram_derived(&mut self) {
-        self.spectrogram_work.clear();
-        self.spectrogram_views.clear();
-    }
-
     /// Delete clips, linked processors, and all localized derived state.
     pub fn delete_clips(&mut self, clip_ids: &[ClipId]) -> (Vec<ClipId>, StateEffects) {
         let mut effects = StateEffects::default();
@@ -789,9 +761,6 @@ impl CoreState {
             for work in self.processor_work.values_mut() {
                 work.attachments.remove(&processor_id);
             }
-        }
-        if !removed.is_empty() {
-            effects.spectrogram_changed = true;
         }
         (removed, effects)
     }
@@ -816,12 +785,14 @@ impl CoreState {
     /// invalidating work tied to the old content.
     pub fn replace_clip_data(&mut self, clip_id: ClipId, clip: ClipData) -> Option<StateEffects> {
         let document_id = self.document_id;
-        let old = self.document.clips.get(&clip_id)?;
-        let old_processing = old.versions.processing_descriptor;
-        let old_spectrogram = old.versions.spectrogram_descriptor;
-        let old_descriptor = old.descriptor.clone();
+        let (old_versions, old_descriptor) = {
+            let old = self.document.clips.get(&clip_id)?;
+            (old.versions, old.descriptor.clone())
+        };
         let mut meta = Clip::new(clip.descriptor);
-        meta.versions = old.versions;
+        meta.versions = old_versions;
+        meta.versions
+            .record_descriptor_change(&old_descriptor, &meta.descriptor);
         meta.chunks = ChunkedDeque::starting_at(clip.chunks.start_index());
         for chunk in clip.chunks.iter() {
             let chunk_id = self.ids.chunk();
@@ -829,34 +800,16 @@ impl CoreState {
             meta.chunks.push_back(chunk_id);
         }
         meta.versions.content = meta.versions.content.wrapping_add(1);
-        if old_descriptor.sample_rate != meta.descriptor.sample_rate
-            || old_descriptor.frequency != meta.descriptor.frequency
-            || old_descriptor.reference_time != meta.descriptor.reference_time
-            || old_descriptor.chunk_size != meta.descriptor.chunk_size
-        {
-            meta.versions.processing_descriptor =
-                meta.versions.processing_descriptor.wrapping_add(1);
-        }
-        if old_descriptor.sample_rate != meta.descriptor.sample_rate
-            || old_descriptor.chunk_size != meta.descriptor.chunk_size
-            || old_descriptor.fft_size != meta.descriptor.fft_size
-            || old_descriptor.averaging_count != meta.descriptor.averaging_count
-        {
-            meta.versions.spectrogram_descriptor =
-                meta.versions.spectrogram_descriptor.wrapping_add(1);
-        }
-        let processing_changed = meta.versions.processing_descriptor != old_processing;
-        let spectrogram_changed = meta.versions.spectrogram_descriptor != old_spectrogram;
         self.document.clips.insert(clip_id, meta);
         // Replaced sample content always invalidates derived processor output
         // and spectrogram rows, even when the descriptor is unchanged.
-        let _ = (processing_changed, spectrogram_changed);
         self.invalidate_processor_clip(clip_id);
         self.invalidate_spectrogram_clip(clip_id);
-        let mut effects = StateEffects::default();
-        effects.processors_changed = true;
-        effects.spectrogram_changed = true;
-        Some(effects)
+        Some(StateEffects {
+            processors_changed: true,
+            spectrogram_changed: true,
+            ..Default::default()
+        })
     }
 
     /// Start a recording session and return its id.
@@ -901,57 +854,72 @@ impl CoreState {
                 .any(|(active_stream_id, _)| active_stream_id == stream_id)
         });
 
-        let mut changed_clips = Vec::new();
         let mut effects = StateEffects::default();
+        // Validate and build every new clip before mutating state so a failed
+        // clip creation cannot leave a partial update behind.
+        let mut new_clips: Vec<(StreamId, ClipDescriptor)> = Vec::new();
+        for item in &chunks {
+            if recording.stream_to_clip.contains_key(&item.stream_id)
+                || new_clips.iter().any(|(id, _)| *id == item.stream_id)
+            {
+                continue;
+            }
+            let Some((_, stream_descriptor)) = active_streams
+                .iter()
+                .find(|(stream_id, _)| *stream_id == item.stream_id)
+            else {
+                continue;
+            };
+            let (fft_size, averaging_count) = resolve_for_device(
+                &self.spectrogram_targets,
+                stream_descriptor.sample_rate,
+                self.max_storage_buffer_binding_size,
+            )
+            .map_err(|error| {
+                RecordingUpdateError::ClipCreationFailed(format!(
+                    "cannot create a clip for a {} Hz stream: {error}",
+                    stream_descriptor.sample_rate
+                ))
+            })?;
+            let elapsed = item
+                .time
+                .signed_duration_since(recording.wall_clock_start_time)
+                .as_seconds_f64();
+            new_clips.push((
+                item.stream_id,
+                ClipDescriptor {
+                    name: String::new(),
+                    frequency: stream_descriptor.frequency,
+                    sample_rate: stream_descriptor.sample_rate,
+                    reference_time: recording.document_start_time + elapsed,
+                    chunk_size: stream_descriptor.chunk_size,
+                    fft_size,
+                    averaging_count,
+                },
+            ));
+        }
+        let mut allocated_clips = Vec::with_capacity(new_clips.len());
+        for (stream_id, mut descriptor) in new_clips {
+            descriptor.name = self.ids.clip_name().ok_or_else(|| {
+                RecordingUpdateError::ClipCreationFailed(
+                    "clip name counter is exhausted; cannot allocate another clip name".to_string(),
+                )
+            })?;
+            allocated_clips.push((stream_id, self.ids.clip(), descriptor));
+        }
+        for (stream_id, clip_id, descriptor) in allocated_clips {
+            self.document.clips.insert(clip_id, Clip::new(descriptor));
+            recording.stream_to_clip.insert(stream_id, clip_id);
+            effects.spectrogram_changed = true;
+            effects.processors_changed = true;
+        }
+
+        let mut changed_clips = Vec::new();
         let document_id = self.document_id;
         for item in chunks {
-            let clip_id =
-                if let Some(clip_id) = recording.stream_to_clip.get(&item.stream_id).copied() {
-                    clip_id
-                } else {
-                    let Some((_, stream_descriptor)) = active_streams
-                        .iter()
-                        .find(|(stream_id, _)| *stream_id == item.stream_id)
-                    else {
-                        continue;
-                    };
-                    let (fft_size, averaging_count) = resolve_for_device(
-                        &self.spectrogram_targets,
-                        stream_descriptor.sample_rate,
-                        self.max_storage_buffer_binding_size,
-                    )
-                    .map_err(|error| {
-                        RecordingUpdateError::ClipCreationFailed(format!(
-                            "cannot create a clip for a {} Hz stream: {error}",
-                            stream_descriptor.sample_rate
-                        ))
-                    })?;
-                    let clip_name = self.ids.clip_name().ok_or_else(|| {
-                        RecordingUpdateError::ClipCreationFailed(
-                            "clip name counter is exhausted; cannot allocate another clip name"
-                                .to_string(),
-                        )
-                    })?;
-                    let elapsed = item
-                        .time
-                        .signed_duration_since(recording.wall_clock_start_time)
-                        .as_seconds_f64();
-                    let clip_id = self.ids.clip();
-                    let descriptor = ClipDescriptor {
-                        name: clip_name,
-                        frequency: stream_descriptor.frequency,
-                        sample_rate: stream_descriptor.sample_rate,
-                        reference_time: recording.document_start_time + elapsed,
-                        chunk_size: stream_descriptor.chunk_size,
-                        fft_size,
-                        averaging_count,
-                    };
-                    self.document.clips.insert(clip_id, Clip::new(descriptor));
-                    recording.stream_to_clip.insert(item.stream_id, clip_id);
-                    effects.spectrogram_changed = true;
-                    effects.processors_changed = true;
-                    clip_id
-                };
+            let Some(clip_id) = recording.stream_to_clip.get(&item.stream_id).copied() else {
+                continue;
+            };
             let chunk_id = self.ids.chunk();
             self.chunks.insert(document_id, chunk_id, item.chunk);
             if let Some(clip) = self.document.clips.get_mut(&clip_id) {
@@ -1122,11 +1090,6 @@ impl SharedState {
         self.spectrogram_cv.notify_all();
         self.ui_cv.notify_all();
     }
-}
-
-/// Build a state snapshot representing a loaded file without touching a GPU.
-pub fn read_document_file(path: &std::path::Path) -> Result<StoredDocument, LoadError> {
-    read_stored_document(path)
 }
 
 impl CoreState {
@@ -1419,7 +1382,7 @@ mod tests {
         );
         assert_eq!(state.document.clips[&clip_id].versions.metadata, 1);
 
-        assert!(state.undo().unwrap());
+        assert!(state.undo());
         let clip = &state.document.clips[&clip_id];
         assert_eq!(clip.descriptor.name, "Original");
         assert_eq!(clip.versions.metadata, 0);
@@ -1428,7 +1391,7 @@ mod tests {
         assert!(state.processor_work.contains_key(&clip_id));
         assert!(state.document.processors.contains_key(&processor_id));
 
-        assert!(state.redo().unwrap());
+        assert!(state.redo());
         assert_eq!(state.document.clips[&clip_id].descriptor.name, "Renamed");
         assert_eq!(state.document.clips[&clip_id].versions.metadata, 1);
         // Undo/redo clears derived work but processor history slots remain
@@ -1438,6 +1401,10 @@ mod tests {
 
     #[test]
     fn delete_clips_removes_linked_processors_and_localized_work() {
+        if crate::test_gpu::gpu().is_none() {
+            eprintln!("no GPU adapter, skipping clip deletion state test");
+            return;
+        }
         let mut state = CoreState::new(u64::MAX);
         let first = add_clip(&mut state, "First");
         let second = add_clip(&mut state, "Second");

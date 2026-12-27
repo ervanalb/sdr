@@ -90,6 +90,37 @@ pub struct ClipVersions {
     pub spectrogram_descriptor: u64,
 }
 
+impl ClipVersions {
+    /// Bump each version whose descriptor semantics differ between `old` and
+    /// `new`.
+    pub fn record_descriptor_change(&mut self, old: &ClipDescriptor, new: &ClipDescriptor) {
+        if old.name != new.name
+            || old.frequency != new.frequency
+            || old.sample_rate != new.sample_rate
+            || old.reference_time != new.reference_time
+            || old.chunk_size != new.chunk_size
+            || old.fft_size != new.fft_size
+            || old.averaging_count != new.averaging_count
+        {
+            self.metadata = self.metadata.wrapping_add(1);
+        }
+        if old.frequency != new.frequency
+            || old.sample_rate != new.sample_rate
+            || old.reference_time != new.reference_time
+            || old.chunk_size != new.chunk_size
+        {
+            self.processing_descriptor = self.processing_descriptor.wrapping_add(1);
+        }
+        if old.sample_rate != new.sample_rate
+            || old.chunk_size != new.chunk_size
+            || old.fft_size != new.fft_size
+            || old.averaging_count != new.averaging_count
+        {
+            self.spectrogram_descriptor = self.spectrogram_descriptor.wrapping_add(1);
+        }
+    }
+}
+
 /// Mutable inline clip metadata stored in a [`Document`].
 ///
 /// Sample payloads are not stored here. `chunks` holds immutable repository
@@ -128,33 +159,8 @@ impl Clip {
         if self.descriptor == descriptor {
             return false;
         }
-        let old = &self.descriptor;
-        if old.name != descriptor.name
-            || old.frequency != descriptor.frequency
-            || old.sample_rate != descriptor.sample_rate
-            || old.reference_time != descriptor.reference_time
-            || old.chunk_size != descriptor.chunk_size
-            || old.fft_size != descriptor.fft_size
-            || old.averaging_count != descriptor.averaging_count
-        {
-            self.versions.metadata = self.versions.metadata.wrapping_add(1);
-        }
-        if old.frequency != descriptor.frequency
-            || old.sample_rate != descriptor.sample_rate
-            || old.reference_time != descriptor.reference_time
-            || old.chunk_size != descriptor.chunk_size
-        {
-            self.versions.processing_descriptor =
-                self.versions.processing_descriptor.wrapping_add(1);
-        }
-        if old.sample_rate != descriptor.sample_rate
-            || old.chunk_size != descriptor.chunk_size
-            || old.fft_size != descriptor.fft_size
-            || old.averaging_count != descriptor.averaging_count
-        {
-            self.versions.spectrogram_descriptor =
-                self.versions.spectrogram_descriptor.wrapping_add(1);
-        }
+        self.versions
+            .record_descriptor_change(&self.descriptor, &descriptor);
         self.descriptor = descriptor;
         true
     }
@@ -171,20 +177,6 @@ impl Clip {
         self.chunks.remove_front(new_start_index);
         self.versions.content = self.versions.content.wrapping_add(1);
         true
-    }
-
-    /// Replace the value at an existing logical index, bumping the content
-    /// version only when it changes.
-    pub fn set_chunk(&mut self, index: isize, chunk_id: ChunkId) -> bool {
-        if self.chunks.get(index).copied() == Some(chunk_id) {
-            return false;
-        }
-        if self.chunks.set(index, chunk_id).is_some() {
-            self.versions.content = self.versions.content.wrapping_add(1);
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -432,10 +424,6 @@ impl ChunkRepository {
         self.get(document_id, chunk_id).cloned()
     }
 
-    pub fn contains_document(&self, document_id: DocumentId) -> bool {
-        self.documents.contains_key(&document_id)
-    }
-
     /// Remove every chunk belonging to a replaced document, returning handles
     /// to drop after the state lock is released.
     pub fn remove_document(&mut self, document_id: DocumentId) -> Vec<Chunk> {
@@ -571,46 +559,6 @@ pub struct StoredDocument {
     pub processors: BTreeMap<ProcessorId, ProcessorParameters>,
 }
 
-impl StoredDocument {
-    /// Build a stored snapshot by downloading each unique live chunk once.
-    pub fn from_parts(
-        document: &Document,
-        get_chunk: impl Fn(ChunkId) -> Option<Chunk>,
-        processors: BTreeMap<ProcessorId, ProcessorParameters>,
-    ) -> Result<StoredDocument, SaveError> {
-        let mut downloaded: HashMap<usize, Arc<RawIqSamples>> = HashMap::new();
-        let mut clips = BTreeMap::new();
-        for (clip_id, clip) in &document.clips {
-            let mut chunks = ChunkedDeque::starting_at(clip.chunks.start_index());
-            for chunk_id in clip.chunks.iter() {
-                let chunk = get_chunk(*chunk_id).ok_or_else(|| {
-                    SaveError::Gpu(format!(
-                        "chunk {chunk_id} referenced by clip {clip_id} is missing"
-                    ))
-                })?;
-                let key = chunk.allocation_id();
-                let stored = match downloaded.get(&key) {
-                    Some(existing) => Arc::clone(existing),
-                    None => {
-                        let samples = Arc::new(chunk.read_samples().map_err(SaveError::Gpu)?);
-                        downloaded.insert(key, Arc::clone(&samples));
-                        samples
-                    }
-                };
-                chunks.push_back(StoredChunk::new(stored));
-            }
-            clips.insert(
-                *clip_id,
-                StoredClip {
-                    descriptor: clip.descriptor.clone(),
-                    chunks,
-                },
-            );
-        }
-        Ok(StoredDocument { clips, processors })
-    }
-}
-
 /// Magic number for the SDR file format: "SDR\0".
 const MAGIC: [u8; 4] = [0x53, 0x44, 0x52, 0x00];
 /// Version 3 payloads are postcard-encoded.
@@ -619,8 +567,6 @@ const VERSION_V3: u8 = 0x03;
 const HEADER_LEN: usize = 16;
 const IO_BUFFER_SIZE: usize = 1024 * 1024;
 
-/// Largest loaded clip or processor id accepted when validating a document.
-pub const MAX_LOADED_ID: usize = 1 << 24;
 /// Largest loaded `averaging_count` the spectrum averager can represent.
 pub const MAX_LOADED_AVERAGING_COUNT: usize = u32::MAX as usize;
 
@@ -667,14 +613,6 @@ pub enum LoadError {
         clip_id: ClipId,
         field: &'static str,
         error: SpectrogramSettingError,
-    },
-    IdTooLarge {
-        kind: &'static str,
-        id: usize,
-        limit: usize,
-    },
-    IdOverflow {
-        kind: &'static str,
     },
     GpuUnavailable,
 }
@@ -738,12 +676,6 @@ impl std::fmt::Display for LoadError {
                 f,
                 "clip {clip_id} has {field} that cannot be rendered on this device: {error}"
             ),
-            LoadError::IdTooLarge { kind, id, limit } => {
-                write!(f, "{kind} id {id} exceeds the loader limit of {limit}")
-            }
-            LoadError::IdOverflow { kind } => {
-                write!(f, "could not compute the next {kind} id (counter overflow)")
-            }
             LoadError::GpuUnavailable => {
                 write!(
                     f,

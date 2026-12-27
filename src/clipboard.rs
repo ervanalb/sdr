@@ -63,14 +63,11 @@ impl ClipClipboard {
     }
 
     pub fn copy_region(&mut self, prefill: ConvertPrefill, clip: ClipData) {
-        let mut text = if clip.descriptor.name.is_empty() {
+        let text = if clip.descriptor.name.is_empty() {
             "SDR clip region".to_string()
         } else {
             format!("{} region", clip.descriptor.name)
         };
-        if text.is_empty() {
-            text = "SDR clip region".to_string();
-        }
         self.clips.clear();
         self.anchor_time = 0.0;
         self.region = Some(ClipboardRegion { prefill, clip });
@@ -172,7 +169,6 @@ pub fn cut_selection(
     if cuttable.is_empty() {
         return false;
     }
-    let document_id = state.document_id;
     let copied = clipboard.copy_resolved(&cuttable, |clip_id| state.resolve_clip(clip_id));
     if copied.is_empty() {
         return false;
@@ -183,6 +179,5 @@ pub fn cut_selection(
         return false;
     }
     selection.retain(|clip_id| active.contains(clip_id));
-    let _ = document_id;
     true
 }

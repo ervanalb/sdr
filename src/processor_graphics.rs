@@ -226,7 +226,7 @@ fn band_drag_preview(
 struct ProcessorBandDrag {
     processor_id: ProcessorId,
     clip_id: ClipId,
-    /// Document epoch the drag started in; processor ids restart per document.
+    /// Document ID the drag started in; processor ids restart per document.
     document_id: u64,
     mode: BandDragMode,
     original: BandSpec,
@@ -1330,7 +1330,7 @@ mod tests {
 
         // Stable within one document.
         assert_eq!(processor_ui_id(root, 1, 7), processor_ui_id(root, 1, 7));
-        // A replaced document (new epoch) can never read the old edit buffer or
+        // A replaced document (new document ID) can never read the old edit buffer or
         // Setup flag, even though processor ids restart at 1.
         assert_ne!(processor_ui_id(root, 1, 7), processor_ui_id(root, 2, 7));
         // Distinct processors in the same document stay distinct.

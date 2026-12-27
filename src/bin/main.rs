@@ -2298,10 +2298,10 @@ impl eframe::App for SdrApp {
             }
         }
 
-        // Spectrogram tiles are computed by the analysis spectrogram worker on
-        // its own worker thread; this only syncs the GUI view from the shared
-        // store. Menu undo/redo and clipboard actions have run by now, so
-        // graphics sees the document that this frame will draw.
+        // Spectrogram tiles are computed by the background spectrogram engine;
+        // this only syncs the GUI view from the core snapshot. Menu undo/redo
+        // and clipboard actions have run by now, so graphics sees the document
+        // that this frame will draw.
         let views = self.core.document.spectrogram_views.clone();
         self.document_graphics
             .process(&self.core.document.document, &views);

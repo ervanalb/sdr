@@ -349,8 +349,9 @@ impl ProcessorParameters {
         }
     }
 
-    /// Whether a change from `self` to `other` invalidates this processor's
-    /// accumulated state or output. Name and start-time edits are excluded.
+    /// Whether a change from `self` to `other` changes the processor's
+    /// signal-processing parameters. Name and start/end time bound edits are
+    /// excluded.
     pub fn invalidates_processing_state(&self, other: &Self) -> bool {
         self.enabled != other.enabled
             || self.associated_clip != other.associated_clip
