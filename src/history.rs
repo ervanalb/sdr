@@ -1,12 +1,12 @@
 //! Undo/redo history for whole-document snapshots.
 //!
-//! History entries are full [`Document`] snapshots. Clips are reference-counted
-//! and copy-on-write, so a snapshot shares unchanged chunk data with the live
-//! document and only copies the small descriptor and chunk-deque metadata.
+//! History entries are inline [`Document`] metadata snapshots. Chunk payloads
+//! stay in the immutable document-keyed repository and snapshots reference
+//! them by [`crate::document::ChunkId`], so an undo entry copies only metadata
+//! and ID lists.
 
-use crate::document::{Chunk, Document};
+use crate::document::{ChunkId, ChunkRepository, Document, DocumentId};
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
 
 /// Maximum number of undo steps kept in memory. Older steps are discarded
 /// once the limit is reached.
@@ -16,7 +16,7 @@ pub const MAX_HISTORY_STEPS: usize = 100;
 ///
 /// The stack stores states *before* each edit. [`undo`](Self::undo) takes the
 /// live document as input so it can place it on the redo stack.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DocumentHistory {
     undo: VecDeque<Document>,
     redo: Vec<Document>,
@@ -115,38 +115,47 @@ impl DocumentHistory {
         Some(next)
     }
 
-    /// Payload bytes of sample chunks referenced only by undo/redo snapshots
-    /// and not by `current`. Clips are copy-on-write, so chunks shared with
-    /// the live document (or between snapshots) are counted once or skipped.
-    pub fn memory_bytes(&self, current: &Document) -> u64 {
+    /// Chunk IDs referenced by any undo or redo snapshot.
+    pub fn referenced_chunk_ids(&self) -> HashSet<ChunkId> {
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .flat_map(|document| {
+                document
+                    .clips
+                    .values()
+                    .flat_map(|clip| clip.chunks.iter().copied())
+            })
+            .collect()
+    }
+
+    /// Payload bytes of chunks retained only by undo/redo snapshots and not
+    /// by `current`.
+    pub fn memory_bytes(
+        &self,
+        current: &Document,
+        repository: &ChunkRepository,
+        document_id: DocumentId,
+    ) -> u64 {
         if self.undo.is_empty() && self.redo.is_empty() {
             return 0;
         }
-        let live_clips: HashSet<usize> = current
+        let live_chunks: HashSet<ChunkId> = current
             .clips
             .values()
-            .map(|clip| Arc::as_ptr(clip) as usize)
+            .flat_map(|clip| clip.chunks.iter().copied())
             .collect();
-        let live_chunks: HashSet<usize> = current
-            .clips
-            .values()
-            .flat_map(|clip| clip.chunks.iter().map(Chunk::allocation_id))
-            .collect();
-        let mut seen_clips = HashSet::new();
-        let mut seen_chunks = HashSet::new();
+        let mut seen = HashSet::new();
         let mut bytes = 0u64;
         for document in self.undo.iter().chain(self.redo.iter()) {
             for clip in document.clips.values() {
-                let clip_id = Arc::as_ptr(clip) as usize;
-                if live_clips.contains(&clip_id) || !seen_clips.insert(clip_id) {
-                    continue;
-                }
-                for chunk in clip.chunks.iter() {
-                    let chunk_id = chunk.allocation_id();
-                    if live_chunks.contains(&chunk_id) || !seen_chunks.insert(chunk_id) {
+                for chunk_id in clip.chunks.iter() {
+                    if live_chunks.contains(chunk_id) || !seen.insert(*chunk_id) {
                         continue;
                     }
-                    bytes = bytes.saturating_add(chunk.storage_bytes());
+                    if let Some(chunk) = repository.get(document_id, *chunk_id) {
+                        bytes = bytes.saturating_add(chunk.storage_bytes());
+                    }
                 }
             }
         }
@@ -169,13 +178,9 @@ mod tests {
             fft_size: 8192,
             averaging_count: 8,
         };
-        document.clips.insert(
-            0,
-            std::sync::Arc::new(crate::document::Clip {
-                descriptor,
-                chunks: crate::chunked_deque::ChunkedDeque::new(),
-            }),
-        );
+        document
+            .clips
+            .insert(0, crate::document::Clip::new(descriptor));
         document
     }
 
@@ -252,11 +257,9 @@ mod tests {
     }
     #[test]
     fn memory_bytes_excludes_chunks_shared_with_current_document() {
-        use crate::chunked_deque::ChunkedDeque;
-        use crate::document::{Chunk, Clip, ClipDescriptor};
+        use crate::document::{Chunk, ChunkId, ChunkRepository, Clip};
         use crate::hardware::RawIqSamples;
         use num_complex::Complex;
-        use std::sync::Arc;
 
         let Some((device, queue)) = crate::test_gpu::gpu() else {
             eprintln!("no GPU adapter, skipping history memory test");
@@ -269,60 +272,53 @@ mod tests {
                 &RawIqSamples::CF32(vec![Complex::new(value, 0.0); 4].into_boxed_slice()),
             )
         };
-        let make_clip = |name: &str, chunks: &[Chunk]| {
-            let mut deque = ChunkedDeque::new();
-            for chunk in chunks {
-                deque.push_back(chunk.clone());
+        let make_clip = |name: &str, chunks: &[ChunkId]| {
+            let mut clip = Clip::new(crate::document::ClipDescriptor {
+                name: name.to_string(),
+                frequency: 100e6,
+                sample_rate: 2.4e6,
+                reference_time: 0.0,
+                chunk_size: 4,
+                fft_size: 128,
+                averaging_count: 1,
+            });
+            for chunk_id in chunks {
+                clip.chunks.push_back(*chunk_id);
             }
-            Arc::new(Clip {
-                descriptor: ClipDescriptor {
-                    name: name.to_string(),
-                    frequency: 100e6,
-                    sample_rate: 2.4e6,
-                    reference_time: 0.0,
-                    chunk_size: 4,
-                    fft_size: 128,
-                    averaging_count: 1,
-                },
-                chunks: deque,
-            })
+            clip
         };
-        let chunk_a = make_chunk(1.0);
-        let chunk_b = make_chunk(2.0);
+        let document_id = 1;
+        let mut repository = ChunkRepository::new();
+        repository.insert(document_id, 0, make_chunk(1.0));
+        repository.insert(document_id, 1, make_chunk(2.0));
         let chunk_bytes = 4 * 8;
         let mut history = DocumentHistory::new();
 
-        // Snapshot shares the live clip and chunk.
-        let clip = make_clip("a", &[chunk_a.clone()]);
         let mut live = Document::new();
-        live.clips.insert(0, Arc::clone(&clip));
+        live.clips.insert(0, make_clip("a", &[0]));
         history.record_before(live.clone());
-        assert_eq!(history.memory_bytes(&live), 0);
+        assert_eq!(history.memory_bytes(&live, &repository, document_id), 0);
 
-        // Removing the clip leaves its chunk only in history.
         let deleted = Document::new();
-        assert_eq!(history.memory_bytes(&deleted), chunk_bytes);
+        assert_eq!(
+            history.memory_bytes(&deleted, &repository, document_id),
+            chunk_bytes
+        );
+        assert_eq!(history.referenced_chunk_ids(), HashSet::from([0]));
 
-        // A modified clip in the live document shares the old chunk; the
-        // snapshot's replaced clip must not double-count it.
-        let replacement = make_clip("a2", &[chunk_a.clone()]);
         let mut modified = Document::new();
-        modified.clips.insert(0, replacement);
-        assert_eq!(history.memory_bytes(&modified), 0);
+        modified.clips.insert(0, make_clip("a2", &[0, 1]));
+        assert_eq!(history.memory_bytes(&modified, &repository, document_id), 0);
 
-        // A deleted clip with an additional unique chunk counts only that
-        // chunk, and repeats across snapshots are deduplicated.
-        let removed = make_clip("removed", &[chunk_a.clone(), chunk_b.clone()]);
         let mut with_removed = live.clone();
-        with_removed.clips.insert(1, removed);
+        with_removed.clips.insert(1, make_clip("removed", &[1]));
         history.record_before(with_removed.clone());
         let mut live_without_removed = live.clone();
         live_without_removed.clips.remove(&1);
         history.record_before(live_without_removed.clone());
         assert_eq!(
-            history.memory_bytes(&live_without_removed),
-            chunk_bytes,
-            "only chunk_b is absent from the live document"
+            history.memory_bytes(&live_without_removed, &repository, document_id),
+            chunk_bytes
         );
     }
 }

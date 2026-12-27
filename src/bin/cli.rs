@@ -1041,7 +1041,12 @@ mod tests {
         );
         assert_eq!(result["saved"], path.display().to_string());
 
-        let loaded = sdr::document::ActiveDocument::load_from_file(&path, &device, &queue).unwrap();
+        let stored = sdr::document::read_stored_document(&path).unwrap();
+        let mut loaded =
+            sdr::core_state::CoreState::new(device.limits().max_storage_buffer_binding_size);
+        loaded
+            .load_from_stored(stored, Some((&device, &queue)))
+            .unwrap();
         assert_eq!(loaded.document.clips.len(), 1);
         let clip = loaded.document.clips.values().next().unwrap();
         let loaded_duration = clip.descriptor.time(clip.chunks.end_index() as f64)

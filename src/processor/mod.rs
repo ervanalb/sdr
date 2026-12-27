@@ -4,6 +4,7 @@ pub mod am;
 mod clip_chain;
 mod demod;
 pub mod fm;
+pub use crate::document::ProcessorId;
 use adsb::AdsbProcessorParameters;
 use am::AmProcessorParameters;
 use fm::FmProcessorParameters;
@@ -12,7 +13,7 @@ use fm::FmProcessorParameters;
 use crate::viewport::Viewport;
 use crate::{
     batch::IqFormat,
-    document::{Clip, ClipDescriptor, ClipId},
+    document::{ClipDescriptor, ClipId},
     format::format_freq_compact,
 };
 use serde::{Deserialize, Serialize};
@@ -141,16 +142,28 @@ define_processor_types! {
 }
 
 impl SpecificProcessorParameters {
-    pub fn create_instance(
+    /// Construct an engine-owned processor instance. Processor creation is
+    /// deferred to the processor engine thread.
+    pub fn create_processor(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: ProcessorGroup,
-    ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
+    ) -> Box<dyn Processor> {
         match self {
             SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue, group),
             SpecificProcessorParameters::Am(p) => p.create_processor(device, queue, group),
             SpecificProcessorParameters::Adsb(p) => p.create_processor(device, queue, group),
+        }
+    }
+
+    /// Construct the history owned by central state. History creation needs
+    /// no GPU device and runs synchronously with state mutations.
+    pub fn create_history(&self) -> Box<dyn ProcessorHistory> {
+        match self {
+            SpecificProcessorParameters::Fm(p) => p.create_history(),
+            SpecificProcessorParameters::Am(p) => p.create_history(),
+            SpecificProcessorParameters::Adsb(p) => p.create_history(),
         }
     }
 
@@ -241,6 +254,59 @@ impl SpecificProcessorParameters {
     }
 }
 
+/// Inline document processor entry: parameters plus runtime versions.
+///
+/// The entry dereferences to [`ProcessorParameters`] for read-only access;
+/// state mutation methods bump the corresponding version explicitly.
+#[derive(Clone, Debug)]
+pub struct ProcessorEntry {
+    pub parameters: ProcessorParameters,
+    /// Bumps whenever a change requires the engine to rebuild the processor
+    /// instance or invalidate its accumulated processing state.
+    pub processing_version: u64,
+    /// Bumps for display-only changes (currently the processor name).
+    pub display_version: u64,
+}
+
+impl ProcessorEntry {
+    pub fn new(parameters: ProcessorParameters) -> Self {
+        ProcessorEntry {
+            parameters,
+            processing_version: 0,
+            display_version: 0,
+        }
+    }
+
+    /// Replace parameters, bumping processing or display versions as needed.
+    pub fn set_parameters(&mut self, parameters: ProcessorParameters) -> bool {
+        if self.parameters == parameters {
+            return false;
+        }
+        let processing_changed = self.parameters.enabled != parameters.enabled
+            || self.parameters.associated_clip != parameters.associated_clip
+            || self.parameters.start_time != parameters.start_time
+            || self.parameters.end_time != parameters.end_time
+            || self.parameters.specific_parameters != parameters.specific_parameters;
+        let display_changed = self.parameters.name != parameters.name;
+        if processing_changed {
+            self.processing_version = self.processing_version.wrapping_add(1);
+        }
+        if display_changed {
+            self.display_version = self.display_version.wrapping_add(1);
+        }
+        self.parameters = parameters;
+        processing_changed || display_changed
+    }
+}
+
+impl std::ops::Deref for ProcessorEntry {
+    type Target = ProcessorParameters;
+
+    fn deref(&self) -> &Self::Target {
+        &self.parameters
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessorParameters {
     pub name: String,
@@ -295,7 +361,7 @@ impl ProcessorParameters {
     ///
     /// The clip must be in the processor's association and its frequency range
     /// must contain the processor's center frequency.
-    pub fn processes_clip(&self, clip_id: ClipId, clip: &Clip) -> bool {
+    pub fn processes_clip(&self, clip_id: ClipId, clip: &ClipDescriptor) -> bool {
         let association_matches = self
             .associated_clip
             .map_or(true, |associated| associated == clip_id);
@@ -308,9 +374,9 @@ impl ProcessorParameters {
 }
 
 /// Whether `clip`'s frequency span contains `frequency`.
-pub(crate) fn center_in_clip(center_frequency: f64, clip: &Clip) -> bool {
-    let min = clip.descriptor.freq_min();
-    let max = clip.descriptor.freq_max();
+pub(crate) fn center_in_clip(center_frequency: f64, clip: &ClipDescriptor) -> bool {
+    let min = clip.freq_min();
+    let max = clip.freq_max();
     center_frequency.is_finite()
         && min.is_finite()
         && max.is_finite()
@@ -333,6 +399,32 @@ pub struct BatchInput<'a> {
     pub reset_front_end: bool,
 }
 
+/// Type-erased output produced by a processor during one work item.
+///
+/// The engine collects outputs outside the state lock and publishes them into
+/// the matching history only after validating the work item against the
+/// current document.
+pub struct ProcessorOutput(Box<dyn Any + Send>);
+
+impl ProcessorOutput {
+    pub fn new<T: Send + 'static>(payload: T) -> Self {
+        ProcessorOutput(Box::new(payload))
+    }
+
+    pub fn downcast<T: Send + 'static>(self) -> Result<T, Self> {
+        match self.0.downcast::<T>() {
+            Ok(value) => Ok(*value),
+            Err(any) => Err(ProcessorOutput(any)),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcessorOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProcessorOutput")
+    }
+}
+
 pub trait Processor: Send {
     fn reset(&mut self);
     /// Drop state and accumulated output for one clip so it can restart.
@@ -350,10 +442,27 @@ pub trait Processor: Send {
     fn flush_clip(&mut self, clip_id: ClipId);
 
     fn end_clip(&mut self, clip_id: ClipId);
+
+    /// Drain outputs produced since the previous call.
+    fn take_outputs(&mut self) -> Vec<ProcessorOutput> {
+        Vec::new()
+    }
 }
 
-pub trait ProcessorHistory {
-    fn update(&mut self);
+pub trait ProcessorHistory: Send {
+    /// Compatibility hook; channel-backed processors publish through
+    /// [`apply_output`](Self::apply_output) instead.
+    fn update(&mut self) {}
+
+    /// Apply one processor output message to this history.
+    fn apply_output(&mut self, output: ProcessorOutput);
+
+    /// Clear all accumulated history (processor removed or replacement).
+    fn clear(&mut self);
+
+    /// Clear history belonging to one clip.
+    fn clear_clip(&mut self, clip_id: ClipId);
+
     fn expire(&mut self, retain_time: f64);
 
     /// Expire history belonging to currently recording clips only.
@@ -423,9 +532,10 @@ pub trait ProcessorUi {
 mod tests {
     use super::*;
     use crate::chunked_deque::ChunkedDeque;
+    use crate::document::ClipData;
 
-    fn empty_clip(frequency: f64, sample_rate: f64) -> Clip {
-        Clip {
+    fn empty_clip(frequency: f64, sample_rate: f64) -> ClipData {
+        ClipData {
             descriptor: ClipDescriptor {
                 name: "clip".into(),
                 frequency,
@@ -454,25 +564,29 @@ mod tests {
     fn processes_clip_honors_the_association() {
         let clip = empty_clip(100e6, 2.4e6);
         let all = parameters(None);
-        assert!(all.processes_clip(1, &clip));
-        assert!(all.processes_clip(2, &clip));
+        assert!(all.processes_clip(1, &clip.descriptor));
+        assert!(all.processes_clip(2, &clip.descriptor));
 
         let associated = parameters(Some(2));
-        assert!(!associated.processes_clip(1, &clip));
-        assert!(associated.processes_clip(2, &clip));
-        assert!(!associated.processes_clip(99, &clip));
+        assert!(!associated.processes_clip(1, &clip.descriptor));
+        assert!(associated.processes_clip(2, &clip.descriptor));
+        assert!(!associated.processes_clip(99, &clip.descriptor));
     }
 
     #[test]
     fn processes_clip_requires_the_center_inside_the_clip() {
         let parameters = parameters(Some(1));
         let (center_frequency, _) = parameters.specific_parameters.band_center_bandwidth();
-        assert!(parameters.processes_clip(1, &empty_clip(center_frequency, 2.4e6)));
+        assert!(parameters.processes_clip(1, &empty_clip(center_frequency, 2.4e6).descriptor));
         // The clip's upper edge equals the processor center: inclusive.
-        assert!(parameters.processes_clip(1, &empty_clip(center_frequency - 1.2e6, 2.4e6)));
+        assert!(
+            parameters.processes_clip(1, &empty_clip(center_frequency - 1.2e6, 2.4e6).descriptor)
+        );
         // The target band overlaps the clip, but the center is outside it.
-        assert!(!parameters.processes_clip(1, &empty_clip(center_frequency - 1.25e6, 2.4e6)));
-        assert!(!parameters.processes_clip(1, &empty_clip(90e6, 2.4e6)));
+        assert!(
+            !parameters.processes_clip(1, &empty_clip(center_frequency - 1.25e6, 2.4e6).descriptor)
+        );
+        assert!(!parameters.processes_clip(1, &empty_clip(90e6, 2.4e6).descriptor));
         assert_eq!(
             parameters.specific_parameters.target_frequency_band(),
             (99.9e6, 100.1e6)

@@ -29,7 +29,7 @@ use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
     clip_gpu::{ConvertStage, copy_bytes, copy_clip_samples},
-    document::{Chunk, Clip, ClipDescriptor},
+    document::{Chunk, ClipData, ClipDescriptor},
     spectrogram_config::{MIN_FFT_SIZE, SpectrogramTargets, resolve_for_device},
 };
 use num_complex::Complex;
@@ -218,7 +218,10 @@ impl ConvertPlan {
 
 /// Resolve the STFT bin selection, synthesis length, and output chunk layout
 /// for converting `clip` with `request`'s bounds and STFT size.
-pub fn plan_conversion(clip: &Clip, request: &ConvertRequest) -> Result<ConvertPlan, ConvertError> {
+pub fn plan_conversion(
+    clip: &ClipData,
+    request: &ConvertRequest,
+) -> Result<ConvertPlan, ConvertError> {
     /// Upper bound on a converted band width, keeping synthesis planning and
     /// GPU buffer allocation bounded for extreme requests.
     const MAX_CONVERT_BAND_BINS: usize = 1 << 20;
@@ -494,12 +497,12 @@ impl std::error::Error for ConvertError {}
 pub fn convert_clip(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    clip: &Clip,
+    clip: &ClipData,
     name: String,
     request: &ConvertRequest,
     spectrogram_targets: SpectrogramTargets,
     max_storage_binding_size: u64,
-) -> Result<(Clip, ConvertMetadata), ConvertError> {
+) -> Result<(ClipData, ConvertMetadata), ConvertError> {
     let plan = plan_conversion(clip, request)?;
     let input_format = plan.input_format;
     // Validate every retained chunk uses the same storage format before any
@@ -806,7 +809,7 @@ pub fn convert_clip(
         ));
     }
 
-    let converted = Clip {
+    let converted = ClipData {
         descriptor: ClipDescriptor {
             name,
             frequency: new_center_frequency,
@@ -928,11 +931,11 @@ fn edit_frequency_bin_range(
 pub fn edit_clip_region(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    clip: &Clip,
+    clip: &ClipData,
     request: &ClipEditRequest,
     kind: ClipEditKind,
     seed: u64,
-) -> Result<(Clip, ClipEditMetadata), ConvertError> {
+) -> Result<(ClipData, ClipEditMetadata), ConvertError> {
     let plan = plan_conversion(
         clip,
         &ConvertRequest {
@@ -1413,7 +1416,7 @@ mod tests {
         sample_rate: f64,
         chunks: usize,
         chunk_size: usize,
-    ) -> Clip {
+    ) -> ClipData {
         let mut deque = ChunkedDeque::new();
         for chunk_index in 0..chunks {
             let samples = (0..chunk_size)
@@ -1426,7 +1429,7 @@ mod tests {
                 .into_boxed_slice();
             deque.push_back(Chunk::upload(device, queue, &RawIqSamples::CF32(samples)));
         }
-        Clip {
+        ClipData {
             descriptor: ClipDescriptor {
                 name: "tone".into(),
                 frequency: 100e6,
@@ -1568,7 +1571,7 @@ mod tests {
         chunks: usize,
         chunk_size: usize,
         tones: &[(f64, f32)],
-    ) -> Clip {
+    ) -> ClipData {
         let mut deque = ChunkedDeque::new();
         let mut sample_index = 0usize;
         for _ in 0..chunks {
@@ -1590,7 +1593,7 @@ mod tests {
             sample_index += chunk_size;
             deque.push_back(Chunk::upload(device, queue, &RawIqSamples::CF32(samples)));
         }
-        Clip {
+        ClipData {
             descriptor: ClipDescriptor {
                 name: "tones".into(),
                 frequency: 100e6,
@@ -1604,7 +1607,7 @@ mod tests {
         }
     }
 
-    fn decode_f32(clip: &Clip) -> Vec<Complex<f32>> {
+    fn decode_f32(clip: &ClipData) -> Vec<Complex<f32>> {
         let mut out = Vec::new();
         for chunk in clip.chunks.iter() {
             match chunk_samples(chunk) {

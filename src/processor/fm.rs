@@ -1,14 +1,12 @@
 //! FM demodulator processor parameters and entry points.
 
-use std::sync::mpsc::{Sender, channel};
-
 use serde::{Deserialize, Serialize};
 
 use crate::processor::{
     Processor, ProcessorHistory, ProcessorKind as DemodKind,
     demod::{
         DEFAULT_SQUELCH_DB, DEFAULT_SQUELCH_HYSTERESIS_DB, DemodChannelParameters, DemodHistory,
-        DemodMessage, DemodProcessor, DemodulatorSpec,
+        DemodProcessor, DemodulatorSpec,
     },
 };
 #[cfg(feature = "ui")]
@@ -41,28 +39,20 @@ impl FmProcessorParameters {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: crate::processor::ProcessorGroup,
-    ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
-        let (sender, receiver) = channel();
-        let processor = self.create_demod_processor(sender, device, queue, group);
-        let history = DemodHistory::new(DemodKind::Fm, self.frequency, self.bandwidth, receiver);
-        (processor, Box::new(history))
-    }
-
-    /// Build the shared demodulation engine for these FM parameters with the
-    /// given transmission sender.
-    pub(crate) fn create_demod_processor(
-        &self,
-        sender: Sender<DemodMessage>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        group: crate::processor::ProcessorGroup,
     ) -> Box<dyn Processor> {
         Box::new(DemodProcessor::new(
             &self.channel_parameters(),
-            sender,
             device,
             queue,
             group,
+        ))
+    }
+
+    pub fn create_history(&self) -> Box<dyn ProcessorHistory> {
+        Box::new(DemodHistory::new(
+            DemodKind::Fm,
+            self.frequency,
+            self.bandwidth,
         ))
     }
 

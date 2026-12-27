@@ -1,7 +1,7 @@
 use crate::{
     document::{ClipId, Document},
     spectrogram_config::ClipMemory,
-    spectrogram_pipeline::{ClipGraphics, SpectrogramStore},
+    spectrogram_pipeline::ClipGraphics,
     ui::{CLIP_NAME_BAR_HEIGHT, Viewport},
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
@@ -59,15 +59,10 @@ pub struct DocumentGraphics {
     pub draw_order: Vec<ClipId>,
     pub rebuilds: u64,
     pub last_error: Option<String>,
-    store: Option<SpectrogramStore>,
 }
 
 impl DocumentGraphics {
     pub fn new() -> Self {
-        DocumentGraphics::new_with_store(None)
-    }
-
-    pub fn new_with_store(store: Option<SpectrogramStore>) -> Self {
         DocumentGraphics {
             clips: BTreeMap::new(),
             selected: BTreeSet::new(),
@@ -75,7 +70,6 @@ impl DocumentGraphics {
             draw_order: Vec::new(),
             rebuilds: 0,
             last_error: None,
-            store,
         }
     }
 
@@ -83,18 +77,20 @@ impl DocumentGraphics {
     ///
     /// Spectrogram compute happens on the analysis worker on its own batch
     /// cadence; this only reads shared views.
-    pub fn process(&mut self, document: &Document) {
+    pub fn process(
+        &mut self,
+        document: &Document,
+        views: &HashMap<ClipId, std::sync::Arc<ClipGraphics>>,
+    ) {
         crate::SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
-        if let Some(store) = &self.store {
-            self.clips = store.snapshot();
-            self.last_error = self
-                .clips
-                .values()
-                .find_map(|clip| clip.error.as_ref().cloned());
-        } else {
-            self.clips.clear();
-            self.last_error = None;
-        }
+        self.clips = views
+            .iter()
+            .map(|(clip_id, view)| (*clip_id, Arc::clone(view)))
+            .collect();
+        self.last_error = self
+            .clips
+            .values()
+            .find_map(|clip| clip.error.as_ref().cloned());
         self.draw_order
             .retain(|clip_id| self.clips.contains_key(clip_id));
         for clip_id in document.clips.keys() {

@@ -20,7 +20,7 @@
 //! font crate.
 
 use crate::clip_gpu::copy_clip_samples;
-use crate::document::{Clip, ClipId};
+use crate::document::{ClipData, ClipId};
 use crate::spectrogram_config::{
     ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE, ADAPTIVE_LOW_QUANTILE,
     ADAPTIVE_QUANTILE_BINS, F32_BYTES, MIN_FFT_SIZE, batch_grouping,
@@ -113,7 +113,7 @@ impl std::error::Error for RenderError {}
 pub fn render_clip_png(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    clip: &Clip,
+    clip: &ClipData,
     request: &PngRenderRequest,
 ) -> Result<PngRenderMetadata, RenderError> {
     let layout = Layout::new(request.width, request.height)?;
@@ -1217,7 +1217,7 @@ fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Re
 mod tests {
     use super::*;
     use crate::chunked_deque::ChunkedDeque;
-    use crate::document::{Chunk, Clip, ClipDescriptor};
+    use crate::document::{Chunk, ClipData, ClipDescriptor};
     use crate::hardware::RawIqSamples;
     use num_complex::Complex;
 
@@ -1241,7 +1241,7 @@ mod tests {
         Some((device, queue))
     }
 
-    fn tone_clip(device: &wgpu::Device, queue: &wgpu::Queue, tone_hz: f64) -> Clip {
+    fn tone_clip(device: &wgpu::Device, queue: &wgpu::Queue, tone_hz: f64) -> ClipData {
         let sample_rate = 1_000_000.0;
         let chunk_size = 1024;
         let chunk_count = 8;
@@ -1259,7 +1259,7 @@ mod tests {
                 &RawIqSamples::CF32(samples.into_boxed_slice()),
             ));
         }
-        Clip {
+        ClipData {
             descriptor: ClipDescriptor {
                 name: "Tone".to_string(),
                 frequency: 100_000_000.0,

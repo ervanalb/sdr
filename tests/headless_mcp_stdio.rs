@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/testing/fixtures/v1_one_cs8_clip.sdr"
+    "/testing/fixtures/v3_one_cs8_clip.sdr"
 );
 
 /// The full advertised surface. Keep this in sync with `src/mcp.rs::tools` and
@@ -279,7 +279,7 @@ fn stdio_opens_fixture_renders_records_and_waits_for_processors() {
         return;
     }
 
-    // Open the v1 fixture document (one 16-sample CS8 clip, id 0).
+    // Open the v3 fixture document (one 16-sample CS8 clip, id 0).
     let opened = headless.call("document_open", json!({ "path": FIXTURE }), SHORT);
     assert_eq!(opened["isError"], false, "open response: {opened}");
     let state = &opened["structuredContent"];
@@ -337,15 +337,10 @@ fn stdio_opens_fixture_renders_records_and_waits_for_processors() {
     let processor_id = added["structuredContent"]["processor_id"]
         .as_u64()
         .expect("processor id");
-    let current = added["structuredContent"]["generation"]
-        .as_u64()
-        .expect("generation after add");
-
     let waited = headless.call(
         "processor_wait_until_idle",
         json!({
             "processor_id": processor_id,
-            "target_revision": current,
             "timeout_s": 15,
         }),
         LONG,
@@ -354,7 +349,7 @@ fn stdio_opens_fixture_renders_records_and_waits_for_processors() {
     if gpu {
         assert_eq!(job["state"], "completed", "wait job: {job}");
         assert_eq!(job["result"]["idle"], true, "wait result: {job}");
-        assert_eq!(job["result"]["target_revision"], current);
+        assert!(job["result"]["target_revision"].as_u64().is_some());
     } else {
         assert_eq!(job["state"], "failed", "wait job: {job}");
         assert_eq!(job["error"]["code"], "unavailable", "wait job: {job}");
@@ -555,12 +550,10 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
         );
         assert_eq!(added["isError"], false, "add i16 processor: {added}");
         let processor_id = added["structuredContent"]["processor_id"].as_u64().unwrap();
-        let revision = added["structuredContent"]["generation"].as_u64().unwrap();
         let waited = headless.call(
             "processor_wait_until_idle",
             json!({
                 "processor_id": processor_id,
-                "target_revision": revision,
                 "timeout_s": 15,
             }),
             LONG,
@@ -656,9 +649,9 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
         assert_eq!(noise_result["edit"]["kind"], "noise");
         assert_eq!(noise_result["clip"]["sample_format"], "i16");
         assert_eq!(noise_result["clip"]["full_scale"], 2048.0);
-        assert_ne!(
-            noise_result["generation"], zero_result["generation"],
-            "each in-place edit advances the document generation"
+        assert_eq!(
+            noise_result["clip"]["clip_id"], zero_result["clip"]["clip_id"],
+            "in-place edits keep the same clip"
         );
 
         // Converting with keep_original=false deletes the source clip.

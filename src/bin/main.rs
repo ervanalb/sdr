@@ -10,7 +10,7 @@ use sdr::core::{
     AppMode, Core, CoreCommand, CoreHandle, CoreJob, DocumentEditIntent, HardwareEditIntent,
     HardwareStreamPatch, PendingLoopAction, PlaybackAction, PlaybackState, drain_commands,
 };
-use sdr::document::{Clip, ClipId};
+use sdr::document::{ClipData, ClipId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{Hardware, IqSampleFormat, effective_full_scale};
 use sdr::preferences::PreferencesStore;
@@ -74,7 +74,7 @@ struct ConvertDialogState {
     keep_original: bool,
     /// Detached source clip (for example a clipboard region) instead of the
     /// live document clip named by `clip_id`.
-    source_clip: Option<Arc<Clip>>,
+    source_clip: Option<ClipData>,
     error: Option<String>,
 }
 
@@ -82,7 +82,7 @@ struct ConvertDialogState {
 struct ConvertDialogOpen {
     prefill: ConvertPrefill,
     delta_t: f64,
-    source_clip: Option<Arc<Clip>>,
+    source_clip: Option<ClipData>,
 }
 
 struct ClipEditDialogState {
@@ -137,9 +137,9 @@ struct SdrApp {
     /// once per logic pass, including while the window is hidden.
     core: Core,
     command_receiver: Option<Receiver<CoreJob>>,
-    /// Core document epoch the GUI state was last reset for. A change means an
+    /// Core document ID the GUI state was last reset for. A change means an
     /// MCP (or menu) command replaced the document.
-    seen_document_epoch: u64,
+    seen_document_id: u64,
     document_graphics: DocumentGraphics,
     processor_graphics: ProcessorGraphics,
     bands_info: BandsInfo,
@@ -259,14 +259,12 @@ impl SdrApp {
 
         // Preferences are system-level; the core loads them and applies the
         // targets to clips created from now on.
-        let spectrogram_store = sdr::spectrogram_pipeline::SpectrogramStore::new();
         let core = Core::new(
             AppMode::Gui,
             Some(Box::new(Hardware::new())),
-            Some(sdr::analysis::Analysis::new_with_store(
+            Some(sdr::analysis::Analysis::new(
                 wgpu_render_state.device.clone(),
                 wgpu_render_state.queue.clone(),
-                Some(spectrogram_store.clone()),
             )),
             PreferencesStore::system(),
             StateStore::system(),
@@ -291,12 +289,12 @@ impl SdrApp {
             None
         };
 
-        let seen_document_epoch = core.document_epoch;
+        let seen_document_id = core.document_id;
         Self {
             core,
             command_receiver,
-            seen_document_epoch,
-            document_graphics: DocumentGraphics::new_with_store(Some(spectrogram_store)),
+            seen_document_id,
+            document_graphics: DocumentGraphics::new(),
             processor_graphics: ProcessorGraphics::new(),
             loop_confirmation_pending: None,
             bands_info,
@@ -315,9 +313,9 @@ impl SdrApp {
     /// document is replaced (File menu, loop confirmation, or MCP), so stale
     /// selections, ids, drags, and confirmations cannot act on the new
     /// document. The canvas also discards its drag state when it sees the new
-    /// document epoch.
+    /// document ID.
     fn reset_document_ui(&mut self) {
-        self.seen_document_epoch = self.core.document_epoch;
+        self.seen_document_id = self.core.document_id;
         self.core.selected_clips.clear();
         self.seen_selection_revision = self.core.selection_revision;
         reset_gui_document_state(
@@ -332,12 +330,12 @@ impl SdrApp {
     }
 
     /// Reset the per-document GUI state when the core replaced its document.
-    /// Returns whether a reset happened. The epoch comparison lives here so the
-    /// decision can be tested without constructing the full app.
-    fn sync_document_epoch(&mut self) -> bool {
-        sync_document_epoch(
-            self.core.document_epoch,
-            &mut self.seen_document_epoch,
+    /// Returns whether a reset happened. The document-ID comparison lives here
+    /// so the decision can be tested without constructing the full app.
+    fn sync_document_replacement(&mut self) -> bool {
+        sync_document_replacement(
+            self.core.document_id,
+            &mut self.seen_document_id,
             &mut self.document_graphics,
             &mut self.processor_graphics,
             &mut self.loop_confirmation_pending,
@@ -349,14 +347,14 @@ impl SdrApp {
     }
 
     /// Drain commands queued by the MCP server for this live session, then run
-    /// the document-epoch branch. This is exactly what a GUI frame does before
+    /// the document-replacement branch. This is exactly what a GUI frame does before
     /// drawing; `SdrApp::ui` calls it, and tests drive it on a constructed app
     /// because building an eframe/wgpu frame needs a window and display.
     fn pump_document_commands(&mut self) -> bool {
         if let Some(receiver) = &self.command_receiver {
             drain_commands(receiver, &mut self.core);
         }
-        let reset = self.sync_document_epoch();
+        let reset = self.sync_document_replacement();
         if reset && self.core.selection_revision == self.seen_selection_revision {
             self.core.selected_clips.clear();
         }
@@ -378,9 +376,9 @@ impl SdrApp {
     ///
     /// Called from [`eframe::App::logic`], which eframe invokes before every
     /// UI pass and also while the window is hidden (minimized or occluded).
-    /// The tick applies events and authored edits for the document; capture,
-    /// recording feed, analysis, spectrogram generation, and metering run on
-    /// the background processing runtime independently of this hook.
+    /// The tick refreshes the core's frame snapshot and hardware mirrors;
+    /// capture, coordination, processor/spectrogram engines, expiry, and
+    /// metering run on the background runtime independently of this hook.
     fn drive_core(&mut self) {
         self.pump_document_commands();
         self.last_tick_dt = self.core.tick();
@@ -612,9 +610,8 @@ impl SdrApp {
     /// the persistent bottom status bar.
     fn document_memory_status_ui(&self, ui: &mut egui::Ui) {
         let memory = self.document_graphics.document_memory_usage().0;
-        let clips = &self.core.document.document.clips;
-        let clip_count = clips.len();
-        let clip_bytes: u64 = clips.values().map(|clip| clip.storage_bytes()).sum();
+        let clip_count = self.core.document.document.clips.len();
+        let clip_bytes = self.core.document_clip_bytes();
         let undo_bytes = self.core.history_memory_bytes();
         ui.horizontal(|ui| {
             ui.label(format!(
@@ -673,7 +670,7 @@ impl SdrApp {
             format_megabytes(memory.total_bytes())
         ));
 
-        let document_epoch = self.core.document_epoch;
+        let document_id = self.core.document_id;
         let mut requested_fft = None;
         let mut requested_averaging = None;
 
@@ -682,7 +679,7 @@ impl SdrApp {
             let mut chosen = current_fft;
             let width = self.clip_bin_width_range(clip_id, current_fft);
             let selected_text = format!("{current_fft} bins / {}", format_frequency_range(width));
-            egui::ComboBox::from_id_salt(("clip_settings_fft_size", document_epoch, clip_id))
+            egui::ComboBox::from_id_salt(("clip_settings_fft_size", document_id, clip_id))
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     for size in
@@ -706,27 +703,25 @@ impl SdrApp {
                 "{current_averaging} frames / {}",
                 format_duration_range(duration)
             );
-            egui::ComboBox::from_id_salt((
-                "clip_settings_averaging_count",
-                document_epoch,
-                clip_id,
-            ))
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                for count in sdr::spectrogram_config::averaging_count_options([current_averaging]) {
-                    let delta = self.clip_memory_delta(clip_id, Some(count));
-                    let duration = self.clip_row_duration_range(clip_id, count);
-                    let label = format_option_label(
-                        &format!("{count} frames"),
-                        &format_duration_range(duration),
-                        delta,
-                    );
-                    let response = ui.selectable_value(&mut chosen, count, label);
-                    if response.clicked() {
-                        requested_averaging = Some(count);
+            egui::ComboBox::from_id_salt(("clip_settings_averaging_count", document_id, clip_id))
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    for count in
+                        sdr::spectrogram_config::averaging_count_options([current_averaging])
+                    {
+                        let delta = self.clip_memory_delta(clip_id, Some(count));
+                        let duration = self.clip_row_duration_range(clip_id, count);
+                        let label = format_option_label(
+                            &format!("{count} frames"),
+                            &format_duration_range(duration),
+                            delta,
+                        );
+                        let response = ui.selectable_value(&mut chosen, count, label);
+                        if response.clicked() {
+                            requested_averaging = Some(count);
+                        }
                     }
-                }
-            });
+                });
         });
 
         let reset_to_default = ui.button("Reset to default").clicked();
@@ -754,7 +749,7 @@ impl SdrApp {
     fn clip_settings_windows(&mut self, ctx: &egui::Context, max_storage_buffer_binding_size: u64) {
         let clip_ids: Vec<ClipId> = self.clip_settings_windows.keys().copied().collect();
         let center = ctx.content_rect().center();
-        let document_epoch = self.core.document_epoch;
+        let document_id = self.core.document_id;
         for (index, clip_id) in clip_ids.into_iter().enumerate() {
             let Some(clip_name) = self
                 .core
@@ -776,7 +771,7 @@ impl SdrApp {
             egui::Window::new(format!("Spectrogram settings: {clip_name}"))
                 .id(egui::Id::unique((
                     "clip_settings_window",
-                    document_epoch,
+                    document_id,
                     clip_id,
                 )))
                 .open(&mut open)
@@ -825,19 +820,14 @@ impl SdrApp {
             delta_t,
             source_clip,
         } = request;
-        let clip = source_clip.clone().or_else(|| {
-            self.core
-                .document
-                .document
-                .clips
-                .get(&prefill.clip_id)
-                .cloned()
-        });
+        let clip = source_clip
+            .clone()
+            .or_else(|| self.core.resolve_clip(prefill.clip_id));
         let Some(clip) = clip else {
             return;
         };
         let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
-            clip_time_frequency_bounds(&clip);
+            clip_data_time_frequency_bounds(&clip);
         let stft_size = clip.descriptor.fft_size.max(4);
         let time_start = prefill.time_start.unwrap_or(clip_time_start);
         let time_end = prefill.time_end.unwrap_or(clip_time_end);
@@ -914,26 +904,23 @@ impl SdrApp {
     ) {
         let clip_ids: Vec<ClipId> = self.convert_dialogs.keys().copied().collect();
         let center = ctx.content_rect().center();
-        let document_epoch = self.core.document_epoch;
+        let document_id = self.core.document_id;
         for (index, clip_id) in clip_ids.into_iter().enumerate() {
             let Some(mut dialog) = self.convert_dialogs.remove(&clip_id) else {
                 continue;
             };
-            let Some(clip) = dialog.source_clip.clone().or_else(|| {
-                self.core
-                    .document
-                    .document
-                    .clips
-                    .get(&dialog.clip_id)
-                    .cloned()
-            }) else {
+            let Some(clip) = dialog
+                .source_clip
+                .clone()
+                .or_else(|| self.core.resolve_clip(dialog.clip_id))
+            else {
                 continue;
             };
             let clip_name = clip.descriptor.name.clone();
             let sample_rate = clip.descriptor.sample_rate;
             let original_bytes = clip.storage_bytes();
             let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
-                clip_time_frequency_bounds(&clip);
+                clip_data_time_frequency_bounds(&clip);
             let mut open = true;
             let mut submit = false;
             let mut cancel = false;
@@ -947,7 +934,7 @@ impl SdrApp {
             egui::Window::new(format!("Convert clip: {clip_name}"))
                 .id(egui::Id::unique((
                     "convert_dialog_window",
-                    document_epoch,
+                    document_id,
                     dialog.clip_id,
                 )))
                 .open(&mut open)
@@ -1009,7 +996,7 @@ impl SdrApp {
                         }
                         egui::ComboBox::from_id_salt((
                             "convert_stft_size",
-                            document_epoch,
+                            document_id,
                             dialog.clip_id,
                         ))
                         .selected_text(convert_stft_option_label(sample_rate, dialog.stft_size))
@@ -1032,7 +1019,7 @@ impl SdrApp {
                         output_format: dialog.datatype.output_format(dialog.full_scale),
                         delta_t: dialog.delta_t,
                     };
-                    let plan = plan_conversion(clip.as_ref(), &request).ok();
+                    let plan = plan_conversion(&clip, &request).ok();
                     let full_scale = dialog.full_scale;
                     ui.horizontal(|ui| {
                         ui.label("Datatype:");
@@ -1040,7 +1027,7 @@ impl SdrApp {
                         let selected_bytes = plan.map(|plan| plan.output_bytes(selected_format));
                         egui::ComboBox::from_id_salt((
                             "convert_datatype",
-                            document_epoch,
+                            document_id,
                             dialog.clip_id,
                         ))
                         .selected_text(dialog.datatype.label())
@@ -1169,7 +1156,6 @@ impl SdrApp {
                 keep_original: dialog.keep_original,
                 delta_t: Some(dialog.delta_t),
                 source_clip: dialog.source_clip.clone(),
-                generation: None,
             };
             match self.core.execute(command) {
                 Ok(value) => {
@@ -1198,7 +1184,7 @@ impl SdrApp {
     ) {
         let keys: Vec<(ClipId, ClipEditKind)> = self.clip_edit_dialogs.keys().copied().collect();
         let center = ctx.content_rect().center();
-        let document_epoch = self.core.document_epoch;
+        let document_id = self.core.document_id;
         for (index, key) in keys.into_iter().enumerate() {
             let Some(mut dialog) = self.clip_edit_dialogs.remove(&key) else {
                 continue;
@@ -1248,11 +1234,7 @@ impl SdrApp {
                 ClipEditKind::Noise => "noise_clip_stft_size",
             };
             egui::Window::new(format!("{action_label} clip region: {clip_name}"))
-                .id(egui::Id::unique((
-                    window_id,
-                    document_epoch,
-                    dialog.clip_id,
-                )))
+                .id(egui::Id::unique((window_id, document_id, dialog.clip_id)))
                 .open(&mut open)
                 .resizable(false)
                 .collapsible(false)
@@ -1304,21 +1286,17 @@ impl SdrApp {
                             options.push(dialog.stft_size);
                             options.sort_unstable();
                         }
-                        egui::ComboBox::from_id_salt((
-                            stft_combo_id,
-                            document_epoch,
-                            dialog.clip_id,
-                        ))
-                        .selected_text(convert_stft_option_label(sample_rate, dialog.stft_size))
-                        .show_ui(ui, |ui| {
-                            for size in options {
-                                ui.selectable_value(
-                                    &mut dialog.stft_size,
-                                    size,
-                                    convert_stft_option_label(sample_rate, size),
-                                );
-                            }
-                        });
+                        egui::ComboBox::from_id_salt((stft_combo_id, document_id, dialog.clip_id))
+                            .selected_text(convert_stft_option_label(sample_rate, dialog.stft_size))
+                            .show_ui(ui, |ui| {
+                                for size in options {
+                                    ui.selectable_value(
+                                        &mut dialog.stft_size,
+                                        size,
+                                        convert_stft_option_label(sample_rate, size),
+                                    );
+                                }
+                            });
                     });
                     ui.label("Edits the clip in place; its format and duration stay unchanged.");
                     if let Some(error) = &dialog.error {
@@ -1366,7 +1344,6 @@ impl SdrApp {
                 frequency_high: Some(dialog.frequency_high),
                 stft_size: Some(dialog.stft_size),
                 seed: None,
-                generation: None,
             };
             if let Err(error) = self.core.execute(command) {
                 dialog.error = Some(format!("{action_label} failed: {error:?}"));
@@ -1376,13 +1353,13 @@ impl SdrApp {
     }
 }
 
-/// Apply the clip-settings editor's requested mutations and bump the document
-/// generation exactly once when at least one clip actually changed.
+/// Apply the clip-settings editor's requested mutations and record at most
+/// one undo entry when at least one clip actually changed.
 ///
 /// All three actions (Reset to default and the two explicit edits) share this
-/// path so none can change the document without invalidating an MCP client's
-/// earlier generation. Returns whether anything changed and the last error to
-/// display.
+/// path so an edit cannot change the document without invalidating derived
+/// work or notifying engines. Returns whether anything changed and the last
+/// error to display.
 fn apply_clip_settings_edits(
     core: &mut Core,
     selection: &BTreeSet<ClipId>,
@@ -1391,46 +1368,102 @@ fn apply_clip_settings_edits(
     requested_averaging: Option<usize>,
     max_storage_buffer_binding_size: u64,
 ) -> (bool, Option<String>) {
-    let before = core.document.document.clone();
+    use sdr::spectrogram_config::{resolve_for_device, validate_spectrogram_settings};
     let mut changed_any = false;
     let mut error = None;
-
-    if reset_to_default {
-        match core
-            .document
-            .reset_selected_spectrogram_settings(selection, max_storage_buffer_binding_size)
-        {
-            Ok(changed) => changed_any |= changed,
-            Err(action_error) => error = Some(action_error.to_string()),
+    {
+        let mut state = core.shared.lock();
+        let targets = state.spectrogram_targets;
+        let mut updates = Vec::new();
+        let mut failed = None;
+        for clip_id in selection {
+            let Some(clip) = state.document.clips.get(clip_id) else {
+                continue;
+            };
+            let current_fft = clip.descriptor.fft_size;
+            let current_averaging = clip.descriptor.averaging_count;
+            let mut fft_size = current_fft;
+            let mut averaging = current_averaging;
+            if reset_to_default {
+                match resolve_for_device(
+                    &targets,
+                    clip.descriptor.sample_rate,
+                    max_storage_buffer_binding_size,
+                ) {
+                    Ok((f, a)) => {
+                        fft_size = f;
+                        averaging = a;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(requested) = requested_fft {
+                let result = validate_spectrogram_settings(
+                    requested,
+                    averaging,
+                    max_storage_buffer_binding_size,
+                )
+                .map(|()| (requested, averaging));
+                match result {
+                    Ok((f, a)) => {
+                        fft_size = f;
+                        averaging = a;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(requested) = requested_averaging {
+                let result = validate_spectrogram_settings(
+                    fft_size,
+                    requested,
+                    max_storage_buffer_binding_size,
+                )
+                .map(|()| (fft_size, requested));
+                match result {
+                    Ok((f, a)) => {
+                        fft_size = f;
+                        averaging = a;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            updates.push((*clip_id, fft_size, averaging));
+        }
+        if let Some(e) = failed {
+            error = Some(e.to_string());
+        } else {
+            for (clip_id, fft_size, averaging) in updates {
+                let Some(clip) = state.document.clips.get(&clip_id) else {
+                    continue;
+                };
+                if clip.descriptor.fft_size == fft_size
+                    && clip.descriptor.averaging_count == averaging
+                {
+                    continue;
+                }
+                let mut descriptor = clip.descriptor.clone();
+                descriptor.fft_size = fft_size;
+                descriptor.averaging_count = averaging;
+                let before = state.document.clone();
+                if state.update_clip_descriptor(clip_id, descriptor) == Some(true) {
+                    state.history.record_before(before);
+                    changed_any = true;
+                }
+            }
         }
     }
-
-    if let Some(fft_size) = requested_fft {
-        match core.document.set_selected_fft_size(
-            selection,
-            fft_size,
-            max_storage_buffer_binding_size,
-        ) {
-            Ok(changed) => changed_any |= changed,
-            Err(action_error) => error = Some(action_error.to_string()),
-        }
-    }
-
-    if let Some(averaging_count) = requested_averaging {
-        match core.document.set_selected_averaging_count(
-            selection,
-            averaging_count,
-            max_storage_buffer_binding_size,
-        ) {
-            Ok(changed) => changed_any |= changed,
-            Err(action_error) => error = Some(action_error.to_string()),
-        }
-    }
-
     if changed_any {
-        core.record_document_change(before);
+        core.commit_document_change();
     }
-
     (changed_any, error)
 }
 
@@ -1476,9 +1509,9 @@ fn selected_clip_region(core: &Core, selected: &BTreeSet<ClipId>) -> Option<Conv
 
 /// Time offset that places the converted region's snapped start at the
 /// playhead for a specific source clip snapshot.
-fn clip_region_delta_to_playhead(playhead: f64, clip: &Clip, region: ConvertPrefill) -> f64 {
+fn clip_region_delta_to_playhead(playhead: f64, clip: &ClipData, region: ConvertPrefill) -> f64 {
     let (clip_time_start, clip_time_end, clip_freq_min, clip_freq_max) =
-        clip_time_frequency_bounds(clip);
+        clip_data_time_frequency_bounds(clip);
     let time_start = region.time_start.unwrap_or(clip_time_start);
     let time_end = region.time_end.unwrap_or(clip_time_end);
     let frequency_low = region.frequency_low.unwrap_or(clip_freq_min);
@@ -1502,7 +1535,7 @@ fn clip_region_delta_to_playhead(playhead: f64, clip: &Clip, region: ConvertPref
 /// Put a selection region on the clipboard by reference without mutating the
 /// document.
 fn store_region_clipboard(core: &mut Core, region: ConvertPrefill, ctx: &egui::Context) -> bool {
-    let Some(clip) = core.document.document.clips.get(&region.clip_id).cloned() else {
+    let Some(clip) = core.resolve_clip(region.clip_id) else {
         return false;
     };
     core.clipboard.copy_region(region, clip);
@@ -1544,12 +1577,12 @@ fn clipboard_region_paste_request(
         return Some(ConvertDialogOpen {
             prefill: region.prefill,
             delta_t,
-            source_clip: Some(Arc::clone(&region.clip)),
+            source_clip: Some(region.clip.clone()),
         });
     }
     let region = selected_clip_region(core, &document_graphics.selected)?;
-    let clip = core.document.document.clips.get(&region.clip_id)?;
-    let delta_t = clip_region_delta_to_playhead(core.playhead, clip, region);
+    let clip = core.resolve_clip(region.clip_id)?;
+    let delta_t = clip_region_delta_to_playhead(core.playhead, &clip, region);
     Some(ConvertDialogOpen {
         prefill: region,
         delta_t,
@@ -1643,8 +1676,8 @@ fn convert_dialog_ghosts(
         .filter_map(|dialog| {
             let clip = dialog
                 .source_clip
-                .as_ref()
-                .or_else(|| core.document.document.clips.get(&dialog.clip_id))?;
+                .clone()
+                .or_else(|| core.resolve_clip(dialog.clip_id))?;
             let request = ConvertRequest {
                 time_start: Some(dialog.time_start),
                 time_end: Some(dialog.time_end),
@@ -1654,7 +1687,7 @@ fn convert_dialog_ghosts(
                 output_format: dialog.datatype.output_format(dialog.full_scale),
                 delta_t: dialog.delta_t,
             };
-            let plan = plan_conversion(clip, &request).ok()?;
+            let plan = plan_conversion(&clip, &request).ok()?;
             let (time_start, time_end) = plan.output_time_range();
             Some(ConvertGhost {
                 time_start,
@@ -1955,9 +1988,28 @@ fn format_option_label(lead: &str, middle: &str, delta: SpectrogramMemoryDelta) 
 
 /// Clip time and frequency bounds, ordered as `(start, end, min, max)`.
 fn clip_time_frequency_bounds(clip: &sdr::document::Clip) -> (f64, f64, f64, f64) {
-    let descriptor = &clip.descriptor;
-    let time_a = descriptor.time(clip.chunks.start_index() as f64);
-    let time_b = descriptor.time(clip.chunks.end_index() as f64);
+    bounds_from_descriptor(
+        &clip.descriptor,
+        clip.chunks.start_index(),
+        clip.chunks.end_index(),
+    )
+}
+
+fn clip_data_time_frequency_bounds(clip: &ClipData) -> (f64, f64, f64, f64) {
+    bounds_from_descriptor(
+        &clip.descriptor,
+        clip.chunks.start_index(),
+        clip.chunks.end_index(),
+    )
+}
+
+fn bounds_from_descriptor(
+    descriptor: &sdr::document::ClipDescriptor,
+    start_index: isize,
+    end_index: isize,
+) -> (f64, f64, f64, f64) {
+    let time_a = descriptor.time(start_index as f64);
+    let time_b = descriptor.time(end_index as f64);
     let freq_a = descriptor.freq_min();
     let freq_b = descriptor.freq_max();
     (
@@ -2250,7 +2302,9 @@ impl eframe::App for SdrApp {
         // its own worker thread; this only syncs the GUI view from the shared
         // store. Menu undo/redo and clipboard actions have run by now, so
         // graphics sees the document that this frame will draw.
-        self.document_graphics.process(&self.core.document.document);
+        let views = self.core.document.spectrogram_views.clone();
+        self.document_graphics
+            .process(&self.core.document.document, &views);
 
         self.preferences_window(&ctx);
 
@@ -2665,22 +2719,15 @@ impl eframe::App for SdrApp {
                     processor_graphics,
                     ..
                 } = self;
-                let document_epoch = core.document_epoch;
+                let document_id = core.document_id;
                 let continuous_start_time = core.loop_enabled.then_some(core.playhead);
-                let edits = {
-                    let Core {
-                        document, analysis, ..
-                    } = core;
-                    let analysis = analysis.as_mut().expect("GUI core has analysis");
-                    processor_graphics.ui(
-                        ui,
-                        document,
-                        analysis,
-                        dt,
-                        document_epoch,
-                        continuous_start_time,
-                    )
-                };
+                let edits = processor_graphics.ui(
+                    ui,
+                    &core.document,
+                    dt,
+                    document_id,
+                    continuous_start_time,
+                );
                 apply_document_edits(core, edits);
             });
 
@@ -2714,7 +2761,7 @@ impl eframe::App for SdrApp {
                     {
                         // Seek to beginning: find earliest clip start time
                         if let Some(time) = self.core.document.document.earliest_time() {
-                            self.core.playhead = time;
+                            self.core.set_playhead(time);
                             scroll_to_playhead = true;
                         }
                     }
@@ -2726,7 +2773,7 @@ impl eframe::App for SdrApp {
                     {
                         // Seek to end: find latest clip end time
                         if let Some(time) = self.core.document.document.latest_time() {
-                            self.core.playhead = time;
+                            self.core.set_playhead(time);
                             scroll_to_playhead = true;
                         }
                     }
@@ -2747,40 +2794,31 @@ impl eframe::App for SdrApp {
                     // Toggle record
                     match self.core.playback_state.clone() {
                         None => {
-                            // Starting new recording from None
                             if self.core.loop_enabled
                                 && !self.core.document.document.clips.is_empty()
                             {
-                                // Show confirmation modal only if document has clips
                                 self.loop_confirmation_pending = Some(PendingLoopAction::Record);
                             } else {
                                 let recording_id = self.core.start_recording();
-                                self.core.playback_state = Some(PlaybackState {
+                                self.core.set_playback_state(Some(PlaybackState {
                                     r#loop: self.core.loop_enabled,
                                     action: PlaybackAction::Record(recording_id),
-                                });
+                                }));
                             }
                         }
-                        Some(state) => {
-                            let next = match &state.action {
-                                PlaybackAction::Play => {
-                                    let recording_id = self.core.start_recording();
-                                    Some(PlaybackState {
-                                        r#loop: state.r#loop,
-                                        action: PlaybackAction::PlayAndRecord(recording_id),
-                                    })
-                                }
-                                PlaybackAction::Record(_) => {
-                                    self.core.loop_enabled = false;
-                                    None
-                                }
-                                PlaybackAction::PlayAndRecord(_) => Some(PlaybackState {
+                        Some(state) => match state.action {
+                            PlaybackAction::Play => {
+                                let recording_id = self.core.start_recording();
+                                self.core.set_playback_state(Some(PlaybackState {
                                     r#loop: state.r#loop,
-                                    action: PlaybackAction::Play,
-                                }),
-                            };
-                            self.core.playback_state = next;
-                        }
+                                    action: PlaybackAction::PlayAndRecord(recording_id),
+                                }));
+                            }
+                            PlaybackAction::Record(_) => self.core.stop(),
+                            PlaybackAction::PlayAndRecord(_) => {
+                                self.core.stop_recording_keep_playback()
+                            }
+                        },
                     };
                 }
 
@@ -2817,36 +2855,29 @@ impl eframe::App for SdrApp {
                     // Toggle play
                     match self.core.playback_state.clone() {
                         None => {
-                            // Starting new playback from None
                             if self.core.loop_enabled
                                 && !self.core.document.document.clips.is_empty()
                             {
-                                // Show confirmation modal only if document has clips
                                 self.loop_confirmation_pending = Some(PendingLoopAction::Play);
                             } else {
-                                self.core.playback_state = Some(PlaybackState {
+                                self.core.set_playback_state(Some(PlaybackState {
                                     r#loop: self.core.loop_enabled,
                                     action: PlaybackAction::Play,
-                                });
+                                }));
                             }
                         }
-                        Some(state) => {
-                            let next = match &state.action {
-                                PlaybackAction::Play => {
-                                    self.core.loop_enabled = false;
-                                    None
-                                }
-                                PlaybackAction::Record(id) => Some(PlaybackState {
+                        Some(state) => match state.action {
+                            PlaybackAction::Play => self.core.set_playback_state(None),
+                            PlaybackAction::Record(id) => {
+                                self.core.set_playback_state(Some(PlaybackState {
                                     r#loop: state.r#loop,
-                                    action: PlaybackAction::PlayAndRecord(id.clone()),
-                                }),
-                                PlaybackAction::PlayAndRecord(id) => Some(PlaybackState {
-                                    r#loop: state.r#loop,
-                                    action: PlaybackAction::Record(id.clone()),
-                                }),
-                            };
-                            self.core.playback_state = next;
-                        }
+                                    action: PlaybackAction::PlayAndRecord(id),
+                                }));
+                            }
+                            PlaybackAction::PlayAndRecord(_) => {
+                                self.core.stop_recording_keep_playback()
+                            }
+                        },
                     };
                 }
 
@@ -2896,22 +2927,19 @@ impl eframe::App for SdrApp {
                 let Core {
                     viewport,
                     document,
-                    analysis,
                     playhead,
                     hardware_params,
-                    document_epoch,
+                    document_id,
                     loop_enabled,
                     preferences,
                     ..
                 } = core;
-                let analysis = analysis.as_mut().expect("GUI core has analysis");
                 let continuous_start_time = loop_enabled.then_some(*playhead);
                 sdr::ui::canvas::ui(
                     ui,
                     viewport,
                     document,
                     document_graphics,
-                    analysis,
                     playhead,
                     dt,
                     hardware_params,
@@ -2922,7 +2950,7 @@ impl eframe::App for SdrApp {
                     preferences.effective_continuous_recording_duration_seconds(),
                     scroll_to_playhead,
                     processor_graphics,
-                    *document_epoch,
+                    *document_id,
                     clipboard_has_clips,
                     continuous_start_time,
                     &convert_regions,
@@ -3102,10 +3130,10 @@ impl eframe::App for SdrApp {
                                     self.core.clear_clips_for_loop_recording();
                                     self.reset_document_ui();
                                     let recording_id = self.core.start_recording();
-                                    self.core.playback_state = Some(PlaybackState {
+                                    self.core.set_playback_state(Some(PlaybackState {
                                         r#loop: true,
                                         action: PlaybackAction::Record(recording_id),
-                                    });
+                                    }));
                                     self.loop_confirmation_pending = None;
                                 }
                                 PendingLoopAction::Play => {
@@ -3113,11 +3141,11 @@ impl eframe::App for SdrApp {
                                     match self.core.new_document() {
                                         Ok(()) => {
                                             self.reset_document_ui();
-                                            self.core.playhead = 0.0;
-                                            self.core.playback_state = Some(PlaybackState {
+                                            self.core.set_playhead(0.0);
+                                            self.core.set_playback_state(Some(PlaybackState {
                                                 r#loop: true,
                                                 action: PlaybackAction::Play,
-                                            });
+                                            }));
                                             self.loop_confirmation_pending = None;
                                         }
                                         Err(error) => {
@@ -3237,15 +3265,15 @@ fn reset_gui_document_state(
     *document_switch_error = None;
 }
 
-/// If the core advanced its document epoch since the GUI last reset, clear all
+/// If the core replaced its document since the GUI last reset, clear all
 /// per-document GUI state. Returns whether a reset happened.
 ///
 /// This is the real decision point used by `SdrApp::ui`; tests call it with a
 /// core whose document was replaced through the command drain.
 #[allow(clippy::too_many_arguments)]
-fn sync_document_epoch(
-    document_epoch: u64,
-    seen_document_epoch: &mut u64,
+fn sync_document_replacement(
+    document_id: u64,
+    seen_document_id: &mut u64,
     document_graphics: &mut DocumentGraphics,
     processor_graphics: &mut ProcessorGraphics,
     loop_confirmation_pending: &mut Option<PendingLoopAction>,
@@ -3254,10 +3282,10 @@ fn sync_document_epoch(
     clip_edit_dialogs: &mut BTreeMap<(ClipId, ClipEditKind), ClipEditDialogState>,
     document_switch_error: &mut Option<String>,
 ) -> bool {
-    if *seen_document_epoch == document_epoch {
+    if *seen_document_id == document_id {
         return false;
     }
-    *seen_document_epoch = document_epoch;
+    *seen_document_id = document_id;
     reset_gui_document_state(
         document_graphics,
         processor_graphics,
@@ -3273,7 +3301,7 @@ fn sync_document_epoch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdr::core::{Core, CoreCommand, CoreError, CoreHandle, drain_commands};
+    use sdr::core::{Core, CoreCommand, CoreHandle, drain_commands};
 
     #[test]
     fn mcp_document_open_resets_gui_document_state() {
@@ -3287,14 +3315,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("document.sdr");
-        sdr::document::ActiveDocument::new()
-            .save_to_file(&path)
+        sdr::document::write_stored_document(&sdr::document::StoredDocument::default(), &path)
             .unwrap();
 
         let (sender, receiver) = std::sync::mpsc::channel();
         let handle = CoreHandle::new(sender);
         let mut core = Core::without_gpu(None);
-        let seen_epoch = core.document_epoch;
+        let seen_epoch = core.document_id;
 
         // Perform document_open through the same command loop the GUI drains.
         let call = std::thread::spawn(move || handle.call(CoreCommand::DocumentOpen { path }));
@@ -3305,7 +3332,7 @@ mod tests {
         drain_commands(&receiver, &mut core);
         call.join().unwrap().unwrap();
 
-        assert_ne!(core.document_epoch, seen_epoch);
+        assert_ne!(core.document_id, seen_epoch);
         let mut document_graphics = DocumentGraphics::new();
         document_graphics.selected.insert(7);
         document_graphics.hovered.insert(9);
@@ -3322,10 +3349,10 @@ mod tests {
         let mut clip_edit_dialogs = BTreeMap::new();
         let mut document_switch_error = Some("old switch error".to_string());
 
-        let mut seen_document_epoch = seen_epoch;
-        assert!(sync_document_epoch(
-            core.document_epoch,
-            &mut seen_document_epoch,
+        let mut seen_document_id = seen_epoch;
+        assert!(sync_document_replacement(
+            core.document_id,
+            &mut seen_document_id,
             &mut document_graphics,
             &mut processor_graphics,
             &mut loop_confirmation,
@@ -3334,7 +3361,7 @@ mod tests {
             &mut clip_edit_dialogs,
             &mut document_switch_error,
         ));
-        assert_eq!(seen_document_epoch, core.document_epoch);
+        assert_eq!(seen_document_id, core.document_id);
 
         assert!(document_graphics.selected.is_empty());
         assert!(document_graphics.hovered.is_empty());
@@ -3343,10 +3370,10 @@ mod tests {
         assert!(clip_settings_windows.is_empty());
         assert!(document_switch_error.is_none());
 
-        // The same epoch must not reset again.
-        assert!(!sync_document_epoch(
-            core.document_epoch,
-            &mut seen_document_epoch,
+        // The same document ID must not reset again.
+        assert!(!sync_document_replacement(
+            core.document_id,
+            &mut seen_document_id,
             &mut document_graphics,
             &mut processor_graphics,
             &mut loop_confirmation,
@@ -3361,15 +3388,15 @@ mod tests {
 
     /// Build the real `SdrApp` without an eframe/wgpu frame. The GUI-owned
     /// fields are exactly what `SdrApp::new` builds; only the window-backed
-    /// frame is absent, so tests can drive the real command/epoch branch.
+    /// frame is absent, so tests can drive the real command/replacement branch.
     fn test_app(core: Core, command_receiver: Option<Receiver<CoreJob>>) -> SdrApp {
         const BANDS_JSON: &str = include_str!("../../bands.json");
         let bands_info: BandsInfo = serde_json::from_str(BANDS_JSON).unwrap();
-        let seen_document_epoch = core.document_epoch;
+        let seen_document_id = core.document_id;
         SdrApp {
             core,
             command_receiver,
-            seen_document_epoch,
+            seen_document_id,
             document_graphics: DocumentGraphics::new(),
             processor_graphics: ProcessorGraphics::new(),
             bands_info,
@@ -3385,15 +3412,15 @@ mod tests {
         }
     }
 
-    /// The real `SdrApp` epoch branch (drain commands, compare the document
-    /// epoch, reset every per-document GUI field) must fire when an MCP
+    /// The real `SdrApp` replacement branch (drain commands, compare the
+    /// document ID, reset every per-document GUI field) must fire when an MCP
     /// `document_open` replaces the document. This drives the same method
     /// `SdrApp::ui` calls; only constructing the eframe/wgpu frame is skipped,
     /// which needs a window and display.
     #[test]
-    fn sdr_app_epoch_branch_resets_stale_gui_state_after_mcp_open() {
+    fn sdr_app_replacement_branch_resets_stale_gui_state_after_mcp_open() {
         let dir = std::env::temp_dir().join(format!(
-            "sdr-gui-app-epoch-{}-{}",
+            "sdr-gui-app-replacement-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3402,14 +3429,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("document.sdr");
-        sdr::document::ActiveDocument::new()
-            .save_to_file(&path)
+        sdr::document::write_stored_document(&sdr::document::StoredDocument::default(), &path)
             .unwrap();
 
         let (sender, receiver) = std::sync::mpsc::channel();
         let handle = CoreHandle::new(sender);
         let mut app = test_app(Core::without_gpu(None), Some(receiver));
-        let seen_epoch = app.seen_document_epoch;
+        let seen_epoch = app.seen_document_id;
 
         // Seed every stale per-document field the reset must clear: a canvas
         // selection and draw order, a pending loop action, and an open
@@ -3436,9 +3462,12 @@ mod tests {
         reset |= app.pump_document_commands();
         call.join().unwrap().unwrap();
 
-        assert!(reset, "the app epoch branch never reset the GUI state");
-        assert_ne!(app.core.document_epoch, seen_epoch);
-        assert_eq!(app.seen_document_epoch, app.core.document_epoch);
+        assert!(
+            reset,
+            "the app replacement branch never reset the GUI state"
+        );
+        assert_ne!(app.core.document_id, seen_epoch);
+        assert_eq!(app.seen_document_id, app.core.document_id);
         assert!(app.document_graphics.selected.is_empty());
         assert!(app.document_graphics.hovered.is_empty());
         assert!(app.document_graphics.draw_order.is_empty());
@@ -3446,7 +3475,7 @@ mod tests {
         assert!(app.clip_settings_windows.is_empty());
         assert!(app.document_switch_error.is_none());
 
-        // A second frame on the same epoch must not reset again.
+        // A second frame on the same document ID must not reset again.
         assert!(!app.pump_document_commands());
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3465,77 +3494,61 @@ mod tests {
     }
 
     fn insert_clip(core: &mut Core, clip_id: usize, descriptor: sdr::document::ClipDescriptor) {
-        core.document.document.clips.insert(
-            clip_id,
-            Arc::new(sdr::document::Clip {
+        let inserted = core
+            .shared
+            .lock()
+            .insert_clip_data(sdr::document::ClipData {
                 descriptor,
                 chunks: sdr::chunked_deque::ChunkedDeque::new(),
-            }),
-        );
+            });
+        assert_eq!(inserted, clip_id);
+        core.refresh_view();
     }
 
     #[test]
-    fn gui_reset_to_default_bumps_generation_before_mcp_writes() {
+    fn gui_reset_to_default_records_one_undo_step() {
         let mut core = Core::without_gpu(None);
         insert_clip(&mut core, 0, clip_descriptor(4, 1));
         let selection = BTreeSet::from([0]);
-        let generation = core.generation;
 
-        // The GUI-facing helper performs the reset and the bump.
         let (changed, error) =
             apply_clip_settings_edits(&mut core, &selection, true, None, None, u64::MAX);
         assert!(changed);
         assert!(error.is_none());
-        assert_eq!(core.generation, generation + 1);
+        assert_eq!(core.history.undo_len(), 1);
         let clip = core.document.document.clips.get(&0).unwrap();
         assert_eq!(
             (clip.descriptor.fft_size, clip.descriptor.averaging_count),
             (2048, 8)
         );
 
-        // A write carrying the pre-reset generation is now rejected.
-        let stale = core.execute(CoreCommand::DocumentSetClipName {
-            clip_id: 0,
-            name: "Renamed".into(),
-            generation: Some(generation),
-        });
-        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
-
-        // Resetting again resolves the same values, so nothing changes and the
-        // generation must not advance.
-        let generation = core.generation;
+        // Resetting again resolves the same values, so nothing changes and no
+        // new undo entry is recorded.
         let (changed, error) =
             apply_clip_settings_edits(&mut core, &selection, true, None, None, u64::MAX);
         assert!(!changed);
         assert!(error.is_none());
-        assert_eq!(core.generation, generation);
+        assert_eq!(core.history.undo_len(), 1);
     }
 
     #[test]
-    fn gui_explicit_clip_settings_bump_generation_before_mcp_writes() {
+    fn gui_explicit_clip_settings_record_one_undo_step() {
         let mut core = Core::without_gpu(None);
         insert_clip(&mut core, 0, clip_descriptor(8192, 8));
         let selection = BTreeSet::from([0]);
-        let generation = core.generation;
 
         let (changed, error) =
             apply_clip_settings_edits(&mut core, &selection, false, Some(1024), None, u64::MAX);
         assert!(changed);
         assert!(error.is_none());
-        assert_eq!(core.generation, generation + 1);
+        assert_eq!(core.history.undo_len(), 1);
+        assert_eq!(core.document.document.clips[&0].descriptor.fft_size, 1024);
 
-        let stale = core.execute(CoreCommand::DocumentDeleteClips {
-            clip_ids: vec![0],
-            generation: Some(generation),
-        });
-        assert!(matches!(stale, Err(CoreError::StaleDocument { .. })));
-
-        // Re-applying the same value is a no-op and must not bump.
-        let generation = core.generation;
+        // Re-applying the same value is a no-op.
         let (changed, _) =
             apply_clip_settings_edits(&mut core, &selection, false, Some(1024), None, u64::MAX);
         assert!(!changed);
-        assert_eq!(core.generation, generation);
+        assert_eq!(core.history.undo_len(), 1);
     }
 
     #[test]
@@ -3544,22 +3557,21 @@ mod tests {
         let mut descriptor = clip_descriptor(4, 1);
         descriptor.sample_rate = 20e6;
         insert_clip(&mut core, 0, descriptor);
-        core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
+        core.shared.lock().spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
             target_bin_width: 100.0,
             averaging_count: 8,
         };
+        core.refresh_view();
         let selection = BTreeSet::from([0]);
-        let generation = core.generation;
         let limit = 128 * 1024 * 1024;
 
-        // Before 0094 the unclamped resolver produced an over-device FFT and
-        // the whole reset failed. The GUI helper must now apply the clamped
-        // pair creation would use and bump the generation.
+        // The GUI helper applies the clamped pair clip creation would use and
+        // records one undo entry.
         let (changed, error) =
             apply_clip_settings_edits(&mut core, &selection, true, None, None, limit);
         assert!(changed);
         assert!(error.is_none());
-        assert_eq!(core.generation, generation + 1);
+        assert_eq!(core.history.undo_len(), 1);
         let clip = core.document.document.clips.get(&0).unwrap();
         assert_eq!(
             (clip.descriptor.fft_size, clip.descriptor.averaging_count),
@@ -3568,25 +3580,25 @@ mod tests {
     }
 
     #[test]
-    fn gui_reset_to_default_error_leaves_generation_unchanged() {
+    fn gui_reset_to_default_error_leaves_history_unchanged() {
         let mut core = Core::without_gpu(None);
         let mut descriptor = clip_descriptor(4, 1);
         descriptor.sample_rate = 20e6;
         insert_clip(&mut core, 0, descriptor);
-        core.document.spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
+        core.shared.lock().spectrogram_targets = sdr::spectrogram_config::SpectrogramTargets {
             target_bin_width: 100.0,
             averaging_count: 8,
         };
+        core.refresh_view();
         let selection = BTreeSet::from([0]);
-        let generation = core.generation;
 
-        // A device that cannot fit even the minimum tile still errors, leaves
-        // the clip untouched, and must not invalidate MCP generations.
+        // A device that cannot fit even the minimum tile still errors and
+        // leaves the clip untouched.
         let (changed, error) =
             apply_clip_settings_edits(&mut core, &selection, true, None, None, 1023);
         assert!(!changed);
         assert!(error.is_some());
-        assert_eq!(core.generation, generation);
+        assert_eq!(core.history.undo_len(), 0);
         let clip = core.document.document.clips.get(&0).unwrap();
         assert_eq!(
             (clip.descriptor.fft_size, clip.descriptor.averaging_count),

@@ -328,7 +328,7 @@ impl Preferences {
         }
     }
 
-    /// Targets passed to `ActiveDocument` for clips created from now on.
+    /// Targets passed to shared document state for clips created from now on.
     pub fn spectrogram_targets(&self) -> SpectrogramTargets {
         self.spectrogram.into()
     }

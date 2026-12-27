@@ -1,4 +1,3 @@
-use crate::analysis::Analysis;
 use crate::band_info::BandsInfo;
 use crate::box_select::{
     box_selection_from_document_corners, clip_box_bounds_from_document_corners,
@@ -6,7 +5,8 @@ use crate::box_select::{
 };
 use crate::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
 use crate::clip_convert::{ClipEditKind, ConvertPrefill};
-use crate::document::{ActiveDocument, ClipDescriptor, ClipId, ProcessorId};
+use crate::core::DocumentView;
+use crate::document::{ClipDescriptor, ClipId, ProcessorId};
 use crate::document_graphics::DocumentGraphics;
 use crate::format::{
     format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
@@ -462,7 +462,7 @@ const CLIP_DRAG_DEAD_ZONE_PX: f32 = 4.0;
 const CLIP_DRAG_SNAP_PX: f32 = 8.0;
 #[derive(Clone, Debug)]
 struct CanvasBoxSelectState {
-    document_epoch: u64,
+    document_id: u64,
     start: egui::Pos2,
     current: egui::Pos2,
     additive: bool,
@@ -471,7 +471,7 @@ struct CanvasBoxSelectState {
 
 #[derive(Clone, Debug)]
 struct ClipBoxSelectState {
-    document_epoch: u64,
+    document_id: u64,
     clip_id: ClipId,
     start: egui::Pos2,
     current: egui::Pos2,
@@ -579,7 +579,7 @@ fn box_selection_from_drag(
 /// non-finite endpoints fall back to the corresponding clip edge.
 fn convert_region_bounds(
     region: &ConvertPrefill,
-    document: &ActiveDocument,
+    document: &DocumentView,
 ) -> Option<(f64, f64, f64, f64)> {
     let clip = document.document.clips.get(&region.clip_id)?;
     let descriptor = &clip.descriptor;
@@ -610,7 +610,7 @@ fn convert_region_bounds(
 /// reversed bounds are tolerated.
 fn convert_region_rect(
     region: &ConvertPrefill,
-    document: &ActiveDocument,
+    document: &DocumentView,
     viewport: &Viewport,
     figure_rect: egui::Rect,
 ) -> Option<egui::Rect> {
@@ -1030,7 +1030,7 @@ struct ClipDragState {
     /// Document epoch the drag started in. A drag from a replaced document is
     /// discarded instead of applying its delta to whichever new clip reuses
     /// the old id.
-    document_epoch: u64,
+    document_id: u64,
     /// Anchor descriptor as it was when the drag started. The document is
     /// never mutated until commit.
     original: ClipDescriptor,
@@ -1097,7 +1097,7 @@ fn drag_delta_for_axis(axis: DragAxis, total: egui::Vec2, scale_x: f64, scale_y:
 
 /// Time positions a dragged clip can snap to: the start and end of every clip
 /// not being dragged, plus `t = 0`.
-fn time_snap_targets(document: &ActiveDocument, dragged_clip_ids: &[ClipId]) -> Vec<f64> {
+fn time_snap_targets(document: &DocumentView, dragged_clip_ids: &[ClipId]) -> Vec<f64> {
     let mut targets = vec![0.0];
     for (clip_id, clip) in &document.document.clips {
         if dragged_clip_ids.contains(clip_id) {
@@ -1573,10 +1573,7 @@ fn draw_channel_preset_candidates(
 
 /// Return the clip-move edit for a drag's proposed delta, if it commits.
 /// A zero delta, invalid input, or a vanished clip is a no-op.
-fn commit_clip_drag(
-    document: &ActiveDocument,
-    state: &ClipDragState,
-) -> Option<DocumentEditIntent> {
+fn commit_clip_drag(document: &DocumentView, state: &ClipDragState) -> Option<DocumentEditIntent> {
     drag_commit_value(state)?;
     let axis = state.axis?;
     if state.members.is_empty() {
@@ -1803,9 +1800,8 @@ fn fit_viewport_frequency_range(
 pub fn ui(
     ui: &mut egui::Ui,
     viewport: &mut Viewport,
-    document: &ActiveDocument,
+    document: &DocumentView,
     document_graphics: &mut DocumentGraphics,
-    analysis: &mut Analysis,
     playhead: &mut f64,
     dt: f64,
     hardware_params: &HardwareParams,
@@ -1816,7 +1812,7 @@ pub fn ui(
     loop_duration: f64,
     scroll_to_playhead: bool,
     processor_graphics: &mut ProcessorGraphics,
-    document_epoch: u64,
+    document_id: u64,
     clipboard_has_clips: bool,
     continuous_start_time: Option<f64>,
     convert_regions: &[ConvertPrefill],
@@ -1916,7 +1912,7 @@ pub fn ui(
             .flatten()
             .clone();
         match stored {
-            Some(state) if state.document_epoch == document_epoch => Some(state),
+            Some(state) if state.document_id == document_id => Some(state),
             Some(_) => {
                 m.data
                     .insert_temp(clip_drag_state_id, None::<ClipDragState>);
@@ -1937,7 +1933,7 @@ pub fn ui(
             .flatten()
             .clone();
         match stored {
-            Some(state) if state.document_epoch == document_epoch => Some(state),
+            Some(state) if state.document_id == document_id => Some(state),
             Some(_) => {
                 m.data
                     .insert_temp(canvas_box_select_id, None::<CanvasBoxSelectState>);
@@ -2744,8 +2740,8 @@ pub fn ui(
                     &mut focus_response,
                     Some(clip_name_bar_rect),
                     &document.document,
-                    analysis,
-                    document_epoch,
+                    &document.histories,
+                    document_id,
                     &mut region_menu,
                 )
             };
@@ -2815,7 +2811,7 @@ pub fn ui(
                             .memory(|m| m.data.get_temp::<f64>(processor_menu_time_id));
                         processor_graphics.draw_region_export_menu_items(
                             ui,
-                            analysis,
+                            &document.histories,
                             band_processor_id,
                             clip_id,
                             time,
@@ -3051,9 +3047,7 @@ pub fn ui(
                     .get_temp::<Option<ClipBoxSelectState>>(clip_box_state_id)
                     .flatten();
                 match stored {
-                    Some(state)
-                        if state.document_epoch == document_epoch && state.clip_id == clip_id =>
-                    {
+                    Some(state) if state.document_id == document_id && state.clip_id == clip_id => {
                         Some(state)
                     }
                     Some(_) => {
@@ -3075,7 +3069,7 @@ pub fn ui(
                     document_graphics.selected.clear();
                     document_graphics.selected.insert(clip_id);
                     clip_box_state = Some(ClipBoxSelectState {
-                        document_epoch,
+                        document_id,
                         clip_id,
                         start: press_pos,
                         current: press_pos,
@@ -3178,7 +3172,7 @@ pub fn ui(
                     clip_drag_state = Some(ClipDragState {
                         clip_id,
                         members,
-                        document_epoch,
+                        document_id,
                         original,
                         press_pos,
                         axis: None,
@@ -3329,7 +3323,7 @@ pub fn ui(
         );
         let handle_scope = ui.scope_id().with((
             "convert_region_handle",
-            document_epoch,
+            document_id,
             convert_regions[region_index].clip_id,
         ));
         let mut changed = false;
@@ -3432,7 +3426,7 @@ pub fn ui(
                 let modifiers = ui.input(|i| i.modifiers);
                 let additive = modifiers.shift || modifiers.ctrl || modifiers.command;
                 canvas_box_select = Some(CanvasBoxSelectState {
-                    document_epoch,
+                    document_id,
                     start: press_pos,
                     current: press_pos,
                     additive,
@@ -3445,7 +3439,7 @@ pub fn ui(
             }
         }
         if let Some(state) = canvas_box_select.as_mut() {
-            if state.document_epoch != document_epoch {
+            if state.document_id != document_id {
                 canvas_box_select = None;
             } else {
                 if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
@@ -3630,7 +3624,7 @@ pub fn ui(
     // selected clips (only when canvas has focus and no drag popup is open, so
     // typing a delta cannot delete anything).
     let selected_processor = processor_graphics
-        .selected_processor(document_epoch)
+        .selected_processor(document_id)
         .filter(|processor_id| document.document.processors.contains_key(processor_id));
     if clip_drag_state.is_none()
         && ui_response.has_focus()
@@ -3677,54 +3671,57 @@ mod tests {
     use super::*;
     use crate::core::Core;
     use std::collections::BTreeSet;
-    use std::sync::Arc;
-
-    fn insert_clip(document: &mut ActiveDocument, clip_id: usize) {
-        document.document.clips.insert(
-            clip_id,
-            Arc::new(crate::document::Clip {
+    fn insert_clip(core: &mut Core) -> usize {
+        let clip_id = core
+            .shared
+            .lock()
+            .insert_clip_data(crate::document::ClipData {
                 descriptor: drag_original(),
                 chunks: crate::chunked_deque::ChunkedDeque::new(),
-            }),
-        );
+            });
+        core.refresh_view();
+        clip_id
     }
 
     #[test]
     fn canvas_delete_removes_selected_inactive_clips_and_reports_a_change() {
         let mut core = Core::without_gpu(None);
-        insert_clip(&mut core.document, 1);
-        insert_clip(&mut core.document, 2);
-        let mut selection = BTreeSet::from([1, 2]);
+        let first = insert_clip(&mut core);
+        let second = insert_clip(&mut core);
+        let mut selection = BTreeSet::from([first, second]);
 
         assert!(core.delete_selected_clips(&mut selection));
         assert!(core.document.document.clips.is_empty());
         assert!(selection.is_empty());
+        assert!(core.can_undo());
 
-        // Nothing left to delete: no document change.
-        let generation = core.generation;
+        // Nothing left to delete: no undo entry is added.
+        let undo_steps = core.history.undo_len();
         assert!(!core.delete_selected_clips(&mut selection));
-        assert_eq!(core.generation, generation);
+        assert_eq!(core.history.undo_len(), undo_steps);
     }
 
     #[test]
     fn committing_a_clip_drag_mutates_the_real_document() {
         let mut core = Core::without_gpu(None);
-        insert_clip(&mut core.document, 1);
-        let generation = core.generation;
+        let clip_id = insert_clip(&mut core);
+        let mut state = drag_state(Some(DragAxis::Time), 1.5);
+        state.clip_id = clip_id;
+        state.members[0].clip_id = clip_id;
 
-        let edit = commit_clip_drag(&core.document, &drag_state(Some(DragAxis::Time), 1.5))
+        let edit = commit_clip_drag(&core.document, &state)
             .expect("a nonzero drag emits a MoveClips edit");
         core.apply_document_edit(edit);
-        let clip = core.document.document.clips.get(&1).unwrap();
+        let clip = core.document.document.clips.get(&clip_id).unwrap();
         assert_eq!(
             clip.descriptor.reference_time,
             drag_original().reference_time + 1.5
         );
-        assert_eq!(core.generation, generation + 1);
         assert!(core.can_undo());
 
         // A zero delta is a no-op and emits no edit.
-        assert!(commit_clip_drag(&core.document, &drag_state(Some(DragAxis::Time), 0.0)).is_none());
+        let zero = drag_state(Some(DragAxis::Time), 0.0);
+        assert!(commit_clip_drag(&core.document, &zero).is_none());
     }
 
     fn drag_original() -> ClipDescriptor {
@@ -3748,7 +3745,7 @@ mod tests {
                 start_index: 0,
                 end_index: 1,
             }],
-            document_epoch: 0,
+            document_id: 0,
             original: drag_original(),
             press_pos: egui::pos2(10.0, 10.0),
             axis,

@@ -43,7 +43,8 @@ use pollster::block_on;
 use sdr::{
     Stft, TypedBufferSlice,
     batch::{BatchCadence, IqFormat, processor_quantum_samples},
-    document::{ActiveDocument, ClipDescriptor},
+    core_state::CoreState,
+    document::ClipDescriptor,
     fm_perf::{self, Counter},
     hardware::{RawIqSamples, STREAM_CHUNK_PERIOD},
     processor::{
@@ -82,17 +83,24 @@ impl Input {
 }
 
 fn load_sdr(gpu: &Gpu, path: &PathBuf) -> Result<Input, String> {
-    let document = ActiveDocument::load_from_file(path, &gpu.device, &gpu.queue)
+    let stored = sdr::document::read_stored_document(path)
         .map_err(|error| format!("load {path:?}: {error}"))?;
-    let (&clip_id, clip) = document
+    let mut state = CoreState::new(gpu.device.limits().max_storage_buffer_binding_size);
+    state
+        .load_from_stored(stored, Some((&gpu.device, &gpu.queue)))
+        .map_err(|error| format!("load {path:?}: {error}"))?;
+    let (&clip_id, clip) = state
         .document
         .clips
         .iter()
         .next()
         .ok_or_else(|| format!("{path:?} contains no clips"))?;
     let descriptor = clip.descriptor.clone();
-    let mut chunks = Vec::with_capacity(clip.chunks.len());
-    for chunk in clip.chunks.iter() {
+    let data = state
+        .resolve_clip(clip_id)
+        .ok_or_else(|| format!("{path:?}: clip {clip_id} has missing chunks"))?;
+    let mut chunks = Vec::with_capacity(data.chunks.len());
+    for chunk in data.chunks.iter() {
         chunks.push(
             chunk
                 .read_samples()
@@ -417,7 +425,8 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
             squelch_db: config.squelch_db,
             squelch_hysteresis_db: 0.0,
         };
-        let (processor, history) = parameters.create_processor(&gpu.device, &gpu.queue, gpu.group);
+        let processor = parameters.create_processor(&gpu.device, &gpu.queue, gpu.group);
+        let history = parameters.create_history();
         processors.push(processor);
         histories.push(history);
     }

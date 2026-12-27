@@ -39,6 +39,8 @@ pub mod clipboard;
 #[cfg(feature = "app")]
 pub mod core;
 #[cfg(feature = "app")]
+pub mod core_state;
+#[cfg(feature = "app")]
 pub mod document;
 #[cfg(feature = "ui")]
 pub mod document_graphics;
@@ -92,28 +94,22 @@ pub mod waterfall_renderer;
 pub static SPECTROGRAM_PROCESS_CALLS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Shared test device for unit tests that need to upload clip chunks.
+/// Fresh wgpu test device for each test that needs to upload clip chunks or
+/// run background engines. Keeping devices per-test avoids cross-test driver
+/// context contention when the suite runs in parallel.
 #[cfg(all(test, feature = "app"))]
 pub(crate) mod test_gpu {
-    use std::sync::OnceLock;
-
     pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        static GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
-        GPU.get_or_init(|| {
-            let instance =
-                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-            let adapter = pollster::block_on(
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-            )
-            .ok()?;
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("sdr unit test device"),
-                required_limits: adapter.limits(),
-                ..Default::default()
-            }))
-            .ok()
-        })
-        .clone()
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdr unit test device"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()
     }
 }
 

@@ -434,14 +434,6 @@ impl ReceiveMeter {
         self.cs16.retain(|bits, _| live_cs16.contains(bits));
     }
 
-    /// Number of readbacks currently in flight across all streams.
-    pub(crate) fn pending_readbacks(&self) -> usize {
-        self.streams
-            .values()
-            .map(|stream| stream.pending.len())
-            .sum()
-    }
-
     /// Snapshot every stream that has a completed reading.
     pub(crate) fn snapshot_readings(&self) -> BTreeMap<StreamId, MeterReading> {
         self.streams

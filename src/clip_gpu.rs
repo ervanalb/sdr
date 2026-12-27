@@ -10,7 +10,11 @@ use num_complex::Complex;
 use wgpu::{Buffer, BufferUsages, CommandEncoder, Device};
 
 use crate::{ByteCopy, IqConvert, TypedBufferSlice};
-use crate::{batch::IqFormat, document::Clip};
+use crate::{
+    batch::IqFormat,
+    core_state::ClipWindow,
+    document::{Chunk, ClipData, ClipDescriptor},
+};
 
 /// Copy `byte_len` bytes between GPU buffers using the [`ByteCopy`] stage.
 #[allow(clippy::too_many_arguments)]
@@ -53,6 +57,51 @@ pub(crate) fn copy_bytes(
         .map_err(|error| error.to_string())
 }
 
+/// Read-only view of a clip's retained chunk handles used by GPU copy and
+/// analysis helpers.
+pub(crate) trait ClipSampleSource {
+    fn descriptor(&self) -> &ClipDescriptor;
+    fn start_index(&self) -> isize;
+    fn end_index(&self) -> isize;
+    fn chunk(&self, index: isize) -> Option<&Chunk>;
+}
+
+impl ClipSampleSource for ClipData {
+    fn descriptor(&self) -> &ClipDescriptor {
+        &self.descriptor
+    }
+
+    fn start_index(&self) -> isize {
+        self.chunks.start_index()
+    }
+
+    fn end_index(&self) -> isize {
+        self.chunks.end_index()
+    }
+
+    fn chunk(&self, index: isize) -> Option<&Chunk> {
+        self.chunks.get(index)
+    }
+}
+
+impl ClipSampleSource for ClipWindow {
+    fn descriptor(&self) -> &ClipDescriptor {
+        &self.descriptor
+    }
+
+    fn start_index(&self) -> isize {
+        self.start_index
+    }
+
+    fn end_index(&self) -> isize {
+        self.end_index
+    }
+
+    fn chunk(&self, index: isize) -> Option<&Chunk> {
+        ClipWindow::chunk(self, index)
+    }
+}
+
 /// Record clearing `dst` and copying `sample_count` samples beginning at
 /// `start_sample` (relative to the clip's reference time) into `dst` starting
 /// at byte zero.
@@ -64,7 +113,7 @@ pub(crate) fn copy_clip_samples(
     copy: &mut ByteCopy,
     device: &Device,
     encoder: &mut CommandEncoder,
-    clip: &Clip,
+    clip: &impl ClipSampleSource,
     format: IqFormat,
     start_sample: i128,
     sample_count: u64,
@@ -90,12 +139,12 @@ pub(crate) fn copy_clip_samples(
     }
     encoder.clear_buffer(dst, 0, Some(padded));
 
-    let chunk_size = clip.descriptor.chunk_size as i128;
+    let chunk_size = clip.descriptor().chunk_size as i128;
     if chunk_size <= 0 {
         return Ok(());
     }
-    let retained_start_index = clip.chunks.start_index() as i128;
-    let retained_end_index = clip.chunks.end_index() as i128;
+    let retained_start_index = clip.start_index() as i128;
+    let retained_end_index = clip.end_index() as i128;
     let retained_start_sample = retained_start_index * chunk_size;
     let retained_end_sample = retained_end_index * chunk_size;
     let range_start = start_sample;
@@ -109,7 +158,7 @@ pub(crate) fn copy_clip_samples(
     let last_chunk = (copy_end - 1).div_euclid(chunk_size) as isize;
     let bytes_per_sample = bytes_per_sample as u64;
     for index in first_chunk..=last_chunk {
-        let Some(chunk) = clip.chunks.get(index) else {
+        let Some(chunk) = clip.chunk(index) else {
             continue;
         };
         if chunk.format() != format {
@@ -230,7 +279,7 @@ mod tests {
     use super::*;
     use crate::{
         chunked_deque::ChunkedDeque,
-        document::{Chunk, Clip, ClipDescriptor},
+        document::{Chunk, ClipData, ClipDescriptor},
         hardware::RawIqSamples,
     };
 
@@ -296,7 +345,7 @@ mod tests {
         );
         let mut chunks = ChunkedDeque::new();
         chunks.push_back(Chunk::upload(&device, &queue, &samples));
-        let clip = Clip {
+        let clip = ClipData {
             descriptor: ClipDescriptor {
                 name: "odd".into(),
                 frequency: 0.0,

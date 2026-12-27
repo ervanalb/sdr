@@ -1,7 +1,5 @@
 //! AM demodulator processor parameters and entry points.
 
-use std::sync::mpsc::channel;
-
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -53,17 +51,21 @@ impl AmProcessorParameters {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: crate::processor::ProcessorGroup,
-    ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
-        let (sender, receiver) = channel();
-        let processor = Box::new(DemodProcessor::new(
+    ) -> Box<dyn Processor> {
+        Box::new(DemodProcessor::new(
             &self.channel_parameters(),
-            sender,
             device,
             queue,
             group,
-        ));
-        let history = DemodHistory::new(DemodKind::Am, self.frequency, self.bandwidth, receiver);
-        (processor, Box::new(history))
+        ))
+    }
+
+    pub fn create_history(&self) -> Box<dyn ProcessorHistory> {
+        Box::new(DemodHistory::new(
+            DemodKind::Am,
+            self.frequency,
+            self.bandwidth,
+        ))
     }
 
     #[cfg(feature = "ui")]

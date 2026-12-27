@@ -21,7 +21,7 @@ use crate::{
     document::{ClipDescriptor, ClipId},
     fm_perf::{self, Counter, Field},
     id_factory::IdFactory,
-    processor::{BatchInput, Processor, ProcessorHistory},
+    processor::{BatchInput, Processor, ProcessorHistory, ProcessorOutput},
 };
 #[cfg(feature = "ui")]
 use crate::{
@@ -93,6 +93,7 @@ pub struct DemodProcessor {
     parameters: DemodChannelParameters,
     clips: BTreeMap<ClipId, ClipProcessor>,
     sender: Sender<DemodMessage>,
+    receiver: Receiver<DemodMessage>,
     transmission_id_factory: IdFactory,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -102,15 +103,16 @@ pub struct DemodProcessor {
 impl DemodProcessor {
     pub fn new(
         parameters: &DemodChannelParameters,
-        sender: Sender<DemodMessage>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: crate::processor::ProcessorGroup,
     ) -> DemodProcessor {
+        let (sender, receiver) = std::sync::mpsc::channel();
         DemodProcessor {
             clips: BTreeMap::new(),
             parameters: parameters.clone(),
             sender,
+            receiver,
             transmission_id_factory: IdFactory::default(),
             device: device.clone(),
             queue: queue.clone(),
@@ -173,6 +175,10 @@ impl Processor for DemodProcessor {
         if let Some(mut processor) = self.clips.remove(&clip_id) {
             processor.finish(&mut self.sender, &mut self.transmission_id_factory);
         }
+    }
+
+    fn take_outputs(&mut self) -> Vec<ProcessorOutput> {
+        self.receiver.try_iter().map(ProcessorOutput::new).collect()
     }
 }
 
@@ -1893,23 +1899,61 @@ pub struct DemodHistory {
     kind: DemodKind,
     frequency: f64,
     bandwidth: f64,
-    receiver: Receiver<DemodMessage>,
     pub transmissions: BTreeMap<TransmissionId, DemodTransmission>,
 }
 
 impl DemodHistory {
-    pub fn new(
-        kind: DemodKind,
-        frequency: f64,
-        bandwidth: f64,
-        receiver: Receiver<DemodMessage>,
-    ) -> Self {
+    pub fn new(kind: DemodKind, frequency: f64, bandwidth: f64) -> Self {
         DemodHistory {
             kind,
             frequency,
             bandwidth,
-            receiver,
             transmissions: BTreeMap::new(),
+        }
+    }
+
+    fn apply_message(&mut self, msg: DemodMessage) {
+        match msg {
+            DemodMessage::Reset => {
+                self.transmissions.clear();
+            }
+            DemodMessage::ResetClip(clip_id) => {
+                self.transmissions
+                    .retain(|_, transmission| transmission.clip_id != clip_id);
+            }
+            DemodMessage::StartTransmission {
+                transmission_id,
+                clip_id,
+                clip_name,
+                start_time,
+                iq_sample_rate,
+            } => match self.transmissions.entry(transmission_id) {
+                Entry::Vacant(e) => {
+                    e.insert(DemodTransmission::new(
+                        clip_id,
+                        clip_name,
+                        start_time,
+                        iq_sample_rate,
+                    ));
+                }
+                Entry::Occupied(_) => {
+                    panic!("Tried to add a new transmission that already exists");
+                }
+            },
+            DemodMessage::EndTransmission(transmission_id) => {
+                if let Some(transmission) = self.transmissions.get_mut(&transmission_id) {
+                    transmission.active = false;
+                }
+            }
+            DemodMessage::PushChunk {
+                transmission_id,
+                iq_data,
+                audio_data,
+            } => {
+                if let Some(transmission) = self.transmissions.get_mut(&transmission_id) {
+                    transmission.push(iq_data, audio_data);
+                }
+            }
         }
     }
 
@@ -1954,54 +1998,21 @@ impl DemodHistory {
 }
 
 impl ProcessorHistory for DemodHistory {
-    fn update(&mut self) {
+    fn apply_output(&mut self, output: ProcessorOutput) {
         let _prof = fm_perf::Guard::new(Field::HistoryUpdate);
-        for msg in self.receiver.try_iter() {
-            match msg {
-                DemodMessage::Reset => {
-                    self.transmissions.clear();
-                }
-                DemodMessage::ResetClip(clip_id) => {
-                    self.transmissions
-                        .retain(|_, transmission| transmission.clip_id != clip_id);
-                }
-                DemodMessage::StartTransmission {
-                    transmission_id,
-                    clip_id,
-                    clip_name,
-                    start_time,
-                    iq_sample_rate,
-                } => match self.transmissions.entry(transmission_id) {
-                    Entry::Vacant(e) => {
-                        e.insert(DemodTransmission::new(
-                            clip_id,
-                            clip_name,
-                            start_time,
-                            iq_sample_rate,
-                        ));
-                    }
-                    Entry::Occupied(_) => {
-                        panic!("Tried to add a new transmission that already exists");
-                    }
-                },
-                DemodMessage::EndTransmission(transmission_id) => {
-                    if let Some(transmission) = self.transmissions.get_mut(&transmission_id) {
-                        transmission.active = false;
-                    }
-                    // Transmission may be missing if it was expired
-                }
-                DemodMessage::PushChunk {
-                    transmission_id,
-                    iq_data,
-                    audio_data,
-                } => {
-                    if let Some(transmission) = self.transmissions.get_mut(&transmission_id) {
-                        transmission.push(iq_data, audio_data);
-                    }
-                    // Transmission may be missing if it was expired
-                }
-            }
+        match output.downcast::<DemodMessage>() {
+            Ok(message) => self.apply_message(message),
+            Err(_) => log::error!("demod history received an unexpected output type"),
         }
+    }
+
+    fn clear(&mut self) {
+        self.transmissions.clear();
+    }
+
+    fn clear_clip(&mut self, clip_id: ClipId) {
+        self.transmissions
+            .retain(|_, transmission| transmission.clip_id != clip_id);
     }
 
     fn expire(&mut self, retain_time: f64) {
@@ -2252,7 +2263,6 @@ mod tests {
     use crate::processor::clip_chain::clip_chains;
     use crate::{batch::BatchCadence, hardware::RawIqSamples};
     use std::sync::Weak;
-    use std::sync::mpsc::channel;
 
     #[cfg(feature = "ui")]
     #[test]
@@ -2377,6 +2387,41 @@ mod tests {
         RawIqSamples::CF32(samples)
     }
 
+    #[test]
+    fn history_applies_outputs_and_clears_by_clip() {
+        let mut history = DemodHistory::new(DemodKind::Fm, 100e6, 200e3);
+        history.apply_output(ProcessorOutput::new(DemodMessage::StartTransmission {
+            transmission_id: 7,
+            clip_id: 2,
+            clip_name: "Clip".into(),
+            start_time: 1.0,
+            iq_sample_rate: 16_000.0,
+        }));
+        history.apply_output(ProcessorOutput::new(DemodMessage::PushChunk {
+            transmission_id: 7,
+            iq_data: vec![Complex::new(1.0, 0.0); 16].into_boxed_slice(),
+            audio_data: vec![0.5; 8].into(),
+        }));
+        assert!(history.transmissions[&7].active);
+        assert_eq!(history.transmissions[&7].chunks.len(), 1);
+
+        history.apply_output(ProcessorOutput::new(DemodMessage::EndTransmission(7)));
+        assert!(!history.transmissions[&7].active);
+
+        history.apply_output(ProcessorOutput::new(DemodMessage::StartTransmission {
+            transmission_id: 8,
+            clip_id: 3,
+            clip_name: "Other".into(),
+            start_time: 2.0,
+            iq_sample_rate: 16_000.0,
+        }));
+        history.clear_clip(2);
+        assert!(!history.transmissions.contains_key(&7));
+        assert!(history.transmissions.contains_key(&8));
+        history.clear();
+        assert!(history.transmissions.is_empty());
+    }
+
     fn test_chunk(chunk_size: usize, seed: u32) -> RawIqSamples {
         let samples = (0..chunk_size)
             .map(|index| {
@@ -2398,9 +2443,12 @@ mod tests {
         start_time: Option<f64>,
     }
 
-    fn collect_output(receiver: &Receiver<DemodMessage>) -> FmOutput {
+    fn collect_output(outputs: Vec<ProcessorOutput>) -> FmOutput {
         let mut output = FmOutput::default();
-        for message in receiver.try_iter() {
+        for message in outputs
+            .into_iter()
+            .filter_map(|output| output.downcast::<DemodMessage>().ok())
+        {
             match message {
                 DemodMessage::StartTransmission { start_time, .. } => {
                     output.started = true;
@@ -2458,13 +2506,10 @@ mod tests {
         }
         let group = crate::processor::new_processor_group();
         let mut processors = Vec::new();
-        let mut receivers = Vec::new();
         for parameters in parameter_sets {
-            let (sender, receiver) = channel();
-            let mut processor = DemodProcessor::new(parameters, sender, device, queue, group);
+            let mut processor = DemodProcessor::new(parameters, device, queue, group);
             processor.start_clip(1, descriptor);
             processors.push(processor);
-            receivers.push(receiver);
         }
 
         let bytes_per_sample = format.bytes_per_sample();
@@ -2527,10 +2572,11 @@ mod tests {
                 (chain.stft_passes, chain.submissions)
             })
         };
+        let mut outputs = Vec::new();
         for processor in &mut processors {
             processor.end_clip(1);
+            outputs.push(collect_output(processor.take_outputs()));
         }
-        let outputs = receivers.iter().map(collect_output).collect();
         Some(RunResult {
             outputs,
             batch_sizes,

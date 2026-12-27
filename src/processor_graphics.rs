@@ -1,17 +1,13 @@
 use crate::{
-    analysis::Analysis,
     clip_convert::ConvertPrefill,
-    core::DocumentEditIntent,
-    document::{ActiveDocument, Clip, ClipId, Document, ProcessorId},
+    core::{DocumentEditIntent, DocumentView},
+    document::{ClipId, Document, ProcessorId},
     format::format_freq_compact,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
     ui::{CLIP_NAME_BAR_HEIGHT, Viewport, optional_duration_drag_value, paint_elided_text},
     ui_glyphs,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 type ProcessorInstanceId = usize;
 
@@ -66,12 +62,12 @@ struct BandSpec {
     bandwidth: f64,
 }
 
-/// The processor band selected on the canvas. The document epoch is part of
-/// the key because processor ids restart when a document is replaced.
+/// The processor band selected on the canvas. The document ID is part of the
+/// key so selection state never applies to a replaced document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessorSelection {
     processor_id: ProcessorId,
-    document_epoch: u64,
+    document_id: u64,
 }
 
 /// What drawing a clip's processor overlays produced this frame.
@@ -231,7 +227,7 @@ struct ProcessorBandDrag {
     processor_id: ProcessorId,
     clip_id: ClipId,
     /// Document epoch the drag started in; processor ids restart per document.
-    document_epoch: u64,
+    document_id: u64,
     mode: BandDragMode,
     original: BandSpec,
     /// Pointer frequency where the primary press started.
@@ -242,11 +238,10 @@ struct ProcessorBandDrag {
 }
 
 /// UI id for a processor's temporary egui data (name-edit buffer and Setup
-/// flag). The document epoch is part of the key because processor ids restart
-/// at 1 in every document: without it, a replaced document's processor 1 would
-/// read the previous document's edit state.
-fn processor_ui_id(root: egui::Id, document_epoch: u64, processor_id: ProcessorId) -> egui::Id {
-    root.with(("processor", document_epoch, processor_id))
+/// flag). The document ID is part of the key so a replaced document never
+/// reads the previous document's temporary edit state.
+fn processor_ui_id(root: egui::Id, document_id: u64, processor_id: ProcessorId) -> egui::Id {
+    root.with(("processor", document_id, processor_id))
 }
 
 struct ProcessorUiEntry {
@@ -283,10 +278,10 @@ impl ProcessorGraphics {
         self.selected_clip = None;
     }
 
-    /// Processor selected on the canvas for `document_epoch`, if any.
-    pub fn selected_processor(&self, document_epoch: u64) -> Option<ProcessorId> {
+    /// Processor selected on the canvas for `document_id`, if any.
+    pub fn selected_processor(&self, document_id: u64) -> Option<ProcessorId> {
         self.selected
-            .filter(|selection| selection.document_epoch == document_epoch)
+            .filter(|selection| selection.document_id == document_id)
             .map(|selection| selection.processor_id)
     }
 
@@ -294,9 +289,9 @@ impl ProcessorGraphics {
     pub fn selected_region(&self, document: &Document) -> Option<ConvertPrefill> {
         let selection = self.selected?;
         let clip_id = self.selected_clip?;
-        let parameters = document.processors.get(&selection.processor_id)?;
+        let parameters = &document.processors.get(&selection.processor_id)?.parameters;
         let clip = document.clips.get(&clip_id)?;
-        if !parameters.enabled || !parameters.processes_clip(clip_id, clip) {
+        if !parameters.enabled || !parameters.processes_clip(clip_id, &clip.descriptor) {
             return None;
         }
         let start_time = clip.descriptor.time(clip.chunks.start_index() as f64);
@@ -317,16 +312,15 @@ impl ProcessorGraphics {
 
     /// Render the entire right sidebar with all processors.
     ///
-    /// `document_epoch` scopes the per-processor temporary egui data so a
+    /// `document_id` scopes the per-processor temporary egui data so a
     /// document replacement never shows or applies the old document's pending
     /// name edit or Setup toggle.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
-        document: &ActiveDocument,
-        analysis: &mut Analysis,
+        document: &DocumentView,
         dt: f64,
-        document_epoch: u64,
+        document_id: u64,
         continuous_start_time: Option<f64>,
     ) -> Vec<DocumentEditIntent> {
         let mut edits = Vec::new();
@@ -369,15 +363,17 @@ impl ProcessorGraphics {
         }
 
         let clips = &document.document.clips;
+        let histories = &document.histories;
 
         let mut active_processor_ids = BTreeSet::new();
         let mut remove_processor = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (processor_id, original_parameters) in &document.document.processors {
+            for (processor_id, original_entry) in &document.document.processors {
+                let original_parameters = &original_entry.parameters;
                 let mut parameters = original_parameters.clone();
                 let mut processor_changed = false;
-                let id = processor_ui_id(processors_root_ui_id, document_epoch, *processor_id);
+                let id = processor_ui_id(processors_root_ui_id, document_id, *processor_id);
                 let setup_id = id.with("processor_setup_open");
                 let mut show_setup = ui.data(|d| d.get_temp::<bool>(setup_id).unwrap_or(false));
 
@@ -499,29 +495,28 @@ impl ProcessorGraphics {
 
                             // Draw history UI if processor is enabled and exists
                             if parameters.enabled
-                                && let Some((instance_id, history)) =
-                                    analysis.get_processor_instance_and_history_mut(*processor_id)
+                                && let Some((instance_id, handle)) = histories.get(processor_id)
                             {
-                                // Keep the UI across instance replacements so
-                                // view/playback state survives parameter edits.
+                                let mut guard = handle
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let history = &mut *guard;
                                 if !self.uis.contains_key(processor_id) {
                                     self.uis.insert(
                                         *processor_id,
                                         ProcessorUiEntry {
-                                            instance_id,
+                                            instance_id: *instance_id,
                                             ui: history.new_ui(),
                                         },
                                     );
                                 }
                                 let entry =
                                     self.uis.get_mut(processor_id).expect("UI inserted above");
-                                if entry.instance_id != instance_id {
-                                    entry.instance_id = instance_id;
+                                if entry.instance_id != *instance_id {
+                                    entry.instance_id = *instance_id;
                                     entry.ui.on_processor_replaced();
                                 }
                                 active_processor_ids.insert(*processor_id);
-
-                                // Draw the processor UI
                                 entry
                                     .ui
                                     .draw(history, ui, egui::Id::unique(processor_id), dt);
@@ -571,8 +566,14 @@ impl ProcessorGraphics {
         clip_response: &mut egui::Response,
         clip_name_bar: Option<egui::Rect>,
         document: &Document,
-        analysis: &mut Analysis,
-        document_epoch: u64,
+        histories: &BTreeMap<
+            ProcessorId,
+            (
+                usize,
+                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
+            ),
+        >,
+        document_id: u64,
         region_menu: &mut dyn FnMut(
             &mut egui::Ui,
             ClipId,
@@ -586,12 +587,12 @@ impl ProcessorGraphics {
         if self
             .band_drag
             .as_ref()
-            .is_some_and(|drag| drag.document_epoch != document_epoch)
+            .is_some_and(|drag| drag.document_id != document_id)
         {
             self.band_drag = None;
         }
         if self.selected.is_some_and(|selection| {
-            selection.document_epoch != document_epoch
+            selection.document_id != document_id
                 || !document
                     .processors
                     .get(&selection.processor_id)
@@ -622,9 +623,10 @@ impl ProcessorGraphics {
         let band_drag = &mut self.band_drag;
         let selected = &mut self.selected;
         let selected_clip = &mut self.selected_clip;
-        for (processor_id, parameters) in &document.processors {
+        for (processor_id, entry) in &document.processors {
+            let parameters = &entry.parameters;
             // Associated processors overlay only the clip they are bound to.
-            if !parameters.enabled || !parameters.processes_clip(clip_id, clip) {
+            if !parameters.enabled || !parameters.processes_clip(clip_id, &clip.descriptor) {
                 continue;
             }
             let mut updated = parameters.clone();
@@ -654,7 +656,7 @@ impl ProcessorGraphics {
                     sample_rate,
                     *processor_id,
                     clip_id,
-                    document_epoch,
+                    document_id,
                     &display_title,
                     &mut updated.specific_parameters,
                     clip_name_bar,
@@ -678,11 +680,14 @@ impl ProcessorGraphics {
                     });
                 }
 
-                if let Some((instance_id, history)) =
-                    analysis.get_processor_instance_and_history_mut(*processor_id)
+                if let Some((instance_id, handle)) = histories.get(processor_id)
                     && let Some(entry) = uis.get_mut(processor_id)
-                    && entry.instance_id == instance_id
+                    && entry.instance_id == *instance_id
                 {
+                    let mut guard = handle
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let history = &mut *guard;
                     let mut processor_region_menu = |ui: &mut egui::Ui, frequency: Option<f64>| {
                         region_menu(ui, clip_id, band_region, frequency, *processor_id);
                     };
@@ -715,23 +720,32 @@ impl ProcessorGraphics {
     pub fn draw_region_export_menu_items(
         &mut self,
         ui: &mut egui::Ui,
-        analysis: &mut Analysis,
+        histories: &BTreeMap<
+            ProcessorId,
+            (
+                usize,
+                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
+            ),
+        >,
         processor_id: ProcessorId,
         clip_id: ClipId,
         time: Option<f64>,
     ) {
-        let Some((instance_id, history)) =
-            analysis.get_processor_instance_and_history_mut(processor_id)
-        else {
+        let Some((instance_id, handle)) = histories.get(&processor_id) else {
             return;
         };
         let Some(entry) = self.uis.get_mut(&processor_id) else {
             return;
         };
-        if entry.instance_id != instance_id {
+        if entry.instance_id != *instance_id {
             return;
         }
-        entry.ui.draw_export_menu_items(history, ui, clip_id, time);
+        let mut guard = handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entry
+            .ui
+            .draw_export_menu_items(&mut guard, ui, clip_id, time);
     }
 }
 
@@ -753,7 +767,7 @@ fn draw_processor_band(
     sample_rate: f64,
     processor_id: ProcessorId,
     clip_id: ClipId,
-    document_epoch: u64,
+    document_id: u64,
     name: &str,
     specific: &mut SpecificProcessorParameters,
     clip_name_bar: Option<egui::Rect>,
@@ -766,16 +780,18 @@ fn draw_processor_band(
         return None;
     }
 
-    if drag.as_ref().is_some_and(|state| {
-        state.processor_id != processor_id || state.document_epoch != document_epoch
-    }) {
+    if drag
+        .as_ref()
+        .is_some_and(|state| state.processor_id != processor_id || state.document_id != document_id)
+    {
         return None;
     }
 
     // Escape cancels the whole drag without touching the processor.
-    if drag.as_ref().is_some_and(|state| {
-        state.processor_id == processor_id && state.document_epoch == document_epoch
-    }) && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    if drag
+        .as_ref()
+        .is_some_and(|state| state.processor_id == processor_id && state.document_id == document_id)
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
     {
         *drag = None;
         return None;
@@ -840,7 +856,7 @@ fn draw_processor_band(
 
     let selection = ProcessorSelection {
         processor_id,
-        document_epoch,
+        document_id,
     };
     let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
     let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
@@ -891,7 +907,7 @@ fn draw_processor_band(
         *drag = Some(ProcessorBandDrag {
             processor_id,
             clip_id,
-            document_epoch,
+            document_id,
             mode,
             original: BandSpec {
                 frequency,
@@ -910,7 +926,7 @@ fn draw_processor_band(
     let primary_down = ui.input(|i| i.pointer.primary_down());
     if let Some(state) = drag.as_mut()
         && state.processor_id == processor_id
-        && state.document_epoch == document_epoch
+        && state.document_id == document_id
         && state.clip_id == clip_id
     {
         if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
@@ -1037,7 +1053,7 @@ fn clip_association_ui(
     ui: &mut egui::Ui,
     id: egui::Id,
     parameters: &mut ProcessorParameters,
-    clips: &BTreeMap<ClipId, Arc<Clip>>,
+    clips: &std::collections::HashMap<ClipId, crate::document::Clip>,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -1121,6 +1137,7 @@ fn clip_association_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::Analysis;
     use crate::core::{AppMode, Core};
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -1192,11 +1209,8 @@ mod tests {
         let mut edits = Vec::new();
         let mut output = ctx.run_ui(input, |root_ui| {
             egui::CentralPanel::default().show(root_ui, |ui| {
-                let Core {
-                    document, analysis, ..
-                } = &mut *core;
-                let analysis = analysis.as_mut().expect("test core has analysis");
-                edits = graphics.ui(ui, document, analysis, 1.0 / 60.0, 0, None);
+                let Core { document, .. } = &mut *core;
+                edits = graphics.ui(ui, document, 1.0 / 60.0, 0, None);
             });
         });
         let changed = !edits.is_empty();
@@ -1311,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn processor_temp_ids_are_scoped_to_the_document_epoch() {
+    fn processor_temp_ids_are_scoped_to_the_document_id() {
         let root = egui::Id::unique("processors");
 
         // Stable within one document.

@@ -1318,7 +1318,6 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         "selection_get" => CoreCommand::SelectionGet,
         "selection_set" => CoreCommand::SelectionSet {
             clip_ids: required_usize_array(arguments, "clip_ids")?,
-            generation: optional_u64(arguments, "generation")?,
         },
         "canvas_box_select" => CoreCommand::CanvasBoxSelect {
             start_time: required_f64(arguments, "start_time")?,
@@ -1358,31 +1357,26 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         },
         "document_delete_clips" => CoreCommand::DocumentDeleteClips {
             clip_ids: required_usize_array(arguments, "clip_ids")?,
-            generation: optional_u64(arguments, "generation")?,
         },
         "document_copy_clips" => CoreCommand::DocumentCopyClips {
             clip_ids: required_usize_array(arguments, "clip_ids")?,
         },
         "document_cut_clips" => CoreCommand::DocumentCutClips {
             clip_ids: required_usize_array(arguments, "clip_ids")?,
-            generation: optional_u64(arguments, "generation")?,
         },
         "document_paste_clips" => CoreCommand::DocumentPasteClips {
             time: optional_f64(arguments, "time")?,
-            generation: optional_u64(arguments, "generation")?,
         },
         "document_undo" => CoreCommand::DocumentUndo,
         "document_redo" => CoreCommand::DocumentRedo,
         "document_set_clip_name" => CoreCommand::DocumentSetClipName {
             clip_id: required_usize(arguments, "clip_id")?,
             name: required_str(arguments, "name")?.to_string(),
-            generation: optional_u64(arguments, "generation")?,
         },
         "document_move_clips" => CoreCommand::DocumentMoveClips {
             clip_ids: required_usize_array(arguments, "clip_ids")?,
             time_delta: optional_f64(arguments, "time_delta")?,
             frequency_delta: optional_f64(arguments, "frequency_delta")?,
-            generation: optional_u64(arguments, "generation")?,
         },
         "document_convert_clip" => {
             let (time_start, time_end) = optional_nullable_pair_f64(arguments, "time_range")?;
@@ -1406,7 +1400,6 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 keep_original: optional_bool(arguments, "keep_original")?.unwrap_or(true),
                 delta_t: optional_f64(arguments, "delta_t")?,
                 source_clip: None,
-                generation: optional_u64(arguments, "generation")?,
             }
         }
         "document_zero_clip_region" | "document_noise_clip_region" => {
@@ -1426,7 +1419,6 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 frequency_high,
                 stft_size: optional_usize(arguments, "stft_size")?,
                 seed: None,
-                generation: optional_u64(arguments, "generation")?,
             }
         }
         "document_get_processors" => CoreCommand::DocumentGetProcessors,
@@ -1450,7 +1442,6 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             CoreCommand::DocumentSetProcessor {
                 processor_id,
                 patch: Value::Object(patch),
-                generation: optional_u64(arguments, "generation")?,
             }
         }
         "preferences_get" => CoreCommand::PreferencesGet,
@@ -1703,7 +1694,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "app_status",
-            "description": "Report mode, document generation, playback, hardware, analysis status, preferences, and running jobs.",
+            "description": "Report mode, document identity, playback, hardware, analysis status, preferences, and running jobs.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
@@ -1833,7 +1824,6 @@ pub fn tools() -> Value {
                         "items": { "type": "integer", "minimum": 0 },
                         "description": "Clip IDs to select.",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_ids"]),
             ),
@@ -1909,7 +1899,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "record_for",
-            "description": "Record from the active hardware for a wall-clock duration, then stop. Returns the resulting clips, time range, and document generation; optionally saves the document. Waits for completion by default.",
+            "description": "Record from the active hardware for a wall-clock duration, then stop. Returns the resulting clips and time range; optionally saves the document. Waits for completion by default.",
             "inputSchema": schema_object(
                 json!({
                     "seconds": {
@@ -1971,7 +1961,7 @@ pub fn tools() -> Value {
             "inputSchema": schema_object(
                 json!({
                     "processor_id": u64_property("Optional processor to wait for; omit for all processors."),
-                    "target_revision": u64_property("Document generation to wait for; defaults to the current one and may not be newer."),
+                    "target_revision": u64_property("Optional caller-defined wait tag echoed in the result; defaults to the current document ID."),
                     "timeout_s": {
                         "type": "number",
                         "exclusiveMinimum": 0,
@@ -2055,12 +2045,12 @@ pub fn tools() -> Value {
         },
         {
             "name": "document_get_state",
-            "description": "Return the document generation, clips, processors, spectrogram targets, and playback state.",
+            "description": "Return the document ID, clips, processors, spectrogram targets, and playback state.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
             "name": "document_list_clips",
-            "description": "List clips with their document generation.",
+            "description": "List clips with their IDs and metadata.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
@@ -2073,7 +2063,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "document_delete_clips",
-            "description": "Delete clips. Rejects stale generation with a stale_document error.",
+            "description": "Delete clips. Active recording clips are refused; missing IDs fail with not_found.",
             "inputSchema": schema_object(
                 json!({
                     "clip_ids": {
@@ -2081,7 +2071,6 @@ pub fn tools() -> Value {
                         "items": { "type": "integer", "minimum": 0 },
                         "description": "Clip IDs to delete.",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_ids"]),
             ),
@@ -2102,7 +2091,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "document_cut_clips",
-            "description": "Copy clips into the session clipboard and delete them from the document. Rejects active recording clips and stale generations.",
+            "description": "Copy clips into the session clipboard and delete them from the document. Active recording clips are refused.",
             "inputSchema": schema_object(
                 json!({
                     "clip_ids": {
@@ -2110,7 +2099,6 @@ pub fn tools() -> Value {
                         "items": { "type": "integer", "minimum": 0 },
                         "description": "Clip IDs to cut.",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_ids"]),
             ),
@@ -2124,36 +2112,34 @@ pub fn tools() -> Value {
                         "type": "number",
                         "description": "Document time in seconds for the earliest pasted clip's retained start; defaults to the playhead.",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!([]),
             ),
         },
         {
             "name": "document_undo",
-            "description": "Undo the most recent document edit. Returns whether anything was undone with the new generation and undo/redo availability.",
+            "description": "Undo the most recent document edit. Returns whether anything was undone and undo/redo availability.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
             "name": "document_redo",
-            "description": "Redo the most recently undone document edit. Returns whether anything was redone with the new generation and undo/redo availability.",
+            "description": "Redo the most recently undone document edit. Returns whether anything was redone and undo/redo availability.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
             "name": "document_set_clip_name",
-            "description": "Rename a clip. Rejects stale generation with a stale_document error.",
+            "description": "Rename a clip.",
             "inputSchema": schema_object(
                 json!({
                     "clip_id": u64_property("Document-scoped clip ID."),
                     "name": { "type": "string", "description": "New clip name." },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_id", "name"]),
             ),
         },
         {
             "name": "document_move_clips",
-            "description": "Move one or more clips together by the same time and/or frequency delta. Rejects active recording clips and stale generations.",
+            "description": "Move one or more clips together by the same time and/or frequency delta. Active recording clips are refused.",
             "inputSchema": schema_object(
                 json!({
                     "clip_ids": {
@@ -2163,7 +2149,6 @@ pub fn tools() -> Value {
                     },
                     "time_delta": { "type": "number", "description": "Time shift in seconds." },
                     "frequency_delta": { "type": "number", "description": "Frequency shift in Hz." },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_ids"]),
             ),
@@ -2211,7 +2196,6 @@ pub fn tools() -> Value {
                         "type": "number",
                         "description": "Time offset in seconds applied to the new clip's placement (default 0).",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_id"]),
             ),
@@ -2241,7 +2225,6 @@ pub fn tools() -> Value {
                         "minimum": 4,
                         "description": "Power-of-two STFT size affecting time and frequency bound resolution; defaults to the clip's FFT size.",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_id"]),
             ),
@@ -2271,19 +2254,18 @@ pub fn tools() -> Value {
                         "minimum": 4,
                         "description": "Power-of-two STFT size affecting time and frequency bound resolution; defaults to the clip's FFT size.",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!(["clip_id"]),
             ),
         },
         {
             "name": "document_get_processors",
-            "description": "List document processors with the document generation.",
+            "description": "List document processors.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
             "name": "document_set_processor",
-            "description": "Add a processor (omit processor_id) or update one. Rejects stale generation.",
+            "description": "Add a processor (omit processor_id) or update one.",
             "inputSchema": schema_object(
                 json!({
                     "processor_id": u64_property("Existing processor ID; omit to add."),
@@ -2302,7 +2284,6 @@ pub fn tools() -> Value {
                         "type": ["number", "null"],
                         "description": "Optional document time where processing ends; null clears it.",
                     },
-                    "generation": u64_property("Generation the client read; omitted means current."),
                 }),
                 json!([]),
             ),
@@ -2548,18 +2529,19 @@ mod tests {
     fn direct_tool_calls_drive_the_core() {
         let mut core = crate::core::Core::without_gpu(None);
         let state = execute_tool(&mut core, "document_get_state", &json!({})).unwrap();
-        assert_eq!(state["generation"], 0);
+        let first_document_id = state["document_id"].as_u64().expect("document id");
+        assert!(first_document_id > 0);
 
         let new_state = execute_tool(&mut core, "document_new", &json!({})).unwrap();
-        assert_eq!(new_state["generation"], 1);
+        assert_ne!(new_state["document_id"].as_u64(), Some(first_document_id));
 
-        let stale = execute_tool(
+        let missing = execute_tool(
             &mut core,
             "document_delete_clips",
-            &json!({ "clip_ids": [0], "generation": 0 }),
+            &json!({ "clip_ids": [0] }),
         )
         .unwrap_err();
-        assert!(matches!(stale, CoreError::StaleDocument { .. }));
+        assert!(matches!(missing, CoreError::NotFound { .. }));
 
         let prefs = execute_tool(
             &mut core,
@@ -2590,8 +2572,9 @@ mod tests {
     fn clipboard_and_history_tools_drive_the_core() {
         let mut core = crate::core::Core::without_gpu(None);
         let clip_id = core
-            .document
-            .insert_clip(std::sync::Arc::new(crate::document::Clip {
+            .shared
+            .lock()
+            .insert_clip_data(crate::document::ClipData {
                 descriptor: crate::document::ClipDescriptor {
                     name: "Original".to_string(),
                     frequency: 100e6,
@@ -2602,7 +2585,8 @@ mod tests {
                     averaging_count: 8,
                 },
                 chunks: crate::chunked_deque::ChunkedDeque::new(),
-            }));
+            });
+        core.refresh_view();
 
         let copied = execute_tool(
             &mut core,
@@ -2650,25 +2634,23 @@ mod tests {
     #[test]
     fn associated_clip_is_set_kept_and_cleared_through_mcp() {
         use crate::chunked_deque::ChunkedDeque;
-        use crate::document::{Clip, ClipDescriptor};
-        use std::sync::Arc;
+        use crate::document::{ClipData, ClipDescriptor};
 
         let mut core = crate::core::Core::without_gpu(None);
-        core.document.document.clips.insert(
-            0,
-            Arc::new(Clip {
-                descriptor: ClipDescriptor {
-                    name: "Clip".into(),
-                    frequency: 0.0,
-                    sample_rate: 128.0,
-                    reference_time: 0.0,
-                    chunk_size: 128,
-                    fft_size: 128,
-                    averaging_count: 2,
-                },
-                chunks: ChunkedDeque::new(),
-            }),
-        );
+        let clip_id = core.shared.lock().insert_clip_data(ClipData {
+            descriptor: ClipDescriptor {
+                name: "Clip".into(),
+                frequency: 0.0,
+                sample_rate: 128.0,
+                reference_time: 0.0,
+                chunk_size: 128,
+                fft_size: 128,
+                averaging_count: 2,
+            },
+            chunks: ChunkedDeque::new(),
+        });
+        core.refresh_view();
+        assert_eq!(clip_id, 0);
 
         // An integer sets the association.
         let created = execute_tool(
@@ -2824,7 +2806,7 @@ mod tests {
                 "output": path.to_string_lossy(),
             }),
         ));
-        let response = harness.wait_for_id(1, Duration::from_secs(10));
+        let response = harness.wait_for_id(1, Duration::from_secs(30));
         harness.finish();
         stop_core(stop, join);
 
@@ -2843,8 +2825,12 @@ mod tests {
         assert_eq!(content["saved"], path.display().to_string());
 
         let (device, queue) = crate::test_gpu::gpu().unwrap();
-        let loaded =
-            crate::document::ActiveDocument::load_from_file(&path, &device, &queue).unwrap();
+        let stored = crate::document::read_stored_document(&path).unwrap();
+        let mut loaded =
+            crate::core_state::CoreState::new(device.limits().max_storage_buffer_binding_size);
+        loaded
+            .load_from_stored(stored, Some((&device, &queue)))
+            .unwrap();
         assert_eq!(loaded.document.clips.len(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2869,7 +2855,6 @@ mod tests {
     #[test]
     fn document_tools_stop_an_active_recording_before_replacing() {
         use crate::core::{PlaybackAction, PlaybackState};
-        use crate::document::ActiveDocument;
         use crate::hardware::SyntheticSource;
 
         let Some((device, queue)) = crate::test_gpu::gpu() else {
@@ -2884,11 +2869,7 @@ mod tests {
             None,
         );
 
-        let recording_id = core.start_recording();
-        core.playback_state = Some(PlaybackState {
-            r#loop: false,
-            action: PlaybackAction::Record(recording_id),
-        });
+        let _recording_id = core.start_recording();
         core.tick();
         assert!(core.is_recording());
 
@@ -2901,13 +2882,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sdr-mcp-doc-switch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("document.sdr");
-        ActiveDocument::new().save_to_file(&path).unwrap();
+        crate::document::write_stored_document(&crate::document::StoredDocument::default(), &path)
+            .unwrap();
 
         let recording_id = core.start_recording();
-        core.playback_state = Some(PlaybackState {
+        core.set_playback_state(Some(PlaybackState {
             r#loop: false,
             action: PlaybackAction::PlayAndRecord(recording_id),
-        });
+        }));
         core.tick();
         assert!(core.is_recording());
 

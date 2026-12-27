@@ -20,7 +20,7 @@
 use crate::{RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, TypedBufferSlice};
 use crate::{
     batch::IqFormat,
-    document::{ClipDescriptor, ClipId},
+    document::ClipDescriptor,
     spectrogram_config::{
         ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE,
         ADAPTIVE_LEVEL_SMOOTHING_TIME_CONSTANT_SECONDS, ADAPTIVE_LOW_QUANTILE, ClipMemory,
@@ -32,8 +32,8 @@ use crate::{
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use wgpu::{Buffer, BufferUsages, Device, Queue};
 
 /// Display-row index corresponding to `start_index`, so a rebuilt clip keeps
@@ -90,6 +90,30 @@ pub struct ClipGraphics {
     pub(crate) error: Option<String>,
 }
 
+#[cfg(test)]
+impl ClipGraphics {
+    pub(crate) fn test_stub(descriptor: ClipDescriptor) -> Self {
+        let (device, _queue) = crate::test_gpu::gpu().expect("GPU required for test stub");
+        ClipGraphics {
+            descriptor,
+            start_index: 0,
+            end_index: 1,
+            fft_size: 4,
+            row_period: 0.1,
+            segments: VecDeque::new(),
+            levels_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Test clip levels"),
+                size: 16,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            memory: ClipMemory::default(),
+            rebuild_progress: None,
+            error: None,
+        }
+    }
+}
+
 impl ClipGraphics {
     pub(crate) fn row_time(&self, row: u64) -> f64 {
         self.descriptor.reference_time + row as f64 * self.row_period
@@ -115,46 +139,6 @@ impl ClipGraphics {
 
     pub(crate) fn steady_bytes_per_second(&self) -> u64 {
         steady_bytes_per_second(self.descriptor.sample_rate, self.descriptor.averaging_count)
-    }
-}
-
-/// Shared store through which the processing worker publishes spectrogram
-/// views and the GUI reads them.
-#[derive(Clone, Default)]
-pub struct SpectrogramStore {
-    inner: Arc<Mutex<SpectrogramStoreInner>>,
-}
-
-#[derive(Default)]
-struct SpectrogramStoreInner {
-    clips: BTreeMap<ClipId, Arc<ClipGraphics>>,
-}
-
-impl SpectrogramStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, SpectrogramStoreInner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub fn publish(&self, clip_id: ClipId, view: ClipGraphics) {
-        self.lock().clips.insert(clip_id, Arc::new(view));
-    }
-
-    pub fn remove(&self, clip_id: ClipId) {
-        self.lock().clips.remove(&clip_id);
-    }
-
-    pub fn clear(&self) {
-        self.lock().clips.clear();
-    }
-
-    pub fn snapshot(&self) -> BTreeMap<ClipId, Arc<ClipGraphics>> {
-        self.lock().clips.clone()
     }
 }
 
@@ -612,11 +596,6 @@ impl SpectrogramPipeline {
         self.buffers_allocated = true;
     }
 
-    #[cfg(test)]
-    pub(crate) fn working_buffers_allocated(&self) -> bool {
-        self.buffers_allocated
-    }
-
     /// Drop the per-batch working buffers and processor state now that no
     /// more samples will be processed for this clip.
     pub(crate) fn release_working_buffers(&mut self) {
@@ -686,8 +665,9 @@ impl SpectrogramPipeline {
         &mut self.descriptor
     }
 
-    pub(crate) fn expire_to(&mut self, new_start_index: isize) {
+    pub(crate) fn expire_to(&mut self, new_start_index: isize) -> Vec<Segment> {
         let new_start_time = self.descriptor.time(new_start_index as f64);
+        let mut retired = Vec::new();
         while let Some(segment) = self.segments.front() {
             let end_time = self.row_time(segment.first_row + segment.valid_rows as u64);
             if end_time <= new_start_time {
@@ -695,12 +675,14 @@ impl SpectrogramPipeline {
                 self.next_row = self
                     .next_row
                     .max(removed.first_row + removed.valid_rows as u64);
+                retired.push(removed);
             } else {
                 break;
             }
         }
         self.start_index = new_start_index;
         self.end_index = self.end_index.max(new_start_index);
+        retired
     }
 
     fn row_time(&self, row: u64) -> f64 {
@@ -976,7 +958,6 @@ impl SpectrogramPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spectrogram_config::LEVEL_BUFFER_BYTES;
 
     fn descriptor() -> ClipDescriptor {
         ClipDescriptor {
@@ -1059,53 +1040,6 @@ mod tests {
         assert_eq!(pipeline.carry_rows, 1);
         assert_eq!(pipeline.segments.len(), 1);
         assert_eq!(pipeline.segments[0].valid_rows, 1);
-    }
-
-    fn test_view(device: &Device, error: Option<&str>) -> ClipGraphics {
-        let levels_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("test levels"),
-            size: LEVEL_BUFFER_BYTES,
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        ClipGraphics {
-            descriptor: descriptor(),
-            start_index: 0,
-            end_index: 0,
-            fft_size: 128,
-            row_period: 0.01,
-            segments: VecDeque::new(),
-            levels_buffer,
-            memory: ClipMemory::default(),
-            rebuild_progress: None,
-            error: error.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn store_publishes_per_clip_errors_and_recovers_poisoned_lock() {
-        let Some((device, _queue)) = gpu() else {
-            eprintln!("no GPU adapter, skipping spectrogram store test");
-            return;
-        };
-        let store = SpectrogramStore::new();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = store.inner.lock().unwrap();
-            panic!("poison store");
-        }));
-        assert!(store.inner.is_poisoned());
-
-        store.publish(1, test_view(&device, Some("stream failed")));
-        assert_eq!(store.snapshot()[&1].error.as_deref(), Some("stream failed"));
-
-        store.publish(1, test_view(&device, None));
-        assert!(
-            store.snapshot()[&1].error.is_none(),
-            "a clean view clears the clip error"
-        );
-
-        store.remove(1);
-        assert!(store.snapshot().is_empty());
     }
 
     fn gpu() -> Option<(Device, Queue)> {

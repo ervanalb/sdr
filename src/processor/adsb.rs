@@ -14,7 +14,7 @@ use crate::processor::adsb_decode::{self, CrcStatus, DecodedPacket, MessageKind}
 use crate::processor::clip_chain::{
     self, ChannelId, ClipChain, ReadbackData, ReadbackKind, ReadbackSpec,
 };
-use crate::processor::{BatchInput, Processor, ProcessorGroup, ProcessorHistory};
+use crate::processor::{BatchInput, Processor, ProcessorGroup, ProcessorHistory, ProcessorOutput};
 use crate::slice::TypedBufferSlice;
 use crate::stages::{
     AmDemodulator, CrossCorrelator, Istft, PeakDetector, RealResampler, Slicer, normalized_signal,
@@ -109,17 +109,12 @@ impl AdsbProcessorParameters {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: crate::processor::ProcessorGroup,
-    ) -> (Box<dyn Processor>, Box<dyn ProcessorHistory>) {
-        let (sender, receiver) = channel();
-        let processor = Box::new(AdsbProcessor::new(
-            self.clone(),
-            sender,
-            device,
-            queue,
-            group,
-        ));
-        let history = Box::new(AdsbHistory::new(receiver, self.frequency, self.bandwidth()));
-        (processor, history)
+    ) -> Box<dyn Processor> {
+        Box::new(AdsbProcessor::new(self.clone(), device, queue, group))
+    }
+
+    pub fn create_history(&self) -> Box<dyn ProcessorHistory> {
+        Box::new(AdsbHistory::new(self.frequency, self.bandwidth()))
     }
 
     #[cfg(feature = "ui")]
@@ -1006,6 +1001,7 @@ pub struct AdsbProcessor {
     parameters: AdsbProcessorParameters,
     clips: BTreeMap<ClipId, AdsbClipProcessor>,
     sender: Sender<AdsbMessage>,
+    receiver: Receiver<AdsbMessage>,
     packet_id_factory: IdFactory,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1029,15 +1025,16 @@ impl Drop for AdsbClipProcessor {
 impl AdsbProcessor {
     fn new(
         parameters: AdsbProcessorParameters,
-        sender: Sender<AdsbMessage>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: ProcessorGroup,
     ) -> Self {
+        let (sender, receiver) = channel();
         Self {
             parameters,
             clips: BTreeMap::new(),
             sender,
+            receiver,
             packet_id_factory: IdFactory::default(),
             device: device.clone(),
             queue: queue.clone(),
@@ -1138,6 +1135,10 @@ impl Processor for AdsbProcessor {
     fn end_clip(&mut self, clip_id: ClipId) {
         self.clips.remove(&clip_id);
     }
+
+    fn take_outputs(&mut self) -> Vec<ProcessorOutput> {
+        self.receiver.try_iter().map(ProcessorOutput::new).collect()
+    }
 }
 
 enum AdsbMessage {
@@ -1216,7 +1217,6 @@ impl AdsbPacket {
 }
 
 pub struct AdsbHistory {
-    receiver: Receiver<AdsbMessage>,
     pub packets: BTreeMap<usize, AdsbPacket>,
     #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     frequency: f64,
@@ -1225,54 +1225,66 @@ pub struct AdsbHistory {
 }
 
 impl AdsbHistory {
-    fn new(receiver: Receiver<AdsbMessage>, frequency: f64, bandwidth: f64) -> Self {
+    fn new(frequency: f64, bandwidth: f64) -> Self {
         Self {
-            receiver,
             packets: BTreeMap::new(),
             frequency,
             bandwidth,
         }
     }
+
+    fn apply_message(&mut self, message: AdsbMessage) {
+        match message {
+            AdsbMessage::Reset => self.packets.clear(),
+            AdsbMessage::ResetClip(clip_id) => {
+                self.packets.retain(|_, packet| packet.clip_id != clip_id);
+            }
+            AdsbMessage::Packet {
+                packet_id,
+                clip_id,
+                clip_name,
+                upsampling_factor,
+                time,
+                strength,
+                window_energy,
+                decoded,
+                samples,
+                bits,
+            } => {
+                self.packets.insert(
+                    packet_id,
+                    AdsbPacket {
+                        packet_id,
+                        clip_id,
+                        clip_name,
+                        upsampling_factor,
+                        time,
+                        strength,
+                        window_energy,
+                        decoded,
+                        samples,
+                        bits,
+                    },
+                );
+            }
+        }
+    }
 }
 
 impl ProcessorHistory for AdsbHistory {
-    fn update(&mut self) {
-        for message in self.receiver.try_iter() {
-            match message {
-                AdsbMessage::Reset => self.packets.clear(),
-                AdsbMessage::ResetClip(clip_id) => {
-                    self.packets.retain(|_, packet| packet.clip_id != clip_id);
-                }
-                AdsbMessage::Packet {
-                    packet_id,
-                    clip_id,
-                    clip_name,
-                    upsampling_factor,
-                    time,
-                    strength,
-                    window_energy,
-                    decoded,
-                    samples,
-                    bits,
-                } => {
-                    self.packets.insert(
-                        packet_id,
-                        AdsbPacket {
-                            packet_id,
-                            clip_id,
-                            clip_name,
-                            upsampling_factor,
-                            time,
-                            strength,
-                            window_energy,
-                            decoded,
-                            samples,
-                            bits,
-                        },
-                    );
-                }
-            }
+    fn apply_output(&mut self, output: ProcessorOutput) {
+        match output.downcast::<AdsbMessage>() {
+            Ok(message) => self.apply_message(message),
+            Err(_) => log::error!("ADSB history received an unexpected output type"),
         }
+    }
+
+    fn clear(&mut self) {
+        self.packets.clear();
+    }
+
+    fn clear_clip(&mut self, clip_id: ClipId) {
+        self.packets.retain(|_, packet| packet.clip_id != clip_id);
     }
 
     fn expire(&mut self, _retain_time: f64) {}
@@ -2051,10 +2063,8 @@ mod tests {
         }
 
         let parameters = AdsbProcessorParameters::default();
-        let (sender, receiver) = channel();
         let mut processor = AdsbProcessor::new(
             parameters,
-            sender,
             &device,
             &queue,
             crate::processor::new_processor_group(),
@@ -2084,7 +2094,11 @@ mod tests {
         processor.end_clip(1);
 
         let mut packets = Vec::new();
-        for message in receiver.try_iter() {
+        for message in processor
+            .take_outputs()
+            .into_iter()
+            .filter_map(|output| output.downcast::<AdsbMessage>().ok())
+        {
             if let AdsbMessage::Packet {
                 samples,
                 bits,
@@ -2180,15 +2194,8 @@ mod tests {
         }
 
         let group = new_processor_group();
-        let (adsb_sender, adsb_receiver) = channel();
-        let mut adsb = AdsbProcessor::new(
-            AdsbProcessorParameters::default(),
-            adsb_sender,
-            &device,
-            &queue,
-            group,
-        );
-        let (fm_sender, fm_receiver) = channel();
+        let mut adsb =
+            AdsbProcessor::new(AdsbProcessorParameters::default(), &device, &queue, group);
         let mut fm = DemodProcessor::new(
             &DemodChannelParameters {
                 frequency: ADSB_DEFAULT_FREQUENCY_HZ,
@@ -2200,7 +2207,6 @@ mod tests {
                 },
                 gain: None,
             },
-            fm_sender,
             &device,
             &queue,
             group,
@@ -2244,7 +2250,11 @@ mod tests {
         assert_eq!(submissions, batch_count as u64);
 
         let mut decoded_match = false;
-        for message in adsb_receiver.try_iter() {
+        for message in adsb
+            .take_outputs()
+            .into_iter()
+            .filter_map(|output| output.downcast::<AdsbMessage>().ok())
+        {
             if let AdsbMessage::Packet {
                 samples,
                 bits: decoded,
@@ -2258,7 +2268,11 @@ mod tests {
 
         let mut fm_started = false;
         let mut fm_chunks = 0usize;
-        for message in fm_receiver.try_iter() {
+        for message in fm
+            .take_outputs()
+            .into_iter()
+            .filter_map(|output| output.downcast::<DemodMessage>().ok())
+        {
             match message {
                 DemodMessage::StartTransmission { .. } => fm_started = true,
                 DemodMessage::PushChunk { .. } => fm_chunks += 1,
