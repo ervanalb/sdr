@@ -156,27 +156,22 @@ error slot. The runtime threads are:
 
 - **capture** (`sdr-capture`): owns the `SignalSource` and never locks shared
   state. It polls hardware independently (paced by the active stream's chunk
-  duration), publishes normalized `HardwareStatus`, forwards raw chunks to the
-  receive meter when enabled, consolidates each stream's samples into
-  approximately `processing_batch_target_ms` chunks using the nearest
-  power-of-two sample count, and forwards captured chunks plus adjusted
+  duration), publishes normalized `HardwareStatus`, consolidates each stream's
+  samples into approximately `processing_batch_target_ms` chunks using the
+  nearest power-of-two sample count, and forwards captured chunks plus adjusted
   descriptors/DC configs to the coordinator. Partial chunks flush on demand
   loss and on stop/barrier. Demand is driven by recording/meter state.
 - **coordinator** (`sdr-processing`): consumes captured work, uploads and
-  DC-blocks chunks outside the state lock for active recordings, then mutates
-  the authoritative document directly under short locks (creating recording
-  clips/chunks/trims). It writes deferred GPU drops outside the lock, and on a
-  housekeeping timer advances the playhead while transport is active and
-  performs continuous-mode expiry. Stop requests use a capture barrier followed
-  by a coordinator command, so all previously captured chunks commit before the
-  recording is removed. `Analysis::reset` clears coordinator capture/tracker
-  state after a document replacement. `wait_for_work` marks the coordinator
-  idle boundary for later profiling;
-- **meter** (`sdr-meter`): consumes raw capture batches from a short
-  drop-oldest queue, uploads and DC-blocks them with its own `ReceiveDcBlocker`,
-  and runs `ReceiveMeter`. It polls GPU readbacks asynchronously at a short
-  cadence and advances the peak filter continuously between readbacks, then
-  publishes filtered readings to `CoreState` and notifies the UI;
+  DC-blocks chunks outside the state lock, then mutates the authoritative
+  document directly under short locks (creating recording clips/chunks/trims).
+  It runs `ReceiveMeter` with a simple blocking poll for now, writes filtered
+  readings and deferred GPU drops outside the lock, and on a housekeeping timer
+  advances the playhead while transport is active and performs continuous-mode
+  expiry. Stop requests use a capture barrier followed by a coordinator
+  command, so all previously captured chunks commit before the recording is
+  removed. `Analysis::reset` clears coordinator capture/tracker state after a
+  document replacement. `wait_for_work` / `handle_work_batch` mark the
+  coordinator idle/busy boundary for later profiling;
 - **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
   independent change-driven engines (`ProcessorEngine`, `SpectrogramEngine` in
   `src/clip_pipeline.rs`). Each waits on its own `Condvar` while holding the

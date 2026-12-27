@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -69,7 +69,6 @@ pub struct Analysis {
     hardware_status: Arc<Mutex<HardwareStatus>>,
     runtime_error: Arc<Mutex<Option<AnalysisError>>>,
     batch_target_ms: Arc<AtomicU64>,
-    meter_enabled: Arc<AtomicBool>,
     capture_demand: bool,
     shutdown: bool,
 }
@@ -104,7 +103,6 @@ impl Analysis {
             batch_target_ms: Arc::new(AtomicU64::new(
                 crate::batch::processing_batch_target_ms().to_bits(),
             )),
-            meter_enabled: Arc::new(AtomicBool::new(false)),
             capture_demand: false,
             shutdown: false,
         }
@@ -133,8 +131,6 @@ impl Analysis {
             Arc::clone(&self.hardware_status),
             Arc::clone(&self.runtime_error),
             Arc::clone(&self.batch_target_ms),
-            Arc::clone(&self.meter_enabled),
-            self.runtime.meter_queue(),
         )?;
         self.capture = Some(capture);
         Ok(())
@@ -173,10 +169,9 @@ impl Analysis {
         }
     }
 
-    /// Enable the background receive meter and raw capture forwarding.
+    /// Enable the coordinator-owned receive meter.
     pub(crate) fn enable_receive_meter(&mut self) {
         self.shared.lock().meter_enabled = true;
-        self.meter_enabled.store(true, Ordering::Relaxed);
         self.set_capture_demand(true);
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
         self.shared.notify_ui();
