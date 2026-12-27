@@ -36,7 +36,8 @@ use crate::clipboard::{self, ClipClipboard};
 use crate::core_state::{CoreState, SharedState, StateEffects, TransportSettings};
 use crate::document::{ClipData, ClipId, Document, DocumentId, ProcessorId, RecordingId};
 use crate::hardware::{
-    HardwareParams, IqSampleFormat, SignalSource, StreamId, effective_full_scale,
+    HardwareDeviceParams, HardwareParams, IqSampleFormat, SignalSource, StreamId,
+    effective_full_scale,
 };
 use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
@@ -47,7 +48,6 @@ use crate::viewport::Viewport;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -613,6 +613,47 @@ pub struct Core {
     pub history: DocumentHistory,
     pub clipboard: ClipClipboard,
 }
+
+/// Apply saved user settings for a radio the source has just reported. Live
+/// stream fields (ranges, native format details, available formats) are kept
+/// while saved values are applied on top of them.
+fn restore_saved_device_state(saved: &DeviceState, device: &mut HardwareDeviceParams) {
+    let saved_params = saved.to_params();
+    device.active = saved_params.active;
+    if device.rx_streams.is_empty() {
+        device.rx_streams = saved_params.rx_streams;
+        return;
+    }
+    for (live, saved_stream) in device
+        .rx_streams
+        .iter_mut()
+        .zip(saved_params.rx_streams.iter())
+    {
+        live.active = saved_stream.active;
+        if saved_stream.sample_rate.is_some() {
+            live.sample_rate = saved_stream.sample_rate;
+        }
+        if saved_stream.frequency.is_some() {
+            live.frequency = saved_stream.frequency;
+        }
+        if saved_stream.bandwidth.is_some() {
+            live.bandwidth = saved_stream.bandwidth;
+        }
+        if saved_stream.sample_format.is_some() {
+            live.sample_format = saved_stream.sample_format;
+        }
+        if saved_stream.full_scale.is_some() {
+            live.full_scale = saved_stream.full_scale;
+        }
+        live.dc_block = saved_stream.dc_block;
+        for (name, saved_gain) in &saved_stream.gains {
+            if let Some(gain) = live.gains.get_mut(name) {
+                gain.value = saved_gain.value;
+            }
+        }
+    }
+}
+
 impl Core {
     pub fn new(
         mode: AppMode,
@@ -782,9 +823,6 @@ impl Core {
 
         let tracks_state = self.state_store.is_some();
         if self.runtime_attached() {
-            if tracks_state {
-                self.seed_hardware_params_from_state();
-            }
             self.sync_runtime_hardware();
             self.sync_runtime_demand();
             if tracks_state {
@@ -796,12 +834,19 @@ impl Core {
                 self.report_analysis_error(error);
             }
         } else {
-            if tracks_state {
-                self.seed_hardware_params_from_state();
-            }
             let mut stop_recording = false;
             if let Some(source) = &mut self.source {
+                let previous_devices: BTreeSet<String> =
+                    self.hardware_params.devices.keys().cloned().collect();
                 let hardware_results = source.update(&mut self.hardware_params);
+                for (device_id, device) in self.hardware_params.devices.iter_mut() {
+                    if previous_devices.contains(device_id) {
+                        continue;
+                    }
+                    if let Some(saved) = self.state.hardware.devices.get(device_id) {
+                        restore_saved_device_state(saved, device);
+                    }
+                }
                 self.last_hardware_error = source.last_error();
                 self.last_active_streams = hardware_results.active_streams.clone();
                 if self
@@ -1030,9 +1075,22 @@ impl Core {
             return;
         };
         if status.revision == self.hardware_revision {
-            if self.hardware_params != status.params {
-                self.hardware_params = status.params.clone();
+            let previous_devices: BTreeSet<String> =
+                self.hardware_params.devices.keys().cloned().collect();
+            let mut params = status.params.clone();
+            for (device_id, device) in params.devices.iter_mut() {
+                if previous_devices.contains(device_id) {
+                    continue;
+                }
+                if let Some(saved) = self.state.hardware.devices.get(device_id) {
+                    restore_saved_device_state(saved, device);
+                }
             }
+            if self.hardware_params != params {
+                self.hardware_params = params;
+            }
+            // Status reflects what the capture thread currently holds. A
+            // restored device differs from it and is sent on the next tick.
             self.last_sent_hardware_params = Some(status.params);
             self.last_hardware_error = status.last_error;
         }
@@ -1452,18 +1510,16 @@ impl Core {
         }
     }
 
+    /// Restore saved stream settings onto devices the source reports. Devices
+    /// missing from `hardware_params` are not present and are left out; their
+    /// saved state remains for when the source reports them again.
     fn seed_hardware_params_from_state(&mut self) {
         for (device_id, saved) in &self.state.hardware.devices {
-            match self.hardware_params.devices.entry(device_id.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(saved.to_params());
-                }
-                Entry::Occupied(mut entry) => {
-                    let device = entry.get_mut();
-                    if device.rx_streams.is_empty() && !saved.rx_streams.is_empty() {
-                        device.rx_streams = saved.to_params().rx_streams;
-                    }
-                }
+            let Some(device) = self.hardware_params.devices.get_mut(device_id) else {
+                continue;
+            };
+            if device.rx_streams.is_empty() && !saved.rx_streams.is_empty() {
+                device.rx_streams = saved.to_params().rx_streams;
             }
         }
     }
@@ -3131,6 +3187,9 @@ impl Core {
             }
         }
 
+        if stream_index.is_none() && active == Some(true) {
+            self.seed_hardware_params_from_state();
+        }
         let device = self
             .hardware_params
             .devices
@@ -3197,6 +3256,9 @@ impl Core {
         active: bool,
     ) -> CoreReply {
         let device_id = self.resolve_hardware_device(device_id.as_deref())?;
+        if stream_index.is_none() && active {
+            self.seed_hardware_params_from_state();
+        }
         if let Some(stream_index) = stream_index {
             let index = self.resolve_hardware_stream(&device_id, Some(stream_index))?;
             let device = self
@@ -4392,22 +4454,40 @@ mod tests {
         let saved = State {
             version: crate::state::CURRENT_VERSION,
             hardware: HardwareState {
-                devices: BTreeMap::from([(
-                    "radio".to_string(),
-                    DeviceState {
-                        active: false,
-                        rx_streams: vec![RxStreamState {
-                            active: true,
-                            sample_rate: Some(1_500_000.0),
-                            frequency: Some(95_000_000.0),
-                            bandwidth: Some(1_000_000.0),
-                            gains: BTreeMap::new(),
-                            sample_format: Some(IqSampleFormat::F32),
-                            full_scale: None,
-                            dc_block: false,
-                        }],
-                    },
-                )]),
+                devices: BTreeMap::from([
+                    (
+                        "radio".to_string(),
+                        DeviceState {
+                            active: false,
+                            rx_streams: vec![RxStreamState {
+                                active: true,
+                                sample_rate: Some(1_500_000.0),
+                                frequency: Some(95_000_000.0),
+                                bandwidth: Some(1_000_000.0),
+                                gains: BTreeMap::new(),
+                                sample_format: Some(IqSampleFormat::F32),
+                                full_scale: None,
+                                dc_block: false,
+                            }],
+                        },
+                    ),
+                    (
+                        "disconnected-radio".to_string(),
+                        DeviceState {
+                            active: false,
+                            rx_streams: vec![RxStreamState {
+                                active: true,
+                                sample_rate: Some(2_000_000.0),
+                                frequency: Some(100_000_000.0),
+                                bandwidth: None,
+                                gains: BTreeMap::new(),
+                                sample_format: None,
+                                full_scale: None,
+                                dc_block: false,
+                            }],
+                        },
+                    ),
+                ]),
             },
             viewport: Default::default(),
             preferences: None,
@@ -4415,6 +4495,8 @@ mod tests {
         store.save(&saved).unwrap();
 
         let mut core = Core::new(AppMode::Headless, None, None, None, Some(store));
+        // The source reports only the connected radio.
+        core.hardware_params.devices.remove("disconnected-radio");
         // Hardware clears stream parameters while a device is inactive.
         let device = core.hardware_params.devices.get_mut("radio").unwrap();
         device.rx_streams.clear();
@@ -4425,6 +4507,32 @@ mod tests {
         assert_eq!(device.rx_streams[0].frequency, Some(95_000_000.0));
         assert_eq!(device.rx_streams[0].sample_rate, Some(1_500_000.0));
         assert!(device.rx_streams[0].active);
+        assert!(
+            !core
+                .hardware_params
+                .devices
+                .contains_key("disconnected-radio"),
+            "saved settings for an absent radio must not add it to the device list"
+        );
+
+        // Activating a device whose streams were cleared restores the saved
+        // stream settings for the next source update.
+        core.hardware_params
+            .devices
+            .get_mut("radio")
+            .unwrap()
+            .rx_streams
+            .clear();
+        core.execute(CoreCommand::HardwareSetActive {
+            device_id: Some("radio".to_string()),
+            stream_index: None,
+            active: true,
+        })
+        .unwrap();
+        let device = &core.hardware_params.devices["radio"];
+        assert!(device.active);
+        assert_eq!(device.rx_streams.len(), 1);
+        assert_eq!(device.rx_streams[0].frequency, Some(95_000_000.0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
