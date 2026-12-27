@@ -1,22 +1,23 @@
 //! Background capture, coordination, and signal-processing engines.
 //!
 //! Centralized state behind [`SharedState`] is the single authority. Capture
-//! owns only the hardware source, consolidates samples into approximately
-//! `processing_batch_target_ms` chunks (nearest power of two), and sends work
-//! to the coordinator without taking the document lock. The coordinator
-//! uploads and DC-blocks captured chunks, mutates the document through short
-//! state locks, runs the simple blocking receive meter, advances the playhead,
-//! and expires continuous-mode data on a timer. Processor and spectrogram
-//! engines wait on their own condition variables, lock state to compare the
-//! document with completed work and copy one work item's inputs, execute
-//! outside the lock, then re-lock to validate before publishing.
+//! owns the hardware source, forwards raw chunks to the receive meter when
+//! enabled, consolidates samples into approximately `processing_batch_target_ms`
+//! chunks (nearest power of two), and sends work to the coordinator without
+//! taking the document lock. The coordinator uploads and DC-blocks captured
+//! chunks, mutates the document through short state locks, advances the
+//! playhead, and expires continuous-mode data on a timer. Processor,
+//! spectrogram, and meter threads wait on their own condition variables or
+//! short queues; the meter polls its GPU readbacks asynchronously and applies
+//! the peak filter continuously. The engine threads execute outside the lock,
+//! then re-lock to validate before publishing.
 
 use std::{
     any::Any,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -45,10 +46,20 @@ use crate::{
 const ACTIVE_CAPTURE_POLL: Duration = Duration::from_millis(5);
 /// Poll cadence while no receive stream is active.
 const IDLE_CAPTURE_POLL: Duration = Duration::from_millis(20);
-/// Housekeeping wake-up for playhead advancement, expiry, and meter polling.
+/// Housekeeping wake-up for playhead advancement and expiry.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum incoming commands coalesced into one coordinator pass.
 const MAX_WORK_BATCH: usize = 256;
+/// Number of pending raw meter batches kept before the oldest is dropped.
+const METER_QUEUE_CAPACITY: usize = 4;
+/// Maximum meter readbacks in flight before the meter thread stops taking new
+/// batches; the short queue keeps only the newest samples meanwhile.
+const METER_MAX_PENDING_READBACKS: usize = 4;
+/// Meter poll cadence while readbacks are pending or readings are decaying.
+const METER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Meter queue wait when there is nothing to poll, so an idle meter does not
+/// touch the GPU.
+const METER_IDLE_WAIT: Duration = Duration::from_millis(100);
 
 type StreamSignature = Vec<(StreamId, u64, u64, usize, bool)>;
 
@@ -293,6 +304,190 @@ impl StreamConsolidator {
 }
 
 // ---------------------------------------------------------------------------
+// Receive meter
+// ---------------------------------------------------------------------------
+
+struct MeterBatch {
+    chunks: Vec<ReceiveStreamChunk>,
+    configs: HashMap<StreamId, DcBlockStreamConfig>,
+    active_streams: BTreeSet<StreamId>,
+}
+
+enum MeterWait {
+    Batch(MeterBatch),
+    Timeout,
+    Closed,
+}
+
+pub(crate) struct MeterQueue {
+    inner: Mutex<MeterQueueInner>,
+    available: Condvar,
+}
+
+struct MeterQueueInner {
+    batches: VecDeque<MeterBatch>,
+    closed: bool,
+}
+
+impl MeterQueue {
+    fn new() -> Self {
+        MeterQueue {
+            inner: Mutex::new(MeterQueueInner {
+                batches: VecDeque::new(),
+                closed: false,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    /// Offer a batch to the meter. When the short queue is full, the oldest
+    /// pending batch is dropped so the meter works on fresh samples instead of
+    /// replaying stale ones.
+    fn push(&self, batch: MeterBatch) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner.closed {
+            return;
+        }
+        while inner.batches.len() >= METER_QUEUE_CAPACITY {
+            inner.batches.pop_front();
+        }
+        inner.batches.push_back(batch);
+        self.available.notify_one();
+    }
+
+    /// Take the newest pending batch and discard older queued ones, or wait up
+    /// to `timeout` for one to arrive.
+    fn take(&self, timeout: Duration) -> MeterWait {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            if inner.closed {
+                return MeterWait::Closed;
+            }
+            if !inner.batches.is_empty() {
+                let newest = inner.batches.pop_back();
+                inner.batches.clear();
+                return match newest {
+                    Some(batch) => MeterWait::Batch(batch),
+                    None => MeterWait::Timeout,
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return MeterWait::Timeout;
+            }
+            let (guard, _) = match self.available.wait_timeout(inner, deadline - now) {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner = guard;
+        }
+    }
+
+    fn close(&self) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.closed = true;
+        self.available.notify_all();
+    }
+}
+
+fn meter_thread_loop(
+    device: Device,
+    queue: Queue,
+    meter_queue: Arc<MeterQueue>,
+    shared: Arc<SharedState>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut meter: Option<ReceiveMeter> = None;
+    let mut dc_block = ReceiveDcBlocker::new();
+    let mut last_poll = Instant::now();
+    let mut active_streams = BTreeSet::new();
+    let mut has_readings = false;
+    while !stop.load(Ordering::Relaxed) {
+        let pending = meter.as_ref().map_or(0, ReceiveMeter::pending_readbacks);
+        if meter.is_none() || pending < METER_MAX_PENDING_READBACKS {
+            let wait = if meter.is_some() && (pending > 0 || has_readings) {
+                METER_POLL_INTERVAL
+            } else {
+                METER_IDLE_WAIT
+            };
+            match meter_queue.take(wait) {
+                MeterWait::Batch(batch) => {
+                    active_streams = batch.active_streams;
+                    if !batch.chunks.is_empty() {
+                        if meter.is_none() {
+                            match ReceiveMeter::new(&device, &queue) {
+                                Ok(created) => meter = Some(created),
+                                Err(error) => {
+                                    log::warn!("receive meter disabled: {error}");
+                                    return;
+                                }
+                            }
+                        }
+                        let mut uploaded: Vec<GpuReceiveChunk> = batch
+                            .chunks
+                            .iter()
+                            .map(|chunk| {
+                                GpuReceiveChunk::upload(
+                                    &device,
+                                    &queue,
+                                    chunk.stream_id,
+                                    chunk.time,
+                                    &chunk.chunk,
+                                )
+                            })
+                            .collect();
+                        dc_block.process(&device, &queue, &mut uploaded, &batch.configs);
+                        if let Some(meter) = &mut meter {
+                            meter.push_chunks(&uploaded);
+                        }
+                    }
+                }
+                MeterWait::Timeout => {}
+                MeterWait::Closed => break,
+            }
+        } else {
+            // Keep polling readbacks while the queue drops stale batches.
+            thread::sleep(METER_POLL_INTERVAL);
+        }
+        let Some(meter) = &mut meter else {
+            continue;
+        };
+        if meter.pending_readbacks() == 0 && !has_readings {
+            continue;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(last_poll).as_secs_f64();
+        last_poll = now;
+        meter.poll(dt);
+        meter.retain_streams(&active_streams);
+        let snapshot = meter.snapshot_readings();
+        has_readings = !snapshot.is_empty();
+        let changed = {
+            let mut state = shared.lock();
+            if state.meter_readings != snapshot {
+                state.meter_readings = snapshot;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            shared.notify_ui();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Capture thread
 // ---------------------------------------------------------------------------
 
@@ -329,6 +524,8 @@ impl CaptureHandle {
         status: Arc<Mutex<HardwareStatus>>,
         error_slot: Arc<Mutex<Option<AnalysisError>>>,
         batch_target_ms: Arc<AtomicU64>,
+        meter_enabled: Arc<AtomicBool>,
+        meter_queue: Arc<MeterQueue>,
     ) -> Result<Self, AnalysisError> {
         let (sender, receiver) = mpsc::channel();
         let panic_message = Arc::new(Mutex::new(None));
@@ -357,6 +554,8 @@ impl CaptureHandle {
                         status,
                         ready_sender,
                         batch_target_ms,
+                        meter_enabled,
+                        meter_queue,
                     );
                 })) {
                     let message = panic_payload_message(payload);
@@ -449,6 +648,8 @@ fn capture_thread_loop(
     status: Arc<Mutex<HardwareStatus>>,
     ready_sender: Sender<()>,
     batch_target_ms: Arc<AtomicU64>,
+    meter_enabled: Arc<AtomicBool>,
+    meter_queue: Arc<MeterQueue>,
 ) {
     let mut ready_sender = Some(ready_sender);
     let mut next_poll = Instant::now();
@@ -602,10 +803,22 @@ fn capture_thread_loop(
 
         let mut emitted = Vec::new();
         if demand {
+            let meter_on = meter_enabled.load(Ordering::Relaxed);
+            let mut meter_chunks = Vec::new();
             for raw_chunk in result.chunks {
+                if meter_on && !raw_chunk.chunk.is_empty() {
+                    meter_chunks.push(raw_chunk.clone());
+                }
                 if let Some(consolidator) = consolidators.get_mut(&raw_chunk.stream_id) {
                     consolidator.push(raw_chunk, &mut emitted);
                 }
+            }
+            if meter_on && (!meter_chunks.is_empty() || streams_changed) {
+                meter_queue.push(MeterBatch {
+                    chunks: meter_chunks,
+                    configs: configs.clone(),
+                    active_streams: active_ids,
+                });
             }
         }
         let active_streams_consolidated: Vec<_> = result
@@ -707,11 +920,7 @@ struct Coordinator {
     queue: Queue,
     shared: Arc<SharedState>,
     dc_block: ReceiveDcBlocker,
-    meter: Option<ReceiveMeter>,
-    meter_failed: bool,
     active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
-    active_stream_ids: BTreeSet<StreamId>,
-    last_tick: Instant,
 }
 
 impl Coordinator {
@@ -732,11 +941,7 @@ impl Coordinator {
                             RuntimeCommand::Wake => {}
                             RuntimeCommand::Reset { reply } => {
                                 self.active_streams.clear();
-                                self.active_stream_ids.clear();
                                 self.dc_block = ReceiveDcBlocker::new();
-                                if let Some(meter) = &mut self.meter {
-                                    meter.retain_streams(&BTreeSet::new());
-                                }
                                 let _ = reply.send(());
                             }
                             RuntimeCommand::StopRecording {
@@ -813,67 +1018,15 @@ impl Coordinator {
             self.shared.notify_spectrogram();
             self.shared.notify_ui();
         }
-        self.poll_meter(dt);
-    }
-
-    fn ensure_meter(&mut self) -> bool {
-        if self.meter.is_some() {
-            return true;
-        }
-        if self.meter_failed {
-            return false;
-        }
-        match ReceiveMeter::new(&self.device, &self.queue) {
-            Ok(meter) => {
-                self.meter = Some(meter);
-                true
-            }
-            Err(error) => {
-                log::warn!("receive meter disabled: {error}");
-                self.meter_failed = true;
-                false
-            }
-        }
-    }
-
-    fn poll_meter(&mut self, dt: f64) {
-        let enabled = self.shared.lock().meter_enabled;
-        if !enabled {
-            return;
-        }
-        if !self.ensure_meter() {
-            return;
-        }
-        let Some(meter) = &mut self.meter else {
-            return;
-        };
-        meter.poll(dt);
-        meter.retain_streams(&self.active_stream_ids);
-        let readings = meter.snapshot_readings();
-        let mut state = self.shared.lock();
-        if state.meter_readings != readings {
-            state.meter_readings = readings;
-            drop(state);
-            self.shared.notify_ui();
-        }
     }
 
     fn handle_captured(&mut self, work: CapturedWork) {
         self.active_streams = work.active_streams;
-        self.active_stream_ids = self
-            .active_streams
-            .iter()
-            .map(|(stream_id, _)| *stream_id)
-            .collect();
-        if let Some(meter) = &mut self.meter {
-            meter.retain_streams(&self.active_stream_ids);
+        if work.chunks.is_empty() {
+            return;
         }
-
-        let (recording_id, meter_enabled) = {
-            let state = self.shared.lock();
-            (state.active_recording_id(), state.meter_enabled)
-        };
-        if work.chunks.is_empty() || (recording_id.is_none() && !meter_enabled) {
+        let recording_id = self.shared.lock().active_recording_id();
+        if recording_id.is_none() {
             return;
         }
 
@@ -896,27 +1049,6 @@ impl Coordinator {
             &mut uploaded,
             &work.dc_block_configs,
         );
-
-        if meter_enabled
-            && self.ensure_meter()
-            && let Some(meter) = &mut self.meter
-        {
-            meter.push_chunks(&uploaded);
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-            let now = Instant::now();
-            let dt = now.duration_since(self.last_tick).as_secs_f64();
-            self.last_tick = now;
-            meter.poll(dt);
-            meter.retain_streams(&self.active_stream_ids);
-            let readings = meter.snapshot_readings();
-            {
-                let mut state = self.shared.lock();
-                if state.meter_readings != readings {
-                    state.meter_readings = readings;
-                }
-            }
-            self.shared.notify_ui();
-        }
 
         let Some(recording_id) = recording_id else {
             return;
@@ -1084,6 +1216,42 @@ pub(crate) fn spawn_runtime(
             });
         }
     };
+    let meter_queue = Arc::new(MeterQueue::new());
+    let meter_stop = Arc::new(AtomicBool::new(false));
+    let meter_device = device.clone();
+    let meter_gpu_queue = queue.clone();
+    let meter_queue_thread = Arc::clone(&meter_queue);
+    let meter_stop_thread = Arc::clone(&meter_stop);
+    let meter_shared = Arc::clone(&shared);
+    let meter_handle = match thread::Builder::new()
+        .name("sdr-meter".to_string())
+        .spawn(move || {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                meter_thread_loop(
+                    meter_device,
+                    meter_gpu_queue,
+                    meter_queue_thread,
+                    meter_shared,
+                    meter_stop_thread,
+                );
+            })) {
+                log::error!(
+                    "receive meter thread panicked: {}",
+                    panic_payload_message(payload)
+                );
+            }
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            engine_stop.store(true, Ordering::SeqCst);
+            shared.notify_all();
+            let _ = processor_handle.join();
+            let _ = spectrogram_handle.join();
+            return Err(AnalysisError::Unavailable {
+                message: format!("could not start receive meter thread: {error}"),
+            });
+        }
+    };
     let panic_message = Arc::new(Mutex::new(None));
     let panic_slot = Arc::clone(&panic_message);
     let error_slot_thread = Arc::clone(&error_slot);
@@ -1099,11 +1267,7 @@ pub(crate) fn spawn_runtime(
                     queue: coordinator_queue,
                     shared: coordinator_shared,
                     dc_block: ReceiveDcBlocker::new(),
-                    meter: None,
-                    meter_failed: false,
                     active_streams: Vec::new(),
-                    active_stream_ids: BTreeSet::new(),
-                    last_tick: Instant::now(),
                 };
                 coordinator.run(command_receiver);
             })) {
@@ -1121,9 +1285,12 @@ pub(crate) fn spawn_runtime(
         Ok(handle) => handle,
         Err(error) => {
             engine_stop.store(true, Ordering::SeqCst);
+            meter_stop.store(true, Ordering::SeqCst);
+            meter_queue.close();
             shared.notify_all();
             let _ = processor_handle.join();
             let _ = spectrogram_handle.join();
+            let _ = meter_handle.join();
             return Err(AnalysisError::Unavailable {
                 message: format!("could not start signal-processing thread: {error}"),
             });
@@ -1134,6 +1301,9 @@ pub(crate) fn spawn_runtime(
         handle: Some(handle),
         engine_stop,
         engine_handles: vec![processor_handle, spectrogram_handle],
+        meter_queue,
+        meter_stop,
+        meter_handle: Some(meter_handle),
         shared,
         panic_message,
     })
@@ -1144,6 +1314,9 @@ pub(crate) struct RuntimeThread {
     handle: Option<JoinHandle<()>>,
     engine_stop: Arc<AtomicBool>,
     engine_handles: Vec<JoinHandle<()>>,
+    meter_queue: Arc<MeterQueue>,
+    meter_stop: Arc<AtomicBool>,
+    meter_handle: Option<JoinHandle<()>>,
     shared: Arc<SharedState>,
     panic_message: Arc<Mutex<Option<String>>>,
 }
@@ -1157,9 +1330,16 @@ impl RuntimeThread {
             handle: None,
             engine_stop: Arc::new(AtomicBool::new(true)),
             engine_handles: Vec::new(),
+            meter_queue: Arc::new(MeterQueue::new()),
+            meter_stop: Arc::new(AtomicBool::new(true)),
+            meter_handle: None,
             shared,
             panic_message: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn meter_queue(&self) -> Arc<MeterQueue> {
+        Arc::clone(&self.meter_queue)
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -1170,6 +1350,11 @@ impl RuntimeThread {
         self.engine_stop.store(true, Ordering::SeqCst);
         self.shared.notify_all();
         for handle in self.engine_handles.drain(..) {
+            let _ = handle.join();
+        }
+        self.meter_stop.store(true, Ordering::SeqCst);
+        self.meter_queue.close();
+        if let Some(handle) = self.meter_handle.take() {
             let _ = handle.join();
         }
     }

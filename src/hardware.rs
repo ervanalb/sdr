@@ -80,7 +80,7 @@ pub struct HardwareResult {
     pub chunks: Vec<ReceiveStreamChunk>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ReceiveStreamChunk {
     pub stream_id: StreamId,
     pub time: DateTime<Utc>,

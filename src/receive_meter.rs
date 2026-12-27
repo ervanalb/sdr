@@ -110,6 +110,7 @@ struct StreamMeter {
     free_stagings: Vec<wgpu::Buffer>,
     pending: Vec<PendingReadback>,
     filter: PeakFilter,
+    target_db: f32,
     reading: MeterReading,
     has_reading: bool,
     idle_seconds: f64,
@@ -131,6 +132,7 @@ impl StreamMeter {
             free_stagings: Vec::new(),
             pending: Vec::new(),
             filter: PeakFilter::new(METER_FILTER_TIME_CONSTANT_SECONDS),
+            target_db: METER_DB_FLOOR,
             reading: MeterReading::default(),
             has_reading: false,
             idle_seconds: 0.0,
@@ -404,12 +406,17 @@ impl ReceiveMeter {
             if let Some(value) = latest {
                 stream.idle_seconds = 0.0;
                 stream.has_reading = true;
-                stream.filter.update(value.max(METER_DB_FLOOR), dt);
+                stream.target_db = value.max(METER_DB_FLOOR);
             } else if stream.has_reading && stream.idle_seconds > METER_IDLE_DECAY_DELAY_SECONDS {
-                stream.filter.update(METER_DB_FLOOR, dt);
-            } else {
+                stream.target_db = METER_DB_FLOOR;
+            }
+            if !stream.has_reading {
                 continue;
             }
+            // Applies the leaky release continuously between readbacks, so
+            // the displayed value advances every poll rather than in steps
+            // tied to the capture batch cadence.
+            stream.filter.update(stream.target_db, dt);
             stream.reading.peak_db = stream.filter.state;
         }
     }
@@ -432,6 +439,14 @@ impl ReceiveMeter {
             })
             .collect();
         self.cs16.retain(|bits, _| live_cs16.contains(bits));
+    }
+
+    /// Number of readbacks currently in flight across all streams.
+    pub(crate) fn pending_readbacks(&self) -> usize {
+        self.streams
+            .values()
+            .map(|stream| stream.pending.len())
+            .sum()
     }
 
     /// Snapshot every stream that has a completed reading.
@@ -515,9 +530,12 @@ mod tests {
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        meter.poll(0.15);
+        meter.poll(0.04);
+        let first = meter.reading(7).unwrap().peak_db;
+        meter.poll(0.04);
         let smoothed = meter.reading(7).unwrap();
         let target = 10.0 * 0.0025f32.log10();
+        assert!(first > smoothed.peak_db);
         assert!(smoothed.peak_db < expected - 1.0);
         assert!(smoothed.peak_db > target + 1.0);
 
