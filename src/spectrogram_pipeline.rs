@@ -17,7 +17,11 @@
 //! Variable batches mean the number of whole display rows per batch varies;
 //! the partial row's spectra live in a small GPU carry buffer between batches.
 
-use crate::{RowQuantiles, Spectrogram, SpectrogramPipelines, SpectrumAverager, TypedBufferSlice};
+use crate::stages::spectrogram_levels::INITIAL_LEVELS;
+use crate::{
+    RowQuantiles, Spectrogram, SpectrogramLevels, SpectrogramLevelsPipelines, SpectrogramPipelines,
+    SpectrumAverager, TypedBufferSlice,
+};
 use crate::{
     batch::IqFormat,
     document::ClipDescriptor,
@@ -27,7 +31,6 @@ use crate::{
         F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT, TILE_POWER_BYTES,
         steady_bytes_per_second, tile_bytes,
     },
-    spectrogram_levels::{SpectrogramLevels, SpectrogramLevelsPipeline},
 };
 #[cfg(test)]
 use std::cell::Cell;
@@ -147,7 +150,7 @@ impl ClipGraphics {
 pub(crate) struct PipelineCache {
     averagers: RefCell<HashMap<usize, SpectrumAverager>>,
     quantiles: RefCell<Option<RowQuantiles>>,
-    levels: RefCell<HashMap<(u32, u32, u32), Arc<SpectrogramLevelsPipeline>>>,
+    levels: RefCell<HashMap<(u32, u32, u32), Arc<SpectrogramLevelsPipelines>>>,
     spectrograms_i8: RefCell<HashMap<usize, Arc<SpectrogramPipelines<i8>>>>,
     spectrograms_f32: RefCell<HashMap<usize, Arc<SpectrogramPipelines<f32>>>>,
     spectrograms_i16: RefCell<HashMap<(usize, u32), Arc<SpectrogramPipelines<i16>>>>,
@@ -199,7 +202,7 @@ impl PipelineCache {
         alpha: f32,
         db_floor: f32,
         db_ceiling: f32,
-    ) -> Arc<SpectrogramLevelsPipeline> {
+    ) -> Arc<SpectrogramLevelsPipelines> {
         let key = (alpha.to_bits(), db_floor.to_bits(), db_ceiling.to_bits());
         let mut levels = self.levels.borrow_mut();
         if let Some(pipeline) = levels.get(&key) {
@@ -207,9 +210,10 @@ impl PipelineCache {
         }
         #[cfg(test)]
         self.built.set(self.built.get() + 1);
-        let pipeline = Arc::new(SpectrogramLevelsPipeline::new(
-            device, alpha, db_floor, db_ceiling,
-        ));
+        let pipeline = Arc::new(
+            SpectrogramLevelsPipelines::new(device, alpha, db_floor, db_ceiling)
+                .expect("Could not create spectrogram levels pipelines"),
+        );
         levels.insert(key, Arc::clone(&pipeline));
         pipeline
     }
@@ -402,6 +406,7 @@ pub(crate) struct SpectrogramPipeline {
     averager: SpectrumAverager,
     quantiles: RowQuantiles,
     levels: SpectrogramLevels,
+    levels_buffer: Buffer,
     carry_rows: u32,
     segments: VecDeque<Segment>,
     next_row: u64,
@@ -441,7 +446,7 @@ impl SpectrogramPipeline {
 
         let averager = pipelines.averager(device, frames_per_row);
         let quantiles = pipelines.quantiles(device);
-        let levels = SpectrogramLevels::with_pipeline(
+        let levels = SpectrogramLevels::with_pipelines(
             device,
             &pipelines.levels(
                 device,
@@ -449,7 +454,20 @@ impl SpectrogramPipeline {
                 ADAPTIVE_DB_FLOOR,
                 ADAPTIVE_DB_CEILING,
             ),
-        );
+        )
+        .expect("Could not create spectrogram levels stage");
+        let levels_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Waterfall Levels Buffer"),
+            size: crate::spectrogram_config::LEVEL_BUFFER_BYTES,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        levels_buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("levels buffer map")
+            .copy_from_slice(bytemuck::cast_slice(&INITIAL_LEVELS));
+        levels_buffer.unmap();
 
         let mut pipeline = SpectrogramPipeline {
             device: device.clone(),
@@ -502,6 +520,7 @@ impl SpectrogramPipeline {
             averager,
             quantiles,
             levels,
+            levels_buffer,
             carry_rows: 0,
             segments: VecDeque::new(),
             next_row,
@@ -705,7 +724,7 @@ impl SpectrogramPipeline {
             fft_size: self.fft_size,
             row_period: self.row_period,
             segments: self.segments.clone(),
-            levels_buffer: self.levels.buffer().clone(),
+            levels_buffer: self.levels_buffer.clone(),
             memory: ClipMemory {
                 tile_bytes: tile_bytes_total,
                 processor_internal_bytes: self.internal_processor_bytes(),
@@ -900,12 +919,22 @@ impl SpectrogramPipeline {
                 };
                 self.next_row = first_row + local_row as u64 + 1;
             }
-            self.levels.encode(
+            if let Err(error) = self.levels.encode(
                 &self.device,
-                &self.quantiles_output,
-                groups as u32,
+                TypedBufferSlice::new(
+                    self.quantiles_output
+                        .slice(0..groups as u64 * QUANTILE_VALUES_PER_GROUP * F32_BYTES),
+                    [groups as u64, 2, 1],
+                )
+                .unwrap(),
+                TypedBufferSlice::new(self.levels_buffer.slice(..), [4, 1, 1]).unwrap(),
                 &mut encoder,
-            );
+            ) {
+                let message = format!("waterfall level smoothing failed: {error}");
+                log::error!("{message}");
+                self.error.get_or_insert(message);
+                return None;
+            }
         }
 
         if new_carry_rows > 0 {

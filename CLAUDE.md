@@ -309,7 +309,7 @@ all canvas, overlay, and tile geometry is in figure-local pixels.
   accounting sees one tile set.
 - Live clip pipeline (`src/spectrogram_pipeline.rs`, driven by
   `SpectrogramEngine` in `src/clip_pipeline.rs`): `Spectrogram` (from `src/stages`) →
-  `SpectrumAverager` → `RowQuantiles` → app-specific `SpectrogramLevels`, then
+  `SpectrumAverager` → `RowQuantiles` → `SpectrogramLevels`, then
   averaged rows are copied into per-clip tile segment buffers. Tiles hold 256
   rows and must fit `max_storage_buffer_binding_size`; a new tile's first row
   duplicates the previous tile's last row so segments stay continuous.
@@ -446,8 +446,10 @@ kernels. The stage set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
 `RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`,
 `AmDemodulator`, `RealGain`, `ComplexPower`, `CrossCorrelator`,
 `PeakDetector`, `Slicer`, `ByteCopy`, `IqConvert`, `SpectrumRegionEdit`,
-`DcBlocker`, and the FFT-free
-`RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
+`DcBlocker`, `SpectrogramLevels`, and the FFT-free
+`RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`. `DcBlocker`
+and `SpectrogramLevels` share the EMA segment-scan WGSL helpers and geometry
+in `src/stages/ema.rs`.
 
 Every stage has two companions: a correctness test in
 `tests/stages/<stage>.rs` that compares the GPU output against a CPU

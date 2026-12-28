@@ -61,7 +61,7 @@ use crate::slice::TypedBufferSlice;
 use super::shared::{self, F32_BYTES, WORKGROUP_SIZE};
 
 /// Histogram bins, equal to the workgroup size so each invocation owns a bin.
-const BINS: u32 = WORKGROUP_SIZE;
+pub(crate) const BINS: u32 = WORKGROUP_SIZE;
 
 /// A per-row adaptive low/high dB level estimator.
 ///

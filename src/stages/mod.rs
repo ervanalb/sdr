@@ -5,7 +5,8 @@
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
 //! [`RowQuantiles`], [`IqPowerPeak`], [`FmDemodulator`], [`AmDemodulator`],
 //! [`RealGain`], [`ComplexPower`], [`CrossCorrelator`], [`PeakDetector`], [`Slicer`],
-//! [`ByteCopy`], [`IqConvert`], [`SpectrumRegionEdit`], and [`DcBlocker`].
+//! [`ByteCopy`], [`IqConvert`], [`SpectrumRegionEdit`], [`DcBlocker`], and
+//! [`SpectrogramLevels`].
 //! They share FFT stage rendering, input readers, buffer validation, and other
 //! low-level plumbing through the private helpers in this module.
 //!
@@ -28,6 +29,7 @@
 //! | [`RowPowerSum`]          | complex `f32` block            | one real power per row            |
 //! | [`SpectrumAverager`]     | real `f32` rows                | group-averaged real `f32` rows    |
 //! | [`RowQuantiles`]         | real `f32` power rows          | low/high dB levels per row        |
+//! | [`SpectrogramLevels`]    | `[low, high]` dB quantile rows | smoothed display min/max dB pair  |
 //! | [`IqPowerPeak`]          | complex `i8`, `i16`, or `f32`  | k-th largest dB power per row     |
 //! | [`FmDemodulator`]        | complex `f32` baseband         | real frequency deviation          |
 //! | [`AmDemodulator`]        | complex `f32` baseband         | real magnitude                    |
@@ -104,6 +106,7 @@ pub mod byte_copy;
 pub mod complex_power;
 pub mod cross_correlation;
 pub mod dc_block;
+mod ema;
 pub mod fm;
 pub mod gain;
 pub mod iq_convert;
@@ -119,6 +122,7 @@ pub mod row_quantiles;
 mod shared;
 pub mod slicer;
 pub mod spectrogram;
+pub mod spectrogram_levels;
 pub mod spectrum_average;
 pub mod spectrum_edit;
 pub mod stft;
@@ -142,6 +146,7 @@ pub use row_power::RowPowerSum;
 pub use row_quantiles::RowQuantiles;
 pub use slicer::Slicer;
 pub use spectrogram::{Spectrogram, SpectrogramPipelines};
+pub use spectrogram_levels::{SpectrogramLevels, SpectrogramLevelsPipelines};
 pub use spectrum_average::SpectrumAverager;
 pub use spectrum_edit::{SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit};
 pub use stft::Stft;

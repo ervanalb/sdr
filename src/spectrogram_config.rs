@@ -29,8 +29,8 @@ pub const COMPLEX_F32_BYTES: u64 = 8;
 /// Min and max values written per averaged row by the quantile reduction.
 pub const QUANTILE_VALUES_PER_GROUP: u64 = 2;
 /// Bytes in the GPU-resident adaptive level buffer: `f32` state and rendered
-/// min/max values. See [`crate::spectrogram_levels`].
-pub const LEVEL_BUFFER_BYTES: u64 = 4 * F32_BYTES;
+/// min/max values. See [`crate::stages::spectrogram_levels`].
+pub const LEVEL_BUFFER_BYTES: u64 = crate::stages::spectrogram_levels::LEVEL_BUFFER_BYTES;
 
 /// Lowest dB value in the adaptive display-level histogram.
 pub const ADAPTIVE_DB_FLOOR: f32 = -140.0;

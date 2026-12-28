@@ -111,12 +111,8 @@ use num_complex::Complex;
 use crate::error::{Error, Result};
 use crate::slice::{TypedBufferSlice, TypedElement};
 
+use super::ema;
 use super::shared;
-
-/// Largest number of scan segments per `encode` call.
-const MAX_SEGMENTS: u64 = 4096;
-/// Workgroup size for the segment transform and apply dispatches.
-const SCAN_WORKGROUP_SIZE: u32 = 64;
 
 /// A complex receive DC blocking stage.
 ///
@@ -197,6 +193,8 @@ impl DcKind {
             .replace("@OUTPUT_TYPE@", output_type)
             .replace("@ALPHA@", &format!("{alpha:?}"))
             .replace("@INV_TIME_CONSTANT@", &format!("{inv_time_constant:.9e}"))
+            .replace("@WORKGROUP_SIZE@", &ema::SCAN_WORKGROUP_SIZE.to_string())
+            .replace("@EMA_WGSL@", ema::EMA_WGSL)
             .replace("@FORMAT_CONSTANTS@", &format_constants)
             .replace(
                 "@FORMAT_FUNCTIONS@",
@@ -387,7 +385,7 @@ impl<T> DcBlocker<T> {
         self.bind.check("input", &input, bind_bytes)?;
         self.bind.check("output", &output, bind_bytes)?;
 
-        let (segment_samples, segment_count) = scan_geometry(elements);
+        let (segment_samples, segment_count) = ema::scan_geometry(elements, 2);
         let scratch_bytes =
             u64::from(segment_count)
                 .checked_mul(16)
@@ -441,7 +439,7 @@ impl<T> DcBlocker<T> {
             ],
         );
 
-        let workgroups = segment_count.div_ceil(SCAN_WORKGROUP_SIZE).max(1);
+        let workgroups = segment_count.div_ceil(ema::SCAN_WORKGROUP_SIZE).max(1);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dc blocker segment transforms"),
@@ -526,20 +524,6 @@ fn time_constant_alpha(time_constant_samples: f32) -> f32 {
     (1.0 - (-1.0 / f64::from(time_constant_samples)).exp()) as f32
 }
 
-/// Segment geometry for a non-empty call with `samples` complex samples.
-///
-/// Segment lengths are even so `i8` storage words stay inside one segment;
-/// very small inputs still use at least one segment of two samples.
-fn scan_geometry(samples: u64) -> (u32, u32) {
-    debug_assert!(samples > 0);
-    let mut segment_samples = samples.div_ceil(MAX_SEGMENTS).max(1);
-    if !segment_samples.is_multiple_of(2) {
-        segment_samples += 1;
-    }
-    let segment_count = samples.div_ceil(segment_samples);
-    (segment_samples as u32, segment_count as u32)
-}
-
 fn shader_template() -> &'static str {
     r#"
 @group(0) @binding(0) var<storage, read> input: @INPUT_TYPE@;
@@ -553,29 +537,21 @@ const ALPHA: f32 = @ALPHA@;
 const INV_TIME_CONSTANT: f32 = @INV_TIME_CONSTANT@;
 @FORMAT_CONSTANTS@
 
-fn leaky_update(dc: f32, comp: f32, sample: f32) -> vec2<f32> {
-    let delta = ALPHA * (sample - dc) - comp;
-    let sum = dc + delta;
-    let next_comp = (sum - dc) - delta;
-    return vec2<f32>(sum, next_comp);
-}
+@EMA_WGSL@
 
 fn advance(dc: vec2<f32>, comp: vec2<f32>, sample: vec2<f32>) -> vec4<f32> {
-    let re = leaky_update(dc.x, comp.x, sample.x);
-    let im = leaky_update(dc.y, comp.y, sample.y);
+    let re = ema_update(dc.x, comp.x, sample.x, ALPHA);
+    let im = ema_update(dc.y, comp.y, sample.y, ALPHA);
     return vec4<f32>(re.x, im.x, re.y, im.y);
 }
 
 fn segment_bounds(seg: u32) -> vec2<u32> {
-    let sample_count = params[0];
-    let segment_samples = params[1];
-    let start = seg * segment_samples;
-    return vec2<u32>(start, min(start + segment_samples, sample_count));
+    return ema_segment_bounds(seg, params[0], params[1]);
 }
 
 @FORMAT_FUNCTIONS@
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(@WORKGROUP_SIZE@, 1, 1)
 fn transform_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let segment_count = params[2];
     if (id.x >= segment_count) {
@@ -601,8 +577,8 @@ fn prefix_main() {
         let transform = segments[seg];
         segments[seg] = vec4<f32>(dc.x, dc.y, 0.0, 0.0);
         dc = vec2<f32>(
-            transform.x * dc.x + transform.y,
-            transform.x * dc.y + transform.z,
+            ema_apply(transform.x, transform.y, dc.x),
+            ema_apply(transform.x, transform.z, dc.y),
         );
     }
     state_out[0] = vec4<f32>(dc.x, dc.y, 0.0, 0.0);
@@ -615,7 +591,7 @@ fn prefix_main() {
     );
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(@WORKGROUP_SIZE@, 1, 1)
 fn apply_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let segment_count = params[2];
     if (id.x >= segment_count) {
@@ -827,21 +803,5 @@ mod tests {
         assert_eq!(time_constant_alpha(1.0), (1.0 - (-1.0f64).exp()) as f32);
         let small = time_constant_alpha(1e7);
         assert!(small > 0.0 && small < 1e-6);
-    }
-
-    #[test]
-    fn scan_geometry_covers_samples_with_even_segments() {
-        assert_eq!(scan_geometry(1), (2, 1));
-        assert_eq!(scan_geometry(3), (2, 2));
-        assert_eq!(scan_geometry(200), (2, 100));
-        assert_eq!(scan_geometry(512), (2, 256));
-        assert_eq!(scan_geometry(262_144), (64, 4096));
-        for samples in [1u64, 3, 199, 200, 511, 512, 262_144, 4_194_304] {
-            let (segment_samples, segment_count) = scan_geometry(samples);
-            assert_eq!(segment_samples % 2, 0);
-            assert!(u64::from(segment_count) <= MAX_SEGMENTS);
-            assert!(u64::from(segment_count - 1) * u64::from(segment_samples) < samples);
-            assert!(u64::from(segment_count) * u64::from(segment_samples) >= samples);
-        }
     }
 }

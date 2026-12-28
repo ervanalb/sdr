@@ -21,8 +21,8 @@ use sdr::{
     AmDemodulator, ByteCopy, Complex, ComplexPower, CrossCorrelator, DcBlocker, FmDemodulator,
     IqConvert, IqPowerPeak, Istft, PeakDetector, RealGain, RealIstft, RealResampler, RealStft,
     ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Slicer, Spectrogram,
-    SpectrumAverager, SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit, Stft,
-    TypedBufferSlice, normalized_signal,
+    SpectrogramLevels, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit,
+    Stft, TypedBufferSlice, normalized_signal,
 };
 
 /// Warm-up rounds before timing.
@@ -96,6 +96,7 @@ fn main() {
     run!("RowPowerSum", bench_row_power);
     run!("SpectrumAverager", bench_spectrum_averager);
     run!("RowQuantiles", bench_row_quantiles);
+    run!("SpectrogramLevels", bench_spectrogram_levels);
     run!("IqPowerPeak<f32>", bench_iq_power_peak);
     run!("FmDemodulator", bench_fm_demodulator);
     run!("AmDemodulator", bench_am_demodulator);
@@ -122,6 +123,7 @@ const BENCHMARK_NAMES: &[&str] = &[
     "RowPowerSum",
     "SpectrumAverager",
     "RowQuantiles",
+    "SpectrogramLevels",
     "IqPowerPeak<f32>",
     "FmDemodulator",
     "AmDemodulator",
@@ -649,6 +651,40 @@ fn bench_row_quantiles(device: &wgpu::Device, queue: &wgpu::Queue) {
                     device,
                     TypedBufferSlice::new(input.slice(..), [ROWS, WIDTH, 1]).unwrap(),
                     TypedBufferSlice::new(output.slice(..), [ROWS, 2, 1]).unwrap(),
+                    encoder,
+                )
+                .unwrap();
+        },
+    );
+}
+
+fn bench_spectrogram_levels(device: &wgpu::Device, queue: &wgpu::Queue) {
+    const ROWS: u64 = 4096;
+    let mut stage =
+        SpectrogramLevels::new(device, 0.25, -140.0, 0.0).expect("SpectrogramLevels::new");
+    let raw = real_data(ROWS as usize * 2, 24);
+    let mut data = Vec::with_capacity(ROWS as usize * 2);
+    for pair in raw.as_chunks::<2>().0 {
+        let low = -140.0 + 130.0 * (pair[0] + 1.0) * 0.5;
+        let high = low + 1.0 + 10.0 * (pair[1] + 1.0) * 0.5;
+        data.extend_from_slice(&[low, high.min(0.0)]);
+    }
+    let input = buffer(device, ROWS * 2 * 4);
+    upload(queue, &input, &data);
+    let output = buffer(device, stage.output_size());
+    measure(
+        device,
+        queue,
+        "SpectrogramLevels rows=4096",
+        ROWS,
+        "rows",
+        ROWS * 8 + stage.output_size(),
+        |encoder| {
+            stage
+                .encode(
+                    device,
+                    TypedBufferSlice::new(input.slice(..), [ROWS, 2, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [4, 1, 1]).unwrap(),
                     encoder,
                 )
                 .unwrap();

@@ -25,7 +25,7 @@ use crate::spectrogram_config::{
     ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE, ADAPTIVE_LOW_QUANTILE,
     ADAPTIVE_QUANTILE_BINS, F32_BYTES, MIN_FFT_SIZE, batch_grouping,
 };
-use crate::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB};
+use crate::stages::spectrogram_levels::{DEFAULT_MAX_DB, DEFAULT_MIN_DB};
 use crate::{ByteCopy, Spectrogram, SpectrumAverager, TypedBufferSlice};
 use std::fmt;
 use std::path::{Path, PathBuf};

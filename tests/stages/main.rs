@@ -27,6 +27,7 @@ mod row_power;
 mod row_quantiles;
 mod slicer;
 mod spectrogram;
+mod spectrogram_levels;
 mod spectrum_average;
 mod spectrum_edit;
 mod stft;

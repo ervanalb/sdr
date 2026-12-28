@@ -72,8 +72,6 @@ pub mod receive_meter;
 #[cfg(feature = "app")]
 pub mod spectrogram_config;
 #[cfg(feature = "app")]
-pub mod spectrogram_levels;
-#[cfg(feature = "app")]
 pub mod spectrogram_pipeline;
 #[cfg(feature = "app")]
 pub mod spectrogram_render;
@@ -128,6 +126,7 @@ pub use stages::{
     AmDemodulator, ByteCopy, ComplexPower, CrossCorrelator, DcBlocker, FmDemodulator, IqConvert,
     IqPowerPeak, Istft, PeakDetector, RealGain, RealIstft, RealResampler, RealStft,
     ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Slicer, Spectrogram,
-    SpectrogramPipelines, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind,
-    SpectrumRegionEdit, Stft, normalize_signal_in_place, normalized_signal,
+    SpectrogramLevels, SpectrogramLevelsPipelines, SpectrogramPipelines, SpectrumAverager,
+    SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit, Stft, normalize_signal_in_place,
+    normalized_signal,
 };

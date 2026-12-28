@@ -28,6 +28,7 @@ cargo build --lib --no-default-features
 | `RowPowerSum` | a block of complex `f32` | one real power value per row |
 | `SpectrumAverager` | real `f32` rows | group-averaged real `f32` rows |
 | `RowQuantiles` | real `f32` power rows | low/high dB levels per row |
+| `SpectrogramLevels` | `[low, high]` dB quantile rows | smoothed adaptive display min/max dB pair |
 | `IqPowerPeak<T>` | complex `i8`, `i16`, or `f32` samples | k-th largest dB power per fixed-size row |
 | `FmDemodulator` | complex `f32` baseband | real frequency-deviation samples |
 | `AmDemodulator` | complex `f32` baseband | real magnitude samples |
@@ -50,7 +51,9 @@ express; `SpectrumRegionEdit` streams spectra with consecutive row
 numbering across calls to zero or noise a selected time/frequency region; and
 `DcBlocker<T>` subtracts a leaky-integrator DC estimate from a complex stream
 using a parallel segment scan, adding 1 LSB peak-to-peak uniform dithering for
-integer sample formats.
+integer sample formats; and `SpectrogramLevels` smooths adaptive display-level
+pairs with the same shared EMA segment scan, writing the rendered level buffer
+the waterfall shader reads.
 
 Each stage's module documentation contains an overview, a complete example,
 and its exact buffer contract. Run `cargo doc --open` to read it.
@@ -61,6 +64,9 @@ chunk size once; `Spectrogram::<T>::with_pipelines` then creates independent
 streams (each with its own window, twiddle, and overlap-state buffers) that
 share them. `SpectrumAverager` and `RowQuantiles` are `Clone` for the same
 reason: a configured instance can be reused across streams.
+`SpectrogramLevelsPipelines` shares the EMA segment pipelines across
+independent `SpectrogramLevels` streams with the same coefficient and dB
+bounds.
 
 ## Example: a spectrogram
 
