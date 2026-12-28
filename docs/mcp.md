@@ -77,9 +77,11 @@ synthetic headless source does not read or write the hardware state.
 
 ### Viewport
 
-The viewport is GUI canvas state. `sdr-headless` advertises the same tools but
-`viewport_set` returns `unavailable`, and center/span fields are omitted from
-`viewport_get` because no canvas is drawn.
+The viewport is GUI canvas state. The visible frequency range is saved to
+`state.json` on shutdown and restored at startup (suppressing the startup
+hardware-channel auto-fit); the time range is not persisted. `sdr-headless`
+advertises the same tools but `viewport_set` returns `unavailable`, and
+center/span fields are omitted from `viewport_get` because no canvas is drawn.
 
 | Tool | Arguments | Result |
 |---|---|---|

@@ -2973,6 +2973,8 @@ impl eframe::App for SdrApp {
             let clipboard_has_clips = !core.clipboard.is_empty()
                 || selected_clip_region(core, &document_graphics.selected).is_some();
             let canvas_output = {
+                let startup_frequency_fit_allowed = core.startup_frequency_fit_allowed();
+                let pending_viewport_frequency = core.pending_viewport_frequency();
                 let Core {
                     viewport,
                     document,
@@ -2987,6 +2989,8 @@ impl eframe::App for SdrApp {
                 sdr::ui::canvas::ui(
                     ui,
                     viewport,
+                    pending_viewport_frequency,
+                    startup_frequency_fit_allowed,
                     document,
                     document_graphics,
                     playhead,
@@ -3010,6 +3014,9 @@ impl eframe::App for SdrApp {
                 canvas_output.figure_size.x,
                 canvas_output.figure_size.y,
             );
+            if canvas_output.viewport_changed_by_user {
+                core.clear_pending_viewport_frequency();
+            }
             apply_document_edits(core, canvas_output.document_edits);
             apply_hardware_edits(core, canvas_output.hardware_edits);
             if canvas_output.delete_selected_clips {

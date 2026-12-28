@@ -585,6 +585,8 @@ pub struct Core {
     /// document replacement.
     pub viewport: Viewport,
     viewport_canvas_size: Option<(f32, f32)>,
+    pending_viewport_frequency: Option<(f64, f64)>,
+    viewport_frequency_locked: bool,
     pub preferences: Preferences,
     pub preferences_store: Option<PreferencesStore>,
     pub state: State,
@@ -683,10 +685,12 @@ impl Core {
                 .devices
                 .insert(device_id.clone(), saved.to_params());
         }
-        let mut viewport = Viewport::new();
-        if let Some(scale_x) = state.viewport.scale_x {
-            viewport.scale_x = scale_x;
-        }
+        let viewport = Viewport::new();
+        let pending_viewport_frequency = state.viewport.frequency.as_ref().and_then(|saved| {
+            (saved.center.is_finite() && saved.span.is_finite() && saved.span > 0.0)
+                .then_some((saved.center, saved.span))
+        });
+        let viewport_frequency_locked = pending_viewport_frequency.is_some();
         let batch_target_ms = preferences.effective_processing_batch_target_ms();
         crate::batch::set_processing_batch_target_ms(batch_target_ms);
         let max_storage_buffer_binding_size = match &analysis {
@@ -745,6 +749,8 @@ impl Core {
             playhead: 0.0,
             viewport,
             viewport_canvas_size: None,
+            pending_viewport_frequency,
+            viewport_frequency_locked,
             preferences,
             preferences_store,
             state,
@@ -1556,9 +1562,18 @@ impl Core {
 
     pub fn persist_state(&mut self) {
         self.state.preferences = Some(self.preferences.clone());
-        self.state.viewport.scale_x = (self.viewport.scale_x.is_finite()
-            && self.viewport.scale_x > 0.0)
-            .then_some(self.viewport.scale_x);
+        if let Some((_, height)) = self.viewport_canvas_size
+            && self.viewport.scale_y.is_finite()
+            && self.viewport.scale_y > 0.0
+        {
+            let height = f64::from(height);
+            let center = (self.viewport.translation_y - height / 2.0) / self.viewport.scale_y;
+            let span = height / self.viewport.scale_y;
+            if center.is_finite() && span.is_finite() && span > 0.0 {
+                self.state.viewport.frequency =
+                    Some(crate::state::FrequencyViewport { center, span });
+            }
+        }
         let Some(store) = &self.state_store else {
             return;
         };
@@ -2408,6 +2423,22 @@ impl Core {
         result
     }
 
+    /// Whether the startup hardware-channel auto-fit may adjust frequency.
+    pub fn startup_frequency_fit_allowed(&self) -> bool {
+        !self.viewport_frequency_locked
+    }
+
+    /// Saved frequency viewport still being applied until the user changes it.
+    pub fn pending_viewport_frequency(&self) -> Option<(f64, f64)> {
+        self.pending_viewport_frequency
+    }
+
+    /// Stop reapplying the startup-restored frequency viewport after the user
+    /// has explicitly changed the viewport.
+    pub fn clear_pending_viewport_frequency(&mut self) {
+        self.pending_viewport_frequency = None;
+    }
+
     /// Record the canvas figure size so [`CoreCommand::ViewportSet`] can
     /// express center and span in document units. The GUI calls this after
     /// drawing the canvas each frame.
@@ -2729,6 +2760,10 @@ impl Core {
         let center_time = center_time.unwrap_or(old_center_time);
         self.viewport.translation_x = width / 2.0 - center_time * self.viewport.scale_x;
 
+        if frequency_span.is_some() || center_frequency.is_some() {
+            self.viewport_frequency_locked = true;
+            self.pending_viewport_frequency = None;
+        }
         if let Some(span) = frequency_span {
             self.viewport.scale_y = height / span;
         }
@@ -4343,7 +4378,10 @@ mod tests {
                 )]),
             },
             viewport: crate::state::ViewportState {
-                scale_x: Some(2500.0),
+                frequency: Some(crate::state::FrequencyViewport {
+                    center: 101_500_000.0,
+                    span: 1_000_000.0,
+                }),
             },
             preferences: None,
         };
@@ -4356,7 +4394,12 @@ mod tests {
             None,
             Some(store.clone()),
         );
-        assert_eq!(core.viewport.scale_x, 2500.0);
+        assert_eq!(
+            core.pending_viewport_frequency,
+            Some((101_500_000.0, 1_000_000.0))
+        );
+        assert_eq!(core.viewport.scale_x, Viewport::new().scale_x);
+        assert_eq!(core.viewport.scale_y, Viewport::new().scale_y);
         core.tick();
 
         let state = core.hardware_state_json();

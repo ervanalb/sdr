@@ -1,12 +1,13 @@
 //! Persistent application state for connected hardware, preferences, and the
-//! viewport horizontal scale.
+//! viewport frequency range.
 //!
-//! Hardware settings, preferences, and saved viewport settings live in
+//! Hardware settings, preferences, and the saved frequency viewport live in
 //! `state.json` under the user's config directory
-//! (`dirs::config_dir()/sdr/state.json`), beside `preferences.json`. The file remembers every radio that has been seen and
-//! its per-stream settings, and mirrors the user's preferences so the two are
-//! saved together and restored when the radio is present at startup or
-//! reconnects later. It is never stored in `.sdr` documents.
+//! (`dirs::config_dir()/sdr/state.json`), beside `preferences.json`. The file
+//! remembers every radio that has been seen and its per-stream settings, and
+//! mirrors the user's preferences so the two are saved together and restored
+//! when the radio is present at startup or reconnects later. The time
+//! viewport is not persisted. State is never stored in `.sdr` documents.
 
 use crate::hardware::{
     HardwareDeviceId, HardwareDeviceParams, HardwareDeviceRxStreamParams, HardwareDeviceState,
@@ -142,12 +143,31 @@ pub struct HardwareState {
     pub devices: BTreeMap<HardwareDeviceId, DeviceState>,
 }
 
+/// Saved canvas frequency viewport settings restored at startup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrequencyViewport {
+    /// Visible frequency center in Hz.
+    pub center: f64,
+    /// Visible frequency span in Hz.
+    pub span: f64,
+}
+
+impl Default for FrequencyViewport {
+    fn default() -> Self {
+        Self {
+            center: 0.0,
+            span: 1.0,
+        }
+    }
+}
+
 /// Saved canvas viewport settings that should survive a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewportState {
-    /// Horizontal pixels per second; `None` uses the default scale.
-    pub scale_x: Option<f64>,
+    /// Saved frequency range. Time range is not preserved across restarts.
+    pub frequency: Option<FrequencyViewport>,
 }
 
 /// The whole application state file.
@@ -181,11 +201,17 @@ impl State {
     /// Repair invalid values loaded from disk, keeping valid siblings.
     fn sanitize(&mut self) {
         self.version = CURRENT_VERSION;
-        if let Some(scale_x) = self.viewport.scale_x
-            && (!scale_x.is_finite() || scale_x <= 0.0)
+        if let Some(frequency) = &self.viewport.frequency
+            && (!frequency.center.is_finite()
+                || !frequency.span.is_finite()
+                || frequency.span <= 0.0)
         {
-            log::warn!("invalid viewport horizontal scale {scale_x} in state; dropping it");
-            self.viewport.scale_x = None;
+            log::warn!(
+                "invalid viewport frequency range center={} span={} in state; dropping it",
+                frequency.center,
+                frequency.span
+            );
+            self.viewport.frequency = None;
         }
         if let Some(preferences) = &mut self.preferences {
             if preferences.version > crate::preferences::CURRENT_VERSION {
@@ -473,7 +499,10 @@ mod tests {
             version: CURRENT_VERSION,
             hardware: HardwareState { devices },
             viewport: ViewportState {
-                scale_x: Some(4321.0),
+                frequency: Some(FrequencyViewport {
+                    center: 101_500_000.0,
+                    span: 1_000_000.0,
+                }),
             },
             preferences: Some(Preferences {
                 version: crate::preferences::CURRENT_VERSION,
@@ -525,7 +554,8 @@ mod tests {
             json["preferences"]["continuous_recording_duration_seconds"],
             45.0
         );
-        assert_eq!(json["viewport"]["scale_x"], 4321.0);
+        assert_eq!(json["viewport"]["frequency"]["center"], 101_500_000.0);
+        assert_eq!(json["viewport"]["frequency"]["span"], 1_000_000.0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -559,7 +589,7 @@ mod tests {
         let dir = temp_dir("sanitize");
         let path = dir.join(STATE_FILE_NAME);
         let json = r#"{
-            "viewport": { "scale_x": -1.0 },
+            "viewport": { "frequency": { "center": 0.0, "span": -1.0 } },
             "hardware": {
                 "devices": {
                     "radio": {
@@ -577,7 +607,7 @@ mod tests {
         fs::write(&path, json).unwrap();
         let loaded = StateStore::at(&path).load();
         assert_eq!(loaded.status, StateLoadStatus::Loaded);
-        assert_eq!(loaded.state.viewport.scale_x, None);
+        assert_eq!(loaded.state.viewport.frequency, None);
         let stream = &loaded.state.hardware.devices["radio"].rx_streams[0];
         assert_eq!(stream.sample_rate, None);
         assert_eq!(stream.frequency, Some(100_000_000.0));

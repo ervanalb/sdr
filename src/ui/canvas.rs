@@ -142,6 +142,8 @@ pub struct CanvasOutput {
     /// Figure size in pixels, used by the core to resolve viewport center and
     /// span in document units.
     pub figure_size: egui::Vec2,
+    /// Whether this frame's input changed the viewport.
+    pub viewport_changed_by_user: bool,
 }
 
 /// Which stream parameter an RX-stream drag edits.
@@ -1806,6 +1808,8 @@ fn fit_viewport_frequency_range(
 pub fn ui(
     ui: &mut egui::Ui,
     viewport: &mut Viewport,
+    pending_frequency_viewport: Option<(f64, f64)>,
+    startup_frequency_fit_allowed: bool,
     document: &DocumentView,
     document_graphics: &mut DocumentGraphics,
     playhead: &mut f64,
@@ -1879,16 +1883,30 @@ pub fn ui(
     let min_scale = vec2(min_scale_x, min_scale_y);
     let max_zoom = 1e9;
 
+    if let Some((center, span)) = pending_frequency_viewport
+        && center.is_finite()
+        && span.is_finite()
+        && span > 0.0
+        && figure_size.y > 0.0
+    {
+        let height = figure_size.y as f64;
+        viewport.scale_y = height / span;
+        viewport.translation_y = center * viewport.scale_y + height / 2.0;
+    }
+
     // Until hardware streams finish activating, retry the initial frequency
-    // fit; once a range has been fitted, keep the viewport under user control.
+    // fit; a restored or explicitly configured frequency viewport suppresses
+    // the hardware auto-fit, and once fitted the viewport stays user-controlled.
     let startup_viewport_fit_id = ui.scope_id().with("startup_viewport_frequency_fit");
-    if !ui.ctx().memory(|memory| {
-        memory
-            .data
-            .get_temp::<bool>(startup_viewport_fit_id)
-            .unwrap_or(false)
-    }) && let Some((min_frequency, max_frequency)) =
-        present_radio_channel_frequency_range(hardware_params)
+    if startup_frequency_fit_allowed
+        && !ui.ctx().memory(|memory| {
+            memory
+                .data
+                .get_temp::<bool>(startup_viewport_fit_id)
+                .unwrap_or(false)
+        })
+        && let Some((min_frequency, max_frequency)) =
+            present_radio_channel_frequency_range(hardware_params)
     {
         fit_viewport_frequency_range(
             viewport,
@@ -3661,6 +3679,7 @@ pub fn ui(
     });
 
     CanvasOutput {
+        viewport_changed_by_user,
         document_edits,
         hardware_edits,
         delete_selected_clips,
