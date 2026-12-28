@@ -1563,6 +1563,57 @@ fn draw_decoded_report(ui: &mut egui::Ui, report: &adsb_decode::DecodedField) {
 }
 
 #[cfg(feature = "ui")]
+fn packet_flag_text(packet: &AdsbPacket) -> String {
+    let mut label = format!("DF{}", packet.decoded.df);
+    if let Some(icao) = packet.decoded.icao {
+        label.push_str(&format!(" {icao:06X}"));
+    }
+    label
+}
+
+#[cfg(feature = "ui")]
+fn draw_packet_flag(
+    painter: &egui::Painter,
+    marker_x: f32,
+    line_top: f32,
+    figure_rect: egui::Rect,
+    text: &str,
+    fill: egui::Color32,
+) {
+    let font_id = egui::FontId::proportional(14.0);
+    let padding = 4.0;
+    let galley = painter.layout_no_wrap(text.to_owned(), font_id.clone(), egui::Color32::BLACK);
+    let bar_width = (galley.rect.width() + 2.0 * padding).min(figure_rect.width());
+    let bar_left = (marker_x - 0.5 * bar_width).clamp(
+        figure_rect.left(),
+        (figure_rect.right() - bar_width).max(figure_rect.left()),
+    );
+    let bar_top = (line_top - crate::ui::CLIP_NAME_BAR_HEIGHT).max(figure_rect.top());
+    let bar_rect = egui::Rect::from_min_size(
+        egui::pos2(bar_left, bar_top),
+        egui::vec2(bar_width, crate::ui::CLIP_NAME_BAR_HEIGHT),
+    );
+    let visible_rect = bar_rect.intersect(figure_rect);
+    if visible_rect.width() <= 0.0 || visible_rect.height() <= 0.0 {
+        return;
+    }
+    painter.rect_filled(visible_rect, 0.0, fill);
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(visible_rect.left() + padding, visible_rect.top()),
+        egui::pos2(visible_rect.right() - padding, visible_rect.bottom()),
+    );
+    crate::ui::paint_elided_text(
+        painter,
+        text_rect,
+        text,
+        font_id,
+        egui::Color32::BLACK,
+        false,
+        false,
+    );
+}
+
+#[cfg(feature = "ui")]
 fn packet_title(packet: &AdsbPacket) -> String {
     let mut label = format!("{} | #{}", packet.clip_name, packet.packet_id);
     if let Some(icao) = packet.decoded.icao {
@@ -1666,6 +1717,16 @@ impl crate::processor::ProcessorUi for AdsbUi {
             if response.clicked() {
                 self.selected = Some(packet_id);
                 self.pending_scroll = Some(packet_id);
+            }
+            let is_selected = self.selected == Some(packet_id);
+            if is_selected || response.hovered() {
+                let fill = if is_selected {
+                    egui::Color32::WHITE
+                } else {
+                    stroke_color
+                };
+                let text = packet_flag_text(packet);
+                draw_packet_flag(figure_painter, x, line_top, figure_rect, &text, fill);
             }
             *clip_response = clip_response.union(response.clone());
         }
