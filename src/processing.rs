@@ -4,8 +4,8 @@
 //! coordinator owns the hardware source and its lifecycle, uploads and
 //! DC-blocks individual chunks delivered by RX workers or synthetic sources,
 //! mutates the document through short state locks, submits receive-meter GPU
-//! work with asynchronous readbacks polled during housekeeping while advancing
-//! the meter filter continuously, advances the playhead, and expires
+//! work and blocks for each readback while advancing the meter filter
+//! continuously during housekeeping, advances the playhead, and expires
 //! continuous-mode data on a timer. Its message enum has three variants:
 //! `CapturedWork` (one consolidated chunk), `Wake` (reconcile shared-state
 //! control requests), and `Shutdown`; source attachment, hardware parameters,
@@ -617,12 +617,12 @@ impl Coordinator {
         self.dc_block
             .process(&self.device, &self.queue, &mut uploaded, &configs);
 
-        // Readbacks are polled asynchronously by the housekeeping pass so the
-        // coordinator never blocks on unrelated GPU queue work.
         if meter_enabled && self.ensure_meter() {
             if let Some(meter) = &mut self.meter {
                 meter.push_chunks(&uploaded);
             }
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            self.poll_meter();
         }
 
         let Some(recording_id) = recording_id else {
