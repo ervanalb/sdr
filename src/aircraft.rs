@@ -280,7 +280,7 @@ impl Aircraft {
     }
 
     /// Display identifier: the callsign when known, otherwise the ICAO
-    /// address as six hexadecimal digits.
+    /// address as `ICAO:` plus six hexadecimal digits.
     pub fn identifier(&self) -> String {
         match self
             .flight_id_value()
@@ -288,7 +288,7 @@ impl Aircraft {
             .filter(|name| !name.is_empty())
         {
             Some(name) => name.to_string(),
-            None => format!("{:06X}", self.id),
+            None => format!("ICAO:{:06X}", self.id),
         }
     }
 
@@ -1073,7 +1073,7 @@ mod tests {
         assert!(positioned.on_ground.is_empty());
         assert!(positioned.position_at(1.5).is_none());
         assert!(positioned.cpr.is_some());
-        assert_eq!(positioned.identifier(), "40621D");
+        assert_eq!(positioned.identifier(), "ICAO:40621D");
         assert_eq!(
             positioned.last_message.map(|message| message.time),
             Some(1.5)
