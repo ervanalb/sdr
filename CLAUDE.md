@@ -177,9 +177,9 @@ threads are:
   submits `ReceiveMeter` GPU work and blocks for each readback while
   housekeeping advances the filter continuously between them, writes filtered
   readings and deferred GPU drops outside the lock, keeps the playhead at the
-  maximum active recording clip extent (zero before the first chunk; wall-clock
-  advancement only for plain playback), and on a housekeeping timer performs
-  continuous-mode expiry. `Analysis::reset` requests coordinator tracking/meter/DC reset
+  maximum active recording clip extent (holding the recording start position
+  before the first chunk; wall-clock advancement only for plain playback), and
+  on a housekeeping timer performs continuous-mode expiry. `Analysis::reset` requests coordinator tracking/meter/DC reset
   through control state after a document replacement;
 - **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
   independent change-driven engines (`ProcessorEngine`, `SpectrogramEngine` in

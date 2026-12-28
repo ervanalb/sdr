@@ -490,15 +490,18 @@ impl Coordinator {
         let mut trimmed = false;
         {
             let mut state = self.shared.lock();
-            match state.active_recording_id() {
-                Some(recording_id) if state.recordings.contains_key(&recording_id) => {
-                    state.playhead = state.active_clip_extent().unwrap_or(0.0);
-                }
-                Some(_) => {}
-                None if state.playback.is_some() => {
-                    state.playhead += dt;
-                }
-                None => {}
+            let recording_start = state
+                .active_recording_id()
+                .and_then(|recording_id| state.recordings.get(&recording_id))
+                .map(|recording| recording.document_start_time);
+            if let Some(start) = recording_start {
+                state.playhead = state.active_clip_extent().unwrap_or(start);
+            } else if state
+                .playback
+                .as_ref()
+                .is_some_and(|playback| playback.action.recording_id().is_none())
+            {
+                state.playhead += dt;
             }
             if state.transport.loop_active && !state.recordings.is_empty() {
                 let retain_time = state.playhead - state.transport.retain_seconds;
