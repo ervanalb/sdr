@@ -57,8 +57,14 @@ const BAND_BAR_OFFSET: f32 = 198.;
 const ALLOCATION_BAR_OFFSET: f32 = 180.;
 /// Left margin reserved for gridline labels, RX-stream bars, and band bars.
 pub const LEFT_MARGIN: f32 = 210.;
+/// Width of the frequency-axis label strip that starts a frequency-only
+/// selection when dragged.
+const FREQUENCY_AXIS_STRIP_WIDTH: f32 = 100.;
 /// Pointer distance from an edge, in pixels, that counts as grabbing it.
 const RX_STREAM_HANDLE_TOLERANCE: f32 = 5.;
+/// Pointer distance from the playhead line, in pixels, that grabs it for
+/// scrubbing.
+const PLAYHEAD_GRAB_TOLERANCE: f32 = 5.;
 
 /// Viewport transform snapshot used to detect changes between frames.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -484,6 +490,14 @@ fn paint_rx_stream_response(
 const CLIP_DRAG_DEAD_ZONE_PX: f32 = 4.0;
 /// Screen-pixel distance within which a dragged clip edge snaps to a target.
 const CLIP_DRAG_SNAP_PX: f32 = 8.0;
+#[derive(Clone, Copy, Debug, Default)]
+struct PlayheadScrubState {
+    active: bool,
+    /// Horizontal distance from the pointer to the grabbed playhead line at
+    /// press time, so the line does not jump to the pointer on press.
+    offset_x: f32,
+}
+
 #[derive(Clone, Debug)]
 struct CanvasBoxSelectState {
     document_id: u64,
@@ -491,6 +505,9 @@ struct CanvasBoxSelectState {
     current: egui::Pos2,
     additive: bool,
     initial_selection: std::collections::BTreeSet<ClipId>,
+    /// Axis-forced drags (for example dragging on an axis label strip)
+    /// ignore pointer movement on the other axis.
+    axis_lock: Option<DragAxis>,
 }
 
 #[derive(Clone, Debug)]
@@ -578,13 +595,36 @@ fn box_overlay_for_drag(
     })
 }
 
+/// Collapse a drag onto its locked axis, placing both points at the center of
+/// the figure on the other axis. Without a lock the points pass through.
+fn project_box_drag_axis(
+    start: egui::Pos2,
+    end: egui::Pos2,
+    axis_lock: Option<DragAxis>,
+    figure_rect: egui::Rect,
+) -> (egui::Pos2, egui::Pos2) {
+    match axis_lock {
+        Some(DragAxis::Time) => {
+            let y = figure_rect.center().y;
+            (egui::pos2(start.x, y), egui::pos2(end.x, y))
+        }
+        Some(DragAxis::Frequency) => {
+            let x = figure_rect.center().x;
+            (egui::pos2(x, start.y), egui::pos2(x, end.y))
+        }
+        None => (start, end),
+    }
+}
+
 /// Interpret a screen-space drag as a document-space box selection.
 fn box_selection_from_drag(
     start: egui::Pos2,
     end: egui::Pos2,
     viewport: &Viewport,
     figure_rect: egui::Rect,
+    axis_lock: Option<DragAxis>,
 ) -> Option<crate::box_select::BoxSelection> {
+    let (start, end) = project_box_drag_axis(start, end, axis_lock, figure_rect);
     let start_time = viewport.canvas_x(start.x - figure_rect.left());
     let end_time = viewport.canvas_x(end.x - figure_rect.left());
     let start_frequency = viewport.canvas_y(start.y - figure_rect.top());
@@ -1882,8 +1922,25 @@ pub fn ui(
         egui::pos2(figure_rect.right(), figure_rect.top()),
     );
     let timeline_response = ui
-        .allocate_rect(timeline_rect, egui::Sense::click())
+        .allocate_rect(timeline_rect, egui::Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::Text);
+
+    // Frequency-axis label strip: dragging on it starts a frequency-only
+    // selection, matching the time-only selection a drag on the timeline axis
+    // starts. The strip stops short of the RX-stream and band bars.
+    let frequency_axis_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            figure_rect.left() - FREQUENCY_AXIS_STRIP_WIDTH,
+            figure_rect.top(),
+        ),
+        egui::pos2(figure_rect.left(), figure_rect.bottom()),
+    )
+    .intersect(ui_rect);
+    let frequency_axis_response = ui.interact(
+        frequency_axis_rect,
+        ui.scope_id().with("frequency_axis_selection"),
+        egui::Sense::click_and_drag(),
+    );
 
     // Allocate the figure region. Background primary drags draw a box-selection
     // rectangle; clips and overlays register later and keep pointer priority.
@@ -2812,6 +2869,49 @@ pub fn ui(
     }
     let drag_popup_consumed_pointer = matches!(drag_popup_outcome, DragPopupOutcome::ClickAway);
 
+    // Playhead scrubbing: a primary press on the playhead line grabs it and
+    // dragging moves the playhead to the pointer's time until release. The
+    // state is latched in egui memory because the line moves with the pointer
+    // and the press origin no longer marks it after the first frame.
+    let playhead_scrub_id = ui.scope_id().with(("playhead_scrub", document_id));
+    let mut playhead_scrub: PlayheadScrubState = ui
+        .ctx()
+        .memory(|m| m.data.get_temp::<PlayheadScrubState>(playhead_scrub_id))
+        .unwrap_or_default();
+    let playhead_x = figure_rect.left() + viewport.screen_space_x(*playhead);
+    let primary_down_for_playhead = ui.input(|i| i.pointer.primary_down());
+    if playback_enabled
+        || drag_popup_consumed_pointer
+        || clip_drag_popup_open
+        || !primary_down_for_playhead
+    {
+        playhead_scrub.active = false;
+    } else if !playhead_scrub.active {
+        if let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            && origin.y >= figure_rect.top()
+            && origin.y <= figure_rect.bottom()
+            && origin.x >= figure_rect.left()
+            && origin.x <= figure_rect.right()
+            && (origin.x - playhead_x).abs() <= PLAYHEAD_GRAB_TOLERANCE
+        {
+            playhead_scrub.active = true;
+            playhead_scrub.offset_x = playhead_x - origin.x;
+        }
+    }
+    if playhead_scrub.active
+        && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+    {
+        let x =
+            (pointer.x + playhead_scrub.offset_x).clamp(figure_rect.left(), figure_rect.right());
+        let time = viewport.canvas_x(x - figure_rect.left());
+        if time.is_finite() {
+            *playhead = time;
+        }
+    }
+    let playhead_scrub_active = playhead_scrub.active;
+    ui.ctx()
+        .memory_mut(|m| m.data.insert_temp(playhead_scrub_id, playhead_scrub));
+
     // Sort draw_order by hover state (non-hovered first, hovered last)
     let mut sorted_draw_order: Vec<_> = document_graphics
         .draw_order
@@ -2990,7 +3090,10 @@ pub fn ui(
             let head_bar_clicked = head_bar_response
                 .as_ref()
                 .is_some_and(|response| response.clicked());
-            if !drag_popup_consumed_pointer && (focus_response.clicked() || head_bar_clicked) {
+            if !drag_popup_consumed_pointer
+                && !playhead_scrub_active
+                && (focus_response.clicked() || head_bar_clicked)
+            {
                 // Clicking on a clip should focus the canvas
                 ui_response.request_focus();
 
@@ -3210,6 +3313,7 @@ pub fn ui(
             });
             let primary_down_clip = ui.input(|i| i.pointer.primary_down());
             if !drag_popup_consumed_pointer
+                && !playhead_scrub_active
                 && clip_drag_state.is_none()
                 && response.drag_started_by(egui::PointerButton::Primary)
             {
@@ -3267,12 +3371,14 @@ pub fn ui(
             let head_bar_drag_started = head_bar_response
                 .as_ref()
                 .is_some_and(|response| response.drag_started_by(egui::PointerButton::Primary));
-            if can_start_clip_drag(
-                clip_drag_state.is_some(),
-                playback_enabled,
-                document.active_clips.contains(&clip_id),
-                head_bar_drag_started,
-            ) {
+            if !playhead_scrub_active
+                && can_start_clip_drag(
+                    clip_drag_state.is_some(),
+                    playback_enabled,
+                    document.active_clips.contains(&clip_id),
+                    head_bar_drag_started,
+                )
+            {
                 if let Some(press_pos) = ui.input(|i| i.pointer.press_origin()) {
                     // Moving a selected clip carries the whole selection;
                     // dragging an unselected clip selects it first.
@@ -3529,8 +3635,9 @@ pub fn ui(
                     document.active_clips.contains(&region_prefill.clip_id),
                 );
             });
-            if response.drag_started_by(egui::PointerButton::Primary)
-                || response.clicked_by(egui::PointerButton::Primary)
+            if !playhead_scrub_active
+                && (response.drag_started_by(egui::PointerButton::Primary)
+                    || response.clicked_by(egui::PointerButton::Primary))
             {
                 ui_response.request_focus();
                 document_graphics.bring_to_top(convert_regions[region_index].clip_id);
@@ -3539,7 +3646,8 @@ pub fn ui(
                     .selected
                     .insert(convert_regions[region_index].clip_id);
             }
-            if response.dragged_by(egui::PointerButton::Primary)
+            if !playhead_scrub_active
+                && response.dragged_by(egui::PointerButton::Primary)
                 && let Some(pointer) = response
                     .interact_pointer_pos()
                     .or_else(|| ui.input(|i| i.pointer.latest_pos()))
@@ -3566,41 +3674,104 @@ pub fn ui(
         }
     }
 
-    // Canvas background box select: primary drag on the figure background.
+    // The playhead line is registered after clips and region handles so a
+    // press on it grabs the playhead instead of starting a clip or box edit.
+    let playhead_line_x = figure_rect.left() + viewport.screen_space_x(*playhead);
+    let playhead_hovered = if !playback_enabled
+        && !drag_popup_consumed_pointer
+        && !clip_drag_popup_open
+        && playhead_line_x >= figure_rect.left() - PLAYHEAD_GRAB_TOLERANCE
+        && playhead_line_x <= figure_rect.right() + PLAYHEAD_GRAB_TOLERANCE
+    {
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(
+                (playhead_line_x - PLAYHEAD_GRAB_TOLERANCE).max(figure_rect.left()),
+                figure_rect.top(),
+            ),
+            egui::pos2(
+                (playhead_line_x + PLAYHEAD_GRAB_TOLERANCE).min(figure_rect.right()),
+                figure_rect.bottom(),
+            ),
+        );
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("playhead_grab", document_id)),
+            egui::Sense::click_and_drag(),
+        );
+        let dragging = response.dragged_by(egui::PointerButton::Primary);
+        if response.hovered() || dragging || playhead_scrub_active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if response.clicked_by(egui::PointerButton::Primary) || dragging {
+            ui_response.request_focus();
+        }
+        response.hovered() || dragging
+    } else {
+        false
+    };
+
+    // Canvas box select: a primary drag on the figure background, the time
+    // axis strip (X axis), or the frequency axis strip (Y axis). Axis-strip
+    // drags lock the selection to that axis.
     let primary_down_canvas = ui.input(|i| i.pointer.primary_down());
     if !playback_enabled && !drag_popup_consumed_pointer {
-        if figure_response.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(press_pos) = ui.input(|i| i.pointer.press_origin())
-                && figure_rect.contains(press_pos)
-            {
-                let modifiers = ui.input(|i| i.modifiers);
-                let additive = modifiers.shift || modifiers.ctrl || modifiers.command;
-                canvas_box_select = Some(CanvasBoxSelectState {
-                    document_id,
-                    start: press_pos,
-                    current: press_pos,
-                    additive,
-                    initial_selection: if additive {
-                        document_graphics.selected.clone()
-                    } else {
-                        std::collections::BTreeSet::new()
-                    },
-                });
-            }
+        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let drag_start = if playhead_scrub_active {
+            None
+        } else if timeline_response.drag_started_by(egui::PointerButton::Primary) {
+            press_origin.map(|press| (press, Some(DragAxis::Time)))
+        } else if frequency_axis_response.drag_started_by(egui::PointerButton::Primary) {
+            press_origin.map(|press| (press, Some(DragAxis::Frequency)))
+        } else if figure_response.drag_started_by(egui::PointerButton::Primary) {
+            press_origin
+                .filter(|press| figure_rect.contains(*press))
+                .map(|press| (press, None))
+        } else {
+            None
+        };
+        if let Some((start, axis_lock)) = drag_start {
+            let modifiers = ui.input(|i| i.modifiers);
+            let additive = modifiers.shift || modifiers.ctrl || modifiers.command;
+            canvas_box_select = Some(CanvasBoxSelectState {
+                document_id,
+                start,
+                current: start,
+                additive,
+                initial_selection: if additive {
+                    document_graphics.selected.clone()
+                } else {
+                    std::collections::BTreeSet::new()
+                },
+                axis_lock,
+            });
         }
         if let Some(state) = canvas_box_select.as_mut() {
             if state.document_id != document_id {
                 canvas_box_select = None;
             } else {
                 if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
-                    state.current = egui::pos2(
-                        pointer.x.clamp(figure_rect.left(), figure_rect.right()),
-                        pointer.y.clamp(figure_rect.top(), figure_rect.bottom()),
-                    );
+                    state.current = match state.axis_lock {
+                        Some(DragAxis::Time) => egui::pos2(
+                            pointer.x.clamp(figure_rect.left(), figure_rect.right()),
+                            state.start.y,
+                        ),
+                        Some(DragAxis::Frequency) => egui::pos2(
+                            state.start.x,
+                            pointer.y.clamp(figure_rect.top(), figure_rect.bottom()),
+                        ),
+                        None => egui::pos2(
+                            pointer.x.clamp(figure_rect.left(), figure_rect.right()),
+                            pointer.y.clamp(figure_rect.top(), figure_rect.bottom()),
+                        ),
+                    };
                 }
-                if let Some(selection) =
-                    box_selection_from_drag(state.start, state.current, viewport, figure_rect)
-                {
+                if let Some(selection) = box_selection_from_drag(
+                    state.start,
+                    state.current,
+                    viewport,
+                    figure_rect,
+                    state.axis_lock,
+                ) {
                     let hits = clips_in_box_selection(&document.document, selection);
                     if state.additive {
                         document_graphics.selected = state.initial_selection.clone();
@@ -3609,8 +3780,10 @@ pub fn ui(
                         document_graphics.selected = hits;
                     }
                 }
+                let (overlay_start, overlay_end) =
+                    project_box_drag_axis(state.start, state.current, state.axis_lock, figure_rect);
                 box_overlay =
-                    box_overlay_for_drag(state.start, state.current, figure_rect, figure_rect);
+                    box_overlay_for_drag(overlay_start, overlay_end, figure_rect, figure_rect);
                 if !primary_down_canvas {
                     canvas_box_select = None;
                 }
@@ -3741,6 +3914,8 @@ pub fn ui(
     if !playback_enabled
         && !drag_popup_consumed_pointer
         && clip_drag_state.is_none()
+        && !playhead_hovered
+        && !playhead_scrub_active
         && figure_response.hovered()
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
