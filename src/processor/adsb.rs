@@ -1789,15 +1789,26 @@ impl crate::processor::ProcessorUi for AdsbUi {
             .filter(|packet| packet.decoded.crc_status == CrcStatus::Invalid)
             .count();
         let unverified_crc = total_matches - valid_crc - bad_crc;
-        ui.label(format!(
-            "{valid_crc} valid CRC, {bad_crc} bad CRC, {unverified_crc} unverified CRC"
-        ));
-        ui.horizontal_wrapped(|ui| {
-            for (kind, visible) in MessageKind::ALL.iter().zip(self.visible_kinds.iter_mut()) {
-                ui.checkbox(visible, kind.label());
-            }
+        ui.horizontal(|ui| {
+            let mut menu_config = egui::menu::MenuConfig::default();
+            menu_config.close_behavior = egui::PopupCloseBehavior::CloseOnClickOutside;
+            let (filter_response, _) = egui::menu::MenuButton::new("Filter")
+                .config(menu_config)
+                .ui(ui, |ui| {
+                    ui.set_min_width(160.0);
+                    for (kind, visible) in
+                        MessageKind::ALL.iter().zip(self.visible_kinds.iter_mut())
+                    {
+                        ui.checkbox(visible, kind.label());
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.show_bad_crc, "Show bad CRCs");
+                });
+            filter_response.on_hover_text("Filter packets by message type and CRC");
+            ui.label(format!(
+                "{valid_crc} valid CRC, {bad_crc} bad CRC, {unverified_crc} unverified CRC"
+            ));
         });
-        ui.checkbox(&mut self.show_bad_crc, "Show bad CRCs");
 
         if total_matches == 0 {
             ui.label("No ADSB packets received.");
