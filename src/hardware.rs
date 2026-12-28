@@ -2484,9 +2484,13 @@ impl HardwareDeviceRxStream {
                 let mut buffer = stream.create_buffer(buffer_size, full_scale as f32);
                 let mut buffer_ix = 0;
 
-                // Inner loop for data reading
+                // Inner loop for data reading. Let the newly opened stream
+                // begin reading before handling queued teardown/restart
+                // requests; some drivers (notably RTL-SDR) stall in stream
+                // deactivation when the stream was never read.
+                let mut await_first_read = true;
                 'inner: loop {
-                    {
+                    if !await_first_read {
                         // Check for parameter changes
                         let mut restart_stream = false;
                         let mut new_params = false; // Params change that doesn't require stream reboot
@@ -2558,6 +2562,7 @@ impl HardwareDeviceRxStream {
                             break 'inner;
                         }
                     }
+                    await_first_read = false;
 
                     let stream_read =
                         stream.read(&mut buffer, buffer_ix, (STREAM_READ_TIMEOUT * 1e6) as i64);
