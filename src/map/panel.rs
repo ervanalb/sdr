@@ -200,23 +200,16 @@ impl MapPanel {
         let panel_rect = ui.available_rect_before_wrap();
         let previous_selected = self.selected_aircraft;
         let show_list = !aircraft.is_empty();
+        let map_size = panel_rect.size();
+        let map_view = map_state.view;
         if show_list {
-            let map_size = panel_rect.size();
             let left_inset = self.list_panel_width;
             let right_inset = if self.selected_aircraft.is_some() {
                 self.detail_panel_width
             } else {
                 0.0
             };
-            let visible_map_rect = if map_size.x - right_inset > left_inset {
-                egui::Rect::from_min_max(
-                    egui::pos2(left_inset, 0.0),
-                    egui::pos2(map_size.x - right_inset, map_size.y),
-                )
-            } else {
-                egui::Rect::from_min_size(egui::Pos2::ZERO, map_size)
-            };
-            let map_view = map_state.view;
+            let visible_map_rect = map_visible_area(map_size, left_inset, right_inset);
             let list_panel_width = &mut self.list_panel_width;
             let selected_aircraft = &mut self.selected_aircraft;
             map_overlay_panel(
@@ -244,6 +237,19 @@ impl MapPanel {
         if let Some(selected_id) = self.selected_aircraft
             && let Some(selected) = aircraft.get(selected_id)
         {
+            let left_inset = if show_list {
+                self.list_panel_width
+            } else {
+                0.0
+            };
+            let visible_map_rect = map_visible_area(map_size, left_inset, self.detail_panel_width);
+            let icon_color = aircraft_icon_color(aircraft_icon_needs_gray(
+                selected,
+                playhead,
+                map_view,
+                map_size,
+                visible_map_rect,
+            ));
             map_overlay_panel(
                 ui.ctx(),
                 egui::Id::unique("map_aircraft_detail_panel"),
@@ -252,7 +258,15 @@ impl MapPanel {
                 &mut self.detail_panel_width,
                 MAP_DETAIL_PANEL_MIN_WIDTH,
                 MAP_DETAIL_PANEL_MAX_WIDTH,
-                |ui| aircraft_detail_ui(ui, selected, playhead, &mut action.reveal_packet),
+                |ui| {
+                    aircraft_detail_ui(
+                        ui,
+                        selected,
+                        playhead,
+                        icon_color,
+                        &mut action.reveal_packet,
+                    )
+                },
             );
         }
 
@@ -840,6 +854,30 @@ fn closest_point_on_segment(point: egui::Pos2, from: egui::Pos2, to: egui::Pos2)
     (point.distance(closest), fraction)
 }
 
+fn map_visible_area(map_size: egui::Vec2, left_inset: f32, right_inset: f32) -> egui::Rect {
+    if map_size.x - right_inset > left_inset {
+        egui::Rect::from_min_max(
+            egui::pos2(left_inset, 0.0),
+            egui::pos2(map_size.x - right_inset, map_size.y),
+        )
+    } else {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, map_size)
+    }
+}
+
+fn aircraft_icon_needs_gray(
+    aircraft: &Aircraft,
+    playhead: f64,
+    view: MapViewState,
+    map_size: egui::Vec2,
+    visible_rect: egui::Rect,
+) -> bool {
+    !aircraft_visible_on_map(aircraft, playhead, view, map_size, visible_rect)
+        || aircraft
+            .position_extrapolation_seconds(playhead)
+            .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS)
+}
+
 fn aircraft_visible_on_map(
     aircraft: &Aircraft,
     playhead: f64,
@@ -938,8 +976,8 @@ fn aircraft_list_ui(
                             egui::StrokeKind::Inside,
                         );
                         let icon_center = egui::pos2(rect.left() + 11.0, rect.center().y);
-                        let on_map = aircraft_state.get(id).is_some_and(|aircraft| {
-                            aircraft_visible_on_map(
+                        let needs_gray = aircraft_state.get(id).is_some_and(|aircraft| {
+                            aircraft_icon_needs_gray(
                                 aircraft,
                                 playhead,
                                 map_view,
@@ -947,11 +985,7 @@ fn aircraft_list_ui(
                                 visible_map_rect,
                             )
                         });
-                        let extrapolated = aircraft_state
-                            .get(id)
-                            .and_then(|aircraft| aircraft.position_extrapolation_seconds(playhead))
-                            .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
-                        let icon_color = aircraft_icon_color(!on_map || extrapolated);
+                        let icon_color = aircraft_icon_color(needs_gray);
                         draw_plane_icon_sized(
                             ui.painter(),
                             icon_center,
@@ -994,20 +1028,18 @@ fn aircraft_detail_ui(
     ui: &mut egui::Ui,
     aircraft: &Aircraft,
     playhead: f64,
+    icon_color: egui::Color32,
     reveal: &mut Option<PacketReference>,
 ) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-        let stale = aircraft
-            .position_extrapolation_seconds(playhead)
-            .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
         draw_plane_icon_sized(
             ui.painter(),
             icon_rect.center(),
             0.0,
             12.0,
-            aircraft_icon_color(stale),
+            icon_color,
             false,
         );
         ui.heading(aircraft.identifier());
@@ -1016,6 +1048,11 @@ fn aircraft_detail_ui(
 
     let mut fields: Vec<DetailField> = Vec::new();
     let last_message = aircraft.last_message_at(playhead);
+    let first_message = if last_message.is_none() {
+        aircraft.first_message_at_or_after(playhead)
+    } else {
+        None
+    };
     if let Some(message) = last_message {
         let elapsed = (playhead - message.time).max(0.0);
         fields.push(DetailField {
@@ -1023,9 +1060,16 @@ fn aircraft_detail_ui(
             value: format_elapsed(elapsed),
             packet: Some(message.packet),
         });
+    } else if let Some(message) = first_message {
+        let wait = (message.time - playhead).max(0.0);
+        fields.push(DetailField {
+            label: "Time until first message",
+            value: format_elapsed(wait),
+            packet: Some(message.packet),
+        });
     } else {
         fields.push(DetailField {
-            label: "Time since last message",
+            label: "Time until first message",
             value: "no message at playhead".to_string(),
             packet: None,
         });
@@ -1033,7 +1077,7 @@ fn aircraft_detail_ui(
     fields.push(DetailField {
         label: "ICAO",
         value: format!("{:06X}", aircraft.id),
-        packet: last_message.map(|message| message.packet),
+        packet: last_message.or(first_message).map(|message| message.packet),
     });
     if let Some(entry) = &aircraft.emitter_category {
         fields.push(DetailField {

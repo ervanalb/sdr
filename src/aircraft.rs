@@ -303,6 +303,29 @@ impl Aircraft {
         self.latest_data_message(Some(time))
     }
 
+    /// Earliest known message at or after `time`.
+    pub fn first_message_at_or_after(&self, time: f64) -> Option<LastMessage> {
+        let mut best = None;
+        if let Some(message) = self.last_message
+            && message.time >= time
+        {
+            best = Some(message);
+        }
+        collect_history_earliest(&self.position, time, &mut best);
+        collect_history_earliest(&self.altitude, time, &mut best);
+        collect_history_earliest(&self.ground_speed, time, &mut best);
+        collect_history_earliest(&self.track, time, &mut best);
+        collect_history_earliest(&self.heading, time, &mut best);
+        collect_history_earliest(&self.airspeed, time, &mut best);
+        collect_history_earliest(&self.vertical_rate, time, &mut best);
+        collect_history_earliest(&self.on_ground, time, &mut best);
+        collect_persistent_earliest(&self.flight_id, time, &mut best);
+        collect_persistent_earliest(&self.emitter_category, time, &mut best);
+        collect_persistent_earliest(&self.transceiver_capabilities, time, &mut best);
+        collect_persistent_earliest(&self.cpr, time, &mut best);
+        best
+    }
+
     /// Every time at which a changing parameter was updated, with the message
     /// that caused the update. Duplicate updates from one message are merged.
     pub fn changing_updates(&self) -> Vec<(f64, Option<PacketReference>)> {
@@ -817,6 +840,43 @@ fn collect_persistent_latest<T>(
 ) {
     if let Some(entry) = slot {
         consider_latest(best, entry.time, entry.packet, limit);
+    }
+}
+
+fn consider_earliest(
+    best: &mut Option<LastMessage>,
+    time: f64,
+    packet: Option<PacketReference>,
+    limit: f64,
+) {
+    let Some(packet) = packet else {
+        return;
+    };
+    if time < limit {
+        return;
+    }
+    if best.is_none_or(|current| time < current.time) {
+        *best = Some(LastMessage { time, packet });
+    }
+}
+
+fn collect_history_earliest<T>(
+    history: &ParameterHistory<T>,
+    limit: f64,
+    best: &mut Option<LastMessage>,
+) {
+    for sample in &history.samples {
+        consider_earliest(best, sample.time, sample.packet, limit);
+    }
+}
+
+fn collect_persistent_earliest<T>(
+    slot: &Option<PersistentParameter<T>>,
+    limit: f64,
+    best: &mut Option<LastMessage>,
+) {
+    if let Some(entry) = slot {
+        consider_earliest(best, entry.time, entry.packet, limit);
     }
 }
 
