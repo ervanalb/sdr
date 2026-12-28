@@ -691,6 +691,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "clip_region_get"
             | "convert_dialog_get_state"
             | "clip_edit_dialog_get_state"
+            | "map_get_state"
             | "document_get_state"
             | "document_list_clips"
             | "document_get_clip"
@@ -733,7 +734,26 @@ pub fn handle_request(
 
 fn tool_reply(name: &str, reply: Result<Value, CoreError>) -> Value {
     match reply {
-        Ok(value) => tool_result(value),
+        Ok(mut value) => {
+            if name == "map_render_png" {
+                let base64 = value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("png_base64"))
+                    .and_then(|value| value.as_str().map(str::to_string));
+                if let Some(base64) = base64 {
+                    let text = value.to_string();
+                    return json!({
+                        "content": [
+                            { "type": "image", "data": base64, "mimeType": "image/png" },
+                            { "type": "text", "text": text },
+                        ],
+                        "structuredContent": value,
+                        "isError": false,
+                    });
+                }
+            }
+            tool_result(value)
+        }
         Err(error) => {
             let error = serde_json::to_value(&error).unwrap_or_else(|_| json!({ "code": "error" }));
             json!({
@@ -1343,6 +1363,22 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         "clip_region_get" => CoreCommand::ClipRegionGet,
         "convert_dialog_get_state" => CoreCommand::ConvertDialogGetState,
         "clip_edit_dialog_get_state" => CoreCommand::ClipEditDialogGetState,
+        "map_get_state" => CoreCommand::MapGetState,
+        "map_set_open" => CoreCommand::MapSetOpen {
+            open: required_bool(arguments, "open")?,
+        },
+        "map_set_view" => CoreCommand::MapSetView {
+            center_lon: optional_f64(arguments, "center_lon")?,
+            center_lat: optional_f64(arguments, "center_lat")?,
+            scale: optional_f64(arguments, "scale")?,
+        },
+        "map_download" => CoreCommand::MapDownload,
+        "map_render_png" => CoreCommand::MapRenderPng {
+            bounds: optional_bounds(arguments, "bounds")?,
+            width: optional_u32(arguments, "width")?,
+            height: optional_u32(arguments, "height")?,
+            output: optional_string(arguments, "output")?.map(PathBuf::from),
+        },
         "document_new" => CoreCommand::DocumentNew,
         "document_open" => CoreCommand::DocumentOpen {
             path: PathBuf::from(required_str(arguments, "path")?),
@@ -1577,6 +1613,30 @@ fn optional_u32(arguments: &Value, key: &str) -> Result<Option<u32>, CoreError> 
                 CoreError::invalid(format!("{key:?} must be a non-negative 32-bit integer"))
             }),
     }
+}
+
+fn optional_bounds(arguments: &Value, key: &str) -> Result<Option<[f64; 4]>, CoreError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let array = value
+        .as_array()
+        .filter(|array| array.len() == 4)
+        .ok_or_else(|| {
+            CoreError::invalid(format!(
+                "{key:?} must be an array of four numbers [min_lon, min_lat, max_lon, max_lat]"
+            ))
+        })?;
+    let mut bounds = [0.0; 4];
+    for (index, slot) in bounds.iter_mut().enumerate() {
+        *slot = array[index]
+            .as_f64()
+            .ok_or_else(|| CoreError::invalid(format!("{key:?}[{index}] must be a number")))?;
+    }
+    Ok(Some(bounds))
 }
 
 fn optional_pair_f64(arguments: &Value, key: &str) -> Result<Option<(f64, f64)>, CoreError> {
@@ -1886,6 +1946,67 @@ pub fn tools() -> Value {
             "name": "clip_region_get",
             "description": "Return the persisted per-clip selection regions used by the Convert, Zero, and Noise dialogs.",
             "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "map_get_state",
+            "description": "Return the GUI map panel state: open flag, load status, memory usage, view center/scale/zoom, whether map files are downloaded, and map-data download status/progress. Headless reports available false.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "map_set_open",
+            "description": "Open or close the pop-out map panel. Opening loads the downloaded Natural Earth 1:10m layers; closing frees them. GUI only.",
+            "inputSchema": schema_object(
+                json!({
+                    "open": { "type": "boolean", "description": "Whether the map panel is open." },
+                }),
+                json!(["open"]),
+            ),
+        },
+        {
+            "name": "map_set_view",
+            "description": "Set the map view center longitude/latitude and/or scale in logical pixels per degree. Omitted fields keep their current values. GUI only.",
+            "inputSchema": schema_object(
+                json!({
+                    "center_lon": { "type": "number", "minimum": -180, "maximum": 180, "description": "View center longitude in degrees." },
+                    "center_lat": { "type": "number", "minimum": -90, "maximum": 90, "description": "View center latitude in degrees." },
+                    "scale": { "type": "number", "exclusiveMinimum": 0.01, "maximum": 2048, "description": "Logical pixels per degree." },
+                }),
+                json!([]),
+            ),
+        },
+        {
+            "name": "map_download",
+            "description": "Start downloading (or re-downloading) the Natural Earth 1:10m map archives into the config directory. map_get_state reports progress. Available in GUI and headless modes.",
+            "inputSchema": schema_object(json!({}), json!([])),
+        },
+        {
+            "name": "map_render_png",
+            "description": "Render the Natural Earth map for explicit geographic bounds and canvas size, or the current GUI map view when bounds are omitted, and return a PNG image content block plus metadata. Works in headless mode as well. Place labels are omitted; map geometry and populated-place dots are rendered.",
+            "inputSchema": schema_object(
+                json!({
+                    "bounds": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "[min_lon, min_lat, max_lon, max_lat] in degrees within [-180,180] / [-90,90]. Defaults to the current GUI map view bounds when the map panel is open, otherwise world bounds.",
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 16,
+                        "maximum": 4096,
+                        "description": "Output image width in pixels (default 1024).",
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 16,
+                        "maximum": 4096,
+                        "description": "Output image height in pixels (default 512).",
+                    },
+                    "output": path_property("Optional path to also write the PNG image."),
+                }),
+                json!([]),
+            ),
         },
         {
             "name": "convert_dialog_get_state",
@@ -2390,6 +2511,11 @@ mod tests {
             "clip_region_get",
             "convert_dialog_get_state",
             "clip_edit_dialog_get_state",
+            "map_get_state",
+            "map_set_open",
+            "map_set_view",
+            "map_download",
+            "map_render_png",
             "record_for",
             "play_for",
             "processor_wait_until_idle",
@@ -2448,6 +2574,11 @@ mod tests {
             "clip_region_get",
             "convert_dialog_get_state",
             "clip_edit_dialog_get_state",
+            "map_get_state",
+            "map_set_open",
+            "map_set_view",
+            "map_download",
+            "map_render_png",
             "document_zero_clip_region",
             "document_noise_clip_region",
         ] {
@@ -2484,6 +2615,7 @@ mod tests {
             "clip_region_get",
             "convert_dialog_get_state",
             "clip_edit_dialog_get_state",
+            "map_get_state",
             "document_get_state",
             "document_list_clips",
             "document_get_clip",
@@ -2496,6 +2628,9 @@ mod tests {
             "document_new",
             "selection_set",
             "canvas_clip_box_select",
+            "map_set_open",
+            "map_set_view",
+            "map_download",
             "job_status",
             "job_cancel",
         ] {
@@ -3331,5 +3466,71 @@ mod tests {
 
         harness.finish();
         stop_core(stop, core_join);
+    }
+
+    #[test]
+    fn map_tools_report_state_and_validate_arguments() {
+        let mut headless = crate::core::Core::without_gpu(None);
+        let state = execute_tool(&mut headless, "map_get_state", &json!({})).unwrap();
+        assert_eq!(state["mode"], "headless");
+        assert_eq!(state["open"], false);
+        assert!(state["downloaded_files"].is_boolean());
+        assert_eq!(state["load_status"], "closed");
+        assert!(matches!(
+            execute_tool(&mut headless, "map_set_open", &json!({"open": true})).unwrap_err(),
+            CoreError::Unavailable { .. }
+        ));
+        assert!(matches!(
+            execute_tool(&mut headless, "map_set_view", &json!({"center_lon": 10.0})).unwrap_err(),
+            CoreError::Unavailable { .. }
+        ));
+
+        let mut gui = crate::core::Core::new(crate::core::AppMode::Gui, None, None, None, None);
+        let state = execute_tool(&mut gui, "map_set_open", &json!({"open": true})).unwrap();
+        assert_eq!(state["mode"], "gui");
+        assert_eq!(state["open"], true);
+        let state = execute_tool(
+            &mut gui,
+            "map_set_view",
+            &json!({"center_lon": 10.0, "center_lat": 45.0, "scale": 2.0}),
+        )
+        .unwrap();
+        assert_eq!(state["view"]["center_lon"], 10.0);
+        assert_eq!(state["view"]["center_lat"], 45.0);
+        assert_eq!(state["view"]["scale"], 2.0);
+        assert!(matches!(
+            execute_tool(&mut gui, "map_set_view", &json!({"center_lon": 200.0})).unwrap_err(),
+            CoreError::InvalidArgument { .. }
+        ));
+        assert!(matches!(
+            execute_tool(
+                &mut gui,
+                "map_render_png",
+                &json!({"bounds": [0.0, 0.0, 0.0, 10.0]})
+            )
+            .unwrap_err(),
+            CoreError::InvalidArgument { .. }
+        ));
+        assert!(matches!(
+            execute_tool(&mut gui, "map_render_png", &json!({"width": 8})).unwrap_err(),
+            CoreError::InvalidArgument { .. }
+        ));
+        let state = execute_tool(&mut gui, "map_set_open", &json!({"open": false})).unwrap();
+        assert_eq!(state["open"], false);
+        assert_eq!(state["memory_bytes"], 0);
+    }
+
+    #[test]
+    fn map_render_png_reply_embeds_image_content() {
+        let reply = tool_reply(
+            "map_render_png",
+            Ok(json!({ "png_base64": "Zm9v", "width": 16, "height": 16 })),
+        );
+        assert_eq!(reply["isError"], false);
+        assert_eq!(reply["content"][0]["type"], "image");
+        assert_eq!(reply["content"][0]["mimeType"], "image/png");
+        assert_eq!(reply["content"][0]["data"], "Zm9v");
+        assert_eq!(reply["structuredContent"]["width"], 16);
+        assert!(reply["structuredContent"].get("png_base64").is_none());
     }
 }

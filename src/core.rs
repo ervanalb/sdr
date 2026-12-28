@@ -238,6 +238,30 @@ pub enum CoreCommand {
     ConvertDialogGetState,
     /// Report the GUI in-place clip edit dialog state.
     ClipEditDialogGetState,
+    /// Report the GUI map panel state, including load status, memory usage,
+    /// view, downloaded files, and map download progress.
+    MapGetState,
+    /// Open or close the pop-out map panel. GUI only.
+    MapSetOpen {
+        open: bool,
+    },
+    /// Update the map view center and/or scale; omitted fields keep their
+    /// current values. GUI only.
+    MapSetView {
+        center_lon: Option<f64>,
+        center_lat: Option<f64>,
+        scale: Option<f64>,
+    },
+    /// Start downloading the Natural Earth map archives.
+    MapDownload,
+    /// Render the map for explicit or current bounds and canvas size,
+    /// returning PNG metadata plus base64 image data.
+    MapRenderPng {
+        bounds: Option<[f64; 4]>,
+        width: Option<u32>,
+        height: Option<u32>,
+        output: Option<PathBuf>,
+    },
     /// Start playback from the playhead (or `start_time`). Refused while a
     /// transport action is already active.
     PlaybackStart {
@@ -598,6 +622,8 @@ pub struct Core {
     pub clip_regions: BTreeMap<ClipId, ConvertPrefill>,
     pub convert_dialog_state: Value,
     pub clip_edit_dialog_state: Value,
+    /// GUI pop-out map panel state and shared map-data download progress.
+    pub map: crate::map::MapState,
     pub shutdown_requested: bool,
     pub last_hardware_error: Option<String>,
     pub last_analysis_error: Option<AnalysisError>,
@@ -804,6 +830,7 @@ impl Core {
             clip_regions: BTreeMap::new(),
             convert_dialog_state: json!({ "open": false, "dialogs": [] }),
             clip_edit_dialog_state: json!({ "open": false, "dialogs": [] }),
+            map: crate::map::MapState::default(),
             shutdown_requested: false,
             last_hardware_error: None,
             last_analysis_error: initial_analysis_error,
@@ -2084,6 +2111,20 @@ impl Core {
             CoreCommand::ClipRegionGet => Ok(self.clip_regions_json()),
             CoreCommand::ConvertDialogGetState => self.convert_dialog_get_state(),
             CoreCommand::ClipEditDialogGetState => self.clip_edit_dialog_get_state(),
+            CoreCommand::MapGetState => self.map_get_state(),
+            CoreCommand::MapSetOpen { open } => self.map_set_open(open),
+            CoreCommand::MapSetView {
+                center_lon,
+                center_lat,
+                scale,
+            } => self.map_set_view(center_lon, center_lat, scale),
+            CoreCommand::MapDownload => self.map_download(),
+            CoreCommand::MapRenderPng {
+                bounds,
+                width,
+                height,
+                output,
+            } => self.map_render_png(bounds, width, height, output),
             CoreCommand::RecordingStart => self.start_recording_command(),
             CoreCommand::RecordingStop {
                 name,
@@ -2878,6 +2919,191 @@ impl Core {
         Ok(self.viewport_json())
     }
 
+    fn map_get_state(&self) -> CoreReply {
+        Ok(self.map_state_json())
+    }
+
+    fn map_state_json(&self) -> Value {
+        let mut value = self.map.state_json();
+        value["mode"] = json!(self.mode.as_str());
+        value
+    }
+
+    fn map_set_open(&mut self, open: bool) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "the map panel is only available in the GUI".to_string(),
+            });
+        }
+        self.map.set_open(open);
+        Ok(self.map_state_json())
+    }
+
+    fn map_set_view(
+        &mut self,
+        center_lon: Option<f64>,
+        center_lat: Option<f64>,
+        scale: Option<f64>,
+    ) -> CoreReply {
+        if self.mode != AppMode::Gui {
+            return Err(CoreError::Unavailable {
+                message: "the map panel is only available in the GUI".to_string(),
+            });
+        }
+        self.map
+            .set_view(center_lon, center_lat, scale)
+            .map_err(CoreError::invalid)?;
+        Ok(self.map_state_json())
+    }
+
+    fn map_download(&mut self) -> CoreReply {
+        let was_running = self.map.download.is_running();
+        self.map.download.start();
+        let started = !was_running && self.map.download.is_running();
+        let mut value = self.map_state_json();
+        value["started"] = json!(started);
+        Ok(value)
+    }
+
+    fn map_render_png(
+        &mut self,
+        bounds: Option<[f64; 4]>,
+        width: Option<u32>,
+        height: Option<u32>,
+        output: Option<PathBuf>,
+    ) -> CoreReply {
+        let ui_view_bounds = if bounds.is_none()
+            && self.mode == AppMode::Gui
+            && self.map.open
+            && self.map.view.has_scale
+            && self.map.view.scale > 0.0
+            && self.map.viewport_size.is_some()
+        {
+            let (viewport_width, viewport_height) = self.map.viewport_size.unwrap_or((0.0, 0.0));
+            let half_lon = viewport_width as f64 * 0.5 / self.map.view.scale;
+            let half_lat = viewport_height as f64 * 0.5 / self.map.view.scale;
+            Some((
+                [
+                    self.map.view.center_lon - half_lon,
+                    self.map.view.center_lat - half_lat,
+                    self.map.view.center_lon + half_lon,
+                    self.map.view.center_lat + half_lat,
+                ],
+                viewport_width,
+                viewport_height,
+            ))
+        } else {
+            None
+        };
+        let (bounds, default_width, default_height) = match bounds {
+            Some([min_lon, min_lat, max_lon, max_lat]) => {
+                if ![min_lon, min_lat, max_lon, max_lat]
+                    .iter()
+                    .all(|value| value.is_finite())
+                {
+                    return Err(CoreError::invalid("bounds must contain finite numbers"));
+                }
+                if min_lon < -180.0
+                    || max_lon > 180.0
+                    || min_lat < -90.0
+                    || max_lat > 90.0
+                    || min_lon >= max_lon
+                    || min_lat >= max_lat
+                {
+                    return Err(CoreError::invalid(
+                        "bounds must be [min_lon, min_lat, max_lon, max_lat] within \
+                         [-180, 180] longitude and [-90, 90] latitude with min < max",
+                    ));
+                }
+                ([min_lon, min_lat, max_lon, max_lat], 1024u32, 512u32)
+            }
+            None => {
+                if let Some((bounds, viewport_width, viewport_height)) = ui_view_bounds {
+                    (
+                        bounds,
+                        viewport_width.round().clamp(16.0, 4096.0) as u32,
+                        viewport_height.round().clamp(16.0, 4096.0) as u32,
+                    )
+                } else {
+                    ([-180.0, -90.0, 180.0, 90.0], 1024u32, 512u32)
+                }
+            }
+        };
+        let width = width.unwrap_or(default_width);
+        let height = height.unwrap_or(default_height);
+        if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) {
+            return Err(CoreError::invalid(
+                "width and height must be between 16 and 4096",
+            ));
+        }
+        let Some(dir) = crate::map::data_dir() else {
+            return Err(CoreError::Unavailable {
+                message: "no user config directory is available for map data".to_string(),
+            });
+        };
+        if !crate::map::files_present(&dir) {
+            return Err(CoreError::Unavailable {
+                message: "map data is not downloaded; call map_download first".to_string(),
+            });
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let geometry = crate::map::load_map_geometry(&dir, &cancel).map_err(|error| {
+            CoreError::Unavailable {
+                message: format!("could not load map data: {error}"),
+            }
+        })?;
+        let Some(analysis) = self.analysis.as_ref() else {
+            return Err(CoreError::Unavailable {
+                message: "map rendering requires a GPU device".to_string(),
+            });
+        };
+        let [min_lon, min_lat, max_lon, max_lat] = bounds;
+        let center_lon = ((min_lon + max_lon) * 0.5) as f32;
+        let center_lat = ((min_lat + max_lat) * 0.5) as f32;
+        let scale_x = (width as f64 / (max_lon - min_lon)) as f32;
+        let scale_y = (height as f64 / (max_lat - min_lat)) as f32;
+        let view = crate::map::MapViewParams {
+            center_lon,
+            center_lat,
+            scale_x,
+            scale_y,
+            pixels_per_point: 1.0,
+            viewport_width: width as f32,
+            viewport_height: height as f32,
+        };
+        let png = crate::map::render_map_png(
+            analysis.device(),
+            analysis.queue(),
+            &geometry,
+            view,
+            width,
+            height,
+        )
+        .map_err(|error| CoreError::Unavailable {
+            message: format!("map render failed: {error}"),
+        })?;
+        if let Some(path) = &output {
+            std::fs::write(path, &png).map_err(|error| CoreError::Io {
+                message: format!("could not write {}: {error}", path.display()),
+            })?;
+        }
+        let mut value = json!({
+            "width": width,
+            "height": height,
+            "bounds": bounds,
+            "center_lon": center_lon,
+            "center_lat": center_lat,
+            "scale_x": scale_x,
+            "scale_y": scale_y,
+            "png_bytes": png.len(),
+            "png_base64": crate::map::base64_encode(&png),
+        });
+        if let Some(path) = output {
+            value["output"] = json!(path.display().to_string());
+        }
+        Ok(value)
+    }
+
     /// Execute a command queued by an external frontend or MCP client.
     ///
     /// Queued commands pass the GUI/MCP concurrency policy before executing;
@@ -2922,6 +3148,7 @@ impl Core {
                 | CoreCommand::DocumentSetProcessor { .. }
                 | CoreCommand::PreferencesSet { .. }
                 | CoreCommand::SpectrogramRenderPng { .. }
+                | CoreCommand::MapRenderPng { .. }
         );
         if conflicting {
             return Err(CoreError::Busy {

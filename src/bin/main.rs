@@ -15,6 +15,7 @@ use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{
     Hardware, HardwareDeviceState, HardwareRxStreamState, IqSampleFormat, effective_full_scale,
 };
+use sdr::map::{MapMemoryStatus, MapPanel};
 use sdr::preferences::PreferencesStore;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
@@ -182,6 +183,8 @@ struct SdrApp {
     /// Whether the left (hardware) and right (processor) side panels are open.
     left_sidebar_open: bool,
     right_sidebar_open: bool,
+    /// GPU scene for the pop-out map panel; open/view/download state lives in `core.map`.
+    map_panel: MapPanel,
     /// Open per-clip spectrogram settings windows keyed by clip id. This is
     /// GUI-only state; it is never part of the document.
     clip_settings_windows: BTreeMap<ClipId, ClipSettingsWindowState>,
@@ -336,6 +339,7 @@ impl SdrApp {
             preferences_window_open: false,
             left_sidebar_open: true,
             right_sidebar_open: true,
+            map_panel: MapPanel::new(),
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
             clip_edit_dialogs: BTreeMap::new(),
@@ -418,6 +422,7 @@ impl SdrApp {
     fn drive_core(&mut self) {
         self.pump_document_commands();
         self.last_tick_dt = self.core.tick();
+        self.map_panel.sync_closed(&mut self.core.map);
     }
 
     fn open_preferences_window(&mut self) {
@@ -443,6 +448,7 @@ impl SdrApp {
         let mut latency_changed = false;
         let mut continuous_recording_changed = false;
         let mut open = self.preferences_window_open;
+        let map_state = &mut self.core.map;
         egui::Window::new("Preferences")
             .open(&mut open)
             .resizable(false)
@@ -555,6 +561,14 @@ impl SdrApp {
                         continuous_recording_changed = true;
                     }
                 });
+
+                ui.separator();
+                ui.heading("Map data");
+                ui.label(
+                    "Natural Earth 1:10m map data loaded on demand by the map panel: \
+                     Admin 0, Admin 1, populated places, lakes, and rivers.",
+                );
+                map_state.download_ui(ui);
             });
         self.preferences_window_open = open;
 
@@ -661,6 +675,20 @@ impl SdrApp {
                 "Spectrogram GPU memory: {}",
                 format_megabytes(memory.total_bytes()),
             ));
+            if let Some(map_memory) = self.core.map.memory_status() {
+                ui.separator();
+                match map_memory {
+                    MapMemoryStatus::NotLoaded => {
+                        ui.label("Map memory: 0.0 MB");
+                    }
+                    MapMemoryStatus::Loading => {
+                        ui.label("Map memory: loading...");
+                    }
+                    MapMemoryStatus::Loaded(bytes) => {
+                        ui.label(format!("Map memory: {}", format_megabytes(bytes)));
+                    }
+                }
+            }
 
             // A settings rebuild runs incrementally across frames; report the
             // aggregate so a multi-clip change shows one progress figure.
@@ -2811,10 +2839,28 @@ impl eframe::App for SdrApp {
             self.document_memory_status_ui(ui);
         });
 
+        self.map_panel.sync_closed(&mut self.core.map);
+        if self.core.map.open {
+            egui::Panel::bottom("map_panel")
+                .default_size(300.0)
+                .resizable(true)
+                .size_range(140.0..=700.0)
+                .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill))
+                .show(root_ui, |ui| {
+                    self.map_panel.ui(
+                        ui,
+                        &wgpu_render_state.device,
+                        &wgpu_render_state.queue,
+                        wgpu_render_state.target_format,
+                        &mut self.core.map,
+                    );
+                });
+        }
+
         let mut pending_convert: Option<ConvertDialogOpen> = None;
         let mut pending_clip_edit = None;
         let mut canvas_top_y = content_rect.top();
-        egui::CentralPanel::default().show(root_ui, |ui| {
+        let central_response = egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
             let mut scroll_to_playhead = false;
 
@@ -3150,6 +3196,7 @@ impl eframe::App for SdrApp {
                 pending_clip_edit = Some(open);
             }
         });
+        let central_rect = central_response.response.rect;
 
         let toggle_y = canvas_top_y + 8.0;
         let left_toggle_x = match left_panel_rect {
@@ -3187,6 +3234,21 @@ impl eframe::App for SdrApp {
             sidebar_fill,
         ) {
             self.right_sidebar_open = !self.right_sidebar_open;
+        }
+        let map_toggle_y = central_rect.bottom() - SIDEBAR_TOGGLE_SIZE - 8.0;
+        if sidebar_toggle_button(
+            &ctx,
+            "toggle_map_panel",
+            ui_glyphs::PANEL_MAP,
+            if self.core.map.open {
+                "Collapse map panel"
+            } else {
+                "Expand map panel"
+            },
+            egui::pos2(left_toggle_x, map_toggle_y),
+            sidebar_fill,
+        ) {
+            self.core.map.set_open(!self.core.map.open);
         }
 
         if let Some(request) = pending_convert {
@@ -3528,6 +3590,7 @@ mod tests {
             preferences_window_open: false,
             left_sidebar_open: true,
             right_sidebar_open: true,
+            map_panel: MapPanel::new(),
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
             clip_edit_dialogs: BTreeMap::new(),

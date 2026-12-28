@@ -55,6 +55,8 @@ pub mod hardware;
 pub mod history;
 #[cfg(feature = "app")]
 mod id_factory;
+#[cfg(feature = "app")]
+pub mod map;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "app")]

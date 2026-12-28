@@ -7,7 +7,7 @@ single crate.
 
 - `src/` — the `sdr` library:
   - application modules: `core`, `core_state`, `document`, `analysis`,
-    `processing`, `processor`, `ui`, `mcp`, `hardware`, `spectrogram_*`,
+    `processing`, `processor`, `ui`, `mcp`, `hardware`, `map`, `spectrogram_*`,
     `preferences`, `state`, and helpers;
   - GPU DSP modules: `stages/` (the primary GPU operation API, re-exported
     from the crate root), `kernels.rs`, `fft.rs`, `slice.rs`, and `error.rs`;
@@ -29,8 +29,9 @@ application and all binaries. The GPU DSP stages and kernels are always
 compiled; without `app` the crate is a lightweight GPU DSP library:
 
 - `app` — the application library engine: documents, analysis, processors,
-  spectrogram pipeline, preferences, state, and the hardware trait/synthetic
-  source (no UI, MCP, SoapySDR, or audio output).
+  spectrogram pipeline, preferences, state, the hardware trait/synthetic
+  source, and Natural Earth map data/download/offscreen rendering (no UI, MCP,
+  SoapySDR, or audio output).
 - `ui` — desktop UI modules and widgets (`eframe`/`egui`); implies `app` and
   `audio`.
 - `audio` — `cpal` audio playback output; implies `app`.

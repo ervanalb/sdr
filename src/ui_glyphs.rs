@@ -34,6 +34,7 @@ define_glyphs! {
     DEGREE => "°",
     PANEL_HARDWARE => "📻",
     PANEL_PROCESSORS => "⚙",
+    PANEL_MAP => "🗺",
 }
 
 #[cfg(test)]

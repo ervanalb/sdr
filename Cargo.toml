@@ -12,12 +12,15 @@ app = [
     "dep:bincode",
     "dep:chrono",
     "dep:dirs",
+    "dep:flate2",
     "dep:hound",
     "dep:log",
+    "dep:lyon_tessellation",
     "dep:png",
     "dep:postcard",
     "dep:serde",
     "dep:serde_json",
+    "dep:ureq",
 ]
 # Desktop UI modules and widgets (implies audio playback).
 ui = [
@@ -114,6 +117,11 @@ png = { version = "0.18", optional = true }
 # Reading the system clipboard for Edit > Paste when a text field is focused.
 # The GUI's normal keyboard paste goes through egui-winit; this covers the menu.
 arboard = { version = "3.7", optional = true }
+# Map panel: Natural Earth archive extraction, polygon fill tessellation, and
+# HTTPS download of the map data archives.
+flate2 = { version = "1", optional = true }
+lyon_tessellation = { version = "1", optional = true }
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 
 [dev-dependencies]
 pollster = "1.0"
