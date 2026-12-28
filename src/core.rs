@@ -36,8 +36,8 @@ use crate::clipboard::{self, ClipClipboard};
 use crate::core_state::{CoreState, SharedState, StateEffects, TransportSettings};
 use crate::document::{ClipData, ClipId, Document, DocumentId, ProcessorId, RecordingId};
 use crate::hardware::{
-    HardwareDeviceParams, HardwareParams, IqSampleFormat, SignalSource, StreamId,
-    effective_full_scale,
+    HardwareDeviceParams, HardwareDeviceState, HardwareParams, HardwareRxStreamState,
+    IqSampleFormat, SignalSource, StreamId, effective_full_scale,
 };
 use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
@@ -648,7 +648,7 @@ fn restore_saved_device_state(saved: &DeviceState, device: &mut HardwareDevicePa
         live.dc_block = saved_stream.dc_block;
         for (name, saved_gain) in &saved_stream.gains {
             if let Some(gain) = live.gains.get_mut(name) {
-                gain.value = saved_gain.value;
+                *gain = *saved_gain;
             }
         }
     }
@@ -3109,50 +3109,74 @@ impl Core {
             });
             if let Some(stream) = stream {
                 let index = stream_index.expect("stream resolved above");
+                let info = stream.active_info();
                 if let Some(value) = frequency {
-                    Self::validate_hardware_value(
-                        "frequency",
-                        value,
-                        stream.frequency_min,
-                        stream.frequency_max,
-                    )?;
+                    if let Some(info) = info {
+                        Self::validate_hardware_value(
+                            "frequency",
+                            value,
+                            info.frequency_min,
+                            info.frequency_max,
+                        )?;
+                    } else if !value.is_finite() {
+                        return Err(CoreError::invalid("frequency must be a finite number"));
+                    }
                 }
                 if let Some(value) = sample_rate {
-                    Self::validate_hardware_value(
-                        "sample_rate",
-                        value,
-                        stream.sample_rate_min,
-                        stream.sample_rate_max,
-                    )?;
+                    if let Some(info) = info {
+                        Self::validate_hardware_value(
+                            "sample_rate",
+                            value,
+                            info.sample_rate_min,
+                            info.sample_rate_max,
+                        )?;
+                    } else if !value.is_finite() || value <= 0.0 {
+                        return Err(CoreError::invalid(
+                            "sample_rate must be a finite positive number",
+                        ));
+                    }
                 }
                 if let Some(value) = bandwidth {
-                    Self::validate_hardware_value(
-                        "bandwidth",
-                        value,
-                        stream.bandwidth_min,
-                        stream.bandwidth_max,
-                    )?;
+                    if let Some(info) = info {
+                        Self::validate_hardware_value(
+                            "bandwidth",
+                            value,
+                            info.bandwidth_min,
+                            info.bandwidth_max,
+                        )?;
+                    } else if !value.is_finite() || value <= 0.0 {
+                        return Err(CoreError::invalid(
+                            "bandwidth must be a finite positive number",
+                        ));
+                    }
                 }
                 if let Some(gains) = &gains {
                     for (name, value) in gains {
-                        let gain = stream.gains.get(name).ok_or_else(|| {
-                            CoreError::invalid(format!(
+                        if !stream.gains.contains_key(name) {
+                            return Err(CoreError::invalid(format!(
                                 "unsupported gain {name:?} for device {device_id:?} \
                                  stream {index}"
-                            ))
-                        })?;
-                        Self::validate_hardware_value(
-                            &format!("gain {name:?}"),
-                            *value,
-                            gain.min,
-                            gain.max,
-                        )?;
+                            )));
+                        }
+                        if let Some(range) = info.and_then(|info| info.gains.get(name)) {
+                            Self::validate_hardware_value(
+                                &format!("gain {name:?}"),
+                                *value,
+                                range.min,
+                                range.max,
+                            )?;
+                        } else if !value.is_finite() {
+                            return Err(CoreError::invalid(format!(
+                                "gain {name:?} must be a finite number"
+                            )));
+                        }
                         validated_gains.push((name.clone(), *value));
                     }
                 }
                 if let Some(format) = sample_format
-                    && !stream.available_sample_formats.is_empty()
-                    && !stream.available_sample_formats.contains(&format)
+                    && let Some(info) = info
+                    && !info.available_sample_formats.is_empty()
+                    && !info.available_sample_formats.contains(&format)
                 {
                     return Err(CoreError::invalid(format!(
                         "sample format {} is not available on device {device_id:?} \
@@ -3194,13 +3218,17 @@ impl Core {
             }
             if let Some(format) = sample_format {
                 let format_changed = stream.sample_format != Some(format);
+                let (native_format, native_full_scale) = stream
+                    .active_info()
+                    .map(|info| (info.native_sample_format, info.native_full_scale))
+                    .unwrap_or((None, None));
                 stream.sample_format = Some(format);
                 if format_changed && full_scale.is_none() {
                     stream.full_scale = Some(effective_full_scale(
                         format,
                         None,
-                        stream.native_sample_format,
-                        stream.native_full_scale,
+                        native_format,
+                        native_full_scale,
                     ));
                 }
             }
@@ -3212,18 +3240,30 @@ impl Core {
             }
             for (name, value) in validated_gains {
                 if let Some(gain) = stream.gains.get_mut(&name) {
-                    gain.value = value;
+                    *gain = value;
                 }
             }
             if let Some(active) = active {
+                let changed = stream.active != active
+                    || matches!(stream.state, HardwareRxStreamState::Error(_));
                 stream.active = active;
+                if changed {
+                    stream.state = HardwareRxStreamState::Inactive;
+                    device.state = HardwareDeviceState::Inactive;
+                }
             }
         } else if let Some(active) = active {
             // No stream fields or index: the flag targets the device.
+            let changed =
+                device.active != active || matches!(device.state, HardwareDeviceState::Error(_));
             device.active = active;
+            if changed {
+                device.state = HardwareDeviceState::Inactive;
+            }
             if !active {
                 for stream in &mut device.rx_streams {
                     stream.active = false;
+                    stream.state = HardwareRxStreamState::Inactive;
                 }
             }
         }
@@ -3252,17 +3292,33 @@ impl Core {
             if active {
                 device.active = true;
             }
-            device.rx_streams[index].active = active;
+            let stream = &mut device.rx_streams[index];
+            let changed =
+                stream.active != active || matches!(stream.state, HardwareRxStreamState::Error(_));
+            stream.active = active;
+            if changed {
+                stream.state = HardwareRxStreamState::Inactive;
+                device.state = HardwareDeviceState::Inactive;
+            }
+            if active {
+                device.active = true;
+            }
         } else {
             let device = self
                 .hardware_params
                 .devices
                 .get_mut(&device_id)
                 .expect("device resolved above");
+            let changed =
+                device.active != active || matches!(device.state, HardwareDeviceState::Error(_));
             device.active = active;
+            if changed {
+                device.state = HardwareDeviceState::Inactive;
+            }
             if !active {
                 for stream in &mut device.rx_streams {
                     stream.active = false;
+                    stream.state = HardwareRxStreamState::Inactive;
                 }
             }
         }
@@ -3639,50 +3695,34 @@ impl Core {
                     .iter()
                     .enumerate()
                     .map(|(index, stream)| {
-                        let gains: BTreeMap<String, Value> = stream
-                            .gains
-                            .iter()
-                            .map(|(name, gain)| {
-                                (
-                                    name.clone(),
-                                    json!({ "value": gain.value, "min": gain.min, "max": gain.max }),
-                                )
-                            })
-                            .collect();
+                        let active_info = stream.active_info();
                         let selected_format = stream.sample_format;
                         let full_scale = selected_format.map(|format| {
                             effective_full_scale(
                                 format,
                                 stream.full_scale,
-                                stream.native_sample_format,
-                                stream.native_full_scale,
+                                active_info.and_then(|info| info.native_sample_format),
+                                active_info.and_then(|info| info.native_full_scale),
                             )
                         });
                         json!({
                             "index": index,
                             "active": stream.active,
+                            "state": serde_json::to_value(&stream.state).unwrap_or(Value::Null),
                             "sample_rate": stream.sample_rate,
                             "frequency": stream.frequency,
                             "bandwidth": stream.bandwidth,
-                            "gains": gains,
+                            "gains": stream.gains,
                             "sample_format": selected_format.map(IqSampleFormat::as_str),
                             "full_scale": full_scale,
                             "dc_block": stream.dc_block,
-                            "native_sample_format": stream
-                                .native_sample_format
-                                .map(IqSampleFormat::as_str),
-                            "native_full_scale": stream.native_full_scale,
-                            "available_sample_formats": stream
-                                .available_sample_formats
-                                .iter()
-                                .map(|format| format.as_str())
-                                .collect::<Vec<_>>(),
                         })
                     })
                     .collect();
                 json!({
                     "id": id,
                     "active": device.active,
+                    "state": serde_json::to_value(&device.state).unwrap_or(Value::Null),
                     "rx_streams": streams,
                 })
             })
@@ -4111,9 +4151,9 @@ mod tests {
         assert_eq!(stream["frequency"], 110_000_000.0);
         assert_eq!(stream["sample_rate"], 20_000_000.0);
         assert_eq!(stream["bandwidth"], 20_000_000.0);
-        assert_eq!(stream["gains"]["LNA"]["value"], 24.0);
-        assert_eq!(stream["gains"]["VGA"]["value"], 30.0);
-        assert_eq!(stream["gains"]["AMP"]["value"], 10.0);
+        assert_eq!(stream["gains"]["LNA"], 24.0);
+        assert_eq!(stream["gains"]["VGA"], 30.0);
+        assert_eq!(stream["gains"]["AMP"], 10.0);
         assert_eq!(stream["active"], true);
 
         // The next tick applies the configuration to the emitted descriptor.
@@ -4326,7 +4366,7 @@ mod tests {
         assert_eq!(stream["bandwidth"], 1_000_000.0);
         assert_eq!(stream["sample_format"], "f32");
         assert_eq!(stream["dc_block"], true);
-        assert_eq!(stream["gains"]["LNA"]["value"], 25.0);
+        assert_eq!(stream["gains"]["LNA"], 25.0);
         assert_eq!(state["devices"][0]["active"], true);
 
         assert_eq!(core.last_active_streams.len(), 1);

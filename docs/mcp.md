@@ -63,8 +63,8 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 |---|---|---|
 | `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns `{ "enumerate_requested": true }`. |
 | `hardware_list` | none | Hardware state (alias of `hardware_get_state`). |
-| `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. |
-| `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `dc_block?`, `active?` | Validated hardware state. All values are checked before any field changes. RX stream state includes the selected `sample_format`, `full_scale`, `dc_block`, `native_sample_format`, `native_full_scale`, and `available_sample_formats`; the native format is marked so clients can label it as "(native)". |
+| `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. Each device and RX stream reports a requested `active` flag plus a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Active RX streams carry normalized capabilities under `state.active` (`sample_rate_min`/`max`, `frequency_min`/`max`, `bandwidth_min`/`max`, `native_sample_format`, `native_full_scale`, `available_sample_formats`, and gain ranges). |
+| `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `dc_block?`, `active?` | Validated hardware state. All values are checked before any field changes. A stream is initializing when `active` is true and `state` is `"inactive"`; the native format and available formats appear under `state.active` once initialization completes. |
 | `hardware_set_active` | `device_id?`, `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
 
 Hardware settings for known radios and the user's preferences are persisted in
@@ -201,7 +201,7 @@ picker).
 | Sample rate slider and drag value | hardware sidebar | `hardware_configure.sample_rate` | Covered |
 | Bandwidth slider and drag value | hardware sidebar | `hardware_configure.bandwidth` | Covered |
 | Per-gain sliders | hardware sidebar | `hardware_configure.gains` | Covered |
-| RX stream Sample format selector (native marked) | hardware sidebar | `hardware_configure.sample_format`; state reports `native_sample_format` | Covered |
+| RX stream Sample format selector (native marked) | hardware sidebar | `hardware_configure.sample_format`; active state reports `native_sample_format` | Covered |
 | RX stream Full scale value (i16, 10/12-bit) | hardware sidebar | `hardware_configure.full_scale` | Covered |
 | RX stream Block DC checkbox (shows dither noise for the sample format) | hardware sidebar | `hardware_configure.dc_block` | Covered |
 | RX stream bar drags on canvas (retune, sample rate, bandwidth) | `src/ui/canvas.rs` | `hardware_configure.frequency`, `.sample_rate`, `.bandwidth` | Covered |

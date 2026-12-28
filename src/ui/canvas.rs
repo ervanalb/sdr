@@ -12,7 +12,7 @@ use crate::format::{
     format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
     parse_duration, parse_frequency_delta,
 };
-use crate::hardware::HardwareParams;
+use crate::hardware::{HardwareDeviceState, HardwareParams, HardwareRxStreamState};
 use crate::processor_graphics::ProcessorGraphics;
 use crate::ui::{Viewport, paint_elided_text};
 use egui::epaint::MarginF32;
@@ -1730,7 +1730,13 @@ fn present_radio_channel_frequency_range(hardware_params: &HardwareParams) -> Op
     let mut low = f64::INFINITY;
     let mut high = f64::NEG_INFINITY;
     for device in hardware_params.devices.values() {
+        if !matches!(device.state, HardwareDeviceState::Active) {
+            continue;
+        }
         for stream in &device.rx_streams {
+            if !matches!(stream.state, HardwareRxStreamState::Active(_)) {
+                continue;
+            }
             let Some(frequency) = stream.frequency.filter(|value| value.is_finite()) else {
                 continue;
             };
@@ -2248,16 +2254,22 @@ pub fn ui(
 
     // RX Streams
     for (device_id, device_params) in &hardware_params.devices {
+        if !matches!(device_params.state, HardwareDeviceState::Active) {
+            continue;
+        }
         for (channel_idx, rx_channel_params) in device_params.rx_streams.iter().enumerate() {
+            let HardwareRxStreamState::Active(active_info) = &rx_channel_params.state else {
+                continue;
+            };
             let (Some(current_freq), Some(sample_rate)) =
                 (rx_channel_params.frequency, rx_channel_params.sample_rate)
             else {
                 continue;
             };
-            let min_sample_rate = rx_channel_params.sample_rate_min;
-            let max_sample_rate = rx_channel_params.sample_rate_max;
-            let min_bandwidth = rx_channel_params.bandwidth_min;
-            let max_bandwidth = rx_channel_params.bandwidth_max;
+            let min_sample_rate = active_info.sample_rate_min;
+            let max_sample_rate = active_info.sample_rate_max;
+            let min_bandwidth = active_info.bandwidth_min;
+            let max_bandwidth = active_info.bandwidth_max;
             // The visualization uses the configured bandwidth, which may be
             // wider than the sample rate; the part outside the box is ghosted.
             let display_bandwidth = rx_channel_params

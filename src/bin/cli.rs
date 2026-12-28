@@ -990,7 +990,7 @@ mod tests {
         assert_eq!(stream.frequency, Some(110_000_000.0));
         assert_eq!(stream.sample_rate, Some(20_000_000.0));
         assert_eq!(stream.bandwidth, Some(20_000_000.0));
-        assert_eq!(stream.gains["LNA"].value, 24.0);
+        assert_eq!(stream.gains["LNA"], 24.0);
         assert!(stream.active);
 
         core.tick();

@@ -9,7 +9,7 @@
 //! reconnects later. It is never stored in `.sdr` documents.
 
 use crate::hardware::{
-    GainParams, HardwareDeviceId, HardwareDeviceParams, HardwareDeviceRxStreamParams,
+    HardwareDeviceId, HardwareDeviceParams, HardwareDeviceRxStreamParams, HardwareDeviceState,
     HardwareDeviceTxStreamParams,
 };
 use crate::preferences::{CONFIG_DIR_NAME, Preferences};
@@ -66,11 +66,7 @@ impl RxStreamState {
             sample_rate: params.sample_rate,
             frequency: params.frequency,
             bandwidth: params.bandwidth,
-            gains: params
-                .gains
-                .iter()
-                .map(|(name, gain)| (name.clone(), gain.value))
-                .collect(),
+            gains: params.gains.clone(),
             sample_format: params.sample_format,
             full_scale: params.full_scale,
             dc_block: params.dc_block,
@@ -86,20 +82,7 @@ impl RxStreamState {
             sample_rate: self.sample_rate,
             frequency: self.frequency,
             bandwidth: self.bandwidth,
-            gains: self
-                .gains
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.clone(),
-                        GainParams {
-                            value: *value,
-                            min: 0.0,
-                            max: 0.0,
-                        },
-                    )
-                })
-                .collect(),
+            gains: self.gains.clone(),
             sample_format: self.sample_format,
             full_scale: self.full_scale,
             dc_block: self.dc_block,
@@ -141,6 +124,7 @@ impl DeviceState {
     pub fn to_params(&self) -> HardwareDeviceParams {
         HardwareDeviceParams {
             active: self.active,
+            state: HardwareDeviceState::Inactive,
             rx_streams: self
                 .rx_streams
                 .iter()
@@ -620,7 +604,7 @@ mod tests {
         assert_eq!(params.sample_rate, Some(1_000_000.0));
         assert_eq!(params.frequency, Some(90_000_000.0));
         assert_eq!(params.bandwidth, Some(500_000.0));
-        assert_eq!(params.gains["VGA"].value, 12.0);
+        assert_eq!(params.gains["VGA"], 12.0);
         assert_eq!(params.sample_format, Some(IqSampleFormat::I8));
         assert_eq!(params.full_scale, Some(128.0));
         assert!(params.dc_block);

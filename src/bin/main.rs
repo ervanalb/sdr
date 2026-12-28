@@ -12,7 +12,9 @@ use sdr::core::{
 };
 use sdr::document::{ClipData, ClipId};
 use sdr::document_graphics::DocumentGraphics;
-use sdr::hardware::{Hardware, IqSampleFormat, effective_full_scale};
+use sdr::hardware::{
+    Hardware, HardwareDeviceState, HardwareRxStreamState, IqSampleFormat, effective_full_scale,
+};
 use sdr::preferences::PreferencesStore;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
@@ -2362,7 +2364,23 @@ impl eframe::App for SdrApp {
                                         });
                                     }
 
-                                    if device_active {
+                                    match &device_params.state {
+                                        HardwareDeviceState::Error(message) => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(230, 90, 80),
+                                                format!("Error: {message}"),
+                                            );
+                                        }
+                                        HardwareDeviceState::Inactive if device_active => {
+                                            ui.label("Initializing...");
+                                        }
+                                        _ => {}
+                                    }
+
+                                    if matches!(
+                                        device_params.state,
+                                        HardwareDeviceState::Active
+                                    ) {
                                         ui.separator();
 
                                         for (stream_index, stream) in
@@ -2387,23 +2405,44 @@ impl eframe::App for SdrApp {
                                                             },
                                                         );
                                                     }
+                                                    match &stream.state {
+                                                        HardwareRxStreamState::Error(message) => {
+                                                            ui.colored_label(
+                                                                egui::Color32::from_rgb(230, 90, 80),
+                                                                format!("Error: {message}"),
+                                                            );
+                                                        }
+                                                        HardwareRxStreamState::Inactive
+                                                            if stream_active =>
+                                                        {
+                                                            ui.label("Initializing...");
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                    let Some(active_info) = stream.active_info()
+                                                    else {
+                                                        return;
+                                                    };
 
                                                     let native_format =
-                                                        stream.native_sample_format;
+                                                        active_info.native_sample_format;
                                                     let mut selected_format = stream
                                                         .sample_format
                                                         .or(native_format)
                                                         .unwrap_or(IqSampleFormat::F32);
                                                     let original_format = selected_format;
                                                     let mut format_choices =
-                                                        if stream.available_sample_formats.is_empty() {
+                                                        if active_info
+                                                            .available_sample_formats
+                                                            .is_empty()
+                                                        {
                                                             vec![
                                                                 IqSampleFormat::I8,
                                                                 IqSampleFormat::I16,
                                                                 IqSampleFormat::F32,
                                                             ]
                                                         } else {
-                                                            stream
+                                                            active_info
                                                                 .available_sample_formats
                                                                 .clone()
                                                         };
@@ -2454,8 +2493,8 @@ impl eframe::App for SdrApp {
                                                                 effective_full_scale(
                                                                     selected_format,
                                                                     None,
-                                                                    stream.native_sample_format,
-                                                                    stream.native_full_scale,
+                                                                    active_info.native_sample_format,
+                                                                    active_info.native_full_scale,
                                                                 )
                                                             });
                                                         ui.horizontal(|ui| {
@@ -2494,8 +2533,8 @@ impl eframe::App for SdrApp {
                                                             effective_full_scale(
                                                                 selected_format,
                                                                 stream.full_scale,
-                                                                stream.native_sample_format,
-                                                                stream.native_full_scale,
+                                                                active_info.native_sample_format,
+                                                                active_info.native_full_scale,
                                                             )
                                                         });
                                                     let dither_noise_db = selected_format
@@ -2534,12 +2573,15 @@ impl eframe::App for SdrApp {
                                                             Some(dc_block);
                                                     }
 
-                                                    let frequency_range =
-                                                        stream.frequency_min..=stream.frequency_max;
-                                                    let sample_rate_range = stream.sample_rate_min
-                                                        ..=stream.sample_rate_max;
-                                                    let bandwidth_range =
-                                                        stream.bandwidth_min..=stream.bandwidth_max;
+                                                    let frequency_range = active_info
+                                                        .frequency_min
+                                                        ..=active_info.frequency_max;
+                                                    let sample_rate_range = active_info
+                                                        .sample_rate_min
+                                                        ..=active_info.sample_rate_max;
+                                                    let bandwidth_range = active_info
+                                                        .bandwidth_min
+                                                        ..=active_info.bandwidth_max;
 
                                                     if let Some(frequency) = stream.frequency {
                                                         let mut frequency = frequency;
@@ -2641,16 +2683,23 @@ impl eframe::App for SdrApp {
                                                         gain_names.sort();
 
                                                         for gain_name in gain_names {
-                                                            let gain = stream
-                                                                .gains
-                                                                .get(&gain_name)
-                                                                .unwrap();
-                                                            let mut gain_value = gain.value;
+                                                            let Some(&gain_value) =
+                                                                stream.gains.get(&gain_name)
+                                                            else {
+                                                                continue;
+                                                            };
+                                                            let Some(gain_range) =
+                                                                active_info.gains.get(&gain_name)
+                                                            else {
+                                                                continue;
+                                                            };
+                                                            let mut gain_value = gain_value;
                                                             if ui
                                                                 .add(
                                                                     egui::Slider::new(
                                                                         &mut gain_value,
-                                                                        gain.min..=gain.max,
+                                                                        gain_range.min
+                                                                            ..=gain_range.max,
                                                                     )
                                                                     .text(&gain_name),
                                                                 )
