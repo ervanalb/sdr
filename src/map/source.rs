@@ -57,6 +57,8 @@ pub struct MapGeometry {
     pub country_indices: Range<u32>,
     pub lake_indices: Range<u32>,
     pub lines: Vec<LineSegment>,
+    /// Minimum web-map zoom for each line segment, parallel to `lines`.
+    pub line_min_zoom: Vec<f32>,
     pub line_ranges: [Range<u32>; LINE_LAYER_COUNT],
     pub places: Vec<PlacePoint>,
     pub labels: Vec<PlaceLabel>,
@@ -99,6 +101,7 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
         country_indices: 0..0,
         lake_indices: 0..0,
         lines: Vec::new(),
+        line_min_zoom: Vec::new(),
         line_ranges: std::array::from_fn(|_| 0..0),
         places: Vec::new(),
         labels: Vec::new(),
@@ -119,6 +122,7 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
         &shp,
         Some(&mut fill),
         &mut geometry.lines,
+        &mut geometry.line_min_zoom,
         LINE_COUNTRIES,
         cancel,
     )?;
@@ -132,7 +136,14 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
     geometry.line_ranges[LINE_ADMIN1] = start..start;
     let shp = read_layer_shp(dir, &admin1)?;
     check_cancel(cancel)?;
-    load_polygon_layer(&shp, None, &mut geometry.lines, LINE_ADMIN1, cancel)?;
+    load_polygon_layer(
+        &shp,
+        None,
+        &mut geometry.lines,
+        &mut geometry.line_min_zoom,
+        LINE_ADMIN1,
+        cancel,
+    )?;
     geometry.line_ranges[LINE_ADMIN1].end = geometry.lines.len() as u32;
     drop(shp);
 
@@ -140,10 +151,22 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
     let start = geometry.lines.len() as u32;
     geometry.line_ranges[LINE_RIVERS] = start..start;
     let shp = read_layer_shp(dir, &rivers)?;
+    let dbf_name = rivers
+        .dbf_name
+        .ok_or_else(|| "rivers layer has no DBF file".to_string())?;
+    let dbf = read_archive_entry(dir, rivers.archive_name, dbf_name)?;
     check_cancel(cancel)?;
-    load_polyline_layer(&shp, &mut geometry.lines, cancel)?;
+    let columns = parse_dbf_header(&dbf)?;
+    load_polyline_layer_with_zoom(
+        &shp,
+        &mut geometry.lines,
+        &mut geometry.line_min_zoom,
+        cancel,
+        |index| Some(columns.read_min_zoom_default(&dbf, index, 5.0)),
+    )?;
     geometry.line_ranges[LINE_RIVERS].end = geometry.lines.len() as u32;
     drop(shp);
+    drop(dbf);
 
     // Lakes: water fill plus lake outlines.
     let start = geometry.lines.len() as u32;
@@ -155,6 +178,7 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
         &shp,
         Some(&mut lake_fill),
         &mut geometry.lines,
+        &mut geometry.line_min_zoom,
         LINE_LAKES,
         cancel,
     )?;
@@ -180,9 +204,16 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
     let dbf = read_archive_entry(dir, roads.archive_name, dbf_name)?;
     check_cancel(cancel)?;
     let columns = parse_dbf_header(&dbf)?;
-    load_polyline_layer_filtered(&shp, &mut geometry.lines, cancel, |index| {
-        columns.is_ferry(&dbf, index)
-    })?;
+    load_polyline_layer_with_zoom(
+        &shp,
+        &mut geometry.lines,
+        &mut geometry.line_min_zoom,
+        cancel,
+        |index| {
+            (!columns.is_ferry(&dbf, index))
+                .then(|| columns.read_min_zoom_default(&dbf, index, 5.0))
+        },
+    )?;
     geometry.line_ranges[LINE_ROADS].end = geometry.lines.len() as u32;
     drop(shp);
     drop(dbf);
@@ -207,6 +238,7 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
     let admin1_start = geometry.line_ranges[LINE_ADMIN1].start;
     geometry.line_ranges[LINE_COUNTRIES] = 0..admin1_start;
 
+    debug_assert_eq!(geometry.lines.len(), geometry.line_min_zoom.len());
     Ok(geometry)
 }
 
@@ -501,7 +533,13 @@ fn clean_points(points: Vec<[f32; 2]>, closed: bool) -> Vec<[f32; 2]> {
     out
 }
 
-fn append_segments(lines: &mut Vec<LineSegment>, points: &[[f32; 2]], closed: bool) {
+fn append_segments(
+    lines: &mut Vec<LineSegment>,
+    line_min_zoom: &mut Vec<f32>,
+    points: &[[f32; 2]],
+    closed: bool,
+    min_zoom: f32,
+) {
     if points.len() < 2 {
         return;
     }
@@ -511,6 +549,7 @@ fn append_segments(lines: &mut Vec<LineSegment>, points: &[[f32; 2]], closed: bo
                 a: pair[0],
                 b: pair[1],
             });
+            line_min_zoom.push(min_zoom);
         }
     }
     if closed && points.len() > 2 {
@@ -518,6 +557,7 @@ fn append_segments(lines: &mut Vec<LineSegment>, points: &[[f32; 2]], closed: bo
         let last = points[points.len() - 1];
         if first != last {
             lines.push(LineSegment { a: last, b: first });
+            line_min_zoom.push(min_zoom);
         }
     }
 }
@@ -563,6 +603,7 @@ fn load_polygon_layer(
     data: &[u8],
     mut fill: Option<&mut FillBuilder>,
     lines: &mut Vec<LineSegment>,
+    line_min_zoom: &mut Vec<f32>,
     _layer: usize,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -583,7 +624,7 @@ fn load_polygon_layer(
             if ring.len() < 3 {
                 continue;
             }
-            append_segments(lines, &ring, true);
+            append_segments(lines, line_min_zoom, &ring, true, 0.0);
             if fill.is_some() {
                 path_builder.begin(point(ring[0][0], ring[0][1]));
                 for position in &ring[1..] {
@@ -601,19 +642,12 @@ fn load_polygon_layer(
     })
 }
 
-fn load_polyline_layer(
+fn load_polyline_layer_with_zoom(
     data: &[u8],
     lines: &mut Vec<LineSegment>,
+    line_min_zoom: &mut Vec<f32>,
     cancel: &AtomicBool,
-) -> Result<(), String> {
-    load_polyline_layer_filtered(data, lines, cancel, |_| false)
-}
-
-fn load_polyline_layer_filtered(
-    data: &[u8],
-    lines: &mut Vec<LineSegment>,
-    cancel: &AtomicBool,
-    skip_record: impl Fn(usize) -> bool,
+    record_min_zoom: impl Fn(usize) -> Option<f32>,
 ) -> Result<(), String> {
     let mut records = 0usize;
     each_shp_record(data, |index, shape_type, content| {
@@ -621,13 +655,16 @@ fn load_polyline_layer_filtered(
         if records.is_multiple_of(64) {
             check_cancel(cancel)?;
         }
-        if skip_record(index) || shape_type == 0 {
+        let Some(min_zoom) = record_min_zoom(index) else {
+            return Ok(());
+        };
+        if shape_type == 0 {
             return Ok(());
         }
         let parts = parse_parts(content, shape_type)?;
         for raw in parts {
             let line = clean_points(raw, false);
-            append_segments(lines, &line, false);
+            append_segments(lines, line_min_zoom, &line, false, min_zoom);
         }
         Ok(())
     })
@@ -730,12 +767,16 @@ impl DbfColumns {
     }
 
     fn read_min_zoom(&self, data: &[u8], record: usize) -> f32 {
+        self.read_min_zoom_default(data, record, 5.0)
+    }
+
+    fn read_min_zoom_default(&self, data: &[u8], record: usize, default: f32) -> f32 {
         self.min_zoom
             .as_ref()
             .and_then(|field| self.read_text(data, record, field))
             .and_then(|text| text.parse::<f32>().ok())
             .filter(|value| value.is_finite())
-            .unwrap_or(5.0)
+            .unwrap_or(default)
     }
 
     fn is_ferry(&self, data: &[u8], record: usize) -> bool {
@@ -888,8 +929,10 @@ mod tests {
         assert_eq!(ring.len(), 4);
         assert_eq!(ring[3], [0.0, 1.0]);
         let mut lines = Vec::new();
-        append_segments(&mut lines, &ring, true);
+        let mut line_min_zoom = Vec::new();
+        append_segments(&mut lines, &mut line_min_zoom, &ring, true, 0.0);
         assert_eq!(lines.len(), 4);
+        assert_eq!(line_min_zoom.len(), 4);
         assert_eq!(lines[3].a, [0.0, 1.0]);
         assert_eq!(lines[3].b, [0.0, 0.0]);
 

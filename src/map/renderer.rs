@@ -97,6 +97,7 @@ pub struct MapGpuData {
     country_indices: Range<u32>,
     lake_indices: Range<u32>,
     _line_buffer: wgpu::Buffer,
+    _line_min_zoom_buffer: wgpu::Buffer,
     line_bind_group: wgpu::BindGroup,
     _place_buffer: wgpu::Buffer,
     place_bind_group: wgpu::BindGroup,
@@ -147,18 +148,19 @@ impl MapGpuData {
                 count: None,
             }],
         });
+        let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let storage_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Map Storage Bind Group Layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            entries: &[storage_entry(0), storage_entry(1)],
         });
 
         let fill_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -309,6 +311,14 @@ impl MapGpuData {
             bytemuck::cast_slice(&geometry.lines),
             16,
         );
+        let line_min_zoom_buffer = upload_buffer(
+            device,
+            queue,
+            "Map Line Min Zoom Buffer",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&geometry.line_min_zoom),
+            4,
+        );
         let place_buffer = upload_buffer(
             device,
             queue,
@@ -321,18 +331,30 @@ impl MapGpuData {
         let line_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Map Line Bind Group"),
             layout: &storage_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: line_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: line_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: line_min_zoom_buffer.as_entire_binding(),
+                },
+            ],
         });
         let place_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Map Place Bind Group"),
             layout: &storage_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: place_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: place_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: line_min_zoom_buffer.as_entire_binding(),
+                },
+            ],
         });
 
         let mut style_buffers = Vec::new();
@@ -390,6 +412,7 @@ impl MapGpuData {
             + fill_vertex_buffer.size()
             + fill_index_buffer.size()
             + line_buffer.size()
+            + line_min_zoom_buffer.size()
             + place_buffer.size()
             + style_buffers.iter().map(wgpu::Buffer::size).sum::<u64>();
 
@@ -405,6 +428,7 @@ impl MapGpuData {
             country_indices: geometry.country_indices.clone(),
             lake_indices: geometry.lake_indices.clone(),
             _line_buffer: line_buffer,
+            _line_min_zoom_buffer: line_min_zoom_buffer,
             line_bind_group,
             _place_buffer: place_buffer,
             place_bind_group,

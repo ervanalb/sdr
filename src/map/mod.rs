@@ -78,7 +78,7 @@ pub const MAP_LAYERS: [MapLayer; 6] = [
         url: "https://naciscdn.org/naturalearth/10m/physical/ne_10m_rivers_lake_centerlines.zip",
         archive_name: "ne_10m_rivers_lake_centerlines.zip",
         shp_name: "ne_10m_rivers_lake_centerlines.shp",
-        dbf_name: None,
+        dbf_name: Some("ne_10m_rivers_lake_centerlines.dbf"),
     },
     MapLayer {
         display_name: "Roads",

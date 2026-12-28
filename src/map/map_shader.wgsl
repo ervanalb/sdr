@@ -29,6 +29,8 @@ struct StyleUniform {
 // Generic storage payload: line segments are (a.xy, b.xy); places are
 // (position.xy, min_zoom, rank).
 @group(2) @binding(0) var<storage, read> data: array<vec4<f32>>;
+// Per-segment Natural Earth MIN_ZOOM thresholds, parallel to line segments.
+@group(2) @binding(1) var<storage, read> line_min_zoom: array<f32>;
 
 fn sphere_point(lonlat: vec2<f32>) -> vec3<f32> {
     let lon = radians(lonlat.x);
@@ -161,6 +163,13 @@ fn line_vs(
 ) -> LineOut {
     var out: LineOut;
     let segment_index = u32(style.params.z) + instance;
+    let web_zoom = log2(max(scale_px_per_degree() * 360.0 / 256.0, 1e-6));
+    if line_min_zoom[segment_index] > web_zoom {
+        out.clip_position = vec4<f32>(2.0, 2.0, 0.5, 1.0);
+        out.across = 0.0;
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
     let segment = data[segment_index];
     let endpoint_a = to_view(sphere_point(segment.xy));
     let endpoint_b = to_view(sphere_point(segment.zw));
