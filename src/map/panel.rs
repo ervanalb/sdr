@@ -648,7 +648,7 @@ impl MapPanel {
             } else {
                 AIRCRAFT_COLOR
             };
-            let label_pos = marker.screen + egui::vec2(12.0, 0.0);
+            let label_pos = marker.screen + egui::vec2(20.0, 0.0);
             painter.text(
                 label_pos + egui::vec2(0.0, -4.0),
                 egui::Align2::LEFT_BOTTOM,
@@ -693,11 +693,21 @@ fn rotate_plane_point(
 }
 
 fn draw_plane_icon(painter: &egui::Painter, center: egui::Pos2, heading_deg: f64, selected: bool) {
+    let size = if selected { 12.0 } else { 10.0 };
+    draw_plane_icon_sized(painter, center, heading_deg, selected, size);
+}
+
+fn draw_plane_icon_sized(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    heading_deg: f64,
+    selected: bool,
+    size: f32,
+) {
     const AIRCRAFT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
     const SELECTED_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 190, 100);
     const OUTLINE: egui::Color32 = egui::Color32::from_rgb(110, 55, 0);
 
-    let size = if selected { 12.0 } else { 10.0 };
     let color = if selected {
         SELECTED_COLOR
     } else {
@@ -785,17 +795,47 @@ fn aircraft_list_ui(
         .show(ui, |ui| {
             for (identifier, id) in entries {
                 let is_selected = *selected == Some(id);
-                let response = ui.add(
-                    egui::Button::new(identifier)
-                        .selected(is_selected)
-                        .min_size(egui::vec2(
-                            ui.available_width(),
-                            ui.spacing().interact_size.y,
-                        )),
-                );
+                let desired_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
                 let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if response.clicked() {
                     *selected = Some(id);
+                }
+                if ui.is_rect_visible(rect) {
+                    let visuals = if response.hovered() {
+                        &ui.visuals().widgets.hovered
+                    } else {
+                        &ui.visuals().widgets.inactive
+                    };
+                    let (fill, stroke, text_color) = if is_selected {
+                        (
+                            ui.visuals().selection.bg_fill,
+                            egui::Stroke::NONE,
+                            ui.visuals().selection.stroke.color,
+                        )
+                    } else {
+                        (
+                            visuals.weak_bg_fill,
+                            visuals.bg_stroke,
+                            visuals.text_color(),
+                        )
+                    };
+                    ui.painter().rect(
+                        rect,
+                        ui.visuals().widgets.inactive.corner_radius,
+                        fill,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let icon_center = egui::pos2(rect.left() + 11.0, rect.center().y);
+                    draw_plane_icon_sized(ui.painter(), icon_center, 0.0, false, 7.0);
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 22.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        identifier,
+                        egui::FontId::proportional(14.0),
+                        text_color,
+                    );
                 }
             }
         });
