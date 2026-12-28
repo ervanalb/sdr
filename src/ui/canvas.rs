@@ -12,7 +12,9 @@ use crate::format::{
     format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
     parse_duration, parse_frequency_delta,
 };
-use crate::hardware::{HardwareDeviceState, HardwareParams, HardwareRxStreamState};
+use crate::hardware::{
+    HardwareDeviceState, HardwareParams, HardwareRxStreamState, minimal_device_names,
+};
 use crate::processor_graphics::ProcessorGraphics;
 use crate::ui::{Viewport, paint_elided_text};
 use egui::epaint::MarginF32;
@@ -76,6 +78,26 @@ impl ViewportSnapshot {
             scale_y: viewport.scale_y,
         }
     }
+}
+
+/// Tracks the initial time-viewport fit while the layout is still settling,
+/// and stops once the user or another controller changes the viewport.
+#[derive(Clone, Copy, Debug)]
+struct StartupTimeViewportFit {
+    active: bool,
+    width: f32,
+    scale_x: f64,
+    translation_x: f64,
+}
+
+/// Fit `min_time..=max_time` across the figure width.
+fn fit_time_viewport(viewport: &mut Viewport, width: f64, min_time: f64, max_time: f64) {
+    let span = max_time - min_time;
+    if !width.is_finite() || width <= 0.0 || !span.is_finite() || span <= 0.0 {
+        return;
+    }
+    viewport.scale_x = width / span;
+    viewport.translation_x = -min_time * viewport.scale_x;
 }
 
 /// Playhead-follow state for the current playback/recording operation.
@@ -1883,6 +1905,85 @@ pub fn ui(
     let min_scale = vec2(min_scale_x, min_scale_y);
     let max_zoom = 1e9;
 
+    // On first layout, show the full default time range so the timeline
+    // starts at its widest default view. Keep refitting while the layout is
+    // still settling, but stop as soon as the viewport is changed.
+    let startup_time_viewport_fit_id = ui.scope_id().with("startup_viewport_time_fit");
+    let previous_time_fit = ui.ctx().memory(|memory| {
+        memory
+            .data
+            .get_temp::<StartupTimeViewportFit>(startup_time_viewport_fit_id)
+    });
+    match previous_time_fit {
+        Some(fit) if fit.active => {
+            let scale_tolerance = 1e-9 * fit.scale_x.abs().max(1.0);
+            let translation_tolerance = 1e-9 * fit.translation_x.abs().max(fit.scale_x).max(1.0);
+            let viewport_matches_fit = (viewport.scale_x - fit.scale_x).abs() <= scale_tolerance
+                && (viewport.translation_x - fit.translation_x).abs() <= translation_tolerance;
+            if !viewport_matches_fit {
+                ui.ctx().memory_mut(|memory| {
+                    memory.data.insert_temp(
+                        startup_time_viewport_fit_id,
+                        StartupTimeViewportFit {
+                            active: false,
+                            ..fit
+                        },
+                    )
+                });
+            } else if figure_size.x > 0.0 && (figure_size.x - fit.width).abs() > 0.5 {
+                fit_time_viewport(
+                    viewport,
+                    figure_size.x as f64,
+                    EMPTY_DOCUMENT_TIME_MIN,
+                    EMPTY_DOCUMENT_TIME_MAX,
+                );
+                ui.ctx().memory_mut(|memory| {
+                    memory.data.insert_temp(
+                        startup_time_viewport_fit_id,
+                        StartupTimeViewportFit {
+                            active: true,
+                            width: figure_size.x,
+                            scale_x: viewport.scale_x,
+                            translation_x: viewport.translation_x,
+                        },
+                    )
+                });
+            }
+        }
+        Some(_) => {}
+        None => {
+            let default_viewport = Viewport::new();
+            let viewport_is_default = (viewport.scale_x - default_viewport.scale_x).abs()
+                <= 1e-9 * default_viewport.scale_x.abs().max(1.0)
+                && (viewport.translation_x - default_viewport.translation_x).abs() <= 1e-9;
+            let mut fit_state = StartupTimeViewportFit {
+                active: false,
+                width: figure_size.x,
+                scale_x: viewport.scale_x,
+                translation_x: viewport.translation_x,
+            };
+            if viewport_is_default && figure_size.x > 0.0 {
+                fit_time_viewport(
+                    viewport,
+                    figure_size.x as f64,
+                    EMPTY_DOCUMENT_TIME_MIN,
+                    EMPTY_DOCUMENT_TIME_MAX,
+                );
+                fit_state = StartupTimeViewportFit {
+                    active: true,
+                    width: figure_size.x,
+                    scale_x: viewport.scale_x,
+                    translation_x: viewport.translation_x,
+                };
+            }
+            ui.ctx().memory_mut(|memory| {
+                memory
+                    .data
+                    .insert_temp(startup_time_viewport_fit_id, fit_state)
+            });
+        }
+    }
+
     if let Some((center, span)) = pending_frequency_viewport
         && center.is_finite()
         && span.is_finite()
@@ -2269,10 +2370,16 @@ pub fn ui(
     }
 
     // RX Streams
+    let device_names = minimal_device_names(&hardware_params.devices);
     for (device_id, device_params) in &hardware_params.devices {
         if !matches!(device_params.state, HardwareDeviceState::Active) {
             continue;
         }
+        let device_name = device_names
+            .get(device_id)
+            .map(String::as_str)
+            .unwrap_or(device_id);
+        let multiple_streams = device_params.rx_streams.len() > 1;
         for (channel_idx, rx_channel_params) in device_params.rx_streams.iter().enumerate() {
             let HardwareRxStreamState::Active(active_info) = &rx_channel_params.state else {
                 continue;
@@ -2343,7 +2450,11 @@ pub fn ui(
             // bar's own frequency mapping is unchanged. The label is vertical
             // in the left column, reading bottom-to-top.
             let label_rect = rx_stream_label_rect(visible_rect);
-            let stream_label = format!("{} RX stream {}", device_id, channel_idx);
+            let stream_label = if multiple_streams {
+                format!("{device_name} RX stream {channel_idx}")
+            } else {
+                device_name.to_string()
+            };
             paint_elided_text(
                 &painter,
                 label_rect,
@@ -2355,8 +2466,13 @@ pub fn ui(
             );
 
             response.clone().on_hover_ui(|ui| {
+                let title = if multiple_streams {
+                    format!("{device_name} RX stream {channel_idx}")
+                } else {
+                    device_name.to_string()
+                };
                 ui.label(format!(
-                    "{device_id} RX stream {channel_idx}\n\
+                    "{title}\n\
                      Center: {}\n\
                      Sample rate: {}\n\
                      Bandwidth: {}\n\

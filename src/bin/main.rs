@@ -2440,40 +2440,24 @@ impl eframe::App for SdrApp {
                                         for (stream_index, stream) in
                                             device_params.rx_streams.iter().enumerate()
                                         {
+                                            if stream_index > 0 {
+                                                ui.separator();
+                                            }
                                             let mut stream_patch = HardwareStreamPatch::default();
                                             let mut stream_active = stream.active;
-                                            let stream_header_id = ui.make_persistent_id((
-                                                "rx_stream",
-                                                stream_index,
-                                            ));
-                                            let stream_header =
-                                                egui::collapsing_header::CollapsingState::load_with_default_open(
-                                                    ui.ctx(),
-                                                    stream_header_id,
-                                                    false,
-                                                )
-                                                .show_header(ui, |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    if ui
-                                                        .checkbox(&mut stream_active, "")
-                                                        .changed()
-                                                    {
-                                                        hardware_edits.push(
-                                                            HardwareEditIntent::SetActive {
-                                                                device_id: Some(
-                                                                    device_id.clone(),
-                                                                ),
-                                                                stream_index: Some(stream_index),
-                                                                active: stream_active,
-                                                            },
-                                                        );
-                                                    }
-                                                    ui.label(format!(
-                                                        "RX Stream {}",
-                                                        stream_index
-                                                    ));
-                                                });
-                                            stream_header.body(|ui| {
+                                            ui.horizontal(|ui| {
+                                                if ui.checkbox(&mut stream_active, "").changed() {
+                                                    hardware_edits.push(
+                                                        HardwareEditIntent::SetActive {
+                                                            device_id: Some(device_id.clone()),
+                                                            stream_index: Some(stream_index),
+                                                            active: stream_active,
+                                                        },
+                                                    );
+                                                }
+                                                ui.label(format!("RX Stream {}", stream_index));
+                                            });
+                                            ui.indent(("rx_stream", stream_index), |ui| {
                                                     match &stream.state {
                                                         HardwareRxStreamState::Error(message) => {
                                                             ui.colored_label(
