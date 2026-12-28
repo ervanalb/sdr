@@ -343,19 +343,19 @@ impl MapGpuData {
             bind_group
         };
 
-        let land_fill = style(
-            "Map Land Fill Style",
-            [52, 66, 57, 255],
+        let land_fill = style("Map Land Fill Style", [0, 0, 0, 255], [0.0, 0.0, 0.0, 0.0]);
+        let lake_fill = style(
+            "Map Lake Fill Style",
+            [52, 52, 52, 255],
             [0.0, 0.0, 0.0, 0.0],
         );
-        let lake_fill = style("Map Lake Fill Style", [0, 0, 0, 255], [0.0, 0.0, 0.0, 0.0]);
 
         let line_styles = [
-            (LINE_COUNTRIES, [255, 255, 255, 240], 0.9_f32),
-            (LINE_ADMIN1, [145, 145, 145, 200], 0.55_f32),
-            (LINE_RIVERS, [66, 120, 168, 220], 0.75_f32),
-            (LINE_LAKES, [88, 132, 172, 220], 0.55_f32),
-            (LINE_ROADS, [82, 82, 82, 210], 0.45_f32),
+            (LINE_COUNTRIES, [220, 220, 220, 240], 0.9_f32),
+            (LINE_ADMIN1, [150, 150, 150, 210], 0.55_f32),
+            (LINE_RIVERS, [78, 78, 78, 225], 0.75_f32),
+            (LINE_LAKES, [78, 78, 78, 225], 0.55_f32),
+            (LINE_ROADS, [92, 92, 92, 210], 0.45_f32),
         ];
         let mut built_styles: Vec<Option<wgpu::BindGroup>> =
             (0..LINE_LAYER_COUNT).map(|_| None).collect();

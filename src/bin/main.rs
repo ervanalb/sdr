@@ -3235,7 +3235,7 @@ impl eframe::App for SdrApp {
         ) {
             self.right_sidebar_open = !self.right_sidebar_open;
         }
-        let map_toggle_x = left_toggle_x + sdr::ui::canvas::LEFT_MARGIN + 8.0;
+        let map_toggle_x = left_toggle_x + sdr::ui::canvas::LEFT_MARGIN + 16.0;
         let map_toggle_y = central_rect.bottom() - SIDEBAR_TOGGLE_SIZE;
         if sidebar_toggle_button(
             &ctx,
