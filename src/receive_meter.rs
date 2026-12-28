@@ -6,7 +6,9 @@
 //! meter copies the most recent samples on the GPU from the stored chunk
 //! buffers, reads the result back asynchronously, smooths it on the CPU with
 //! an asymmetric peak filter, and exposes it per stream for the GUI's VU
-//! meter.
+//! meter. Capture drivers deliver buffered samples in bursts, so the release
+//! target is held across gaps between chunks; a stream leaves the reading set
+//! when the hardware source reports it inactive.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -29,8 +31,6 @@ pub const METER_DB_FLOOR: f32 = -120.0;
 pub const METER_DB_CEILING: f32 = 3.0;
 /// Time constant of the CPU-side leaky-integrator release.
 pub const METER_FILTER_TIME_CONSTANT_SECONDS: f64 = 0.3;
-/// How long without new samples before the meter decays toward the floor.
-const METER_IDLE_DECAY_DELAY_SECONDS: f64 = 0.05;
 
 const FLOAT_BYTES: u64 = 4;
 const OUTPUT_BYTES: u64 = FLOAT_BYTES;
@@ -102,6 +102,45 @@ struct PendingReadback {
     result: Arc<Mutex<Option<bool>>>,
 }
 
+/// Current filtered reading and release target for one stream.
+struct StreamLevel {
+    filter: PeakFilter,
+    target_db: f32,
+    reading: MeterReading,
+    has_reading: bool,
+}
+
+impl StreamLevel {
+    fn new() -> Self {
+        Self {
+            filter: PeakFilter::new(METER_FILTER_TIME_CONSTANT_SECONDS),
+            target_db: METER_DB_FLOOR,
+            reading: MeterReading::default(),
+            has_reading: false,
+        }
+    }
+
+    /// Apply an optional newest readback and advance the release by `dt`.
+    ///
+    /// Between readbacks the filter releases toward the most recent measured
+    /// target. Drivers deliver buffered samples in bursts whose gaps can be
+    /// much longer than a processing chunk period, so a gap does not itself
+    /// decay the reading toward the floor; streams that stop are removed by
+    /// [`ReceiveMeter::retain_streams`].
+    fn update(&mut self, newest: Option<f32>, dt: f64) {
+        if let Some(value) = newest {
+            self.has_reading = true;
+            self.target_db = value.max(METER_DB_FLOOR);
+            self.filter.update(self.target_db, dt);
+        } else if self.has_reading {
+            self.filter.update(self.target_db, dt);
+        } else {
+            return;
+        }
+        self.reading.peak_db = self.filter.state;
+    }
+}
+
 struct StreamMeter {
     format: IqFormat,
     input_buffer: Option<wgpu::Buffer>,
@@ -109,11 +148,7 @@ struct StreamMeter {
     output_buffer: wgpu::Buffer,
     free_stagings: Vec<wgpu::Buffer>,
     pending: Vec<PendingReadback>,
-    filter: PeakFilter,
-    target_db: f32,
-    reading: MeterReading,
-    has_reading: bool,
-    idle_seconds: f64,
+    level: StreamLevel,
 }
 
 impl StreamMeter {
@@ -131,11 +166,7 @@ impl StreamMeter {
             output_buffer,
             free_stagings: Vec::new(),
             pending: Vec::new(),
-            filter: PeakFilter::new(METER_FILTER_TIME_CONSTANT_SECONDS),
-            target_db: METER_DB_FLOOR,
-            reading: MeterReading::default(),
-            has_reading: false,
-            idle_seconds: 0.0,
+            level: StreamLevel::new(),
         }
     }
 
@@ -231,7 +262,6 @@ impl ReceiveMeter {
             .entry(stream_id)
             .or_insert_with(|| StreamMeter::new(device, format));
         stream.format = format;
-        stream.idle_seconds = 0.0;
 
         if stream.input_capacity < needed_bytes as u64 {
             stream.input_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -367,9 +397,11 @@ impl ReceiveMeter {
         });
     }
 
-    /// Poll pending readbacks, advance the CPU peak filter on every call so
-    /// release moves continuously between readbacks, and decay idle streams.
-    /// `dt` is the elapsed wall-clock time since the previous poll.
+    /// Poll pending readbacks and advance the CPU peak filter on every call so
+    /// release moves continuously between readbacks. `dt` is the elapsed
+    /// wall-clock time since the previous poll. Inactive streams are dropped
+    /// by [`retain_streams`](Self::retain_streams), not decayed by gaps
+    /// between chunk deliveries.
     pub fn poll(&mut self, dt: f64) {
         let _ = self.device.poll(wgpu::PollType::Poll);
         let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
@@ -405,32 +437,7 @@ impl ReceiveMeter {
                 stream.free_stagings.push(pending.buffer);
             }
 
-            let idle_before = stream.idle_seconds;
-            stream.idle_seconds = (idle_before + dt).min(3600.0);
-            if let Some(value) = newest {
-                stream.idle_seconds = 0.0;
-                stream.has_reading = true;
-                stream.target_db = value.max(METER_DB_FLOOR);
-                stream.filter.update(stream.target_db, dt);
-            } else if stream.has_reading {
-                if idle_before < METER_IDLE_DECAY_DELAY_SECONDS {
-                    let before_delay = (METER_IDLE_DECAY_DELAY_SECONDS - idle_before).min(dt);
-                    if before_delay > 0.0 {
-                        stream.filter.update(stream.target_db, before_delay);
-                    }
-                    let after_delay = dt - before_delay;
-                    if after_delay > 0.0 {
-                        stream.target_db = METER_DB_FLOOR;
-                        stream.filter.update(stream.target_db, after_delay);
-                    }
-                } else {
-                    stream.target_db = METER_DB_FLOOR;
-                    stream.filter.update(stream.target_db, dt);
-                }
-            } else {
-                continue;
-            }
-            stream.reading.peak_db = stream.filter.state;
+            stream.level.update(newest, dt);
         }
     }
 
@@ -458,8 +465,8 @@ impl ReceiveMeter {
     pub(crate) fn snapshot_readings(&self) -> BTreeMap<StreamId, MeterReading> {
         self.streams
             .iter()
-            .filter(|(_, stream)| stream.has_reading)
-            .map(|(stream_id, stream)| (*stream_id, stream.reading))
+            .filter(|(_, stream)| stream.level.has_reading)
+            .map(|(stream_id, stream)| (*stream_id, stream.level.reading))
             .collect()
     }
 
@@ -467,8 +474,8 @@ impl ReceiveMeter {
     pub fn reading(&self, stream_id: StreamId) -> Option<MeterReading> {
         self.streams
             .get(&stream_id)
-            .filter(|stream| stream.has_reading)
-            .map(|stream| stream.reading)
+            .filter(|stream| stream.level.has_reading)
+            .map(|stream| stream.level.reading)
     }
 }
 
@@ -477,6 +484,30 @@ mod tests {
     use super::*;
     use crate::hardware::RawIqSamples;
     use num_complex::Complex;
+
+    #[test]
+    fn stream_level_holds_target_across_chunk_gaps() {
+        let mut level = StreamLevel::new();
+        level.update(Some(-20.0), 0.0);
+        assert_eq!(level.reading.peak_db, -20.0);
+
+        // Bursty transfer gaps only release toward the last measured target;
+        // they never force the reading toward the floor.
+        for _ in 0..10 {
+            level.update(None, 0.01);
+        }
+        assert_eq!(level.reading.peak_db, -20.0);
+
+        // A lower readback releases smoothly toward the new target, and
+        // continued polls without new chunks converge on that target.
+        level.update(Some(-40.0), 0.01);
+        let after = level.reading.peak_db;
+        assert!(after < -20.0 && after > -40.0);
+        for _ in 0..100 {
+            level.update(None, 0.1);
+        }
+        assert!((level.reading.peak_db - (-40.0)).abs() < 0.01);
+    }
 
     #[test]
     fn peak_filter_snaps_up_and_leaks_down() {
