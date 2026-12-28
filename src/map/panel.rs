@@ -874,6 +874,14 @@ fn aircraft_list_ui(
     visible_map_rect: egui::Rect,
     selected: &mut Option<AircraftId>,
 ) {
+    let panel_rect = ui.max_rect().expand(f32::from(MAP_OVERLAY_PADDING));
+    let _background = ui.interact(
+        panel_rect,
+        ui.scope_id().with("aircraft_list_background"),
+        egui::Sense::click(),
+    );
+    let mut clicked_aircraft = false;
+
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.heading("Aircraft");
@@ -882,77 +890,98 @@ fn aircraft_list_ui(
     ui.separator();
     if aircraft_state.is_empty() {
         ui.label("No aircraft.");
-        return;
+    } else {
+        let mut entries: Vec<(String, AircraftId)> = aircraft_state
+            .aircraft
+            .iter()
+            .map(|(&id, aircraft)| (aircraft.identifier(), id))
+            .collect();
+        entries.sort();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (identifier, id) in entries {
+                    let is_selected = *selected == Some(id);
+                    let desired_size =
+                        egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                    let (rect, response) =
+                        ui.allocate_exact_size(desired_size, egui::Sense::click());
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        *selected = Some(id);
+                        clicked_aircraft = true;
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let visuals = if response.hovered() {
+                            &ui.visuals().widgets.hovered
+                        } else {
+                            &ui.visuals().widgets.inactive
+                        };
+                        let (fill, stroke, text_color) = if is_selected {
+                            (
+                                ui.visuals().selection.bg_fill,
+                                egui::Stroke::NONE,
+                                ui.visuals().selection.stroke.color,
+                            )
+                        } else {
+                            (
+                                visuals.weak_bg_fill,
+                                visuals.bg_stroke,
+                                visuals.text_color(),
+                            )
+                        };
+                        ui.painter().rect(
+                            rect,
+                            ui.visuals().widgets.inactive.corner_radius,
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let icon_center = egui::pos2(rect.left() + 11.0, rect.center().y);
+                        let on_map = aircraft_state.get(id).is_some_and(|aircraft| {
+                            aircraft_visible_on_map(
+                                aircraft,
+                                playhead,
+                                map_view,
+                                map_size,
+                                visible_map_rect,
+                            )
+                        });
+                        let extrapolated = aircraft_state
+                            .get(id)
+                            .and_then(|aircraft| aircraft.position_extrapolation_seconds(playhead))
+                            .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
+                        let icon_color = aircraft_icon_color(!on_map || extrapolated);
+                        draw_plane_icon_sized(
+                            ui.painter(),
+                            icon_center,
+                            0.0,
+                            7.0,
+                            icon_color,
+                            false,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 22.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            identifier,
+                            egui::FontId::proportional(14.0),
+                            text_color,
+                        );
+                    }
+                }
+            });
     }
-    let mut entries: Vec<(String, AircraftId)> = aircraft_state
-        .aircraft
-        .iter()
-        .map(|(&id, aircraft)| (aircraft.identifier(), id))
-        .collect();
-    entries.sort();
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (identifier, id) in entries {
-                let is_selected = *selected == Some(id);
-                let desired_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-                let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
-                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if response.clicked() {
-                    *selected = Some(id);
-                }
-                if ui.is_rect_visible(rect) {
-                    let visuals = if response.hovered() {
-                        &ui.visuals().widgets.hovered
-                    } else {
-                        &ui.visuals().widgets.inactive
-                    };
-                    let (fill, stroke, text_color) = if is_selected {
-                        (
-                            ui.visuals().selection.bg_fill,
-                            egui::Stroke::NONE,
-                            ui.visuals().selection.stroke.color,
-                        )
-                    } else {
-                        (
-                            visuals.weak_bg_fill,
-                            visuals.bg_stroke,
-                            visuals.text_color(),
-                        )
-                    };
-                    ui.painter().rect(
-                        rect,
-                        ui.visuals().widgets.inactive.corner_radius,
-                        fill,
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    let icon_center = egui::pos2(rect.left() + 11.0, rect.center().y);
-                    let on_map = aircraft_state.get(id).is_some_and(|aircraft| {
-                        aircraft_visible_on_map(
-                            aircraft,
-                            playhead,
-                            map_view,
-                            map_size,
-                            visible_map_rect,
-                        )
-                    });
-                    let extrapolated = aircraft_state
-                        .get(id)
-                        .and_then(|aircraft| aircraft.position_extrapolation_seconds(playhead))
-                        .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
-                    let icon_color = aircraft_icon_color(!on_map || extrapolated);
-                    draw_plane_icon_sized(ui.painter(), icon_center, 0.0, 7.0, icon_color, false);
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 22.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        identifier,
-                        egui::FontId::proportional(14.0),
-                        text_color,
-                    );
-                }
-            }
-        });
+
+    let clicked_position = ui.input(|input| {
+        if input.pointer.primary_clicked() {
+            input.pointer.interact_pos()
+        } else {
+            None
+        }
+    });
+    if !clicked_aircraft && clicked_position.is_some_and(|position| panel_rect.contains(position)) {
+        *selected = None;
+    }
 }
 
 struct DetailField {
