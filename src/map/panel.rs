@@ -1177,7 +1177,7 @@ fn detail_table_ui(
             .inner_margin(egui::Margin::symmetric(4, 3))
             .show(ui, |ui| {
                 ui.set_width((table_width - 8.0).max(0.0));
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.allocate_ui_with_layout(
                         egui::vec2(label_width, 0.0),
