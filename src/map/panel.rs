@@ -422,6 +422,7 @@ impl MapPanel {
         }
 
         self.draw_aircraft_overlay(
+            ui,
             &painter,
             rect,
             &response,
@@ -435,6 +436,7 @@ impl MapPanel {
     #[allow(clippy::too_many_arguments)]
     fn draw_aircraft_overlay(
         &mut self,
+        ui: &mut egui::Ui,
         painter: &egui::Painter,
         rect: egui::Rect,
         response: &egui::Response,
@@ -446,8 +448,6 @@ impl MapPanel {
         const AIRCRAFT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
         const SELECTED_AIRCRAFT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 190, 100);
         const TRACK_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
-        const TRACE_DOT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 235, 190);
-        const TRACE_DOT_OUTLINE: egui::Color32 = egui::Color32::from_rgb(110, 55, 0);
         const ICON_HIT_RADIUS: f32 = 14.0;
         const DOT_HIT_RADIUS: f32 = 6.0;
         const TRACE_HIT_RADIUS: f32 = 6.0;
@@ -467,6 +467,7 @@ impl MapPanel {
         struct TraceDot {
             id: AircraftId,
             screen: egui::Pos2,
+            time: f64,
             packet: Option<PacketReference>,
         }
 
@@ -521,7 +522,12 @@ impl MapPanel {
                     if !rect.expand(24.0).contains(screen) {
                         continue;
                     }
-                    trace_dots.push(TraceDot { id, screen, packet });
+                    trace_dots.push(TraceDot {
+                        id,
+                        screen,
+                        time,
+                        packet,
+                    });
                 }
             }
 
@@ -550,6 +556,24 @@ impl MapPanel {
             });
         }
 
+        if response.hovered()
+            && !response.dragged()
+            && let Some(pointer) = response.hover_pos()
+        {
+            let hovered_icon = markers
+                .iter()
+                .any(|marker| marker.screen.distance(pointer) <= ICON_HIT_RADIUS);
+            let hovered_dot = trace_dots
+                .iter()
+                .any(|dot| dot.screen.distance(pointer) <= DOT_HIT_RADIUS);
+            let hovered_trace = trace_segments.iter().any(|segment| {
+                closest_point_on_segment(pointer, segment.from, segment.to).0 <= TRACE_HIT_RADIUS
+            });
+            if hovered_icon || hovered_dot || hovered_trace {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
         if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -572,6 +596,7 @@ impl MapPanel {
                     .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                 if let Some((_, dot)) = nearest_dot {
                     self.selected_aircraft = Some(dot.id);
+                    action.seek_time = Some(dot.time);
                     if let Some(packet) = dot.packet {
                         action.reveal_packet = Some(packet);
                     }
@@ -607,8 +632,7 @@ impl MapPanel {
             painter.line_segment([segment.from, segment.to], egui::Stroke::new(width, color));
         }
         for dot in &trace_dots {
-            painter.circle_filled(dot.screen, 2.2, TRACE_DOT_COLOR);
-            painter.circle_stroke(dot.screen, 2.2, egui::Stroke::new(0.8, TRACE_DOT_OUTLINE));
+            painter.circle_filled(dot.screen, 2.2, TRACK_COLOR);
         }
         for marker in &markers {
             let is_selected = self.selected_aircraft == Some(marker.id);
@@ -769,6 +793,7 @@ fn aircraft_list_ui(
                             ui.spacing().interact_size.y,
                         )),
                 );
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if response.clicked() {
                     *selected = Some(id);
                 }
