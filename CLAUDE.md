@@ -200,9 +200,11 @@ threads are:
   filter by captured signal duration (sample count over stream sample rate)
   rather than wall-clock gaps between chunks, writes filtered readings and
   deferred GPU drops outside the lock, keeps the playhead at the
-  maximum active recording clip extent (holding the recording start position
-  before the first chunk; wall-clock advancement only for plain playback), and
-  on a housekeeping timer performs continuous-mode expiry. `Analysis::reset` requests coordinator tracking/meter/DC reset
+  maximum active recording clip extent while hardware streams are active
+  (holding the recording start position before the first chunk), falls back to
+  wall-clock advancement while recording only when no hardware stream is
+  active, advances plain playback with wall-clock time, and on a housekeeping
+  timer performs continuous-mode expiry. `Analysis::reset` requests coordinator tracking/meter/DC reset
   through control state after a document replacement;
 - **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
   independent change-driven engines (`ProcessorEngine`, `SpectrogramEngine` in

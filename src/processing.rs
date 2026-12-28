@@ -5,8 +5,9 @@
 //! DC-blocks individual chunks delivered by RX workers or synthetic sources,
 //! mutates the document through short state locks, submits receive-meter GPU
 //! work and blocks for each readback, advancing the meter filter by captured
-//! signal duration, advances the playhead, and expires continuous-mode data on
-//! a timer. Its message enum has three variants:
+//! signal duration, advances the playhead (hardware capture extent while
+//! streams are active, wall-clock only as a no-stream fallback), and expires
+//! continuous-mode data on a timer. Its message enum has three variants:
 //! `CapturedWork` (one consolidated chunk), `Wake` (reconcile shared-state
 //! control requests), and `Shutdown`; source attachment, hardware parameters,
 //! reset requests, and recording stops are handed over through
@@ -33,7 +34,7 @@ use wgpu::{Device, Queue};
 use crate::{
     analysis::AnalysisError,
     clip_pipeline::{ProcessorEngine, SpectrogramEngine},
-    core_state::{RecordedChunk, SharedState},
+    core_state::{CoreState, RecordedChunk, SharedState},
     document::{ClipId, GpuReceiveChunk, RecordingId, RecordingUpdateError},
     hardware::{
         HardwareParams, HardwareStatus, ReceiveStreamDescriptor, SignalSource, StreamChunkEvent,
@@ -58,6 +59,33 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
         message.clone()
     } else {
         "unknown panic payload".to_string()
+    }
+}
+
+/// Advance the playhead for the current transport state.
+///
+/// While recording, active hardware streams supply the radio time base: the
+/// playhead follows the maximum active recording clip extent, or holds the
+/// recording start until the first chunk arrives. Wall-clock advancement is
+/// only a fallback when no hardware stream is active to drive it. Plain
+/// playback always advances with wall-clock time.
+fn advance_playhead(state: &mut CoreState, dt: f64, has_active_streams: bool) {
+    let recording_start = state
+        .active_recording_id()
+        .and_then(|recording_id| state.recordings.get(&recording_id))
+        .map(|recording| recording.document_start_time);
+    if let Some(start) = recording_start {
+        if has_active_streams {
+            state.playhead = state.active_clip_extent().unwrap_or(start);
+        } else {
+            state.playhead += dt;
+        }
+    } else if state
+        .playback
+        .as_ref()
+        .is_some_and(|playback| playback.action.recording_id().is_none())
+    {
+        state.playhead += dt;
     }
 }
 
@@ -488,19 +516,7 @@ impl Coordinator {
         let mut trimmed = false;
         {
             let mut state = self.shared.lock();
-            let recording_start = state
-                .active_recording_id()
-                .and_then(|recording_id| state.recordings.get(&recording_id))
-                .map(|recording| recording.document_start_time);
-            if let Some(start) = recording_start {
-                state.playhead = state.active_clip_extent().unwrap_or(start);
-            } else if state
-                .playback
-                .as_ref()
-                .is_some_and(|playback| playback.action.recording_id().is_none())
-            {
-                state.playhead += dt;
-            }
+            advance_playhead(&mut state, dt, !self.active_stream_ids.is_empty());
             if state.transport.loop_active && !state.recordings.is_empty() {
                 let retain_time = state.playhead - state.transport.retain_seconds;
                 let active = state.active_clips();
@@ -893,5 +909,55 @@ impl RuntimeThread {
 impl Drop for RuntimeThread {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advance_playhead;
+    use crate::core_state::{CoreState, PlaybackAction, PlaybackState};
+
+    fn recording_state(start: f64) -> CoreState {
+        let mut state = CoreState::new(0);
+        state.playhead = start;
+        let recording_id = state.start_recording(chrono::Utc::now(), start);
+        state.playback = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording_id),
+        });
+        state
+    }
+
+    #[test]
+    fn recording_playhead_falls_back_to_wall_clock_without_active_streams() {
+        let mut state = recording_state(12.0);
+        advance_playhead(&mut state, 0.25, false);
+        assert!((state.playhead - 12.25).abs() < 1e-9);
+        advance_playhead(&mut state, 0.5, false);
+        assert!((state.playhead - 12.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn active_hardware_streams_take_precedence_over_wall_clock() {
+        let mut state = recording_state(12.0);
+        // Wall-clock fallback advanced the playhead while no stream was active.
+        advance_playhead(&mut state, 0.25, false);
+        assert!((state.playhead - 12.25).abs() < 1e-9);
+
+        // Once a hardware stream is active, it controls the recording
+        // playhead and wall-clock time is not used.
+        advance_playhead(&mut state, 0.5, true);
+        assert_eq!(state.playhead, 12.0);
+    }
+
+    #[test]
+    fn plain_playback_advances_with_wall_clock() {
+        let mut state = CoreState::new(0);
+        state.playback = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Play,
+        });
+        advance_playhead(&mut state, 0.25, true);
+        assert!((state.playhead - 0.25).abs() < 1e-9);
     }
 }
