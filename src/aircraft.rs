@@ -381,6 +381,21 @@ impl Aircraft {
         self.on_ground.value_at(time).copied()
     }
 
+    /// Seconds that `time` lies outside the first-to-last position sample
+    /// span. Returns `Some(0.0)` inside the span and `None` when no position
+    /// samples exist.
+    pub fn position_extrapolation_seconds(&self, time: f64) -> Option<f64> {
+        let first = self.position.samples.first()?;
+        let last = self.position.samples.last()?;
+        if time < first.time {
+            Some(first.time - time)
+        } else if time > last.time {
+            Some(time - last.time)
+        } else {
+            Some(0.0)
+        }
+    }
+
     /// Position at `time`. Samples inside the recorded span are linearly
     /// interpolated; times before or after the span are extrapolated along the
     /// nearest heading/track and speed data.

@@ -20,6 +20,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 const MAP_LIST_PANEL_WIDTH: f32 = 200.0;
 const MAP_DETAIL_PANEL_WIDTH: f32 = 300.0;
 const MAP_OVERLAY_PADDING: i8 = 6;
+const AIRCRAFT_STALE_EXTRAPOLATION_SECONDS: f64 = 10.0;
 
 fn map_overlay_outer_width(content_width: f32) -> f32 {
     content_width + 2.0 * f32::from(MAP_OVERLAY_PADDING)
@@ -185,7 +186,7 @@ impl MapPanel {
                 panel_rect.min,
                 MAP_LIST_PANEL_WIDTH,
                 panel_rect,
-                |ui| aircraft_list_ui(ui, aircraft, &mut self.selected_aircraft),
+                |ui| aircraft_list_ui(ui, aircraft, playhead, &mut self.selected_aircraft),
             );
         }
 
@@ -456,6 +457,7 @@ impl MapPanel {
             id: AircraftId,
             screen: egui::Pos2,
             heading: f64,
+            stale: bool,
         }
         struct TraceSegment {
             id: AircraftId,
@@ -549,10 +551,14 @@ impl MapPanel {
             let heading = aircraft.heading_at(playhead).unwrap_or(0.0);
             let screen_heading =
                 view.project_heading(position.longitude as f32, position.latitude as f32, heading);
+            let stale = aircraft
+                .position_extrapolation_seconds(playhead)
+                .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
             markers.push(PlaneMarker {
                 id,
                 screen,
                 heading: screen_heading,
+                stale,
             });
         }
 
@@ -636,7 +642,13 @@ impl MapPanel {
         }
         for marker in &markers {
             let is_selected = self.selected_aircraft == Some(marker.id);
-            draw_plane_icon(painter, marker.screen, marker.heading, is_selected);
+            draw_plane_icon(
+                painter,
+                marker.screen,
+                marker.heading,
+                is_selected,
+                marker.stale,
+            );
         }
         for marker in &markers {
             let Some(aircraft) = aircraft_state.get(marker.id) else {
@@ -692,33 +704,30 @@ fn rotate_plane_point(
     center + egui::vec2(x * cos - y * sin, x * sin + y * cos)
 }
 
-fn draw_plane_icon(painter: &egui::Painter, center: egui::Pos2, heading_deg: f64, selected: bool) {
+fn draw_plane_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    heading_deg: f64,
+    selected: bool,
+    stale: bool,
+) {
     let size = if selected { 12.0 } else { 10.0 };
-    draw_plane_icon_sized(painter, center, heading_deg, selected, size);
+    let color = if stale {
+        egui::Color32::from_gray(130)
+    } else {
+        egui::Color32::from_rgb(255, 150, 40)
+    };
+    draw_plane_icon_sized(painter, center, heading_deg, size, color, selected);
 }
 
 fn draw_plane_icon_sized(
     painter: &egui::Painter,
     center: egui::Pos2,
     heading_deg: f64,
-    selected: bool,
     size: f32,
+    color: egui::Color32,
+    selected: bool,
 ) {
-    const AIRCRAFT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
-    const SELECTED_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 190, 100);
-    const OUTLINE: egui::Color32 = egui::Color32::from_rgb(110, 55, 0);
-
-    let color = if selected {
-        SELECTED_COLOR
-    } else {
-        AIRCRAFT_COLOR
-    };
-    let stroke = if selected {
-        egui::Stroke::new(1.0, egui::Color32::WHITE)
-    } else {
-        egui::Stroke::new(0.8, OUTLINE)
-    };
-    let part_outline = egui::Stroke::new(0.6, OUTLINE);
     let parts: [&[(f32, f32)]; 5] = [
         // Fuselage
         &[
@@ -735,7 +744,7 @@ fn draw_plane_icon_sized(
         &[(-0.11, 0.66), (-0.46, 0.96), (-0.46, 1.08), (-0.11, 0.88)],
         &[(0.11, 0.66), (0.11, 0.88), (0.46, 1.08), (0.46, 0.96)],
     ];
-    for (index, part) in parts.iter().enumerate() {
+    for part in &parts {
         let points = part
             .iter()
             .map(|&(x, y)| rotate_plane_point(center, egui::vec2(x, y), heading_deg, size))
@@ -743,7 +752,7 @@ fn draw_plane_icon_sized(
         painter.add(egui::Shape::convex_polygon(
             points,
             color,
-            if index == 0 { stroke } else { part_outline },
+            egui::Stroke::NONE,
         ));
     }
     if selected {
@@ -772,6 +781,7 @@ fn closest_point_on_segment(point: egui::Pos2, from: egui::Pos2, to: egui::Pos2)
 fn aircraft_list_ui(
     ui: &mut egui::Ui,
     aircraft_state: &AircraftState,
+    playhead: f64,
     selected: &mut Option<AircraftId>,
 ) {
     ui.add_space(4.0);
@@ -828,7 +838,16 @@ fn aircraft_list_ui(
                         egui::StrokeKind::Inside,
                     );
                     let icon_center = egui::pos2(rect.left() + 11.0, rect.center().y);
-                    draw_plane_icon_sized(ui.painter(), icon_center, 0.0, false, 7.0);
+                    let stale = aircraft_state
+                        .get(id)
+                        .and_then(|aircraft| aircraft.position_extrapolation_seconds(playhead))
+                        .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
+                    let icon_color = if stale {
+                        egui::Color32::from_gray(130)
+                    } else {
+                        egui::Color32::from_rgb(255, 150, 40)
+                    };
+                    draw_plane_icon_sized(ui.painter(), icon_center, 0.0, 7.0, icon_color, false);
                     ui.painter().text(
                         egui::pos2(rect.left() + 22.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
