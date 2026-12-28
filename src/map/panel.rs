@@ -180,13 +180,39 @@ impl MapPanel {
         let previous_selected = self.selected_aircraft;
         let show_list = !aircraft.is_empty();
         if show_list {
+            let map_size = panel_rect.size();
+            let left_inset = map_overlay_outer_width(MAP_LIST_PANEL_WIDTH);
+            let right_inset = if self.selected_aircraft.is_some() {
+                map_overlay_outer_width(MAP_DETAIL_PANEL_WIDTH)
+            } else {
+                0.0
+            };
+            let visible_map_rect = if map_size.x - right_inset > left_inset {
+                egui::Rect::from_min_max(
+                    egui::pos2(left_inset, 0.0),
+                    egui::pos2(map_size.x - right_inset, map_size.y),
+                )
+            } else {
+                egui::Rect::from_min_size(egui::Pos2::ZERO, map_size)
+            };
+            let map_view = map_state.view;
             map_overlay_panel(
                 ui.ctx(),
                 egui::Id::unique("map_aircraft_list_panel"),
                 panel_rect.min,
                 MAP_LIST_PANEL_WIDTH,
                 panel_rect,
-                |ui| aircraft_list_ui(ui, aircraft, playhead, &mut self.selected_aircraft),
+                |ui| {
+                    aircraft_list_ui(
+                        ui,
+                        aircraft,
+                        playhead,
+                        map_view,
+                        map_size,
+                        visible_map_rect,
+                        &mut self.selected_aircraft,
+                    )
+                },
             );
         }
 
@@ -778,10 +804,38 @@ fn closest_point_on_segment(point: egui::Pos2, from: egui::Pos2, to: egui::Pos2)
     (point.distance(closest), fraction)
 }
 
+fn aircraft_visible_on_map(
+    aircraft: &Aircraft,
+    playhead: f64,
+    view: MapViewState,
+    map_size: egui::Vec2,
+    visible_rect: egui::Rect,
+) -> bool {
+    if !view.has_scale {
+        return false;
+    }
+    let Some(position) = aircraft.position_at(playhead) else {
+        return false;
+    };
+    let Some((x, y)) = view.project(
+        position.longitude as f32,
+        position.latitude as f32,
+        map_size.x,
+        map_size.y,
+    ) else {
+        return false;
+    };
+    visible_rect.contains(egui::pos2(x, y))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn aircraft_list_ui(
     ui: &mut egui::Ui,
     aircraft_state: &AircraftState,
     playhead: f64,
+    map_view: MapViewState,
+    map_size: egui::Vec2,
+    visible_map_rect: egui::Rect,
     selected: &mut Option<AircraftId>,
 ) {
     ui.add_space(4.0);
@@ -838,11 +892,20 @@ fn aircraft_list_ui(
                         egui::StrokeKind::Inside,
                     );
                     let icon_center = egui::pos2(rect.left() + 11.0, rect.center().y);
-                    let stale = aircraft_state
+                    let on_map = aircraft_state.get(id).is_some_and(|aircraft| {
+                        aircraft_visible_on_map(
+                            aircraft,
+                            playhead,
+                            map_view,
+                            map_size,
+                            visible_map_rect,
+                        )
+                    });
+                    let extrapolated = aircraft_state
                         .get(id)
                         .and_then(|aircraft| aircraft.position_extrapolation_seconds(playhead))
                         .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
-                    let icon_color = if stale {
+                    let icon_color = if !on_map || extrapolated {
                         egui::Color32::from_gray(130)
                     } else {
                         egui::Color32::from_rgb(255, 150, 40)
