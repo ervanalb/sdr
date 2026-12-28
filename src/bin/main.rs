@@ -146,6 +146,7 @@ fn sidebar_toggle_button(
     hover_text: &str,
     pos: egui::Pos2,
     fill: egui::Color32,
+    icon_color: egui::Color32,
 ) -> bool {
     egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Foreground)
@@ -154,7 +155,7 @@ fn sidebar_toggle_button(
         .show(ctx, |ui| {
             ui.add_sized(
                 [SIDEBAR_TOGGLE_SIZE, SIDEBAR_TOGGLE_SIZE],
-                egui::Button::new(egui::RichText::new(icon).size(16.0))
+                egui::Button::new(egui::RichText::new(icon).size(16.0).color(icon_color))
                     .fill(fill)
                     .corner_radius(0),
             )
@@ -185,6 +186,11 @@ struct SdrApp {
     right_sidebar_open: bool,
     /// GPU scene for the pop-out map panel; open/view/download state lives in `core.map`.
     map_panel: MapPanel,
+    /// UI-only alert state: the map toggle is orange after an aircraft with a
+    /// valid position first appears while the map is closed.
+    map_aircraft_alert: bool,
+    /// Whether an aircraft with a valid position was present last frame.
+    map_aircraft_present: bool,
     /// Open per-clip spectrogram settings windows keyed by clip id. This is
     /// GUI-only state; it is never part of the document.
     clip_settings_windows: BTreeMap<ClipId, ClipSettingsWindowState>,
@@ -340,6 +346,8 @@ impl SdrApp {
             left_sidebar_open: true,
             right_sidebar_open: true,
             map_panel: MapPanel::new(),
+            map_aircraft_alert: false,
+            map_aircraft_present: false,
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
             clip_edit_dialogs: BTreeMap::new(),
@@ -358,6 +366,8 @@ impl SdrApp {
         self.seen_document_id = self.core.document_id;
         self.core.selected_clips.clear();
         self.seen_selection_revision = self.core.selection_revision;
+        self.map_aircraft_alert = false;
+        self.map_aircraft_present = false;
         reset_gui_document_state(
             &mut self.document_graphics,
             &mut self.processor_graphics,
@@ -373,7 +383,7 @@ impl SdrApp {
     /// Returns whether a reset happened. The document-ID comparison lives here
     /// so the decision can be tested without constructing the full app.
     fn sync_document_replacement(&mut self) -> bool {
-        sync_document_replacement(
+        let reset = sync_document_replacement(
             self.core.document_id,
             &mut self.seen_document_id,
             &mut self.document_graphics,
@@ -383,7 +393,38 @@ impl SdrApp {
             &mut self.convert_dialogs,
             &mut self.clip_edit_dialogs,
             &mut self.document_switch_error,
-        )
+        );
+        if reset {
+            self.map_aircraft_alert = false;
+            self.map_aircraft_present = false;
+        }
+        reset
+    }
+
+    /// Update the UI-only orange alert on the map toggle when an aircraft with
+    /// a valid lat/lon first appears while the map panel is closed.
+    fn update_map_aircraft_alert(&mut self) {
+        let playhead = self.core.playhead;
+        let has_position = self
+            .core
+            .document
+            .aircraft
+            .aircraft
+            .values()
+            .any(|aircraft| {
+                aircraft.position_at(playhead).is_some_and(|position| {
+                    position.latitude.is_finite()
+                        && position.longitude.is_finite()
+                        && (-90.0..=90.0).contains(&position.latitude)
+                        && (-180.0..=180.0).contains(&position.longitude)
+                })
+            });
+        if self.core.map.open || !has_position {
+            self.map_aircraft_alert = false;
+        } else if !self.map_aircraft_present {
+            self.map_aircraft_alert = true;
+        }
+        self.map_aircraft_present = has_position;
     }
 
     /// Drain commands queued by the MCP server for this live session, then run
@@ -3238,6 +3279,7 @@ impl eframe::App for SdrApp {
             },
             egui::pos2(left_toggle_x, toggle_y),
             sidebar_fill,
+            egui::Color32::WHITE,
         ) {
             self.left_sidebar_open = !self.left_sidebar_open;
         }
@@ -3256,11 +3298,18 @@ impl eframe::App for SdrApp {
             },
             egui::pos2(right_toggle_x, toggle_y),
             sidebar_fill,
+            egui::Color32::WHITE,
         ) {
             self.right_sidebar_open = !self.right_sidebar_open;
         }
+        self.update_map_aircraft_alert();
         let map_toggle_x = left_toggle_x + sdr::ui::canvas::LEFT_MARGIN + 16.0;
         let map_toggle_y = central_rect.bottom() - SIDEBAR_TOGGLE_SIZE;
+        let map_toggle_color = if self.map_aircraft_alert {
+            egui::Color32::from_rgb(255, 150, 40)
+        } else {
+            egui::Color32::WHITE
+        };
         if sidebar_toggle_button(
             &ctx,
             "toggle_map_panel",
@@ -3272,8 +3321,12 @@ impl eframe::App for SdrApp {
             },
             egui::pos2(map_toggle_x, map_toggle_y),
             sidebar_fill,
+            map_toggle_color,
         ) {
             self.core.map.set_open(!self.core.map.open);
+            if self.core.map.open {
+                self.map_aircraft_alert = false;
+            }
         }
 
         if let Some(request) = pending_convert {
@@ -3616,6 +3669,8 @@ mod tests {
             left_sidebar_open: true,
             right_sidebar_open: true,
             map_panel: MapPanel::new(),
+            map_aircraft_alert: false,
+            map_aircraft_present: false,
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
             clip_edit_dialogs: BTreeMap::new(),

@@ -17,13 +17,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const MAP_LIST_PANEL_WIDTH: f32 = 200.0;
-const MAP_DETAIL_PANEL_WIDTH: f32 = 300.0;
+const MAP_LIST_PANEL_DEFAULT_WIDTH: f32 = 212.0;
+const MAP_LIST_PANEL_MIN_WIDTH: f32 = 120.0;
+const MAP_LIST_PANEL_MAX_WIDTH: f32 = 460.0;
+const MAP_DETAIL_PANEL_DEFAULT_WIDTH: f32 = 312.0;
+const MAP_DETAIL_PANEL_MIN_WIDTH: f32 = 180.0;
+const MAP_DETAIL_PANEL_MAX_WIDTH: f32 = 520.0;
 const MAP_OVERLAY_PADDING: i8 = 6;
+const MAP_RESIZE_HANDLE_WIDTH: f32 = 5.0;
 const AIRCRAFT_STALE_EXTRAPOLATION_SECONDS: f64 = 10.0;
+const AIRCRAFT_ICON_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
+const AIRCRAFT_ICON_STALE_COLOR: egui::Color32 = egui::Color32::from_gray(130);
 
-fn map_overlay_outer_width(content_width: f32) -> f32 {
-    content_width + 2.0 * f32::from(MAP_OVERLAY_PADDING)
+fn aircraft_icon_color(stale: bool) -> egui::Color32 {
+    if stale {
+        AIRCRAFT_ICON_STALE_COLOR
+    } else {
+        AIRCRAFT_ICON_COLOR
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlaySide {
+    Left,
+    Right,
 }
 
 enum SceneLoad {
@@ -91,6 +108,8 @@ pub struct MapPanel {
     seen_download_serial: u64,
     selected_aircraft: Option<AircraftId>,
     selected_aircraft_document: Option<DocumentId>,
+    list_panel_width: f32,
+    detail_panel_width: f32,
 }
 
 impl Default for MapPanel {
@@ -106,6 +125,8 @@ impl MapPanel {
             seen_download_serial: 0,
             selected_aircraft: None,
             selected_aircraft_document: None,
+            list_panel_width: MAP_LIST_PANEL_DEFAULT_WIDTH,
+            detail_panel_width: MAP_DETAIL_PANEL_DEFAULT_WIDTH,
         }
     }
 
@@ -181,9 +202,9 @@ impl MapPanel {
         let show_list = !aircraft.is_empty();
         if show_list {
             let map_size = panel_rect.size();
-            let left_inset = map_overlay_outer_width(MAP_LIST_PANEL_WIDTH);
+            let left_inset = self.list_panel_width;
             let right_inset = if self.selected_aircraft.is_some() {
-                map_overlay_outer_width(MAP_DETAIL_PANEL_WIDTH)
+                self.detail_panel_width
             } else {
                 0.0
             };
@@ -196,12 +217,16 @@ impl MapPanel {
                 egui::Rect::from_min_size(egui::Pos2::ZERO, map_size)
             };
             let map_view = map_state.view;
+            let list_panel_width = &mut self.list_panel_width;
+            let selected_aircraft = &mut self.selected_aircraft;
             map_overlay_panel(
                 ui.ctx(),
                 egui::Id::unique("map_aircraft_list_panel"),
-                panel_rect.min,
-                MAP_LIST_PANEL_WIDTH,
                 panel_rect,
+                OverlaySide::Left,
+                list_panel_width,
+                MAP_LIST_PANEL_MIN_WIDTH,
+                MAP_LIST_PANEL_MAX_WIDTH,
                 |ui| {
                     aircraft_list_ui(
                         ui,
@@ -210,7 +235,7 @@ impl MapPanel {
                         map_view,
                         map_size,
                         visible_map_rect,
-                        &mut self.selected_aircraft,
+                        selected_aircraft,
                     )
                 },
             );
@@ -219,16 +244,14 @@ impl MapPanel {
         if let Some(selected_id) = self.selected_aircraft
             && let Some(selected) = aircraft.get(selected_id)
         {
-            let position = egui::pos2(
-                panel_rect.right() - map_overlay_outer_width(MAP_DETAIL_PANEL_WIDTH),
-                panel_rect.top(),
-            );
             map_overlay_panel(
                 ui.ctx(),
                 egui::Id::unique("map_aircraft_detail_panel"),
-                position,
-                MAP_DETAIL_PANEL_WIDTH,
                 panel_rect,
+                OverlaySide::Right,
+                &mut self.detail_panel_width,
+                MAP_DETAIL_PANEL_MIN_WIDTH,
+                MAP_DETAIL_PANEL_MAX_WIDTH,
                 |ui| aircraft_detail_ui(ui, selected, playhead, &mut action.reveal_packet),
             );
         }
@@ -241,8 +264,16 @@ impl MapPanel {
             playhead,
             map_state,
             panel_rect,
-            show_list,
-            selected_after_panels.is_some(),
+            if show_list {
+                self.list_panel_width
+            } else {
+                0.0
+            },
+            if selected_after_panels.is_some() {
+                self.detail_panel_width
+            } else {
+                0.0
+            },
         );
 
         let mode = match self.scene.as_ref().map(|scene| &scene.load) {
@@ -285,8 +316,16 @@ impl MapPanel {
             playhead,
             map_state,
             panel_rect,
-            !aircraft.is_empty(),
-            final_selected.is_some(),
+            if !aircraft.is_empty() {
+                self.list_panel_width
+            } else {
+                0.0
+            },
+            if final_selected.is_some() {
+                self.detail_panel_width
+            } else {
+                0.0
+            },
         );
         action
     }
@@ -739,11 +778,7 @@ fn draw_plane_icon(
     stale: bool,
 ) {
     let size = if selected { 12.0 } else { 10.0 };
-    let color = if stale {
-        egui::Color32::from_gray(130)
-    } else {
-        egui::Color32::from_rgb(255, 150, 40)
-    };
+    let color = aircraft_icon_color(stale);
     draw_plane_icon_sized(painter, center, heading_deg, size, color, selected);
 }
 
@@ -906,11 +941,7 @@ fn aircraft_list_ui(
                         .get(id)
                         .and_then(|aircraft| aircraft.position_extrapolation_seconds(playhead))
                         .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
-                    let icon_color = if !on_map || extrapolated {
-                        egui::Color32::from_gray(130)
-                    } else {
-                        egui::Color32::from_rgb(255, 150, 40)
-                    };
+                    let icon_color = aircraft_icon_color(!on_map || extrapolated);
                     draw_plane_icon_sized(ui.painter(), icon_center, 0.0, 7.0, icon_color, false);
                     ui.painter().text(
                         egui::pos2(rect.left() + 22.0, rect.center().y),
@@ -937,7 +968,21 @@ fn aircraft_detail_ui(
     reveal: &mut Option<PacketReference>,
 ) {
     ui.add_space(2.0);
-    ui.heading(aircraft.identifier());
+    ui.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+        let stale = aircraft
+            .position_extrapolation_seconds(playhead)
+            .is_some_and(|seconds| seconds > AIRCRAFT_STALE_EXTRAPOLATION_SECONDS);
+        draw_plane_icon_sized(
+            ui.painter(),
+            icon_rect.center(),
+            0.0,
+            12.0,
+            aircraft_icon_color(stale),
+            false,
+        );
+        ui.heading(aircraft.identifier());
+    });
     ui.separator();
 
     let mut fields: Vec<DetailField> = Vec::new();
@@ -1195,13 +1240,25 @@ fn format_elapsed(seconds: f64) -> String {
 fn map_overlay_panel(
     ctx: &egui::Context,
     id: egui::Id,
-    position: egui::Pos2,
-    content_width: f32,
     panel_rect: egui::Rect,
+    side: OverlaySide,
+    width: &mut f32,
+    min_width: f32,
+    max_width: f32,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    let max_width = max_width.min(panel_rect.width().max(min_width));
+    let panel_width = width.clamp(min_width, max_width);
+    *width = panel_width;
     let padding = f32::from(MAP_OVERLAY_PADDING);
+    let content_width = (panel_width - 2.0 * padding).max(0.0);
     let content_height = (panel_rect.height() - 2.0 * padding).max(0.0);
+    let position = match side {
+        OverlaySide::Left => egui::pos2(panel_rect.left(), panel_rect.top()),
+        OverlaySide::Right => egui::pos2(panel_rect.right() - panel_width, panel_rect.top()),
+    };
+    let panel_screen_rect =
+        egui::Rect::from_min_size(position, egui::vec2(panel_width, panel_rect.height()));
     let frame = egui::Frame::new()
         .fill(egui::Color32::from_rgba_unmultiplied(28, 28, 28, 238))
         .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(70)))
@@ -1209,17 +1266,42 @@ fn map_overlay_panel(
     egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(position)
-        .constrain_to(panel_rect)
-        .default_size(egui::vec2(
-            map_overlay_outer_width(content_width),
-            panel_rect.height(),
-        ))
+        .default_size(egui::vec2(panel_width, panel_rect.height()))
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_min_size(egui::vec2(content_width, content_height));
                 ui.set_max_size(egui::vec2(content_width, content_height));
                 add_contents(ui);
             });
+            let handle_x = match side {
+                OverlaySide::Left => panel_screen_rect.right() - MAP_RESIZE_HANDLE_WIDTH,
+                OverlaySide::Right => panel_screen_rect.left(),
+            };
+            let handle_rect = egui::Rect::from_min_max(
+                egui::pos2(handle_x, panel_screen_rect.top()),
+                egui::pos2(
+                    handle_x + MAP_RESIZE_HANDLE_WIDTH,
+                    panel_screen_rect.bottom(),
+                ),
+            );
+            let response = ui.interact(handle_rect, id.with("resize"), egui::Sense::drag());
+            let active = response.hovered() || response.dragged();
+            if active {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().vline(
+                    handle_rect.center().x,
+                    handle_rect.y_range(),
+                    egui::Stroke::new(2.0, egui::Color32::from_gray(140)),
+                );
+            }
+            if response.dragged() {
+                let delta = response.drag_delta().x
+                    * match side {
+                        OverlaySide::Left => 1.0,
+                        OverlaySide::Right => -1.0,
+                    };
+                *width = (*width + delta).clamp(min_width, max_width);
+            }
         });
 }
 
@@ -1231,8 +1313,8 @@ fn maybe_pan_to_selected(
     playhead: f64,
     map_state: &mut MapState,
     panel_rect: egui::Rect,
-    show_list: bool,
-    show_detail: bool,
+    left_inset: f32,
+    right_inset: f32,
 ) {
     if previous == current {
         return;
@@ -1246,18 +1328,8 @@ fn maybe_pan_to_selected(
     let Some(position) = aircraft.position_at(playhead) else {
         return;
     };
-    let left = panel_rect.left()
-        + if show_list {
-            map_overlay_outer_width(MAP_LIST_PANEL_WIDTH)
-        } else {
-            0.0
-        };
-    let right = panel_rect.right()
-        - if show_detail {
-            map_overlay_outer_width(MAP_DETAIL_PANEL_WIDTH)
-        } else {
-            0.0
-        };
+    let left = panel_rect.left() + left_inset;
+    let right = panel_rect.right() - right_inset;
     let safe_rect = if right > left {
         egui::Rect::from_min_max(
             egui::pos2(left, panel_rect.top()),
