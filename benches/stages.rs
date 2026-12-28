@@ -10,8 +10,8 @@
 //! Each benchmark builds one stage and uploads deterministic representative
 //! input sized as what would nominally be around 15 ms of data in a strenuous
 //! plausible SDR use case (a HackRF 20 MSPS radio input, or a derived channel
-//! or audio rate). Every benchmark states its use-case assumptions and reports
-//! the nominal data duration, median per-call time, real-time factor
+//! or audio rate). Each benchmark's doc comment spells out its use-case
+//! assumptions; the table reports median per-call time, real-time factor
 //! (`nominal duration / actual call time`; `> 1x` keeps up with real time),
 //! throughput, and bandwidth. Calls are recorded into one command buffer per
 //! round, submitted, and waited on as a unit. No adapter silently skips the
@@ -235,9 +235,8 @@ fn run_round<F: FnMut(&mut wgpu::CommandEncoder)>(
 
 /// Time repeated calls to `encode` and print a result row.
 ///
-/// `assumption` spells out the use case and data sizing. `nominal_seconds` is
-/// the duration of data a call represents; the reported RTF is
-/// `nominal_seconds / call time`. `items` is the logical amount of data
+/// `nominal_seconds` is the duration of data a call represents; the reported
+/// RTF is `nominal_seconds / call time`. `items` is the logical amount of data
 /// processed per call (samples, rows, cells, or bytes depending on `unit`);
 /// `bytes` is the input plus output traffic per call for the GB/s column.
 #[allow(clippy::too_many_arguments)]
@@ -245,7 +244,6 @@ fn measure<F>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     name: &str,
-    assumption: &str,
     nominal_seconds: f64,
     items: u64,
     unit: &str,
@@ -292,10 +290,6 @@ fn measure<F>(
         format_rate(rate, unit),
         gb_per_s
     );
-    println!(
-        "    use case ({:.2} ms nominal): {assumption}",
-        nominal_seconds * 1.0e3
-    );
 }
 
 fn format_rate(rate: f64, unit: &str) -> String {
@@ -319,6 +313,8 @@ const WATERFALL_FFT: usize = 16_384;
 /// Default waterfall spectrum averaging count.
 const WATERFALL_AVERAGING: usize = 8;
 
+/// Use case: HackRF 20 MSPS complex f32 IQ; FM/demod front-end 8192-point STFT
+/// (fm_stft_fft_size); 37 chunks = 303,104 samples
 fn bench_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
     const CHUNKS: u64 = 37;
     let chunk = FRONT_END_FFT as u64;
@@ -334,8 +330,6 @@ fn bench_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "Stft<f32> 20MSPS 8192x37",
-        "HackRF 20 MSPS complex f32 IQ; FM/demod front-end 8192-point STFT \
-         (fm_stft_fft_size); 37 chunks = 303,104 samples",
         nominal,
         samples,
         "samples",
@@ -354,6 +348,8 @@ fn bench_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS IQ; waterfall FFT 16,384 (1500 Hz target bin width, 8x
+/// averaging); 20 chunks = 40 frames = 5 display rows
 fn bench_spectrogram(device: &wgpu::Device, queue: &wgpu::Queue) {
     const CHUNKS: u64 = 20;
     let chunk = WATERFALL_FFT as u64;
@@ -370,8 +366,6 @@ fn bench_spectrogram(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "Spectrogram<f32> 20MSPS 16384x20",
-        "20 MSPS IQ; waterfall FFT 16,384 (1500 Hz target bin width, 8x \
-         averaging); 20 chunks = 40 frames = 5 display rows",
         nominal,
         samples,
         "samples",
@@ -390,6 +384,8 @@ fn bench_spectrogram(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS IQ; high-resolution reassigned analysis FFT 16,384; 20
+/// chunks = 40 frames = 5 display rows
 fn bench_reassigned(device: &wgpu::Device, queue: &wgpu::Queue) {
     const CHUNKS: u64 = 20;
     let chunk = WATERFALL_FFT as u64;
@@ -410,8 +406,6 @@ fn bench_reassigned(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "ReassignedSpectrogram 20MSPS 16384x20",
-        "20 MSPS IQ; high-resolution reassigned analysis FFT 16,384; 20 chunks \
-         = 40 frames = 5 display rows",
         nominal,
         samples,
         "samples",
@@ -430,6 +424,9 @@ fn bench_reassigned(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS IQ; ADS-B channel extraction: 8192-bin front-end STFT,
+/// 820-bin band + 2x2870 guard bins -> 6560-sample synthesis; 74 rows from 37
+/// chunks, output chunk 1024
 fn bench_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
     // ADS-B channel extraction at 20 MSPS: 8192-bin STFT, 2 MHz band (820
     // signal bins), 8x frequency-domain upsampling -> synthesis length 6560,
@@ -471,9 +468,6 @@ fn bench_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "Istft ADS-B 8192fft rows=74 K=6560",
-        "20 MSPS IQ; ADS-B channel extraction: 8192-bin front-end STFT, \
-         820-bin band + 2x2870 guard bins -> 6560-sample synthesis; 74 rows \
-         from 37 chunks, output chunk 1024",
         nominal,
         produced,
         "samples",
@@ -493,6 +487,8 @@ fn bench_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS -> 200 kHz FM channel (8192-bin STFT, 92-sample synthesis
+/// -> 224.61 kSPS baseband); 3 chunks of 1024 real samples
 fn bench_real_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
     // FM broadcast channel chain at 20 MSPS: 200 kHz bandwidth, 8192-bin
     // front-end STFT, 92-sample synthesis -> 224.61 kSPS real baseband.
@@ -513,8 +509,6 @@ fn bench_real_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "RealStft FM baseband 1024x3",
-        "20 MSPS -> 200 kHz FM channel (8192-bin STFT, 92-sample synthesis \
-         -> 224.61 kSPS baseband); 3 chunks of 1024 real samples",
         nominal,
         samples,
         "samples",
@@ -533,6 +527,9 @@ fn bench_real_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: FM audio band from 224.61 kSPS baseband: 6 spectral rows (3
+/// chunks), 13-bin lattice selecting 101 bins + 10 guard bins, output chunk 220
+/// -> 48.26 kSPS
 fn bench_real_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
     // FM audio band from the 224.61 kSPS baseband: 6 rows (3 real STFT chunks),
     // 13-bin lattice selecting 101 bins with 10 guard bins, output chunk 220
@@ -563,9 +560,6 @@ fn bench_real_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "RealIstft FM audio rows=6 chunk=220",
-        "FM audio band from 224.61 kSPS baseband: 6 spectral rows (3 chunks), \
-         13-bin lattice selecting 101 bins + 10 guard bins, output chunk 220 \
-         -> 48.26 kSPS",
         nominal,
         produced,
         "samples",
@@ -587,6 +581,8 @@ fn bench_real_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
 
 // --- Resamplers -----------------------------------------------------------
 
+/// Use case: 20 MSPS HackRF complex IQ resampled to 16 MSPS (rate 1.25);
+/// 300,000 complex samples
 fn bench_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
     const SAMPLES: u64 = 300_000;
     let rate = 20_000_000.0 / 16_000_000.0;
@@ -601,8 +597,6 @@ fn bench_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "Resampler 20MSPS->16MSPS",
-        "20 MSPS HackRF complex IQ resampled to 16 MSPS (rate 1.25); \
-         300,000 complex samples",
         nominal,
         SAMPLES,
         "samples",
@@ -622,6 +616,8 @@ fn bench_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: ADS-B channel at 16.015625 MSPS (20 MSPS * 6560/8192) resampled to
+/// 16 MSPS (rate 1.00098); 242,688 real samples = 237 rows of 1024
 fn bench_real_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
     // ADS-B channel: 20 MSPS -> 6560/8192 synthesis at 16.015625 MSPS,
     // resampled to the 16 MSPS target (2 MHz * 8x upsampling).
@@ -638,8 +634,6 @@ fn bench_real_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "RealResampler ADS-B 16.016->16MSPS",
-        "ADS-B channel at 16.015625 MSPS (20 MSPS * 6560/8192) resampled to \
-         16 MSPS (rate 1.00098); 242,688 real samples = 237 rows of 1024",
         nominal,
         SAMPLES,
         "samples",
@@ -660,6 +654,8 @@ fn bench_real_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
 
 // --- Row/spectrum reductions ---------------------------------------------
 
+/// Use case: FM demod channel power over 3 ISTFT rows of 1024 complex baseband
+/// samples at 224.61 kSPS (one 15 ms source batch)
 fn bench_row_power(device: &wgpu::Device, queue: &wgpu::Queue) {
     // FM channel output: 3 full ISTFT rows of 1024 complex baseband samples.
     const ROWS: u64 = 3;
@@ -676,8 +672,6 @@ fn bench_row_power(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "RowPowerSum FM 3x1024",
-        "FM demod channel power over 3 ISTFT rows of 1024 complex baseband \
-         samples at 224.61 kSPS (one 15 ms source batch)",
         nominal,
         total,
         "samples",
@@ -695,6 +689,8 @@ fn bench_row_power(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS waterfall: 16,384-bin FFT hop, 8-frame averaging; 40 input
+/// spectra = 5 display rows (20 chunks of 16,384 samples)
 fn bench_spectrum_averager(device: &wgpu::Device, queue: &wgpu::Queue) {
     // Waterfall: 40 spectra rows (20 hops of 8192 samples) averaged 8:1 into
     // 5 display rows.
@@ -713,8 +709,6 @@ fn bench_spectrum_averager(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "SpectrumAverager 16384x40 group=8",
-        "20 MSPS waterfall: 16,384-bin FFT hop, 8-frame averaging; 40 input \
-         spectra = 5 display rows (20 chunks of 16,384 samples)",
         nominal,
         total,
         "cells",
@@ -732,6 +726,8 @@ fn bench_spectrum_averager(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS waterfall: 16,384-bin FFT, 8x averaging (40 frames = 5
+/// display rows); 5 rows of 16,384 power bins
 fn bench_row_quantiles(device: &wgpu::Device, queue: &wgpu::Queue) {
     // Waterfall display rows: 5 averaged rows of 16,384 power bins.
     const ROWS: u64 = 5;
@@ -748,8 +744,6 @@ fn bench_row_quantiles(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "RowQuantiles 16384x5",
-        "20 MSPS waterfall: 16,384-bin FFT, 8x averaging (40 frames = 5 \
-         display rows); 5 rows of 16,384 power bins",
         nominal,
         total,
         "cells",
@@ -767,6 +761,8 @@ fn bench_row_quantiles(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS waterfall: 16,384-bin FFT, 8x averaging (3.28 ms/display
+/// row), 1 s smoothing time constant (alpha ~0.00327); 5 quantile rows
 fn bench_spectrogram_levels(device: &wgpu::Device, queue: &wgpu::Queue) {
     // Waterfall adaptive levels: 5 display rows per 15 ms batch, row period
     // 8 * (16384/2) / 20e6 = 3.28 ms, 1 s smoothing time constant.
@@ -790,8 +786,6 @@ fn bench_spectrogram_levels(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "SpectrogramLevels rows=5",
-        "20 MSPS waterfall: 16,384-bin FFT, 8x averaging (3.28 ms/display row), \
-         1 s smoothing time constant (alpha ~0.00327); 5 quantile rows",
         nominal,
         ROWS,
         "rows",
@@ -809,6 +803,8 @@ fn bench_spectrogram_levels(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS receive stream meter: 1024-sample windows, rank 2 (P99.9);
+/// 293 windows = 300,032 complex samples
 fn bench_iq_power_peak(device: &wgpu::Device, queue: &wgpu::Queue) {
     // Receive meter: 1024-sample windows, rank 2 (P99.9); 293 windows cover
     // 300,032 samples of a 20 MSPS stream.
@@ -826,8 +822,6 @@ fn bench_iq_power_peak(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "IqPowerPeak<f32> meter 293x1024",
-        "20 MSPS receive stream meter: 1024-sample windows, rank 2 (P99.9); \
-         293 windows = 300,032 complex samples",
         nominal,
         total,
         "samples",
@@ -847,6 +841,8 @@ fn bench_iq_power_peak(device: &wgpu::Device, queue: &wgpu::Queue) {
 
 // --- Demodulators, gain, power, and conversion ---------------------------
 
+/// Use case: 200 kHz FM broadcast channel at 20 MSPS -> 224.61 kSPS baseband,
+/// 75 kHz max deviation; 3 rows of 1024 complex samples
 fn bench_fm_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
     // FM broadcast channel: 3 rows of 1024 complex baseband samples at
     // 224.61 kSPS, 75 kHz maximum deviation.
@@ -865,8 +861,6 @@ fn bench_fm_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "FmDemodulator FM 3x1024",
-        "200 kHz FM broadcast channel at 20 MSPS -> 224.61 kSPS baseband, \
-         75 kHz max deviation; 3 rows of 1024 complex samples",
         nominal,
         samples,
         "samples",
@@ -884,6 +878,8 @@ fn bench_fm_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: ADS-B channel magnitude at 16.016 MSPS (20 MSPS, 6560/8192
+/// synthesis); 237 rows of 1024 complex samples
 fn bench_am_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
     // ADS-B channel: 237 ISTFT rows of 1024 complex samples at 16.016 MSPS.
     const ROWS: u64 = 237;
@@ -900,8 +896,6 @@ fn bench_am_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "AmDemodulator ADS-B 237x1024",
-        "ADS-B channel magnitude at 16.016 MSPS (20 MSPS, 6560/8192 synthesis); \
-         237 rows of 1024 complex samples",
         nominal,
         samples,
         "samples",
@@ -919,6 +913,8 @@ fn bench_am_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 48 kHz demodulated audio (655 samples from one 3-row FM batch);
+/// 100 ms gain-up, 10 ms gain-down, 500 ms DC time constants, target 0.8
 fn bench_real_gain(device: &wgpu::Device, queue: &wgpu::Queue) {
     // 48 kHz demodulated audio: 655 samples produced by the RealResampler
     // from the 3-row FM audio batch; 10 ms gain-down, 100 ms gain-up,
@@ -935,8 +931,6 @@ fn bench_real_gain(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "RealGain 48kHz audio 655",
-        "48 kHz demodulated audio (655 samples from one 3-row FM batch); \
-         100 ms gain-up, 10 ms gain-down, 500 ms DC time constants, target 0.8",
         nominal,
         SAMPLES,
         "samples",
@@ -954,6 +948,7 @@ fn bench_real_gain(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS HackRF IQ stream; 300,000 complex samples
 fn bench_complex_power(device: &wgpu::Device, queue: &wgpu::Queue) {
     const SAMPLES: u64 = 300_000;
     let nominal = SAMPLES as f64 / RADIO_RATE_HZ;
@@ -966,7 +961,6 @@ fn bench_complex_power(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "ComplexPower 20MSPS 300k",
-        "20 MSPS HackRF IQ stream; 300,000 complex samples",
         nominal,
         SAMPLES,
         "samples",
@@ -984,6 +978,8 @@ fn bench_complex_power(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS clip IQ converted from f32 to complex i16 (full scale
+/// 32768); 300,000 complex samples
 fn bench_iq_convert(device: &wgpu::Device, queue: &wgpu::Queue) {
     const SAMPLES: u64 = 300_000;
     let nominal = SAMPLES as f64 / RADIO_RATE_HZ;
@@ -996,8 +992,6 @@ fn bench_iq_convert(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "IqConvert<i16> 20MSPS 300k",
-        "20 MSPS clip IQ converted from f32 to complex i16 (full scale \
-         32768); 300,000 complex samples",
         nominal,
         SAMPLES,
         "samples",
@@ -1016,6 +1010,8 @@ fn bench_iq_convert(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS HackRF IQ with receive DC blocking (0.05 s time constant =
+/// 1,000,000 samples); 300,000 complex samples
 fn bench_dc_blocker(device: &wgpu::Device, queue: &wgpu::Queue) {
     const SAMPLES: u64 = 300_000;
     let time_constant = (RADIO_RATE_HZ * 0.05) as f32;
@@ -1029,8 +1025,6 @@ fn bench_dc_blocker(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "DcBlocker<f32> 20MSPS 300k",
-        "20 MSPS HackRF IQ with receive DC blocking (0.05 s time constant = \
-         1,000,000 samples); 300,000 complex samples",
         nominal,
         SAMPLES,
         "samples",
@@ -1063,6 +1057,9 @@ fn adsb_preamble_signal() -> Vec<f32> {
     normalized_signal(&raw).expect("normalized_signal")
 }
 
+/// Use case: ADS-B preamble correlation at 16 MSPS: 128-sample normalized
+/// template (16 chips x 8x), energy-normalized with minimum window energy
+/// 0.0064; 242,450 samples
 fn bench_cross_correlator(device: &wgpu::Device, queue: &wgpu::Queue) {
     // ADS-B resampled stream at 16 MSPS: 242,450 samples are produced from the
     // 237-row batch by the 1.00098x real resampler.
@@ -1081,9 +1078,6 @@ fn bench_cross_correlator(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "CrossCorrelator ADS-B preamble",
-        "ADS-B preamble correlation at 16 MSPS: 128-sample normalized template \
-         (16 chips x 8x), energy-normalized with minimum window energy 0.0064; \
-         242,450 samples",
         nominal,
         SAMPLES,
         "samples",
@@ -1101,6 +1095,9 @@ fn bench_cross_correlator(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: ADS-B correlator output at 16 MSPS: -8 dBFS threshold, 128-sample
+/// preamble window, 1920-sample packet holdoff, 64-peak capacity; 242,450
+/// samples
 fn bench_peak_detector(device: &wgpu::Device, queue: &wgpu::Queue) {
     // ADS-B peak detection on the correlator output at 16 MSPS: -8 dBFS
     // threshold, 128-sample preamble window, 1920-sample packet holdoff,
@@ -1123,9 +1120,6 @@ fn bench_peak_detector(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "PeakDetector ADS-B 242k",
-        "ADS-B correlator output at 16 MSPS: -8 dBFS threshold, 128-sample \
-         preamble window, 1920-sample packet holdoff, 64-peak capacity; \
-         242,450 samples",
         nominal,
         SAMPLES,
         "samples",
@@ -1145,6 +1139,9 @@ fn bench_peak_detector(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: ADS-B packet slicing at 16 MSPS: 242,450-sample stream, 64 peak
+/// offsets (32 valid), 32-packet capacity, 1920-sample slices (-127 lead-in ..
+/// 1793)
 fn bench_slicer(device: &wgpu::Device, queue: &wgpu::Queue) {
     // ADS-B packet slicer at 16 MSPS: 1920-sample packets (127-sample
     // preamble lead-in + packet), 32-packet output capacity, 64 peak offsets.
@@ -1175,9 +1172,6 @@ fn bench_slicer(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "Slicer ADS-B 242k",
-        "ADS-B packet slicing at 16 MSPS: 242,450-sample stream, 64 peak \
-         offsets (32 valid), 32-packet capacity, 1920-sample slices (-127 \
-         lead-in .. 1793)",
         nominal,
         SAMPLES,
         "samples",
@@ -1197,6 +1191,8 @@ fn bench_slicer(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS HackRF CS8 clip copy (2 bytes per complex sample): 600,000
+/// bytes = 300,000 samples
 fn bench_byte_copy(device: &wgpu::Device, queue: &wgpu::Queue) {
     // HackRF native CS8: 2 bytes per complex sample, 300,000 samples in 15 ms.
     const BYTES: u64 = 600_000;
@@ -1210,8 +1206,6 @@ fn bench_byte_copy(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "ByteCopy 600kB CS8",
-        "20 MSPS HackRF CS8 clip copy (2 bytes per complex sample): 600,000 \
-         bytes = 300,000 samples",
         nominal,
         BYTES,
         "bytes",
@@ -1229,6 +1223,8 @@ fn bench_byte_copy(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS clip spectra at 16,384-bin FFT: 40 rows from 20 chunks;
+/// noise-edit (amplitude 0.01) rows 8..32 and center bins 4096..=12287
 fn bench_spectrum_edit(device: &wgpu::Device, queue: &wgpu::Queue) {
     // Waterfall clip conversion: 20 chunks of 16,384 samples -> 40 spectral
     // rows; noise-edit the center half of the spectrum over 24 rows.
@@ -1258,8 +1254,6 @@ fn bench_spectrum_edit(device: &wgpu::Device, queue: &wgpu::Queue) {
         device,
         queue,
         "SpectrumRegionEdit 16384fft 40rows",
-        "20 MSPS clip spectra at 16,384-bin FFT: 40 rows from 20 chunks; \
-         noise-edit (amplitude 0.01) rows 8..32 and center bins 4096..=12287",
         nominal,
         cells,
         "cells",

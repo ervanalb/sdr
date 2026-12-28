@@ -222,9 +222,10 @@ cargo test --test stages
 
 Isolated stage benchmarks live in `benches/stages.rs` and time each stage on
 roughly 15 ms of data sized for a stated strenuous plausible SDR use case
-(20 MSPS HackRF input or a derived channel/audio rate). Each result prints its
-use-case assumptions and real-time factor (`nominal duration / call time`);
-`--list` or a name substring selects a subset:
+(20 MSPS HackRF input or a derived channel/audio rate). Use-case assumptions
+are documented alongside each benchmark in `benches/stages.rs`; each result
+reports its real-time factor (`nominal duration / call time`), and `--list`
+or a name substring selects a subset:
 
 ```console
 cargo bench --bench stages

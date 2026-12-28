@@ -74,8 +74,9 @@ commands directly against the core in argument order and exits; see
 
 Isolated GPU stage benchmarks live in `benches/stages.rs`; each stage is timed
 on roughly 15 ms of data for a stated strenuous plausible SDR use case (a
-20 MSPS HackRF input, or a derived channel/audio rate) and prints its
-assumptions, per-call time, real-time factor, throughput, and bandwidth:
+20 MSPS HackRF input, or a derived channel/audio rate) and prints per-call
+time, real-time factor, throughput, and bandwidth; the use-case assumptions
+are documented alongside each benchmark:
 
 ```console
 cargo bench --bench stages
