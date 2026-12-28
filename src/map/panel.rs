@@ -525,7 +525,7 @@ impl MapPanel {
         playhead: f64,
         action: &mut MapPanelAction,
     ) {
-        const TRACK_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
+        const INFO_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
         const ICON_HIT_RADIUS: f32 = 14.0;
         const DOT_HIT_RADIUS: f32 = 6.0;
         const TRACE_HIT_RADIUS: f32 = 6.0;
@@ -707,16 +707,14 @@ impl MapPanel {
 
         for segment in &trace_segments {
             let selected = self.selected_aircraft == Some(segment.id);
-            let color = if selected {
-                TRACK_COLOR
-            } else {
-                egui::Color32::WHITE
-            };
             let width = if selected { 2.0 } else { 1.4 };
-            painter.line_segment([segment.from, segment.to], egui::Stroke::new(width, color));
+            painter.line_segment(
+                [segment.from, segment.to],
+                egui::Stroke::new(width, egui::Color32::WHITE),
+            );
         }
         for dot in &trace_dots {
-            painter.circle_filled(dot.screen, 2.2, TRACK_COLOR);
+            painter.circle_filled(dot.screen, 2.2, egui::Color32::WHITE);
         }
         for marker in &markers {
             let is_selected = self.selected_aircraft == Some(marker.id);
@@ -738,7 +736,7 @@ impl MapPanel {
                 egui::Align2::LEFT_BOTTOM,
                 aircraft.identifier(),
                 egui::FontId::proportional(11.0),
-                egui::Color32::WHITE,
+                INFO_COLOR,
             );
             let airborne = aircraft.on_ground_at(playhead) != Some(true);
             if airborne {
@@ -755,7 +753,7 @@ impl MapPanel {
                         egui::Align2::LEFT_TOP,
                         details.join("  "),
                         egui::FontId::proportional(10.0),
-                        egui::Color32::WHITE,
+                        INFO_COLOR,
                     );
                 }
             }
