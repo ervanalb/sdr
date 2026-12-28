@@ -30,7 +30,7 @@ const STREAM_MESSAGE_CAPACITY: usize = 1024;
 #[cfg(feature = "hardware")]
 const CONTROL_MESSAGE_CAPACITY: usize = 64;
 #[cfg(feature = "hardware")]
-const STREAM_READ_TIMEOUT: f64 = 1.;
+const STREAM_READ_TIMEOUT: f64 = 0.05;
 /// Period of one hardware capture chunk in seconds (200 chunks per second).
 pub const STREAM_CHUNK_PERIOD: f64 = 0.005;
 #[cfg(feature = "hardware")]
@@ -686,22 +686,32 @@ impl Hardware {
 
     pub fn shutdown(mut self) {
         let polling_period = std::time::Duration::from_secs_f64(SHUTDOWN_POLLING_PERIOD);
+        for device in self.devices.values_mut() {
+            device.request_shutdown();
+        }
         let mut params = HardwareParams {
             enumerate: false,
             ..Default::default()
         };
-        self.update(&mut params);
-        for device in &mut params.devices.values_mut() {
-            device.active = false;
-        }
-        self.update(&mut params);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !self
             .devices
             .values()
             .all(|device| matches!(device.active, HardwareState::Inactive))
         {
-            thread::sleep(polling_period);
             self.update(&mut params);
+            if self
+                .devices
+                .values()
+                .all(|device| matches!(device.active, HardwareState::Inactive))
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                log::warn!("hardware shutdown timed out waiting for stream workers");
+                break;
+            }
+            thread::sleep(polling_period);
         }
     }
 }
@@ -1351,6 +1361,13 @@ impl HardwareDevice {
             rx_streams,
             tx_streams,
         })
+    }
+
+    fn request_shutdown(&mut self) {
+        if matches!(self.active, HardwareState::Active(_)) {
+            self.initialized = false;
+            self.active.shutdown();
+        }
     }
 
     fn update(&mut self, params: &mut HardwareDeviceParams) {
@@ -2265,6 +2282,9 @@ impl HardwareDeviceRxStream {
                             }
                         }
                         Err(e) => {
+                            if e.code == soapysdr::ErrorCode::Timeout {
+                                continue;
+                            }
                             warn!("Error reading from stream: {e:?}");
                             break 'middle; // Reboot the stream
                         }

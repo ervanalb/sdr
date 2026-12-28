@@ -1879,28 +1879,26 @@ pub fn ui(
     let min_scale = vec2(min_scale_x, min_scale_y);
     let max_zoom = 1e9;
 
-    // On the first canvas frame, zoom the frequency axis to include any
-    // hardware receive channels present at startup.
+    // Until hardware streams finish activating, retry the initial frequency
+    // fit; once a range has been fitted, keep the viewport under user control.
     let startup_viewport_fit_id = ui.scope_id().with("startup_viewport_frequency_fit");
     if !ui.ctx().memory(|memory| {
         memory
             .data
             .get_temp::<bool>(startup_viewport_fit_id)
             .unwrap_or(false)
-    }) {
-        if let Some((min_frequency, max_frequency)) =
-            present_radio_channel_frequency_range(hardware_params)
-        {
-            fit_viewport_frequency_range(
-                viewport,
-                min_frequency,
-                max_frequency,
-                figure_size.y as f64,
-                highest_freq,
-                min_scale.y as f64,
-                max_zoom as f64,
-            );
-        }
+    }) && let Some((min_frequency, max_frequency)) =
+        present_radio_channel_frequency_range(hardware_params)
+    {
+        fit_viewport_frequency_range(
+            viewport,
+            min_frequency,
+            max_frequency,
+            figure_size.y as f64,
+            highest_freq,
+            min_scale.y as f64,
+            max_zoom as f64,
+        );
         ui.ctx()
             .memory_mut(|memory| memory.data.insert_temp(startup_viewport_fit_id, true));
     }
