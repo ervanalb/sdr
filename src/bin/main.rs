@@ -2400,20 +2400,23 @@ impl eframe::App for SdrApp {
                         egui::Frame::group(ui.style())
                             .fill(ui.visuals().window_fill)
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.push_id(device_id, |ui| {
                                     let display_name = device_names
                                         .get(device_id)
                                         .map(String::as_str)
                                         .unwrap_or(device_id);
-                                    ui.label(format!("Device: {display_name}"));
                                     let mut device_active = device_params.active;
-                                    if ui.checkbox(&mut device_active, "Active").changed() {
-                                        hardware_edits.push(HardwareEditIntent::SetActive {
-                                            device_id: Some(device_id.clone()),
-                                            stream_index: None,
-                                            active: device_active,
-                                        });
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut device_active, "").changed() {
+                                            hardware_edits.push(HardwareEditIntent::SetActive {
+                                                device_id: Some(device_id.clone()),
+                                                stream_index: None,
+                                                active: device_active,
+                                            });
+                                        }
+                                        ui.label(format!("Device: {display_name}"));
+                                    });
 
                                     match &device_params.state {
                                         HardwareDeviceState::Error(message) => {
@@ -2438,12 +2441,21 @@ impl eframe::App for SdrApp {
                                             device_params.rx_streams.iter().enumerate()
                                         {
                                             let mut stream_patch = HardwareStreamPatch::default();
-                                            ui.collapsing(
-                                                format!("RX Stream {}", stream_index),
-                                                |ui| {
-                                                    let mut stream_active = stream.active;
+                                            let mut stream_active = stream.active;
+                                            let stream_header_id = ui.make_persistent_id((
+                                                "rx_stream",
+                                                stream_index,
+                                            ));
+                                            let stream_header =
+                                                egui::collapsing_header::CollapsingState::load_with_default_open(
+                                                    ui.ctx(),
+                                                    stream_header_id,
+                                                    false,
+                                                )
+                                                .show_header(ui, |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
                                                     if ui
-                                                        .checkbox(&mut stream_active, "Active")
+                                                        .checkbox(&mut stream_active, "")
                                                         .changed()
                                                     {
                                                         hardware_edits.push(
@@ -2456,6 +2468,12 @@ impl eframe::App for SdrApp {
                                                             },
                                                         );
                                                     }
+                                                    ui.label(format!(
+                                                        "RX Stream {}",
+                                                        stream_index
+                                                    ));
+                                                });
+                                            stream_header.body(|ui| {
                                                     match &stream.state {
                                                         HardwareRxStreamState::Error(message) => {
                                                             ui.colored_label(
@@ -2649,7 +2667,8 @@ impl eframe::App for SdrApp {
                                                                         &mut sample_rate,
                                                                         sample_rate_range.clone(),
                                                                     )
-                                                                    .logarithmic(true),
+                                                                    .logarithmic(true)
+                                                                    .show_value(false),
                                                                 )
                                                                 .changed();
                                                             let drag_changed = ui
@@ -2676,7 +2695,8 @@ impl eframe::App for SdrApp {
                                                                         &mut bandwidth,
                                                                         bandwidth_range.clone(),
                                                                     )
-                                                                    .logarithmic(true),
+                                                                    .logarithmic(true)
+                                                                    .show_value(false),
                                                                 )
                                                                 .changed();
                                                             let drag_changed = ui
@@ -2721,7 +2741,8 @@ impl eframe::App for SdrApp {
                                                                         gain_range.min
                                                                             ..=gain_range.max,
                                                                     )
-                                                                    .text(&gain_name),
+                                                                    .text(&gain_name)
+                                                                    .show_value(false),
                                                                 )
                                                                 .changed()
                                                             {
@@ -2753,8 +2774,7 @@ impl eframe::App for SdrApp {
                                                             .and_then(|(_, _, reading)| *reading);
                                                         receive_meter_ui(ui, reading);
                                                     }
-                                                },
-                                            );
+                                            });
                                             if !stream_patch.is_empty() {
                                                 hardware_edits.push(
                                                     HardwareEditIntent::Configure {
