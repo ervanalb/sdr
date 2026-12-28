@@ -1936,7 +1936,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
             const REFERENCE_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 220, 130);
 
             use egui_plot::{Legend, Line, Plot, PlotBounds};
-            Plot::new(id.with("adsb_packet"))
+            let plot_response = Plot::new(id.with("adsb_packet"))
                 .width(ui.available_width().max(200.0))
                 .height(220.0)
                 .auto_bounds(false)
@@ -1973,6 +1973,11 @@ impl crate::processor::ProcessorUi for AdsbUi {
                         );
                     }
                 });
+            if plot_response.response.contains_pointer() {
+                ui.input_mut(|input| {
+                    input.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+            }
         }
     }
 }
