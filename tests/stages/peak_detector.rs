@@ -1,17 +1,7 @@
 //! End-to-end tests for the threshold peak detector stage.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{PeakDetector, TypedBufferSlice};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 #[derive(Clone, Debug, PartialEq)]
 struct CallOutput {

@@ -3,18 +3,8 @@
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{Complex, Error, Istft, TypedBufferSlice};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 /// Run one inverse STFT call and return the emitted interleaved `f32`s.
 fn run_istft(

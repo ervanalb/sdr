@@ -3,18 +3,8 @@
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{Complex, Error, IqPowerPeak, TypedBufferSlice, TypedElement};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 fn reference_peak(stream: &[(f64, f64)], row: usize, set_size: usize, rank: usize) -> f64 {
     let mut power: Vec<f64> = stream[row * set_size..(row + 1) * set_size]

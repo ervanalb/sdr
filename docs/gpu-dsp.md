@@ -205,8 +205,22 @@ cargo test
 Unit tests pin the FFT plan against [rustfft](https://github.com/ejmahler/RustFFT),
 an independent FFT implementation, and validate every generated
 WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
-Integration tests run the stages end to end on any available adapter,
-including software rasterizers, and skip automatically when none is available.
+The stage correctness tests live in `tests/stages/` (one module per stage)
+and run the stages end to end against CPU reference algorithms on any
+available adapter, including software rasterizers; they skip automatically when
+none is available:
+
+```console
+cargo test --test stages
+```
+
+Isolated stage benchmarks live in `benches/stages.rs` and time each stage on
+representative data (`--list` or a name substring selects a subset):
+
+```console
+cargo bench --bench stages
+cargo bench --bench stages -- stft
+```
 
 ## License
 

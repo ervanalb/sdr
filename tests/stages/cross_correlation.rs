@@ -1,17 +1,7 @@
 //! End-to-end tests for the cross-correlation stage.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{CrossCorrelator, TypedBufferSlice, normalized_signal};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 fn unit_energy_signal(signal: &[f32]) -> Vec<f32> {
     let energy = signal

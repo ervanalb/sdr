@@ -55,6 +55,7 @@ cargo build --no-default-features --bin sdr-cli --features hardware,cli
 ```console
 cargo check --all-targets
 cargo test
+cargo test --test stages
 cargo test --lib --no-default-features
 cargo check --lib --no-default-features --features app
 cargo run --bin sdr-headless -- --source synthetic

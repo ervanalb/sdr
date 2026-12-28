@@ -10,6 +10,17 @@
 use pollster::block_on;
 use sdr::{Complex, ReassignedSpectrogram, Spectrogram, Stft, TypedBufferSlice, TypedElement};
 
+/// Obtain a device and queue for a stage correctness test.
+///
+/// Prints a skip notice and returns `None` when no adapter is available.
+pub fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let gpu = gpu();
+    if gpu.is_none() {
+        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
+    }
+    gpu
+}
+
 /// Try to create a device and queue. Returns `None` when no adapter is
 /// available, which makes tests skip rather than fail.
 pub fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -43,6 +54,16 @@ pub fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Bu
             | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+/// Upload `bytes` into a new storage buffer padded to a four-byte multiple.
+pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {
+    let padded = bytes.len().max(4).next_multiple_of(4);
+    let buffer = storage_buffer(device, padded as u64, "test input");
+    let mut content = vec![0u8; padded];
+    content[..bytes.len()].copy_from_slice(bytes);
+    queue.write_buffer(&buffer, 0, &content);
+    buffer
 }
 
 /// Allocate `count` distinct scratch buffers of `size` bytes each.

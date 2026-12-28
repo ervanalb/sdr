@@ -4,18 +4,8 @@
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{Complex, Error, ReassignedSpectrogram, Stft, TypedBufferSlice, TypedElement};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = f32_samples(chunks * chunk * 2);

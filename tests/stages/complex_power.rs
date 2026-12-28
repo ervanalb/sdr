@@ -1,17 +1,7 @@
 //! End-to-end tests for the complex power stage.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{Complex, ComplexPower, TypedBufferSlice};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 #[test]
 fn complex_power_matches_host_reference() {

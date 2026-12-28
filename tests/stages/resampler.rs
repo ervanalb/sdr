@@ -3,18 +3,8 @@
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{Complex, Error, RealResampler, Resampler, TypedBufferSlice};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 /// Catmull-Rom resampling with zeros outside the stream.
 fn reference_complex(stream: &[(f64, f64)], rate: f64) -> Vec<Complex<f64>> {

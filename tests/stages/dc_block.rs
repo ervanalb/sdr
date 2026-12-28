@@ -1,8 +1,7 @@
 //! GPU integration tests for the receive DC blocker stage. Skip silently when
 //! no wgpu adapter is available.
 
-mod common;
-
+use crate::common;
 use sdr::{Complex, DcBlocker, TypedBufferSlice};
 
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {

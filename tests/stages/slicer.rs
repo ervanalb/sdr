@@ -1,17 +1,7 @@
 //! End-to-end tests for the streaming offset slicer stage.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sdr::{Slicer, TypedBufferSlice};
-
-fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let gpu = gpu();
-    if gpu.is_none() {
-        eprintln!("GPU tests: no wgpu adapter available, skipping GPU tests");
-    }
-    gpu
-}
 
 struct HostSlicer {
     offset_range: std::ops::Range<i32>,

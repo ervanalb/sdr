@@ -55,6 +55,14 @@ or MCP. The application binaries declare the features they need in
 - Do not write tests for UI changes. Update existing tests that no longer
   compile or encode superseded behavior, but do not add new coverage for
   layout, drawing, or interaction changes.
+- All signal processing code belongs in the library as a stage under
+  `src/stages/` (re-exported from the crate root); application modules and
+  binaries compose stages rather than shipping their own kernels. Every stage
+  has an isolated benchmark in `benches/stages.rs` and a CPU-reference
+  correctness test in `tests/stages/<stage>.rs` (the single `stages` test
+  target). When adding or changing a stage, update both and run
+  `cargo test --test stages` and `cargo bench --bench stages` (filter by name
+  substring after `--`).
 - Whenever implementing a UI element to pick a time or frequency, use the
   custom unit-aware widgets in `src/ui/mod.rs` (`frequency_drag_value` /
   `frequency_delta_drag_value` and `duration_drag_value` /
@@ -86,8 +94,11 @@ cargo check --lib --no-default-features --features app
 cargo test --lib --no-default-features
 cargo test --test headless_mcp_stdio
 cargo test --test cli
+cargo test --test stages
+cargo test --test stages stft::stft_complex_f32_all_chunk_sizes # single stage test
+cargo bench --bench stages
+cargo bench --bench stages -- stft # filtered stage benchmark
 cargo test --test document_format header_is_magic_version_3_with_declared_payload_length
-cargo test --test stft_gpu stft_complex_f32_all_chunk_sizes # single GPU test
 cargo test --doc
 cargo doc --no-deps
 
@@ -350,8 +361,13 @@ human-readable output goes to stderr because stdout carries JSON-RPC.
   (spawns the real `sdr-headless` binary against `--source synthetic`, isolates
   `XDG_CONFIG_HOME`, asserts the exact tool list, then opens/renders/records),
   and `tests/cli.rs` (spawns `sdr-cli` to verify ordered command execution).
-- GPU integration tests are in `tests/` and skip without an adapter; see the
-  GPU DSP section below.
+- GPU stage correctness tests are grouped in `tests/stages/` as one
+  integration test target (`tests/stages/main.rs` plus one module per stage,
+  sharing `tests/common/mod.rs`). Each stage's module checks its outputs
+  against a CPU reference algorithm and skips without a wgpu adapter. Run the
+  whole group with `cargo test --test stages` or filter a single module/test
+  by name. Isolated stage benchmarks live in `benches/stages.rs`; see the GPU
+  DSP section below.
 - Tracked fixture is `testing/fixtures/v3_one_cs8_clip.sdr` (version-3 format),
   opened by the headless integration test. v1/v2 documents are unsupported.
   Large `.raw`/`.sdr`/`.png`/`.wav` captures and notebook output in `testing/`
@@ -424,21 +440,37 @@ the trailing half-chunk is retained in state. Bins are DC-centered
 Chunk sizes are powers of two (`Stft`/`Spectrogram` need at least 2;
 `RealStft` at least 4).
 
-The stage set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
+All signal-processing algorithms live in the library as stages under
+`src/stages/`; application code composes them instead of adding its own
+kernels. The stage set is `Stft`/`Spectrogram`/`ReassignedSpectrogram`/`Istft`,
 `RealStft`/`RealIstft`, `Resampler`/`RealResampler`, `FmDemodulator`,
-`AmDemodulator`, `RealGain`, `ByteCopy`, `IqConvert`, `SpectrumRegionEdit`,
-and the FFT-free `RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
+`AmDemodulator`, `RealGain`, `ComplexPower`, `CrossCorrelator`,
+`PeakDetector`, `Slicer`, `ByteCopy`, `IqConvert`, `SpectrumRegionEdit`,
+`DcBlocker`, and the FFT-free
+`RowPowerSum`/`SpectrumAverager`/`RowQuantiles`/`IqPowerPeak`.
+
+Every stage has two companions: a correctness test in
+`tests/stages/<stage>.rs` that compares the GPU output against a CPU
+algorithm (the whole group runs as the single `stages` test target via
+`cargo test --test stages`), and an isolated benchmark entry in
+`benches/stages.rs` (`cargo bench --bench stages`, optionally filtered by
+name). Adding a stage means adding its module to `tests/stages/main.rs`, its
+benchmark to `benches/stages.rs`, and updating `docs/gpu-dsp.md` and the
+stage table in `src/stages/mod.rs`.
 
 ### GPU DSP testing and docs
 
 - The GPU DSP unit tests (FFT plans vs `rustfft`, every generated WGSL module
-  validated with `naga`) run with `cargo test --lib`; the GPU integration tests
-  in `tests/*_gpu.rs` compare against host references over chunk-size sweeps
-  and skip when no adapter exists. CI has no GPU, so that part passes
-  vacuously there; a skip is not a pass for new GPU behavior.
+  validated with `naga`) run with `cargo test --lib`; the GPU stage
+  correctness tests in `tests/stages/` compare against CPU reference
+  implementations over chunk-size sweeps and skip when no adapter exists. CI
+  has no GPU, so that part passes vacuously there; a skip is not a pass for
+  new GPU behavior. `benches/stages.rs` measures each stage in isolation on
+  representative data.
 - Before finishing a GPU DSP change: `cargo fmt --all`,
-  `cargo check --all-targets`, `cargo test`,
-  `cargo test --doc`, `cargo doc --no-deps` (warning-free), and
+  `cargo check --all-targets`, `cargo test --test stages`, `cargo test`,
+  `cargo bench --bench stages`, `cargo test --doc`, `cargo doc --no-deps`
+  (warning-free), and
   `cargo check --target wasm32-unknown-unknown --lib --no-default-features`
   (required locally, not CI-enforced).
 - Documentation is part of every change. Stage rustdoc has a fixed
