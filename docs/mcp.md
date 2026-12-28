@@ -100,8 +100,10 @@ places, lakes, rivers, and roads) on a background thread into GPU buffers;
 closing it frees both CPU labels and GPU buffers. The panel renders an
 orthographic north-up globe: north is up at the view center, the whole sphere
 and its curvature are visible, and the far hemisphere is clipped. The view
-`scale` is logical pixels per degree at the globe center. The map archives live in
-`<config>/sdr/maps/` beside `state.json`. Map data loading, downloading, and
+`scale` is logical pixels per degree at the globe center. Place labels, roads,
+and rivers use Natural Earth `MIN_ZOOM` values so they thin out when zoomed
+out; line segments are filtered in the GPU line shader from a per-segment zoom
+buffer. The map archives live in `<config>/sdr/maps/` beside `state.json`. Map data loading, downloading, and
 `map_render_png` are available in both GUI and headless modes; the panel
 open/view tools are GUI only and return `unavailable` in headless.
 
