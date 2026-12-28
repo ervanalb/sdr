@@ -15,7 +15,6 @@
 //! completed work and copy one work item's inputs, execute outside the lock,
 //! then re-lock to validate before publishing.
 
-use chrono::{DateTime, Utc};
 use std::{
     any::Any,
     collections::{BTreeSet, HashMap},
@@ -81,7 +80,7 @@ struct ControlState {
     pending_params: Option<(u64, HardwareParams)>,
     pending_reset: Option<u64>,
     reset_completed: u64,
-    pending_stop: Option<(u64, RecordingId, DateTime<Utc>)>,
+    pending_stop: Option<(u64, RecordingId)>,
     stop_requested: u64,
     stop_completed: u64,
     stop_result: Option<(u64, Vec<ClipId>)>,
@@ -99,7 +98,7 @@ struct PendingControl {
     source: Option<PendingSource>,
     params: Option<(u64, HardwareParams)>,
     reset: Option<u64>,
-    stop: Option<(u64, RecordingId, DateTime<Utc>)>,
+    stop: Option<(u64, RecordingId)>,
 }
 
 impl CoordinatorControl {
@@ -170,19 +169,8 @@ impl CoordinatorControl {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.stop_requested = state.stop_requested.wrapping_add(1).max(1);
         let request_id = state.stop_requested;
-        state.pending_stop = Some((request_id, recording_id, Utc::now()));
+        state.pending_stop = Some((request_id, recording_id));
         request_id
-    }
-
-    pub(crate) fn pending_stop_cutoff(&self, recording_id: RecordingId) -> Option<DateTime<Utc>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pending_stop
-            .as_ref()
-            .and_then(|(_, pending_id, requested_at)| {
-                (*pending_id == recording_id).then_some(*requested_at)
-            })
     }
 
     pub(crate) fn wait_stop(&self, request_id: u64, timeout: Duration) -> Option<Vec<ClipId>> {
@@ -374,7 +362,7 @@ impl Coordinator {
             self.last_meter_poll = Instant::now();
             self.control.complete_reset(reset_id);
         }
-        if let Some((stop_id, recording_id, _)) = pending.stop {
+        if let Some((stop_id, recording_id)) = pending.stop {
             let clip_ids = self.shared.lock().stop_recording(recording_id);
             self.shared.notify_all();
             self.control.complete_stop(stop_id, clip_ids);
@@ -617,14 +605,6 @@ impl Coordinator {
         if recording_id.is_none() && !meter_enabled {
             return;
         }
-        let stop_cutoff = recording_id.and_then(|id| self.control.pending_stop_cutoff(id));
-        if let Some(cutoff) = stop_cutoff
-            && event.chunk.time > cutoff
-        {
-            // Captured after the stop request: drop it instead of extending
-            // the recording or waiting on meter work.
-            return;
-        }
 
         let mut uploaded = vec![GpuReceiveChunk::upload(
             &self.device,
@@ -637,7 +617,7 @@ impl Coordinator {
         self.dc_block
             .process(&self.device, &self.queue, &mut uploaded, &configs);
 
-        if meter_enabled && stop_cutoff.is_none() && self.ensure_meter() {
+        if meter_enabled && self.ensure_meter() {
             if let Some(meter) = &mut self.meter {
                 meter.push_chunks(&uploaded);
             }
