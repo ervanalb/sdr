@@ -6,7 +6,7 @@ use super::{data_dir, files_present};
 use serde_json::{Value, json};
 
 /// Largest allowed map scale in logical points per degree.
-pub const MAX_MAP_SCALE: f64 = 2048.0;
+pub const MAX_MAP_SCALE: f64 = 65536.0;
 /// Smallest allowed map scale in logical points per degree.
 pub const MIN_MAP_SCALE: f64 = 0.01;
 const FIT_MARGIN: f64 = 0.96;
@@ -54,6 +54,12 @@ impl MapViewState {
     pub fn clamp_center(&mut self) {
         self.center_lon = wrap_lon_deg(self.center_lon);
         self.center_lat = self.center_lat.clamp(-90.0, 90.0);
+    }
+
+    /// Center the view on a geographic point, keeping the current scale.
+    pub fn center_on(&mut self, longitude: f64, latitude: f64) {
+        self.center_lon = wrap_lon_deg(longitude);
+        self.center_lat = latitude.clamp(-90.0, 90.0);
     }
 
     fn radius_px(&self) -> f64 {

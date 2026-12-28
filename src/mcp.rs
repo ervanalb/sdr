@@ -1969,7 +1969,7 @@ pub fn tools() -> Value {
                 json!({
                     "center_lon": { "type": "number", "minimum": -180, "maximum": 180, "description": "View center longitude in degrees." },
                     "center_lat": { "type": "number", "minimum": -90, "maximum": 90, "description": "View center latitude in degrees." },
-                    "scale": { "type": "number", "exclusiveMinimum": 0.01, "maximum": 2048, "description": "Logical pixels per degree at the globe center." },
+                    "scale": { "type": "number", "exclusiveMinimum": 0.01, "maximum": 65536, "description": "Logical pixels per degree at the globe center." },
                 }),
                 json!([]),
             ),

@@ -7,8 +7,7 @@ use super::source::{
 };
 use super::state::{MapLoadStatus, MapState, MapViewState};
 use crate::aircraft::{
-    AdsbCapabilities, Aircraft, AircraftId, AircraftState, AltitudeSource, CprCache,
-    PacketReference,
+    AdsbCapabilities, Aircraft, AircraftId, AircraftState, AltitudeSource, PacketReference,
 };
 use crate::document::DocumentId;
 use crate::ui_glyphs;
@@ -17,6 +16,14 @@ use eframe::wgpu;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+const MAP_LIST_PANEL_WIDTH: f32 = 200.0;
+const MAP_DETAIL_PANEL_WIDTH: f32 = 300.0;
+const MAP_OVERLAY_PADDING: i8 = 6;
+
+fn map_overlay_outer_width(content_width: f32) -> f32 {
+    content_width + 2.0 * f32::from(MAP_OVERLAY_PADDING)
+}
 
 enum SceneLoad {
     Missing,
@@ -168,29 +175,48 @@ impl MapPanel {
             self.selected_aircraft = None;
         }
 
-        let sidebar_frame =
-            egui::Frame::side_top_panel(ui.style()).fill(egui::Color32::from_gray(32));
-        egui::Panel::left("map_aircraft_list")
-            .resizable(true)
-            .default_size(200.0)
-            .size_range(120.0..=380.0)
-            .frame(sidebar_frame)
-            .show(ui, |ui| {
-                aircraft_list_ui(ui, aircraft, &mut self.selected_aircraft);
-            });
+        let panel_rect = ui.available_rect_before_wrap();
+        let previous_selected = self.selected_aircraft;
+        let show_list = !aircraft.is_empty();
+        if show_list {
+            map_overlay_panel(
+                ui.ctx(),
+                egui::Id::unique("map_aircraft_list_panel"),
+                panel_rect.min,
+                MAP_LIST_PANEL_WIDTH,
+                panel_rect,
+                |ui| aircraft_list_ui(ui, aircraft, &mut self.selected_aircraft),
+            );
+        }
 
         if let Some(selected_id) = self.selected_aircraft
             && let Some(selected) = aircraft.get(selected_id)
         {
-            egui::Panel::right("map_aircraft_detail")
-                .resizable(true)
-                .default_size(300.0)
-                .size_range(180.0..=520.0)
-                .frame(sidebar_frame)
-                .show(ui, |ui| {
-                    aircraft_detail_ui(ui, selected, playhead, &mut action.reveal_packet);
-                });
+            let position = egui::pos2(
+                panel_rect.right() - map_overlay_outer_width(MAP_DETAIL_PANEL_WIDTH),
+                panel_rect.top(),
+            );
+            map_overlay_panel(
+                ui.ctx(),
+                egui::Id::unique("map_aircraft_detail_panel"),
+                position,
+                MAP_DETAIL_PANEL_WIDTH,
+                panel_rect,
+                |ui| aircraft_detail_ui(ui, selected, playhead, &mut action.reveal_packet),
+            );
         }
+
+        let selected_after_panels = self.selected_aircraft;
+        maybe_pan_to_selected(
+            previous_selected,
+            selected_after_panels,
+            aircraft,
+            playhead,
+            map_state,
+            panel_rect,
+            show_list,
+            selected_after_panels.is_some(),
+        );
 
         let mode = match self.scene.as_ref().map(|scene| &scene.load) {
             Some(SceneLoad::Loaded) => PanelMode::Loaded,
@@ -224,6 +250,17 @@ impl MapPanel {
                 });
             }
         }
+        let final_selected = self.selected_aircraft;
+        maybe_pan_to_selected(
+            selected_after_panels,
+            final_selected,
+            aircraft,
+            playhead,
+            map_state,
+            panel_rect,
+            !aircraft.is_empty(),
+            final_selected.is_some(),
+        );
         action
     }
 
@@ -751,7 +788,7 @@ fn aircraft_detail_ui(
     playhead: f64,
     reveal: &mut Option<PacketReference>,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     ui.heading(aircraft.identifier());
     ui.separator();
 
@@ -762,11 +799,6 @@ fn aircraft_detail_ui(
         fields.push(DetailField {
             label: "Time since last message",
             value: format_elapsed(elapsed),
-            packet: Some(message.packet),
-        });
-        fields.push(DetailField {
-            label: "Last message time",
-            value: format!("{:.3} s", message.time),
             packet: Some(message.packet),
         });
     } else {
@@ -781,13 +813,6 @@ fn aircraft_detail_ui(
         value: format!("{:06X}", aircraft.id),
         packet: last_message.map(|message| message.packet),
     });
-    if let Some(entry) = &aircraft.flight_id {
-        fields.push(DetailField {
-            label: "Flight ID",
-            value: entry.value.clone(),
-            packet: entry.packet,
-        });
-    }
     if let Some(entry) = &aircraft.emitter_category {
         fields.push(DetailField {
             label: "Emitter category",
@@ -800,16 +825,6 @@ fn aircraft_detail_ui(
         if !text.is_empty() {
             fields.push(DetailField {
                 label: "Transceiver",
-                value: text,
-                packet: entry.packet,
-            });
-        }
-    }
-    if let Some(entry) = &aircraft.cpr {
-        let text = cpr_text(&entry.value);
-        if !text.is_empty() {
-            fields.push(DetailField {
-                label: "CPR cache",
                 value: text,
                 packet: entry.packet,
             });
@@ -881,31 +896,97 @@ fn aircraft_detail_ui(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for field in &fields {
-                detail_field_ui(ui, field, reveal);
-            }
+            detail_table_ui(ui, &fields, reveal);
         });
 }
 
-fn detail_field_ui(ui: &mut egui::Ui, field: &DetailField, reveal: &mut Option<PacketReference>) {
-    let text = format!("{}: {}", field.label, field.value);
-    if let Some(packet) = field.packet {
-        let response = ui.add(
-            egui::Label::new(egui::RichText::new(text).color(ui.visuals().hyperlink_color))
-                .sense(egui::Sense::click())
-                .wrap(),
-        );
-        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response
-            .on_hover_text("Select the associated ADS-B message")
-            .clicked()
-        {
-            *reveal = Some(packet);
-        }
-    } else {
-        ui.add(egui::Label::new(text).wrap());
+fn detail_table_ui(
+    ui: &mut egui::Ui,
+    fields: &[DetailField],
+    reveal: &mut Option<PacketReference>,
+) {
+    let table_width = ui.available_width().max(40.0);
+    let label_width = (table_width * 0.4).clamp(70.0, 140.0);
+    let border_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let border = egui::Stroke::new(1.0, border_color);
+    let old_spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+    let mut table_left = None;
+    let mut table_right = None;
+    let mut table_bottom = None;
+    let value_color = ui.visuals().text_color();
+
+    for field in fields {
+        let row = egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(4, 3))
+            .show(ui, |ui| {
+                ui.set_width((table_width - 8.0).max(0.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(label_width, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(label_width);
+                            ui.set_max_width(label_width);
+                            detail_cell_ui(
+                                ui,
+                                field.label,
+                                egui::Color32::WHITE,
+                                field.packet,
+                                reveal,
+                            );
+                        },
+                    );
+                    let value_width = (table_width - 8.0 - label_width - 4.0).max(20.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(value_width, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(value_width);
+                            ui.set_max_width(value_width);
+                            detail_cell_ui(ui, &field.value, value_color, field.packet, reveal);
+                        },
+                    );
+                });
+            });
+        let rect = row.response.rect;
+        let painter = ui.painter();
+        painter.hline(rect.x_range(), rect.top(), border);
+        painter.vline(rect.left(), rect.y_range(), border);
+        painter.vline(rect.right(), rect.y_range(), border);
+        let separator_x = rect.left() + 4.0 + label_width + 2.0;
+        painter.vline(separator_x, rect.y_range(), border);
+        table_left = Some(rect.left());
+        table_right = Some(rect.right());
+        table_bottom = Some(rect.bottom());
     }
-    ui.add_space(2.0);
+    if let (Some(left), Some(right), Some(bottom)) = (table_left, table_right, table_bottom) {
+        ui.painter().hline(left..=right, bottom, border);
+    }
+    ui.spacing_mut().item_spacing = old_spacing;
+}
+
+fn detail_cell_ui(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: egui::Color32,
+    packet: Option<PacketReference>,
+    reveal: &mut Option<PacketReference>,
+) {
+    let label = egui::Label::new(egui::RichText::new(text).color(color)).wrap();
+    let Some(packet) = packet else {
+        ui.add(label);
+        return;
+    };
+    let response = ui.add(label.sense(egui::Sense::click()));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response
+        .on_hover_text("Select the associated ADS-B message")
+        .clicked()
+    {
+        *reveal = Some(packet);
+    }
 }
 
 fn capabilities_text(capabilities: &AdsbCapabilities) -> String {
@@ -947,29 +1028,6 @@ fn capabilities_text(capabilities: &AdsbCapabilities) -> String {
     parts.join("; ")
 }
 
-fn cpr_text(cache: &CprCache) -> String {
-    let mut parts = Vec::new();
-    if let Some(frame) = cache.even {
-        parts.push(format!(
-            "even lat {} lon {} {} at {:.3} s",
-            frame.lat_cpr,
-            frame.lon_cpr,
-            if frame.surface { "surface" } else { "airborne" },
-            frame.time
-        ));
-    }
-    if let Some(frame) = cache.odd {
-        parts.push(format!(
-            "odd lat {} lon {} {} at {:.3} s",
-            frame.lat_cpr,
-            frame.lon_cpr,
-            if frame.surface { "surface" } else { "airborne" },
-            frame.time
-        ));
-    }
-    parts.join("; ")
-}
-
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -983,6 +1041,97 @@ fn format_elapsed(seconds: f64) -> String {
     } else {
         let total = seconds.floor() as u64;
         format!("{}m {:02}s", total / 60, total % 60)
+    }
+}
+
+fn map_overlay_panel(
+    ctx: &egui::Context,
+    id: egui::Id,
+    position: egui::Pos2,
+    content_width: f32,
+    panel_rect: egui::Rect,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let padding = f32::from(MAP_OVERLAY_PADDING);
+    let content_height = (panel_rect.height() - 2.0 * padding).max(0.0);
+    let frame = egui::Frame::new()
+        .fill(egui::Color32::from_rgba_unmultiplied(28, 28, 28, 238))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(70)))
+        .inner_margin(egui::Margin::same(MAP_OVERLAY_PADDING));
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(position)
+        .constrain_to(panel_rect)
+        .default_size(egui::vec2(
+            map_overlay_outer_width(content_width),
+            panel_rect.height(),
+        ))
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_min_size(egui::vec2(content_width, content_height));
+                ui.set_max_size(egui::vec2(content_width, content_height));
+                add_contents(ui);
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_pan_to_selected(
+    previous: Option<AircraftId>,
+    current: Option<AircraftId>,
+    aircraft_state: &AircraftState,
+    playhead: f64,
+    map_state: &mut MapState,
+    panel_rect: egui::Rect,
+    show_list: bool,
+    show_detail: bool,
+) {
+    if previous == current {
+        return;
+    }
+    let Some(id) = current else {
+        return;
+    };
+    let Some(aircraft) = aircraft_state.get(id) else {
+        return;
+    };
+    let Some(position) = aircraft.position_at(playhead) else {
+        return;
+    };
+    let left = panel_rect.left()
+        + if show_list {
+            map_overlay_outer_width(MAP_LIST_PANEL_WIDTH)
+        } else {
+            0.0
+        };
+    let right = panel_rect.right()
+        - if show_detail {
+            map_overlay_outer_width(MAP_DETAIL_PANEL_WIDTH)
+        } else {
+            0.0
+        };
+    let safe_rect = if right > left {
+        egui::Rect::from_min_max(
+            egui::pos2(left, panel_rect.top()),
+            egui::pos2(right, panel_rect.bottom()),
+        )
+    } else {
+        panel_rect
+    };
+    let visible = map_state.view.has_scale
+        && map_state
+            .view
+            .project(
+                position.longitude as f32,
+                position.latitude as f32,
+                panel_rect.width(),
+                panel_rect.height(),
+            )
+            .is_some_and(|(x, y)| safe_rect.contains(panel_rect.min + egui::vec2(x, y)));
+    if !visible {
+        map_state
+            .view
+            .center_on(position.longitude, position.latitude);
     }
 }
 
