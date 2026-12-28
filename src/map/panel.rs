@@ -286,8 +286,7 @@ impl MapPanel {
         // Place labels are kept on the CPU and only the visible subset is
         // submitted to egui; the dots and all map geometry are GPU-drawn.
         let font_id = egui::FontId::proportional(10.0);
-        let label_color = egui::Color32::from_rgb(238, 236, 228);
-        let shadow_color = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190);
+        let label_color = egui::Color32::WHITE;
         for label in &scene.labels {
             if label.min_zoom > zoom_level - 0.5 {
                 continue;
@@ -305,13 +304,6 @@ impl MapPanel {
             }
             let anchor = egui::Align2::LEFT_CENTER;
             let text_position = position + egui::vec2(5.0, 0.0);
-            painter.text(
-                text_position + egui::vec2(1.0, 1.0),
-                anchor,
-                &label.name,
-                font_id.clone(),
-                shadow_color,
-            );
             painter.text(
                 text_position,
                 anchor,

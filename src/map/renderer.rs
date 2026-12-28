@@ -348,18 +348,14 @@ impl MapGpuData {
             [52, 66, 57, 255],
             [0.0, 0.0, 0.0, 0.0],
         );
-        let lake_fill = style(
-            "Map Lake Fill Style",
-            [32, 70, 108, 255],
-            [0.0, 0.0, 0.0, 0.0],
-        );
+        let lake_fill = style("Map Lake Fill Style", [0, 0, 0, 255], [0.0, 0.0, 0.0, 0.0]);
 
         let line_styles = [
-            (LINE_COUNTRIES, [150, 170, 185, 235], 0.9_f32),
-            (LINE_ADMIN1, [88, 108, 120, 180], 0.55_f32),
+            (LINE_COUNTRIES, [255, 255, 255, 240], 0.9_f32),
+            (LINE_ADMIN1, [145, 145, 145, 200], 0.55_f32),
             (LINE_RIVERS, [66, 120, 168, 220], 0.75_f32),
             (LINE_LAKES, [88, 132, 172, 220], 0.55_f32),
-            (LINE_ROADS, [138, 114, 86, 190], 0.45_f32),
+            (LINE_ROADS, [82, 82, 82, 210], 0.45_f32),
         ];
         let mut built_styles: Vec<Option<wgpu::BindGroup>> =
             (0..LINE_LAYER_COUNT).map(|_| None).collect();
@@ -384,7 +380,7 @@ impl MapGpuData {
 
         let places = style(
             "Map Place Style",
-            [242, 218, 150, 255],
+            [255, 255, 255, 255],
             [2.0, 0.0, 0.0, 0.0],
         );
 

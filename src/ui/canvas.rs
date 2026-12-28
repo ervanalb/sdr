@@ -56,7 +56,7 @@ const BAND_BAR_OFFSET: f32 = 198.;
 /// Distance from the figure's left edge to the allocation bars.
 const ALLOCATION_BAR_OFFSET: f32 = 180.;
 /// Left margin reserved for gridline labels, RX-stream bars, and band bars.
-const LEFT_MARGIN: f32 = 210.;
+pub const LEFT_MARGIN: f32 = 210.;
 /// Pointer distance from an edge, in pixels, that counts as grabbing it.
 const RX_STREAM_HANDLE_TOLERANCE: f32 = 5.;
 
