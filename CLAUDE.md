@@ -185,8 +185,8 @@ threads are:
   one runtime command (one chunk) per loop iteration, uploads and DC-blocks
   that chunk outside the state lock, and mutates the authoritative document
   directly under short locks (creating recording clips/chunks/trims). It
-  submits `ReceiveMeter` GPU work and blocks for each readback while
-  housekeeping advances the filter continuously between them, writes filtered
+  submits `ReceiveMeter` GPU work with asynchronous readbacks polled during
+  housekeeping while advancing the filter continuously, writes filtered
   readings and deferred GPU drops outside the lock, keeps the playhead at the
   maximum active recording clip extent (holding the recording start position
   before the first chunk; wall-clock advancement only for plain playback), and
