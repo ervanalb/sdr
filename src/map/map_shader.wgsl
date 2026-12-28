@@ -114,7 +114,16 @@ fn ocean_fs(input: OceanOut) -> @location(0) vec4<f32> {
     if (alpha <= 0.0) {
         discard;
     }
-    return vec4<f32>(52.0 / 255.0, 52.0 / 255.0, 52.0 / 255.0, alpha);
+    let border_width = 1.0;
+    let border_inner = radius - border_width;
+    let border = clamp(
+        (distance_from_center - (border_inner - aa)) / (2.0 * aa),
+        0.0,
+        1.0,
+    );
+    let water = vec3<f32>(52.0 / 255.0);
+    let color = mix(water, vec3<f32>(1.0), border);
+    return vec4<f32>(color, alpha);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
