@@ -1348,6 +1348,7 @@ impl ProcessorHistory for AdsbHistory {
 struct AdsbUi {
     selected: Option<usize>,
     last_plotted_packet: Option<usize>,
+    pending_scroll: Option<usize>,
     show_bad_crc: bool,
     visible_kinds: [bool; MessageKind::ALL.len()],
 }
@@ -1360,6 +1361,7 @@ impl Default for AdsbUi {
         Self {
             selected: None,
             last_plotted_packet: None,
+            pending_scroll: None,
             show_bad_crc: false,
             visible_kinds,
         }
@@ -1663,6 +1665,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
             );
             if response.clicked() {
                 self.selected = Some(packet_id);
+                self.pending_scroll = Some(packet_id);
             }
             *clip_response = clip_response.union(response.clone());
         }
@@ -1691,12 +1694,14 @@ impl crate::processor::ProcessorUi for AdsbUi {
             *visible = true;
         }
         self.selected = Some(packet_id);
+        self.pending_scroll = Some(packet_id);
         true
     }
 
     fn on_processor_replaced(&mut self) {
         self.selected = None;
         self.last_plotted_packet = None;
+        self.pending_scroll = None;
     }
 
     fn draw(
@@ -1754,6 +1759,7 @@ impl crate::processor::ProcessorUi for AdsbUi {
         }
         if self.selected.is_none() {
             self.last_plotted_packet = None;
+            self.pending_scroll = None;
         }
 
         crate::ui::resizable_processor_list(ui, id.with("packets"), 300.0, |ui| {
@@ -1766,18 +1772,15 @@ impl crate::processor::ProcessorUi for AdsbUi {
                 let is_current = self.selected == Some(packet_id);
                 let color = crc_status_color(ui, packet.decoded.crc_status);
                 let label = egui::RichText::new(packet_title(packet)).color(color);
-                if ui
-                    .add(
-                        egui::Button::new(label)
-                            .selected(is_current)
-                            .min_size(egui::vec2(
-                                ui.available_width(),
-                                ui.spacing().interact_size.y,
-                            )),
-                    )
-                    .clicked()
-                {
+                let response = ui.add(egui::Button::new(label).selected(is_current).min_size(
+                    egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                ));
+                if response.clicked() {
                     self.selected = Some(packet_id);
+                }
+                if self.pending_scroll == Some(packet_id) {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                    self.pending_scroll = None;
                 }
             }
             if visible_packets == 0 {

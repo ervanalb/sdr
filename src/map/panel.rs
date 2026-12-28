@@ -642,6 +642,7 @@ impl MapPanel {
                         })
                         .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                     if let Some((_, segment, fraction)) = nearest_trace {
+                        self.selected_aircraft = Some(segment.id);
                         action.seek_time = Some(
                             segment.start_time
                                 + (segment.end_time - segment.start_time) * f64::from(fraction),
