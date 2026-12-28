@@ -153,7 +153,9 @@ fn sidebar_toggle_button(
         .show(ctx, |ui| {
             ui.add_sized(
                 [SIDEBAR_TOGGLE_SIZE, SIDEBAR_TOGGLE_SIZE],
-                egui::Button::new(egui::RichText::new(icon).size(16.0)).fill(fill),
+                egui::Button::new(egui::RichText::new(icon).size(16.0))
+                    .fill(fill)
+                    .corner_radius(0),
             )
             .on_hover_text(hover_text)
             .clicked()
@@ -3150,10 +3152,9 @@ impl eframe::App for SdrApp {
         });
 
         let toggle_y = canvas_top_y + 8.0;
-        let toggle_gap = 6.0;
         let left_toggle_x = match left_panel_rect {
-            Some(rect) => rect.right() + toggle_gap,
-            None => content_rect.left() + toggle_gap,
+            Some(rect) => rect.right(),
+            None => content_rect.left(),
         };
         if sidebar_toggle_button(
             &ctx,
@@ -3170,8 +3171,8 @@ impl eframe::App for SdrApp {
             self.left_sidebar_open = !self.left_sidebar_open;
         }
         let right_toggle_x = match right_panel_rect {
-            Some(rect) => rect.left() - SIDEBAR_TOGGLE_SIZE - toggle_gap,
-            None => content_rect.right() - SIDEBAR_TOGGLE_SIZE - toggle_gap,
+            Some(rect) => rect.left() - SIDEBAR_TOGGLE_SIZE,
+            None => content_rect.right() - SIDEBAR_TOGGLE_SIZE,
         };
         if sidebar_toggle_button(
             &ctx,
