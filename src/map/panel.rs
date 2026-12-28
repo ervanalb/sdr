@@ -710,7 +710,7 @@ impl MapPanel {
             let color = if selected {
                 TRACK_COLOR
             } else {
-                egui::Color32::from_rgba_unmultiplied(255, 150, 40, 130)
+                egui::Color32::WHITE
             };
             let width = if selected { 2.0 } else { 1.4 };
             painter.line_segment([segment.from, segment.to], egui::Stroke::new(width, color));
