@@ -1,7 +1,7 @@
 //! ADS-B receiver processor parameters and pipeline.
 
 use std::any::Any;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -1233,6 +1233,15 @@ impl AdsbHistory {
         }
     }
 
+    /// Drop packets older than `retain_time`; when `active_clips` is given,
+    /// leave packets from other clips untouched.
+    fn retain_packets_since(&mut self, retain_time: f64, active_clips: Option<&BTreeSet<ClipId>>) {
+        self.packets.retain(|_, packet| {
+            let recording = active_clips.is_none_or(|active| active.contains(&packet.clip_id));
+            !recording || packet.time >= retain_time
+        });
+    }
+
     fn apply_message(&mut self, message: AdsbMessage) {
         match message {
             AdsbMessage::Reset => self.packets.clear(),
@@ -1287,7 +1296,13 @@ impl ProcessorHistory for AdsbHistory {
         self.packets.retain(|_, packet| packet.clip_id != clip_id);
     }
 
-    fn expire(&mut self, _retain_time: f64) {}
+    fn expire(&mut self, retain_time: f64) {
+        self.retain_packets_since(retain_time, None);
+    }
+
+    fn expire_recording_clips(&mut self, retain_time: f64, active_clips: &BTreeSet<ClipId>) {
+        self.retain_packets_since(retain_time, Some(active_clips));
+    }
 
     #[cfg(feature = "ui")]
     fn new_ui(&self) -> Box<dyn crate::processor::ProcessorUi> {
@@ -2009,6 +2024,57 @@ mod tests {
         assert_eq!(packet.bits.len(), 112);
         assert_eq!(packet.bit_string().len(), 112);
         assert_eq!(packet.hex_string().len(), 28);
+    }
+
+    fn history_packet(packet_id: usize, clip_id: ClipId, time: f64) -> AdsbMessage {
+        let bits = vec![0u8; ADSB_DATA_BITS];
+        AdsbMessage::Packet {
+            packet_id,
+            clip_id,
+            clip_name: format!("Clip {clip_id}"),
+            upsampling_factor: 8,
+            time,
+            strength: 0.0,
+            window_energy: 0.0,
+            decoded: adsb_decode::decode_adsb(&bits),
+            samples: Box::new([]),
+            bits: bits.into_boxed_slice(),
+        }
+    }
+
+    #[test]
+    fn history_expire_drops_old_packets() {
+        let mut history = AdsbHistory::new(ADSB_DEFAULT_FREQUENCY_HZ, ADSB_BANDWIDTH_HZ);
+        for (packet_id, clip_id, time) in [
+            (1, 10, 1.0),
+            (2, 10, 4.0),
+            (3, 10, 5.0),
+            (4, 10, 9.0),
+            (5, 20, 1.0),
+            (6, 20, 7.0),
+        ] {
+            history.apply_output(ProcessorOutput::new(history_packet(
+                packet_id, clip_id, time,
+            )));
+        }
+
+        let active = BTreeSet::from([10]);
+        history.expire_recording_clips(4.0, &active);
+        assert_eq!(
+            history.packets.keys().copied().collect::<Vec<_>>(),
+            vec![2, 3, 4, 5, 6],
+            "active recording clips drop packets before the retain time; other clips stay"
+        );
+
+        history.expire_recording_clips(20.0, &active);
+        assert_eq!(
+            history.packets.keys().copied().collect::<Vec<_>>(),
+            vec![5, 6],
+            "an empty active recording clip is fully expired"
+        );
+
+        history.expire(6.0);
+        assert_eq!(history.packets.keys().copied().collect::<Vec<_>>(), vec![6]);
     }
 
     fn window_energy_expected(samples: &[f32], preamble_len: usize) -> f32 {

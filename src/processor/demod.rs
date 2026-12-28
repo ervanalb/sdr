@@ -2422,6 +2422,34 @@ mod tests {
         assert!(history.transmissions.is_empty());
     }
 
+    #[test]
+    fn history_expire_recording_clips_prunes_only_active_clips() {
+        let mut history = DemodHistory::new(DemodKind::Fm, 100e6, 200e3);
+        for (transmission_id, clip_id) in [(7, 2), (8, 3)] {
+            history.apply_output(ProcessorOutput::new(DemodMessage::StartTransmission {
+                transmission_id,
+                clip_id,
+                clip_name: format!("Clip {clip_id}"),
+                start_time: 0.0,
+                iq_sample_rate: 16.0,
+            }));
+            for _ in 0..2 {
+                history.apply_output(ProcessorOutput::new(DemodMessage::PushChunk {
+                    transmission_id,
+                    iq_data: vec![Complex::new(1.0, 0.0); 16].into_boxed_slice(),
+                    audio_data: Vec::new().into(),
+                }));
+            }
+        }
+
+        let active = BTreeSet::from([2]);
+        history.expire_recording_clips(1.5, &active);
+        assert_eq!(history.transmissions[&7].chunks.start_index(), 1);
+        assert_eq!(history.transmissions[&7].chunks.len(), 1);
+        assert_eq!(history.transmissions[&8].chunks.start_index(), 0);
+        assert_eq!(history.transmissions[&8].chunks.len(), 2);
+    }
+
     fn test_chunk(chunk_size: usize, seed: u32) -> RawIqSamples {
         let samples = (0..chunk_size)
             .map(|index| {

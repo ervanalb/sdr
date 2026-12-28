@@ -464,6 +464,8 @@ pub trait ProcessorHistory: Send {
     /// Clear history belonging to one clip.
     fn clear_clip(&mut self, clip_id: ClipId);
 
+    /// Remove accumulated output older than `retain_time`, a document time
+    /// in seconds.
     fn expire(&mut self, retain_time: f64);
 
     /// Expire history belonging to currently recording clips only.
