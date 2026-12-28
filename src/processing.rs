@@ -548,6 +548,10 @@ impl Coordinator {
                             .unwrap_or_else(|p| p.into_inner())
                             .expire_recording_clips(retain_time, &active);
                     }
+                    if !state.aircraft.is_empty() {
+                        std::sync::Arc::make_mut(&mut state.aircraft)
+                            .expire_recording_clips(retain_time, &active);
+                    }
                     state.history.clear();
                     state.cleanup_unreferenced_chunks();
                     trimmed = true;

@@ -6,6 +6,9 @@ use super::source::{
     MapGeometry, PlaceLabel, files_present, labels_memory_bytes, load_map_geometry,
 };
 use super::state::{MapLoadStatus, MapState, MapViewState};
+use crate::aircraft::{AircraftId, AircraftState};
+use crate::document::DocumentId;
+use crate::ui_glyphs;
 use eframe::egui;
 use eframe::wgpu;
 use std::sync::Arc;
@@ -66,6 +69,8 @@ enum PanelMode {
 pub struct MapPanel {
     scene: Option<MapScene>,
     seen_download_serial: u64,
+    selected_aircraft: Option<AircraftId>,
+    selected_aircraft_document: Option<DocumentId>,
 }
 
 impl Default for MapPanel {
@@ -79,6 +84,8 @@ impl MapPanel {
         Self {
             scene: None,
             seen_download_serial: 0,
+            selected_aircraft: None,
+            selected_aircraft_document: None,
         }
     }
 
@@ -95,6 +102,7 @@ impl MapPanel {
         map_state.memory_bytes = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -102,6 +110,9 @@ impl MapPanel {
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         map_state: &mut MapState,
+        aircraft: &AircraftState,
+        playhead: f64,
+        document_id: DocumentId,
     ) {
         if !map_state.open {
             if let Some(mut scene) = self.scene.take() {
@@ -140,7 +151,7 @@ impl MapPanel {
             Some(SceneLoad::Missing) | None => PanelMode::Missing,
         };
         match mode {
-            PanelMode::Loaded => self.map_canvas_ui(ui, map_state),
+            PanelMode::Loaded => self.map_canvas_ui(ui, map_state, aircraft, playhead, document_id),
             PanelMode::Loading => {
                 centered_message(ui, |ui| {
                     ui.add(egui::Spinner::new());
@@ -211,7 +222,15 @@ impl MapPanel {
         }
     }
 
-    fn map_canvas_ui(&mut self, ui: &mut egui::Ui, map_state: &mut MapState) {
+    #[allow(clippy::too_many_arguments)]
+    fn map_canvas_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        map_state: &mut MapState,
+        aircraft: &AircraftState,
+        playhead: f64,
+        document_id: DocumentId,
+    ) {
         let Some(scene) = self.scene.as_mut() else {
             return;
         };
@@ -316,6 +335,251 @@ impl MapPanel {
                 label_color,
             );
         }
+
+        self.draw_aircraft_overlay(
+            ui,
+            &painter,
+            rect,
+            &response,
+            map_state.view,
+            aircraft,
+            playhead,
+            document_id,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_aircraft_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        response: &egui::Response,
+        view: MapViewState,
+        aircraft_state: &AircraftState,
+        playhead: f64,
+        document_id: DocumentId,
+    ) {
+        const AIRCRAFT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
+        const TRACK_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
+        const ICON_HIT_RADIUS: f32 = 14.0;
+
+        if self.selected_aircraft_document != Some(document_id) {
+            self.selected_aircraft_document = Some(document_id);
+            self.selected_aircraft = None;
+        }
+        if self
+            .selected_aircraft
+            .is_some_and(|id| aircraft_state.get(id).is_none())
+        {
+            self.selected_aircraft = None;
+        }
+
+        let size = rect.size();
+        let mut visible: Vec<(AircraftId, egui::Pos2, f64)> = Vec::new();
+        for (&id, aircraft) in &aircraft_state.aircraft {
+            let Some(position) = aircraft.position_at(playhead) else {
+                continue;
+            };
+            let Some((local_x, local_y)) = view.project(
+                position.longitude as f32,
+                position.latitude as f32,
+                size.x,
+                size.y,
+            ) else {
+                continue;
+            };
+            let screen = rect.min + egui::vec2(local_x, local_y);
+            if !rect.expand(24.0).contains(screen) {
+                continue;
+            }
+            let heading = aircraft.heading_at(playhead).unwrap_or(0.0);
+            let screen_heading =
+                view.project_heading(position.longitude as f32, position.latitude as f32, heading);
+            visible.push((id, screen, screen_heading));
+        }
+
+        if response.clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let nearest = visible
+                .iter()
+                .filter_map(|(id, screen, _)| {
+                    let distance = screen.distance(pointer);
+                    (distance <= ICON_HIT_RADIUS).then_some((distance, *id))
+                })
+                .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            self.selected_aircraft = nearest.map(|(_, id)| id);
+        }
+
+        if let Some(selected_id) = self.selected_aircraft
+            && let Some(selected) = aircraft_state.get(selected_id)
+        {
+            let mut previous: Option<egui::Pos2> = None;
+            for sample in &selected.position.samples {
+                let next = view
+                    .project(
+                        sample.value.longitude as f32,
+                        sample.value.latitude as f32,
+                        size.x,
+                        size.y,
+                    )
+                    .map(|(x, y)| rect.min + egui::vec2(x, y));
+                if let (Some(from), Some(to)) = (previous, next) {
+                    painter.line_segment([from, to], egui::Stroke::new(2.0, TRACK_COLOR));
+                }
+                previous = next;
+            }
+        }
+
+        let mut selected_screen = None;
+        for (id, screen, heading) in &visible {
+            let is_selected = self.selected_aircraft == Some(*id);
+            draw_plane_icon(painter, *screen, *heading, is_selected);
+            if is_selected {
+                selected_screen = Some(*screen);
+            }
+        }
+
+        if let Some(selected_id) = self.selected_aircraft
+            && let Some(selected) = aircraft_state.get(selected_id)
+            && let Some(anchor) = selected_screen
+        {
+            let title = match selected
+                .flight_id_value()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => format!("{name} (ICAO {:06X})", selected.id),
+                None => format!("ICAO {:06X}", selected.id),
+            };
+            let mut lines = Vec::new();
+            if let Some(ground_speed) = selected.ground_speed_at(playhead) {
+                lines.push(format!("Ground speed: {ground_speed:.0} kt"));
+            } else if let Some(airspeed) = selected.airspeed_at(playhead) {
+                lines.push(format!("Airspeed: {airspeed:.0} kt"));
+            }
+            if let Some(altitude) = selected.altitude_at(playhead) {
+                let source = match altitude.source {
+                    crate::aircraft::AltitudeSource::Barometric => "barometric",
+                    crate::aircraft::AltitudeSource::Gnss => "GNSS",
+                };
+                lines.push(format!("Altitude: {:.0} ft ({source})", altitude.feet));
+            }
+            if let Some(heading) = selected.heading.value_at(playhead).copied() {
+                lines.push(format!("Heading: {heading:.0}{}", ui_glyphs::DEGREE));
+            }
+            if let Some(track) = selected.track_at(playhead) {
+                lines.push(format!("Track: {track:.0}{}", ui_glyphs::DEGREE));
+            }
+            if let Some(rate) = selected.vertical_rate_at(playhead) {
+                lines.push(format!("Vertical rate: {rate:+.0} ft/min"));
+            }
+            if selected.on_ground_at(playhead) == Some(true) {
+                lines.push("On ground".to_string());
+            }
+            if let Some(position) = selected.position_at(playhead) {
+                lines.push(format!(
+                    "Position: {:.4}, {:.4}",
+                    position.latitude, position.longitude
+                ));
+            }
+            if let Some(capabilities) = selected.capabilities() {
+                if let Some(version) = capabilities.adsb_version {
+                    lines.push(format!("ADS-B version: {version}"));
+                } else if let Some(description) = &capabilities.ca_description {
+                    lines.push(format!("Transponder: {description}"));
+                }
+            }
+
+            let popup_pos = anchor + egui::vec2(16.0, 16.0);
+            let popup_id = ui
+                .scope_id()
+                .with(("aircraft_popup", document_id, selected_id));
+            egui::Area::new(popup_id)
+                .order(egui::Order::Tooltip)
+                .fixed_pos(popup_pos)
+                .constrain_to(rect)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(220.0);
+                        ui.label(egui::RichText::new(title).strong().color(AIRCRAFT_COLOR));
+                        for line in lines {
+                            ui.label(line);
+                        }
+                    });
+                });
+        }
+    }
+}
+
+fn rotate_plane_point(
+    center: egui::Pos2,
+    point: egui::Vec2,
+    heading_deg: f64,
+    size: f32,
+) -> egui::Pos2 {
+    let angle = heading_deg.to_radians() as f32;
+    let (sin, cos) = angle.sin_cos();
+    let x = point.x * size;
+    let y = point.y * size;
+    center + egui::vec2(x * cos - y * sin, x * sin + y * cos)
+}
+
+fn draw_plane_icon(painter: &egui::Painter, center: egui::Pos2, heading_deg: f64, selected: bool) {
+    const AIRCRAFT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 40);
+    const SELECTED_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 178, 80);
+    const OUTLINE: egui::Color32 = egui::Color32::from_rgb(110, 55, 0);
+
+    let size = if selected { 11.0 } else { 9.0 };
+    let color = if selected {
+        SELECTED_COLOR
+    } else {
+        AIRCRAFT_COLOR
+    };
+    let stroke = if selected {
+        egui::Stroke::new(1.0, egui::Color32::WHITE)
+    } else {
+        egui::Stroke::new(0.8, OUTLINE)
+    };
+    let parts: [&[(f32, f32)]; 5] = [
+        // Fuselage
+        &[
+            (0.0, -1.0),
+            (0.14, -0.1),
+            (0.1, 0.85),
+            (-0.1, 0.85),
+            (-0.14, -0.1),
+        ],
+        // Left and right wings
+        &[(-0.1, -0.16), (-0.95, 0.3), (-0.1, 0.08)],
+        &[(0.1, -0.16), (0.1, 0.08), (0.95, 0.3)],
+        // Left and right tail surfaces
+        &[(-0.08, 0.72), (-0.38, 0.98), (-0.08, 0.98)],
+        &[(0.08, 0.72), (0.08, 0.98), (0.38, 0.98)],
+    ];
+    for (index, part) in parts.iter().enumerate() {
+        let points = part
+            .iter()
+            .map(|&(x, y)| rotate_plane_point(center, egui::vec2(x, y), heading_deg, size))
+            .collect::<Vec<_>>();
+        painter.add(egui::Shape::convex_polygon(
+            points,
+            color,
+            if index == 0 {
+                stroke
+            } else {
+                egui::Stroke::NONE
+            },
+        ));
+    }
+    if selected {
+        painter.circle_stroke(
+            center,
+            size + 3.0,
+            egui::Stroke::new(1.2, egui::Color32::WHITE),
+        );
     }
 }
 

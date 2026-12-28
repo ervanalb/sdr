@@ -1,5 +1,5 @@
 pub mod adsb;
-mod adsb_decode;
+pub(crate) mod adsb_decode;
 pub mod am;
 mod clip_chain;
 mod demod;

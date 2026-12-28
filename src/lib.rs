@@ -15,6 +15,8 @@
 //! or SoapySDR.
 
 #[cfg(feature = "app")]
+pub mod aircraft;
+#[cfg(feature = "app")]
 pub mod analysis;
 #[cfg(feature = "app")]
 pub mod audio;

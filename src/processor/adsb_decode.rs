@@ -144,6 +144,82 @@ impl DecodedField {
     }
 }
 
+/// Which header field supplied the transceiver capability code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CapabilityKind {
+    /// DF17 capability (CA).
+    AdsbCa,
+    /// DF18 capability (CF).
+    AdsbCf,
+    /// DF11 all-call capability (CA).
+    AllCallCa,
+}
+
+/// Transceiver capability advertised in a Mode S frame header.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DecodedHeaderCapability {
+    pub kind: CapabilityKind,
+    pub code: u8,
+    pub description: &'static str,
+}
+
+/// Compact position reporting fields from a position message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DecodedCpr {
+    pub odd: bool,
+    pub lat_cpr: u32,
+    pub lon_cpr: u32,
+    pub surface: bool,
+}
+
+/// Velocity fields decoded from an airborne velocity message.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DecodedVelocity {
+    pub ground_speed_kt: Option<f64>,
+    pub track_deg: Option<f64>,
+    pub heading_deg: Option<f64>,
+    pub airspeed_kt: Option<f64>,
+    pub airspeed_kind: Option<&'static str>,
+    pub vertical_rate_fpm: Option<f64>,
+}
+
+/// Operational status fields from a TC 31 message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedOperationalStatus {
+    pub subtype: u8,
+    pub capability_class: u8,
+    pub operational_mode: u8,
+    pub adsb_version: u8,
+    pub nic_supplement_a: bool,
+    pub nac_p: u8,
+    pub gva: u8,
+    pub sil: u8,
+    pub nic_supplement_b: bool,
+    pub hrd: bool,
+    pub sil_supplement: bool,
+}
+
+/// Structured information extracted from an ADS-B message for state updates.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DecodedPayload {
+    Identification {
+        callsign: Option<String>,
+        emitter_category: &'static str,
+    },
+    SurfacePosition {
+        cpr: DecodedCpr,
+        speed_kt: Option<f64>,
+        track_deg: Option<f64>,
+    },
+    AirbornePosition {
+        cpr: DecodedCpr,
+        altitude_ft: Option<f64>,
+        gnss: bool,
+    },
+    AirborneVelocity(DecodedVelocity),
+    OperationalStatus(DecodedOperationalStatus),
+}
+
 /// CPU-decoded view of one Mode S frame.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DecodedPacket {
@@ -155,6 +231,10 @@ pub(crate) struct DecodedPacket {
     pub crc_remainder: u32,
     pub icao: Option<u32>,
     pub kind: MessageKind,
+    /// Header-level transceiver capability, when the downlink format has one.
+    pub header_capability: Option<DecodedHeaderCapability>,
+    /// Structured payload for aircraft state derivation.
+    pub payload: Option<DecodedPayload>,
     /// Brief human-readable semantic summary.
     pub summary: String,
     /// Bit-level report tree rooted at the complete frame.
@@ -382,6 +462,119 @@ fn decode_altitude_code(alt_code: u32) -> String {
     }
 }
 
+fn decode_altitude_feet(alt_code: u32) -> Option<f64> {
+    if alt_code & 0x10 == 0 {
+        return None;
+    }
+    let n = ((alt_code & 0x0FE0) >> 1) | (alt_code & 0x000F);
+    Some(n as f64 * 25.0 - 1000.0)
+}
+
+fn movement_speed_kt(code: u32) -> Option<f64> {
+    match code {
+        0 => None,
+        1 => Some(0.0),
+        2..=8 => Some(0.125 * (code - 1) as f64),
+        9..=12 => Some(1.0 + 0.25 * (code - 9) as f64),
+        13..=38 => Some(2.0 + 0.5 * (code - 13) as f64),
+        39..=93 => Some(15.0 + (code - 39) as f64),
+        94..=108 => Some(70.0 + 2.0 * (code - 94) as f64),
+        109..=123 => Some(100.0 + 5.0 * (code - 109) as f64),
+        124 => Some(175.0),
+        _ => None,
+    }
+}
+
+fn decode_vertical_rate_fpm(me: &[u8]) -> Option<f64> {
+    let raw = get_bits(me, 37, 9);
+    if raw == 0 {
+        return None;
+    }
+    let magnitude = (raw as i64 - 1) * 64;
+    let signed = if bit(me, 36) != 0 {
+        -magnitude
+    } else {
+        magnitude
+    };
+    Some(signed as f64)
+}
+
+fn decode_velocity_payload(me: &[u8]) -> DecodedVelocity {
+    let subtype = get_bits(me, 5, 3);
+    let vertical_rate_fpm = decode_vertical_rate_fpm(me);
+    match subtype {
+        1 | 2 => {
+            let scale = if subtype == 2 { 4.0 } else { 1.0 };
+            let ew_sign = bit(me, 13);
+            let ew_raw = get_bits(me, 14, 10);
+            let ns_sign = bit(me, 24);
+            let ns_raw = get_bits(me, 25, 10);
+            let ew = (ew_raw > 0)
+                .then(|| (ew_raw as f64 - 1.0) * scale * if ew_sign != 0 { -1.0 } else { 1.0 });
+            let ns = (ns_raw > 0)
+                .then(|| (ns_raw as f64 - 1.0) * scale * if ns_sign != 0 { -1.0 } else { 1.0 });
+            let (ground_speed_kt, track_deg) = match (ew, ns) {
+                (Some(ew), Some(ns)) => (
+                    Some((ew * ew + ns * ns).sqrt()),
+                    Some(ew.atan2(ns).to_degrees().rem_euclid(360.0)),
+                ),
+                _ => (None, None),
+            };
+            DecodedVelocity {
+                ground_speed_kt,
+                track_deg,
+                heading_deg: None,
+                airspeed_kt: None,
+                airspeed_kind: None,
+                vertical_rate_fpm,
+            }
+        }
+        3 | 4 => {
+            let supersonic = subtype == 4;
+            let heading_valid = bit(me, 13) != 0;
+            let heading_raw = get_bits(me, 14, 10);
+            let airspeed_type_bit = bit(me, 24);
+            let airspeed_kind = Some(if airspeed_type_bit != 0 { "TAS" } else { "IAS" });
+            let airspeed_raw = get_bits(me, 25, 10);
+            let heading_deg = heading_valid.then(|| f64::from(heading_raw) * 360.0 / 1024.0);
+            let airspeed_kt = (airspeed_raw > 0)
+                .then_some((airspeed_raw as f64 - 1.0) * if supersonic { 4.0 } else { 1.0 });
+            DecodedVelocity {
+                ground_speed_kt: None,
+                track_deg: None,
+                heading_deg,
+                airspeed_kt,
+                airspeed_kind,
+                vertical_rate_fpm,
+            }
+        }
+        _ => DecodedVelocity {
+            ground_speed_kt: None,
+            track_deg: None,
+            heading_deg: None,
+            airspeed_kt: None,
+            airspeed_kind: None,
+            vertical_rate_fpm: None,
+        },
+    }
+}
+
+fn decode_operational_status(me: &[u8]) -> DecodedOperationalStatus {
+    DecodedOperationalStatus {
+        subtype: get_bits(me, 5, 3) as u8,
+        capability_class: get_bits(me, 8, 3) as u8,
+        operational_mode: get_bits(me, 11, 3) as u8,
+        adsb_version: get_bits(me, 14, 2) as u8,
+        nic_supplement_a: bit(me, 16) != 0,
+        nac_p: get_bits(me, 17, 4) as u8,
+        gva: get_bits(me, 21, 2) as u8,
+        sil: get_bits(me, 23, 2) as u8,
+        nic_supplement_b: bit(me, 25) != 0,
+        hrd: bit(me, 26) != 0,
+        sil_supplement: bit(me, 27) != 0,
+    }
+}
+
 fn parity_field(
     label: &'static str,
     parity: u32,
@@ -553,7 +746,7 @@ fn decode_velocity_subtype(me: &[u8], fields: &mut Vec<DecodedField>) -> String 
             let airspeed_raw = get_bits(me, 25, 10);
             let heading = heading_valid.then(|| f64::from(heading_raw) * 360.0 / 1024.0);
             let airspeed = (airspeed_raw > 0)
-                .then(|| (airspeed_raw as f64 - 1.0) * if supersonic { 4.0 } else { 1.0 });
+                .then_some((airspeed_raw as f64 - 1.0) * if supersonic { 4.0 } else { 1.0 });
             fields.push(
                 DecodedField::new("SH", 1, bit(me, 13).to_string()).with_meaning(
                     if heading_valid {
@@ -605,7 +798,14 @@ fn decode_velocity_subtype(me: &[u8], fields: &mut Vec<DecodedField>) -> String 
     }
 }
 
-fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
+fn decode_me(
+    me: &[u8],
+) -> (
+    Vec<DecodedField>,
+    String,
+    MessageKind,
+    Option<DecodedPayload>,
+) {
     let tc = get_bits(me, 0, 5) as u8;
     let mut fields =
         vec![DecodedField::new("TC", 5, tc.to_string()).with_meaning(type_code_name(tc))];
@@ -626,12 +826,16 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                     },
                 ),
             );
+            let payload = DecodedPayload::Identification {
+                callsign: (!callsign.is_empty()).then(|| callsign.clone()),
+                emitter_category: emitter_category_name(tc, category),
+            };
             let summary = if callsign.is_empty() {
                 format!("Aircraft identification (TC {tc})")
             } else {
                 format!("Aircraft identification, {callsign}")
             };
-            (fields, summary, MessageKind::Identification)
+            (fields, summary, MessageKind::Identification, Some(payload))
         }
         5..=8 => {
             let movement = get_bits(me, 5, 7);
@@ -671,6 +875,16 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
             fields.push(cpr_format_field(odd));
             fields.push(DecodedField::new("LAT-CPR", 17, lat_cpr.to_string()));
             fields.push(DecodedField::new("LON-CPR", 17, lon_cpr.to_string()));
+            let payload = DecodedPayload::SurfacePosition {
+                cpr: DecodedCpr {
+                    odd,
+                    lat_cpr,
+                    lon_cpr,
+                    surface: true,
+                },
+                speed_kt: movement_speed_kt(movement),
+                track_deg: (track_status != 0).then(|| f64::from(track_raw) * 360.0 / 128.0),
+            };
             (
                 fields,
                 format!(
@@ -678,6 +892,7 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                     if odd { "odd" } else { "even" }
                 ),
                 MessageKind::SurfacePosition,
+                Some(payload),
             )
         }
         9..=18 | 20..=22 => {
@@ -706,6 +921,16 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
             fields.push(cpr_format_field(odd));
             fields.push(DecodedField::new("LAT-CPR", 17, lat_cpr.to_string()));
             fields.push(DecodedField::new("LON-CPR", 17, lon_cpr.to_string()));
+            let payload = DecodedPayload::AirbornePosition {
+                cpr: DecodedCpr {
+                    odd,
+                    lat_cpr,
+                    lon_cpr,
+                    surface: false,
+                },
+                altitude_ft: decode_altitude_feet(altitude_code),
+                gnss: tc >= 20,
+            };
             (
                 fields,
                 format!(
@@ -713,11 +938,18 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                     if odd { "odd" } else { "even" }
                 ),
                 MessageKind::AirbornePosition,
+                Some(payload),
             )
         }
         19 => {
+            let velocity = decode_velocity_payload(me);
             let summary = decode_velocity_subtype(me, &mut fields);
-            (fields, summary, MessageKind::AirborneVelocity)
+            (
+                fields,
+                summary,
+                MessageKind::AirborneVelocity,
+                Some(DecodedPayload::AirborneVelocity(velocity)),
+            )
         }
         23..=31 => {
             let subtype = get_bits(me, 5, 3);
@@ -735,10 +967,13 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                 31 => MessageKind::OperationalStatus,
                 _ => MessageKind::ReservedExtendedSquitter,
             };
+            let payload = (tc == 31)
+                .then(|| DecodedPayload::OperationalStatus(decode_operational_status(me)));
             (
                 fields,
                 format!("{}, subtype {subtype}", type_code_name(tc)),
                 kind,
+                payload,
             )
         }
         _ => {
@@ -751,6 +986,7 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                 fields,
                 format!("Type code {tc}"),
                 MessageKind::ReservedExtendedSquitter,
+                None,
             )
         }
     }
@@ -788,27 +1024,41 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
 
     let mut children = vec![DecodedField::new("DF", 5, df.to_string()).with_meaning(df_name(df))];
     let mut icao = None;
+    let mut header_capability = None;
+    let mut payload = None;
     let (summary, kind) = match df {
         17 | 18 => {
             let ca_or_cf = get_bits(bits, 5, 3) as u8;
-            if df == 17 {
+            let description = if df == 17 {
                 children.push(
                     DecodedField::new("CA", 3, ca_or_cf.to_string())
                         .with_meaning(capability_name(ca_or_cf)),
                 );
+                capability_name(ca_or_cf)
             } else {
                 children.push(
                     DecodedField::new("CF", 3, ca_or_cf.to_string())
                         .with_meaning(cf_name(ca_or_cf)),
                 );
-            }
+                cf_name(ca_or_cf)
+            };
+            header_capability = Some(DecodedHeaderCapability {
+                kind: if df == 17 {
+                    CapabilityKind::AdsbCa
+                } else {
+                    CapabilityKind::AdsbCf
+                },
+                code: ca_or_cf,
+                description,
+            });
             let address = get_bits(bits, 8, 24);
             children.push(DecodedField::new("AA", 24, format!("0x{address:06X}")));
             if df == 17 || matches!(ca_or_cf, 0 | 6) {
                 icao = Some(address);
             }
             let me_bits = bit_slice(frame, 32, 88);
-            let (me_fields, summary, kind) = decode_me(me_bits);
+            let (me_fields, summary, kind, me_payload) = decode_me(me_bits);
+            payload = me_payload;
             children.push(DecodedField::new("ME", 56, hex_bits(me_bits)).with_children(me_fields));
             children.push(parity_field("PI", parity, crc_status, remainder));
             (summary, kind)
@@ -818,6 +1068,11 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
                 let ca = get_bits(bits, 5, 3) as u8;
                 let address = get_bits(bits, 8, 24);
                 icao = Some(address);
+                header_capability = Some(DecodedHeaderCapability {
+                    kind: CapabilityKind::AllCallCa,
+                    code: ca,
+                    description: capability_name(ca),
+                });
                 children.push(
                     DecodedField::new("CA", 3, ca.to_string()).with_meaning(capability_name(ca)),
                 );
@@ -910,6 +1165,8 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
         crc_remainder: remainder,
         icao,
         kind,
+        header_capability,
+        payload,
         summary,
         report,
     }

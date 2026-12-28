@@ -4,7 +4,9 @@
 //! user config directory as application state (`sdr/maps/`). Opening the map
 //! panel parses the six downloaded layers on a background thread, uploads
 //! compact fill/line/place geometry into GPU buffers once, and frees both the
-//! CPU geometry and GPU resources when the panel closes.
+//! CPU geometry and GPU resources when the panel closes. The panel also draws
+//! derived ADS-B aircraft icons, tracks, and selection information over the
+//! map at the current playhead time.
 
 pub mod download;
 #[cfg(feature = "ui")]

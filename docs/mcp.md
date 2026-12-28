@@ -279,6 +279,7 @@ picker).
 | Map image capture for an agent | map panel / headless | `map_render_png` | Covered; returns a PNG image content block (labels omitted). |
 | Map memory usage display | status bar | `map_get_state.memory_bytes` | Covered while the panel is open. |
 | Map labels rendered over GPU geometry | map panel | none | Intentional gap: label overlay is visual rendering, not state. |
+| Aircraft icons, historical track, and info pop-up | map panel | none | Intentional gap: derived ADS-B aircraft overlay is visual rendering and playhead-relative selection; `map_render_png` renders the base map only. |
 
 ### Processors
 

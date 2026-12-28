@@ -2847,12 +2847,18 @@ impl eframe::App for SdrApp {
                 .size_range(140.0..=700.0)
                 .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill))
                 .show(root_ui, |ui| {
+                    let document_id = self.core.document_id;
+                    let playhead = self.core.playhead;
+                    let aircraft = Arc::clone(&self.core.document.aircraft);
                     self.map_panel.ui(
                         ui,
                         &wgpu_render_state.device,
                         &wgpu_render_state.queue,
                         wgpu_render_state.target_format,
                         &mut self.core.map,
+                        &aircraft,
+                        playhead,
+                        document_id,
                     );
                 });
         }

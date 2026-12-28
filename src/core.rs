@@ -102,6 +102,8 @@ pub struct DocumentView {
             Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
         ),
     >,
+    /// Aircraft derived from ADS-B processor output at the latest refresh.
+    pub aircraft: Arc<crate::aircraft::AircraftState>,
     pub document_id: DocumentId,
 }
 
@@ -1053,6 +1055,7 @@ impl Core {
                     spectrogram_views: state.spectrogram_views.clone(),
                     meter_readings: state.meter_readings.clone(),
                     histories,
+                    aircraft: Arc::clone(&state.aircraft),
                     document_id: state.document_id,
                 },
                 state.document_id,

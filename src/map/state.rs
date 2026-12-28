@@ -79,6 +79,28 @@ impl MapViewState {
         ))
     }
 
+    /// Screen-space angle in degrees clockwise from screen-up for an object at
+    /// `(lon, lat)` moving along true heading `heading_deg`, accounting for the
+    /// orthographic projection's local tangent basis.
+    pub fn project_heading(&self, lon: f32, lat: f32, heading_deg: f64) -> f64 {
+        let (east, north, _) = view_rows(self.center_lon, self.center_lat);
+        let lon = (lon as f64).to_radians();
+        let lat = (lat as f64).to_radians();
+        let north_tangent = [-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()];
+        let east_tangent = [-lon.sin(), lon.cos(), 0.0];
+        let heading = heading_deg.to_radians();
+        let sin_heading = heading.sin();
+        let cos_heading = heading.cos();
+        let direction = [
+            cos_heading * north_tangent[0] + sin_heading * east_tangent[0],
+            cos_heading * north_tangent[1] + sin_heading * east_tangent[1],
+            cos_heading * north_tangent[2] + sin_heading * east_tangent[2],
+        ];
+        let view_x = dot(east, direction);
+        let view_y = dot(north, direction);
+        view_x.atan2(view_y).to_degrees()
+    }
+
     /// Drag panning: rotating the globe under the pointer while keeping the
     /// north direction up at the view center.
     pub fn pan(&mut self, delta_x: f32, delta_y: f32) {

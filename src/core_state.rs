@@ -2,16 +2,17 @@
 //!
 //! [`CoreState`] is the authoritative owner of the document, immutable chunk
 //! repository, undo/redo snapshots, playback and recording state, derived
-//! spectrogram and processor-work data, processor histories, and meter
-//! readings. UI threads snapshot what a frame needs under a short lock; the
-//! coordinator and engine threads mutate committed state through the same
-//! lock and do GPU work outside it.
+//! spectrogram and processor-work data, processor histories, derived ADS-B
+//! aircraft state, and meter readings. UI threads snapshot what a frame needs
+//! under a short lock; the coordinator and engine threads mutate committed
+//! state through the same lock and do GPU work outside it.
 //!
 //! [`SharedState`] pairs the mutex with separate condition variables for the
 //! processor engine, spectrogram engine, and UI notification, so a wakeup
 //! always rechecks a predicate under the same mutex that guards it.
 
 use crate::{
+    aircraft::AircraftState,
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
     document::{
@@ -244,6 +245,8 @@ pub struct CoreState {
     pub transport: TransportSettings,
     pub recordings: HashMap<RecordingId, RecordingState>,
     pub histories: HashMap<ProcessorId, ProcessorHistorySlot>,
+    /// Aircraft derived from ADS-B processor output, shared with UI snapshots.
+    pub aircraft: Arc<AircraftState>,
     pub next_history_instance: usize,
     pub processor_work: HashMap<ClipId, ProcessorClipWork>,
     pub spectrogram_work: HashMap<ClipId, SpectrogramClipWork>,
@@ -271,6 +274,7 @@ impl CoreState {
             transport: TransportSettings::default(),
             recordings: HashMap::new(),
             histories: HashMap::new(),
+            aircraft: Arc::new(AircraftState::default()),
             next_history_instance: 1,
             processor_work: HashMap::new(),
             spectrogram_work: HashMap::new(),
@@ -532,6 +536,7 @@ impl CoreState {
         self.history.clear();
         self.recordings.clear();
         self.histories.clear();
+        self.aircraft = Arc::new(AircraftState::default());
         self.processor_work.clear();
         self.spectrogram_work.clear();
         self.spectrogram_views.clear();
@@ -583,6 +588,7 @@ impl CoreState {
         let new_enabled = entry.enabled;
         let mut effects = StateEffects::default();
         if processing_changed {
+            self.remove_aircraft_processor(processor_id);
             if new_enabled {
                 let entry = self.document.processors.get(&processor_id).unwrap().clone();
                 let slot = self.make_history_slot(&entry);
@@ -601,6 +607,7 @@ impl CoreState {
     pub fn remove_processor(&mut self, processor_id: ProcessorId) -> StateEffects {
         let mut effects = StateEffects::default();
         if self.document.processors.remove(&processor_id).is_some() {
+            self.remove_aircraft_processor(processor_id);
             self.histories.remove(&processor_id);
             for work in self.processor_work.values_mut() {
                 work.attachments.remove(&processor_id);
@@ -662,9 +669,23 @@ impl CoreState {
             .collect();
         let mut replaced_processors: HashSet<ProcessorId> = HashSet::new();
         for (processor_id, entry) in replacements {
+            self.remove_aircraft_processor(processor_id);
             let slot = self.make_history_slot(&entry);
             self.histories.insert(processor_id, slot);
             replaced_processors.insert(processor_id);
+        }
+        let removed_processors: Vec<ProcessorId> = old_processors
+            .keys()
+            .copied()
+            .filter(|processor_id| {
+                self.document
+                    .processors
+                    .get(processor_id)
+                    .is_none_or(|entry| !entry.enabled)
+            })
+            .collect();
+        for processor_id in removed_processors {
+            self.remove_aircraft_processor(processor_id);
         }
         self.histories
             .retain(|id, _| self.document.processors.get(id).is_some_and(|e| e.enabled));
@@ -698,6 +719,7 @@ impl CoreState {
             }
         }
         for clip_id in clear_histories_for {
+            self.remove_aircraft_clip(clip_id);
             for slot in self.histories.values() {
                 slot.history
                     .lock()
@@ -738,11 +760,24 @@ impl CoreState {
 
     pub fn invalidate_processor_clip(&mut self, clip_id: ClipId) {
         self.processor_work.remove(&clip_id);
+        self.remove_aircraft_clip(clip_id);
         for slot in self.histories.values() {
             slot.history
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear_clip(clip_id);
+        }
+    }
+
+    fn remove_aircraft_clip(&mut self, clip_id: ClipId) {
+        if !self.aircraft.is_empty() {
+            Arc::make_mut(&mut self.aircraft).remove_clip(clip_id);
+        }
+    }
+
+    fn remove_aircraft_processor(&mut self, processor_id: ProcessorId) {
+        if !self.aircraft.is_empty() {
+            Arc::make_mut(&mut self.aircraft).remove_processor(processor_id);
         }
     }
 
@@ -766,6 +801,7 @@ impl CoreState {
         }
         let removed_processors = self.document.remove_processors_for_missing_clips();
         for processor_id in removed_processors {
+            self.remove_aircraft_processor(processor_id);
             self.histories.remove(&processor_id);
             for work in self.processor_work.values_mut() {
                 work.attachments.remove(&processor_id);
@@ -1126,25 +1162,48 @@ impl CoreState {
     }
 
     /// Apply buffered processor outputs to the current history slot under the
-    /// state lock. Returns false if the processor/history instance changed.
+    /// state lock. ADS-B outputs also update the derived aircraft state.
+    /// Returns false if the processor/history instance changed.
     pub fn apply_processor_outputs(
-        &self,
+        &mut self,
         processor_id: ProcessorId,
         instance_id: usize,
         outputs: Vec<crate::processor::ProcessorOutput>,
     ) -> bool {
-        let Some(slot) = self.histories.get(&processor_id) else {
+        let Some((slot_instance, history_handle)) = self
+            .histories
+            .get(&processor_id)
+            .map(|slot| (slot.instance_id, Arc::clone(&slot.history)))
+        else {
             return false;
         };
-        if slot.instance_id != instance_id {
+        if slot_instance != instance_id {
             return false;
         }
-        let mut history = slot
-            .history
+        let is_adsb = self
+            .document
+            .processors
+            .get(&processor_id)
+            .is_some_and(|entry| {
+                matches!(
+                    entry.parameters.specific_parameters,
+                    crate::processor::SpecificProcessorParameters::Adsb(_)
+                )
+            });
+        let mut history = history_handle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for output in outputs {
-            history.apply_output(output);
+        if is_adsb {
+            let aircraft = Arc::make_mut(&mut self.aircraft);
+            for output in outputs {
+                let output =
+                    crate::processor::adsb::ingest_aircraft_output(aircraft, processor_id, output);
+                history.apply_output(output);
+            }
+        } else {
+            for output in outputs {
+                history.apply_output(output);
+            }
         }
         true
     }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::batch::fm_stft_fft_size;
-use crate::document::{ClipDescriptor, ClipId};
+use crate::document::{ClipDescriptor, ClipId, ProcessorId};
 use crate::id_factory::IdFactory;
 use crate::processor::adsb_decode::{self, CrcStatus, DecodedPacket, MessageKind};
 use crate::processor::clip_chain::{
@@ -1158,6 +1158,32 @@ enum AdsbMessage {
     },
 }
 
+/// Update derived aircraft state from one ADS-B processor output, returning
+/// the output unchanged so the processor history still observes it.
+pub(crate) fn ingest_aircraft_output(
+    aircraft: &mut crate::aircraft::AircraftState,
+    processor_id: ProcessorId,
+    output: ProcessorOutput,
+) -> ProcessorOutput {
+    match output.downcast::<AdsbMessage>() {
+        Ok(message) => {
+            match &message {
+                AdsbMessage::Reset => aircraft.remove_processor(processor_id),
+                AdsbMessage::ResetClip(clip_id) => aircraft.remove_clip(*clip_id),
+                AdsbMessage::Packet {
+                    packet_id,
+                    clip_id,
+                    time,
+                    decoded,
+                    ..
+                } => aircraft.ingest_packet(processor_id, *clip_id, *packet_id, *time, decoded),
+            }
+            ProcessorOutput::new(message)
+        }
+        Err(output) => output,
+    }
+}
+
 pub struct AdsbPacket {
     pub packet_id: usize,
     pub clip_id: ClipId,
@@ -2013,6 +2039,8 @@ mod tests {
                 crc_remainder: 0,
                 icao: None,
                 kind: MessageKind::UncheckedCrc,
+                header_capability: None,
+                payload: None,
                 summary: String::new(),
                 report: adsb_decode::DecodedField::new("Report", 0, ""),
             },
@@ -2040,6 +2068,62 @@ mod tests {
             samples: Box::new([]),
             bits: bits.into_boxed_slice(),
         }
+    }
+
+    #[test]
+    fn aircraft_state_ingests_outputs_and_clears_on_processor_removal() {
+        let mut decoded_bits = Vec::new();
+        let hex = "8D4840D6202CC371C32CE0576098";
+        for character in hex.chars() {
+            let value = character.to_digit(16).unwrap() as u8;
+            for shift in (0..4).rev() {
+                decoded_bits.push((value >> shift) & 1);
+            }
+        }
+        let decoded = adsb_decode::decode_adsb(&decoded_bits);
+        let parameters = crate::processor::ProcessorParameters {
+            name: String::new(),
+            enabled: true,
+            specific_parameters: crate::processor::SpecificProcessorParameters::Adsb(
+                AdsbProcessorParameters::default(),
+            ),
+            associated_clip: None,
+            start_time: None,
+            end_time: None,
+        };
+        let mut state = crate::core_state::CoreState::new(u64::MAX);
+        let processor_id = state.add_processor(parameters);
+        let instance_id = state.histories[&processor_id].instance_id;
+        let output = ProcessorOutput::new(AdsbMessage::Packet {
+            packet_id: 1,
+            clip_id: 4,
+            clip_name: "Clip 4".into(),
+            upsampling_factor: 8,
+            time: 2.0,
+            strength: 0.0,
+            window_energy: 0.0,
+            decoded,
+            samples: Box::new([]),
+            bits: decoded_bits.into_boxed_slice(),
+        });
+        assert!(state.apply_processor_outputs(processor_id, instance_id, vec![output]));
+        let aircraft = state
+            .aircraft
+            .get(0x4840D6)
+            .expect("ADSB output created the aircraft");
+        assert_eq!(aircraft.flight_id_value(), Some("KLM1023"));
+        assert!(
+            state.histories[&processor_id]
+                .history
+                .lock()
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<AdsbHistory>()
+                .is_some()
+        );
+
+        state.remove_processor(processor_id);
+        assert!(state.aircraft.is_empty());
     }
 
     #[test]
