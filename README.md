@@ -18,6 +18,7 @@ single crate.
 - `docs/mcp.md` — the MCP tool reference and the GUI-to-tool coverage matrix.
 - `docs/cli.md` — the `sdr-cli` command-stream reference and examples.
 - `docs/gpu-dsp.md` — the GPU DSP stage API guide and examples.
+- `benches/stages.rs` — isolated GPU benchmarks for every stage.
 - `LICENSE-APACHE` and `LICENSE-MIT` — the crate's dual licenses, Apache-2.0 or
   MIT at your option.
 
@@ -69,6 +70,14 @@ over stdio; its `--source` and `--synthetic-chunk-size` options select the
 input source, and all workflow actions go through MCP tools. `sdr-cli` runs
 commands directly against the core in argument order and exits; see
 [`docs/cli.md`](docs/cli.md) for the command stream.
+
+Isolated GPU stage benchmarks live in `benches/stages.rs`; each stage is timed
+on representative data and prints per-call time, throughput, and bandwidth:
+
+```console
+cargo bench --bench stages
+cargo bench --bench stages -- stft
+```
 
 The full binaries need SoapySDR, ALSA, and Wayland/X11 development headers at
 build time (see `.github/workflows/ci.yml`). A real radio is not needed; tests

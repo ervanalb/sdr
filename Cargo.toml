@@ -59,6 +59,10 @@ name = "fm_bench"
 path = "src/bin/fm_bench.rs"
 required-features = ["cli"]
 
+[[bench]]
+name = "stages"
+harness = false
+
 [[test]]
 name = "document_format"
 path = "tests/document_format.rs"
