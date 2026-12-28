@@ -6,9 +6,10 @@
 //! meter copies the most recent samples on the GPU from the stored chunk
 //! buffers, reads the result back asynchronously, smooths it on the CPU with
 //! an asymmetric peak filter, and exposes it per stream for the GUI's VU
-//! meter. Capture drivers deliver buffered samples in bursts, so the release
-//! target is held across gaps between chunks; a stream leaves the reading set
-//! when the hardware source reports it inactive.
+//! meter. Filter timing follows captured signal time (chunk sample count over
+//! the stream's sample rate), never wall-clock gaps between delivered chunks;
+//! a stream leaves the reading set when the hardware source reports it
+//! inactive.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -100,6 +101,8 @@ impl PeakFilter {
 struct PendingReadback {
     buffer: wgpu::Buffer,
     result: Arc<Mutex<Option<bool>>>,
+    /// Captured signal duration represented by this readback, in seconds.
+    duration_seconds: f64,
 }
 
 /// Current filtered reading and release target for one stream.
@@ -120,23 +123,16 @@ impl StreamLevel {
         }
     }
 
-    /// Apply an optional newest readback and advance the release by `dt`.
+    /// Apply one measured readback and advance the release by the captured
+    /// signal duration it covers.
     ///
-    /// Between readbacks the filter releases toward the most recent measured
-    /// target. Drivers deliver buffered samples in bursts whose gaps can be
-    /// much longer than a processing chunk period, so a gap does not itself
-    /// decay the reading toward the floor; streams that stop are removed by
+    /// The meter has no wall-clock update path: between readbacks the reading
+    /// does not change, and inactive streams are removed by
     /// [`ReceiveMeter::retain_streams`].
-    fn update(&mut self, newest: Option<f32>, dt: f64) {
-        if let Some(value) = newest {
-            self.has_reading = true;
-            self.target_db = value.max(METER_DB_FLOOR);
-            self.filter.update(self.target_db, dt);
-        } else if self.has_reading {
-            self.filter.update(self.target_db, dt);
-        } else {
-            return;
-        }
+    fn update(&mut self, value: f32, dt: f64) {
+        self.has_reading = true;
+        self.target_db = value.max(METER_DB_FLOOR);
+        self.filter.update(self.target_db, dt);
         self.reading.peak_db = self.filter.state;
     }
 }
@@ -213,8 +209,10 @@ impl ReceiveMeter {
     ///
     /// The chunks have already been uploaded once into clip storage; the
     /// meter copies the most recent samples into its fixed analyze window on
-    /// the GPU and runs [`IqPowerPeak`] directly.
-    pub fn push_chunks(&mut self, chunks: &[GpuReceiveChunk]) {
+    /// the GPU and runs [`IqPowerPeak`] directly. `sample_rate` is the stream's
+    /// sample rate in samples per second; each readback advances the CPU peak
+    /// filter by the captured signal duration it covers.
+    pub fn push_chunks(&mut self, chunks: &[GpuReceiveChunk], sample_rate: f64) {
         // Combine chunks per stream and format so a burst becomes one submit.
         let mut groups: Vec<(StreamId, IqFormat, Vec<&Chunk>)> = Vec::new();
         for item in chunks {
@@ -232,11 +230,17 @@ impl ReceiveMeter {
             }
         }
         for (stream_id, format, group) in groups {
-            self.submit_group(stream_id, format, &group);
+            self.submit_group(stream_id, format, &group, sample_rate);
         }
     }
 
-    fn submit_group(&mut self, stream_id: StreamId, format: IqFormat, chunks: &[&Chunk]) {
+    fn submit_group(
+        &mut self,
+        stream_id: StreamId,
+        format: IqFormat,
+        chunks: &[&Chunk],
+        sample_rate: f64,
+    ) {
         let sample_bytes = format.bytes_per_sample();
         let mut total_samples: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
         if format == IqFormat::Cs8 && total_samples % 2 == 1 {
@@ -247,6 +251,11 @@ impl ReceiveMeter {
         if total_samples == 0 {
             return;
         }
+        let duration_seconds = if sample_rate.is_finite() && sample_rate > 0.0 {
+            total_samples as f64 / sample_rate
+        } else {
+            0.0
+        };
         let needed_bytes = METER_SET_SIZE * sample_bytes;
 
         let ReceiveMeter {
@@ -394,50 +403,48 @@ impl ReceiveMeter {
         stream.pending.push(PendingReadback {
             buffer: staging,
             result,
+            duration_seconds,
         });
     }
 
-    /// Poll pending readbacks and advance the CPU peak filter on every call so
-    /// release moves continuously between readbacks. `dt` is the elapsed
-    /// wall-clock time since the previous poll. Inactive streams are dropped
-    /// by [`retain_streams`](Self::retain_streams), not decayed by gaps
-    /// between chunk deliveries.
-    pub fn poll(&mut self, dt: f64) {
+    /// Poll pending readbacks and apply each completed measurement in FIFO
+    /// order, advancing the CPU peak filter by that readback's captured signal
+    /// duration. This intentionally takes no elapsed-time argument: gaps
+    /// between delivered chunks do not advance the meter. Inactive streams are
+    /// dropped by [`retain_streams`](Self::retain_streams).
+    pub fn poll(&mut self) {
         let _ = self.device.poll(wgpu::PollType::Poll);
-        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         for stream in self.streams.values_mut() {
-            let mut newest: Option<f32> = None;
-            let mut index = 0usize;
-            while index < stream.pending.len() {
-                let done = stream.pending[index]
-                    .result
-                    .lock()
-                    .ok()
-                    .and_then(|slot| *slot);
-                let Some(ok) = done else {
-                    index += 1;
-                    continue;
+            loop {
+                let Some(front) = stream.pending.first() else {
+                    break;
                 };
-                // Remove in FIFO order so the last completed readback is the
-                // newest one applied below.
-                let pending = stream.pending.remove(index);
+                let done = front.result.lock().ok().and_then(|slot| *slot);
+                let Some(ok) = done else {
+                    break;
+                };
+                let pending = stream.pending.remove(0);
                 if !ok {
                     continue;
                 }
-                let slice = pending.buffer.slice(0..OUTPUT_BYTES);
-                if let Ok(view) = slice.get_mapped_range()
-                    && view.len() >= 4
+                let mut measured = None;
                 {
-                    let value = f32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-                    if value.is_finite() {
-                        newest = Some(value);
+                    let slice = pending.buffer.slice(0..OUTPUT_BYTES);
+                    if let Ok(view) = slice.get_mapped_range()
+                        && view.len() >= 4
+                    {
+                        let value = f32::from_le_bytes([view[0], view[1], view[2], view[3]]);
+                        if value.is_finite() {
+                            measured = Some(value);
+                        }
                     }
                 }
                 pending.buffer.unmap();
                 stream.free_stagings.push(pending.buffer);
+                if let Some(value) = measured {
+                    stream.level.update(value, pending.duration_seconds);
+                }
             }
-
-            stream.level.update(newest, dt);
         }
     }
 
@@ -486,27 +493,27 @@ mod tests {
     use num_complex::Complex;
 
     #[test]
-    fn stream_level_holds_target_across_chunk_gaps() {
+    fn stream_level_advances_only_with_captured_signal_time() {
         let mut level = StreamLevel::new();
-        level.update(Some(-20.0), 0.0);
+        level.update(-20.0, 0.0);
         assert_eq!(level.reading.peak_db, -20.0);
 
-        // Bursty transfer gaps only release toward the last measured target;
-        // they never force the reading toward the floor.
-        for _ in 0..10 {
-            level.update(None, 0.01);
-        }
-        assert_eq!(level.reading.peak_db, -20.0);
-
-        // A lower readback releases smoothly toward the new target, and
-        // continued polls without new chunks converge on that target.
-        level.update(Some(-40.0), 0.01);
-        let after = level.reading.peak_db;
-        assert!(after < -20.0 && after > -40.0);
-        for _ in 0..100 {
-            level.update(None, 0.1);
+        // A lower readback releases by the signal duration it covers; another
+        // readback of equal duration advances the release further.
+        level.update(-40.0, 0.02);
+        let first = level.reading.peak_db;
+        assert!(first < -20.0 && first > -40.0);
+        level.update(-40.0, 0.02);
+        let second = level.reading.peak_db;
+        assert!(second < first);
+        for _ in 0..200 {
+            level.update(-40.0, 0.02);
         }
         assert!((level.reading.peak_db - (-40.0)).abs() < 0.01);
+
+        // An increase still snaps immediately.
+        level.update(-10.0, 0.0);
+        assert_eq!(level.reading.peak_db, -10.0);
     }
 
     #[test]
@@ -550,50 +557,54 @@ mod tests {
                 &RawIqSamples::CF32(vec![Complex::new(amplitude, 0.0); 4096].into_boxed_slice()),
             )
         };
-        meter.push_chunks(&[chunk(0.5)]);
+        // 4096 samples at 204.8 kSPS are 20 ms of captured signal time.
+        let sample_rate = 204_800.0;
+        meter.push_chunks(&[chunk(0.5)], sample_rate);
         meter
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        meter.poll(0.005);
+        meter.poll();
         let expected = 10.0 * 0.25f32.log10();
         let reading = meter.reading(7).expect("reading after readback");
         assert!((reading.peak_db - expected).abs() < 1e-3);
 
-        // A lower-power batch is smoothed by the leaky integrator, and the
-        // release advances on each poll between readbacks.
-        meter.push_chunks(&[chunk(0.05)]);
+        // A lower-power batch is smoothed by the leaky integrator using the
+        // batch's captured signal duration.
+        meter.push_chunks(&[chunk(0.05)], sample_rate);
         meter
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        meter.poll(0.0);
-        let before_release = meter.reading(7).unwrap().peak_db;
-        assert!((before_release - expected).abs() < 1e-3);
-        meter.poll(0.02);
+        meter.poll();
         let first_release = meter.reading(7).unwrap().peak_db;
-        meter.poll(0.02);
+        assert!(first_release < expected);
+        meter.push_chunks(&[chunk(0.05)], sample_rate);
+        meter
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        meter.poll();
         let smoothed = meter.reading(7).unwrap();
         assert!(smoothed.peak_db < first_release);
-        assert!(first_release < before_release);
         let target = 10.0 * 0.0025f32.log10();
-        assert!(smoothed.peak_db < expected - 1.0);
-        assert!(smoothed.peak_db > target + 1.0);
+        assert!(smoothed.peak_db < expected);
+        assert!(smoothed.peak_db > target);
 
         // A higher-power batch is captured immediately.
-        meter.push_chunks(&[chunk(0.7)]);
+        meter.push_chunks(&[chunk(0.7)], sample_rate);
         meter
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        meter.poll(0.0);
+        meter.poll();
         let higher = 10.0 * 0.49f32.log10();
         let updated = meter.reading(7).unwrap();
         assert!((updated.peak_db - higher).abs() < 1e-3);
 
         // A stream with a readback in flight survives retention until poll
         // drains it, then is dropped once it is no longer active.
-        meter.push_chunks(&[chunk(0.25)]);
+        meter.push_chunks(&[chunk(0.25)], sample_rate);
         let inactive = BTreeSet::new();
         meter.retain_streams(&inactive);
         assert!(
@@ -604,13 +615,13 @@ mod tests {
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        meter.poll(0.005);
+        meter.poll();
         meter.retain_streams(&inactive);
         assert!(meter.reading(7).is_none());
     }
 
     #[test]
-    fn receive_meter_applies_the_newest_of_several_completed_readbacks() {
+    fn receive_meter_applies_completed_readbacks_in_order() {
         let Some((device, queue)) = gpu() else {
             eprintln!("no GPU adapter, skipping receive meter test");
             return;
@@ -626,17 +637,23 @@ mod tests {
             )
         };
         // Submit three readbacks before polling so they complete together in
-        // one poll. The last submission is the newest sample.
-        meter.push_chunks(&[chunk(0.5)]);
-        meter.push_chunks(&[chunk(0.25)]);
-        meter.push_chunks(&[chunk(0.05)]);
+        // one poll. Each readback advances the release by its captured 20 ms.
+        let sample_rate = 204_800.0;
+        let duration = 0.02;
+        for amplitude in [0.5, 0.25, 0.05] {
+            meter.push_chunks(&[chunk(amplitude)], sample_rate);
+        }
         meter
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        meter.poll(0.0);
-        let expected = 10.0 * 0.0025f32.log10();
+        meter.poll();
+        let mut expected = PeakFilter::new(METER_FILTER_TIME_CONSTANT_SECONDS);
+        for amplitude in [0.5f32, 0.25, 0.05] {
+            let db = 10.0 * (amplitude * amplitude).log10();
+            expected.update(db, duration);
+        }
         let reading = meter.reading(9).expect("reading after readbacks");
-        assert!((reading.peak_db - expected).abs() < 1e-3);
+        assert!((reading.peak_db - expected.state).abs() < 1e-3);
     }
 }

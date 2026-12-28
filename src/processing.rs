@@ -4,9 +4,9 @@
 //! coordinator owns the hardware source and its lifecycle, uploads and
 //! DC-blocks individual chunks delivered by RX workers or synthetic sources,
 //! mutates the document through short state locks, submits receive-meter GPU
-//! work and blocks for each readback while advancing the meter filter
-//! continuously during housekeeping, advances the playhead, and expires
-//! continuous-mode data on a timer. Its message enum has three variants:
+//! work and blocks for each readback, advancing the meter filter by captured
+//! signal duration, advances the playhead, and expires continuous-mode data on
+//! a timer. Its message enum has three variants:
 //! `CapturedWork` (one consolidated chunk), `Wake` (reconcile shared-state
 //! control requests), and `Shutdown`; source attachment, hardware parameters,
 //! reset requests, and recording stops are handed over through
@@ -281,7 +281,6 @@ struct Coordinator {
     meter_failed: bool,
     active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
     active_stream_ids: BTreeSet<StreamId>,
-    last_meter_poll: Instant,
 }
 
 impl Coordinator {
@@ -359,7 +358,6 @@ impl Coordinator {
             if let Some(meter) = &mut self.meter {
                 meter.retain_streams(&BTreeSet::new());
             }
-            self.last_meter_poll = Instant::now();
             self.control.complete_reset(reset_id);
         }
         if let Some((stop_id, recording_id)) = pending.stop {
@@ -571,9 +569,6 @@ impl Coordinator {
     }
 
     fn poll_meter(&mut self) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_meter_poll).as_secs_f64();
-        self.last_meter_poll = now;
         let enabled = self.shared.lock().meter_enabled;
         if !enabled {
             return;
@@ -584,7 +579,7 @@ impl Coordinator {
         let Some(meter) = &mut self.meter else {
             return;
         };
-        meter.poll(dt);
+        meter.poll();
         meter.retain_streams(&self.active_stream_ids);
         let readings = meter.snapshot_readings();
         let mut state = self.shared.lock();
@@ -619,7 +614,7 @@ impl Coordinator {
 
         if meter_enabled && self.ensure_meter() {
             if let Some(meter) = &mut self.meter {
-                meter.push_chunks(&uploaded);
+                meter.push_chunks(&uploaded, event.descriptor.sample_rate);
             }
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             self.poll_meter();
@@ -820,7 +815,6 @@ pub(crate) fn spawn_runtime(
                     meter_failed: false,
                     active_streams: Vec::new(),
                     active_stream_ids: BTreeSet::new(),
-                    last_meter_poll: Instant::now(),
                 };
                 coordinator.run(command_receiver);
             })) {
