@@ -134,6 +134,33 @@ fn main() -> eframe::Result<()> {
     result
 }
 
+const SIDEBAR_TOGGLE_SIZE: f32 = 30.0;
+
+/// Floating button that opens or closes a side panel from its edge over the
+/// canvas.
+fn sidebar_toggle_button(
+    ctx: &egui::Context,
+    id: &str,
+    icon: &str,
+    hover_text: &str,
+    pos: egui::Pos2,
+    fill: egui::Color32,
+) -> bool {
+    egui::Area::new(egui::Id::unique(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.add_sized(
+                [SIDEBAR_TOGGLE_SIZE, SIDEBAR_TOGGLE_SIZE],
+                egui::Button::new(egui::RichText::new(icon).size(16.0)).fill(fill),
+            )
+            .on_hover_text(hover_text)
+            .clicked()
+        })
+        .inner
+}
+
 struct SdrApp {
     /// The single-owner core. The GUI thread owns it and drains MCP commands
     /// once per logic pass, including while the window is hidden.
@@ -2330,52 +2357,17 @@ impl eframe::App for SdrApp {
 
         let mut hardware_edits = Vec::new();
         let device_names = sdr::hardware::minimal_device_names(&self.core.hardware_params.devices);
-        let mut left_sidebar_open = self.left_sidebar_open;
-        let mut left_sidebar_toggled = false;
         let sidebar_fill = egui::Color32::from_gray(40);
-        let left_collapsed = egui::Panel::left("left_sidebar_collapsed")
-            .exact_size(26.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::side_top_panel(root_ui.style())
-                    .fill(sidebar_fill)
-                    .inner_margin(egui::Margin::symmetric(4, 6)),
-            );
-        let left_expanded = egui::Panel::left("left_sidebar")
-            .default_size(300.0)
-            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill));
-        egui::Panel::show_switched(
-            root_ui,
-            &mut left_sidebar_open,
-            left_collapsed,
-            left_expanded,
-            |ui, expanded| {
-                if !expanded {
-                    if ui
-                        .add_sized(
-                            egui::vec2(ui.available_width(), 24.0),
-                            egui::Button::new(">"),
-                        )
-                        .on_hover_text("Expand hardware panel")
-                        .clicked()
-                    {
-                        left_sidebar_toggled = true;
-                    }
-                    return;
-                }
+        let content_rect = root_ui.available_rect_before_wrap();
+        let mut left_panel_rect: Option<egui::Rect> = None;
+        if self.left_sidebar_open {
+            let response = egui::Panel::left("left_sidebar")
+                .default_size(300.0)
+                .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill))
+                .show(root_ui, |ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.heading("Hardware Control");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button("<")
-                            .on_hover_text("Collapse hardware panel")
-                            .clicked()
-                        {
-                            left_sidebar_toggled = true;
-                        }
-                    });
                 });
                 ui.separator();
 
@@ -2783,79 +2775,35 @@ impl eframe::App for SdrApp {
                         ui.label("No devices enumerated. Click 'Enumerate Devices' to scan.");
                     }
                 });
-            },
-        );
-        if left_sidebar_toggled {
-            left_sidebar_open = !left_sidebar_open;
+                });
+            left_panel_rect = Some(response.response.rect);
         }
-        self.left_sidebar_open = left_sidebar_open;
         apply_hardware_edits(&mut self.core, hardware_edits);
 
-        let mut right_sidebar_open = self.right_sidebar_open;
-        let mut right_sidebar_toggled = false;
-        let right_collapsed = egui::Panel::right("right_sidebar_collapsed")
-            .exact_size(26.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::side_top_panel(root_ui.style())
-                    .fill(sidebar_fill)
-                    .inner_margin(egui::Margin::symmetric(4, 6)),
-            );
-        let right_expanded = egui::Panel::right("right_sidebar")
-            .default_size(450.0)
-            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill));
-        egui::Panel::show_switched(
-            root_ui,
-            &mut right_sidebar_open,
-            right_collapsed,
-            right_expanded,
-            |ui, expanded| {
-                if !expanded {
-                    if ui
-                        .add_sized(
-                            egui::vec2(ui.available_width(), 24.0),
-                            egui::Button::new("<"),
-                        )
-                        .on_hover_text("Expand processor panel")
-                        .clicked()
-                    {
-                        right_sidebar_toggled = true;
-                    }
-                    return;
-                }
-                let Self {
-                    core,
-                    processor_graphics,
-                    ..
-                } = self;
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(">")
-                            .on_hover_text("Collapse processor panel")
-                            .clicked()
-                        {
-                            right_sidebar_toggled = true;
-                        }
-                    });
+        let mut right_panel_rect: Option<egui::Rect> = None;
+        if self.right_sidebar_open {
+            let response = egui::Panel::right("right_sidebar")
+                .default_size(450.0)
+                .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill))
+                .show(root_ui, |ui| {
+                    let Self {
+                        core,
+                        processor_graphics,
+                        ..
+                    } = self;
+                    let document_id = core.document_id;
+                    let continuous_start_time = core.loop_enabled.then_some(core.playhead);
+                    let edits = processor_graphics.ui(
+                        ui,
+                        &core.document,
+                        dt,
+                        document_id,
+                        continuous_start_time,
+                    );
+                    apply_document_edits(core, edits);
                 });
-                let document_id = core.document_id;
-                let continuous_start_time = core.loop_enabled.then_some(core.playhead);
-                let edits = processor_graphics.ui(
-                    ui,
-                    &core.document,
-                    dt,
-                    document_id,
-                    continuous_start_time,
-                );
-                apply_document_edits(core, edits);
-            },
-        );
-        if right_sidebar_toggled {
-            right_sidebar_open = !right_sidebar_open;
+            right_panel_rect = Some(response.response.rect);
         }
-        self.right_sidebar_open = right_sidebar_open;
 
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
             self.document_memory_status_ui(ui);
@@ -2863,6 +2811,7 @@ impl eframe::App for SdrApp {
 
         let mut pending_convert: Option<ConvertDialogOpen> = None;
         let mut pending_clip_edit = None;
+        let mut canvas_top_y = content_rect.top();
         egui::CentralPanel::default().show(root_ui, |ui| {
             // Playback control buttons at the top
             let mut scroll_to_playhead = false;
@@ -3049,6 +2998,7 @@ impl eframe::App for SdrApp {
             let convert_ghosts = convert_dialog_ghosts(core, convert_dialogs);
             let clipboard_has_clips = !core.clipboard.is_empty()
                 || selected_clip_region(core, &document_graphics.selected).is_some();
+            canvas_top_y = ui.cursor().top();
             let canvas_output = {
                 let startup_frequency_fit_allowed = core.startup_frequency_fit_allowed();
                 let pending_viewport_frequency = core.pending_viewport_frequency();
@@ -3198,6 +3148,45 @@ impl eframe::App for SdrApp {
                 pending_clip_edit = Some(open);
             }
         });
+
+        let toggle_y = canvas_top_y + 8.0;
+        let toggle_gap = 6.0;
+        let left_toggle_x = match left_panel_rect {
+            Some(rect) => rect.right() + toggle_gap,
+            None => content_rect.left() + toggle_gap,
+        };
+        if sidebar_toggle_button(
+            &ctx,
+            "toggle_left_sidebar",
+            ui_glyphs::PANEL_HARDWARE,
+            if self.left_sidebar_open {
+                "Collapse hardware panel"
+            } else {
+                "Expand hardware panel"
+            },
+            egui::pos2(left_toggle_x, toggle_y),
+            sidebar_fill,
+        ) {
+            self.left_sidebar_open = !self.left_sidebar_open;
+        }
+        let right_toggle_x = match right_panel_rect {
+            Some(rect) => rect.left() - SIDEBAR_TOGGLE_SIZE - toggle_gap,
+            None => content_rect.right() - SIDEBAR_TOGGLE_SIZE - toggle_gap,
+        };
+        if sidebar_toggle_button(
+            &ctx,
+            "toggle_right_sidebar",
+            ui_glyphs::PANEL_PROCESSORS,
+            if self.right_sidebar_open {
+                "Collapse processor panel"
+            } else {
+                "Expand processor panel"
+            },
+            egui::pos2(right_toggle_x, toggle_y),
+            sidebar_fill,
+        ) {
+            self.right_sidebar_open = !self.right_sidebar_open;
+        }
 
         if let Some(request) = pending_convert {
             self.open_convert_dialog(request);

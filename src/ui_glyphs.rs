@@ -32,6 +32,8 @@ define_glyphs! {
     TAU_UP => "τ⬆",
     TAU_DOWN => "τ⬇",
     DEGREE => "°",
+    PANEL_HARDWARE => "📻",
+    PANEL_PROCESSORS => "⚙",
 }
 
 #[cfg(test)]
