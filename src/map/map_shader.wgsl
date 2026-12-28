@@ -232,10 +232,14 @@ fn point_vs(
     let place_view = to_view(sphere_point(place.xy));
     let radius = max(style.params.x, 0.0);
     let aa = aa_logical();
+    let web_zoom = log2(max(scale_px_per_degree() * 360.0 / 256.0, 1e-6));
     // Bias the Natural Earth web-map MIN_ZOOM scale so major places appear at
     // the small map-panel zoom levels as well as in a full-screen view.
-    let zoom = log2(max(scale_px_per_degree() * 360.0 / 256.0, 1e-6)) + 1.5;
+    let zoom = web_zoom + 1.5;
     let visible = radius > 0.0 && zoom >= place.z && place_view.z > 0.0;
+    // Dots whose text label is not shown at this zoom are slightly darker.
+    let labeled = place.z <= web_zoom && place_view.z > 0.02;
+    let dot_color = select(vec3<f32>(0.7), style.color.rgb, labeled);
 
     var sign = vec2<f32>(-1.0, -1.0);
     if (corner == 1u || corner == 3u) {
@@ -252,7 +256,7 @@ fn point_vs(
             place_view.z,
         );
         let fade = smoothstep(0.0, 0.08, place_view.z);
-        out.color = vec4<f32>(style.color.rgb, style.color.a * fade);
+        out.color = vec4<f32>(dot_color, style.color.a * fade);
     } else {
         out.clip_position = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         out.color = vec4<f32>(0.0);
