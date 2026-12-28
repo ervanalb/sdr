@@ -73,7 +73,9 @@ commands directly against the core in argument order and exits; see
 [`docs/cli.md`](docs/cli.md) for the command stream.
 
 Isolated GPU stage benchmarks live in `benches/stages.rs`; each stage is timed
-on representative data and prints per-call time, throughput, and bandwidth:
+on roughly 15 ms of data for a stated strenuous plausible SDR use case (a
+20 MSPS HackRF input, or a derived channel/audio rate) and prints its
+assumptions, per-call time, real-time factor, throughput, and bandwidth:
 
 ```console
 cargo bench --bench stages

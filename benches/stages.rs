@@ -7,10 +7,14 @@
 //! cargo bench --bench stages -- stft        # filter by name substring
 //! ```
 //!
-//! Each benchmark builds one stage, uploads deterministic representative
-//! input once, then times repeated `encode` calls recorded into a single
-//! command buffer submitted and waited on as one round. The reported time is
-//! the median per-call GPU time across rounds. No adapter silently skips the
+//! Each benchmark builds one stage and uploads deterministic representative
+//! input sized as what would nominally be around 15 ms of data in a strenuous
+//! plausible SDR use case (a HackRF 20 MSPS radio input, or a derived channel
+//! or audio rate). Every benchmark states its use-case assumptions and reports
+//! the nominal data duration, median per-call time, real-time factor
+//! (`nominal duration / actual call time`; `> 1x` keeps up with real time),
+//! throughput, and bandwidth. Calls are recorded into one command buffer per
+//! round, submitted, and waited on as a unit. No adapter silently skips the
 //! suite, matching the GPU integration tests.
 //!
 //! Run in release mode (`cargo bench` does this automatically).
@@ -25,6 +29,8 @@ use sdr::{
     Stft, TypedBufferSlice, normalized_signal,
 };
 
+/// HackRF nominal radio sample rate assumed by the benchmarks.
+const RADIO_RATE_HZ: f64 = 20_000_000.0;
 /// Warm-up rounds before timing.
 const WARMUP_ROUNDS: usize = 2;
 /// Timed rounds; the median is reported.
@@ -32,7 +38,7 @@ const MEASURE_ROUNDS: usize = 7;
 /// Target GPU time per round for the adaptive iteration count.
 const TARGET_ROUND: Duration = Duration::from_millis(20);
 /// Maximum encoded calls per round, bounding command-buffer size.
-const MAX_ITERS_PER_ROUND: usize = 500;
+const MAX_ITERS_PER_ROUND: usize = 2000;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,7 +46,9 @@ fn main() {
         println!(
             "usage: cargo bench --bench stages [-- --list] [FILTER ...]\n\n\
              Each FILTER is matched as a case-insensitive substring of the \
-             benchmark name."
+             benchmark name.\n\
+             Reported RTF is nominal data duration / measured call time; \
+             values above 1x keep up with real time."
         );
         return;
     }
@@ -72,10 +80,10 @@ fn main() {
     };
 
     println!(
-        "{:<38} {:>11} {:>16} {:>10}",
-        "stage", "ms/call", "throughput", "GB/s"
+        "{:<38} {:>10} {:>9} {:>16} {:>9}",
+        "stage", "ms/call", "RTF", "throughput", "GB/s"
     );
-    println!("{}", "-".repeat(79));
+    println!("{}", "-".repeat(88));
 
     macro_rules! run {
         ($name:literal, $func:ident) => {
@@ -192,12 +200,12 @@ fn complex_data(len: usize, seed: u32) -> Vec<f32> {
 }
 
 /// Sparse pulse train for peak detection: low noise with occasional spikes.
-fn pulsed_data(len: usize, seed: u32) -> Vec<f32> {
+fn pulsed_data(len: usize, seed: u32, step: usize) -> Vec<f32> {
     let mut data = real_data(len, seed);
     for value in data.iter_mut() {
         *value *= 0.05;
     }
-    for index in (0..len).step_by(2048) {
+    for index in (0..len).step_by(step) {
         data[index] = 0.9;
     }
     data
@@ -227,13 +235,18 @@ fn run_round<F: FnMut(&mut wgpu::CommandEncoder)>(
 
 /// Time repeated calls to `encode` and print a result row.
 ///
-/// `items` is the logical amount of data processed per call (samples, rows,
-/// or bytes depending on `unit`); `bytes` is the input plus output traffic
-/// per call used for the GB/s column.
+/// `assumption` spells out the use case and data sizing. `nominal_seconds` is
+/// the duration of data a call represents; the reported RTF is
+/// `nominal_seconds / call time`. `items` is the logical amount of data
+/// processed per call (samples, rows, cells, or bytes depending on `unit`);
+/// `bytes` is the input plus output traffic per call for the GB/s column.
+#[allow(clippy::too_many_arguments)]
 fn measure<F>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     name: &str,
+    assumption: &str,
+    nominal_seconds: f64,
     items: u64,
     unit: &str,
     bytes: u64,
@@ -267,15 +280,21 @@ fn measure<F>(
     rounds.sort();
     let median = rounds[rounds.len() / 2];
     let per_call = median.as_secs_f64() / iters as f64;
+    let realtime_factor = nominal_seconds / per_call;
     let rate = items as f64 / per_call;
     let gb_per_s = bytes as f64 / per_call / 1.0e9;
 
     println!(
-        "{:<38} {:>11.3} {:>16} {:>10.2}",
+        "{:<38} {:>10.3} {:>8.1}x {:>16} {:>9.2}",
         name,
         per_call * 1.0e3,
+        realtime_factor,
         format_rate(rate, unit),
         gb_per_s
+    );
+    println!(
+        "    use case ({:.2} ms nominal): {assumption}",
+        nominal_seconds * 1.0e3
     );
 }
 
@@ -293,23 +312,31 @@ fn format_rate(rate: f64, unit: &str) -> String {
 
 // --- FFT stages -----------------------------------------------------------
 
-const FFT_CHUNK: usize = 1024;
-const FFT_CHUNKS: u64 = 256;
+/// `fm_stft_fft_size(20e6)` front-end STFT chunk size.
+const FRONT_END_FFT: usize = 8192;
+/// `resolve_fft_size(20e6, 1500.0)` waterfall FFT size.
+const WATERFALL_FFT: usize = 16_384;
+/// Default waterfall spectrum averaging count.
+const WATERFALL_AVERAGING: usize = 8;
 
 fn bench_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let chunk = FFT_CHUNK as u64;
-    let chunks = FFT_CHUNKS;
-    let samples = chunks * chunk;
-    let mut stage = Stft::<f32>::new(device, FFT_CHUNK).expect("Stft::new");
+    const CHUNKS: u64 = 37;
+    let chunk = FRONT_END_FFT as u64;
+    let samples = CHUNKS * chunk;
+    let nominal = samples as f64 / RADIO_RATE_HZ;
+    let mut stage = Stft::<f32>::new(device, FRONT_END_FFT).expect("Stft::new");
     let input = buffer(device, samples * 8);
     upload(queue, &input, &complex_data(samples as usize, 1));
-    let output_size = stage.output_size(chunks);
+    let output_size = stage.output_size(CHUNKS);
     let output = buffer(device, output_size);
-    let scratch = buffer(device, stage.scratch_size(chunks));
+    let scratch = buffer(device, stage.scratch_size(CHUNKS));
     measure(
         device,
         queue,
-        "Stft<f32> chunk=1024 chunks=256",
+        "Stft<f32> 20MSPS 8192x37",
+        "HackRF 20 MSPS complex f32 IQ; FM/demod front-end 8192-point STFT \
+         (fm_stft_fft_size); 37 chunks = 303,104 samples",
+        nominal,
         samples,
         "samples",
         samples * 8 + output_size,
@@ -317,8 +344,8 @@ fn bench_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [chunks, chunk, 1]).unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [2 * chunks, chunk, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [CHUNKS, chunk, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [2 * CHUNKS, chunk, 1]).unwrap(),
                     scratch.slice(..),
                     encoder,
                 )
@@ -328,20 +355,24 @@ fn bench_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_spectrogram(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let chunk = FFT_CHUNK as u64;
-    let chunks = FFT_CHUNKS;
-    let samples = chunks * chunk;
-    let mut stage = Spectrogram::<f32>::new(device, FFT_CHUNK).expect("Spectrogram::new");
+    const CHUNKS: u64 = 20;
+    let chunk = WATERFALL_FFT as u64;
+    let samples = CHUNKS * chunk;
+    let nominal = samples as f64 / RADIO_RATE_HZ;
+    let mut stage = Spectrogram::<f32>::new(device, WATERFALL_FFT).expect("Spectrogram::new");
     let input = buffer(device, samples * 8);
     upload(queue, &input, &complex_data(samples as usize, 2));
-    let output_size = stage.output_size(chunks);
+    let output_size = stage.output_size(CHUNKS);
     let output = buffer(device, output_size);
-    let scratch_size = stage.scratch_size(chunks);
+    let scratch_size = stage.scratch_size(CHUNKS);
     let scratch = [buffer(device, scratch_size), buffer(device, scratch_size)];
     measure(
         device,
         queue,
-        "Spectrogram<f32> chunk=1024 chunks=256",
+        "Spectrogram<f32> 20MSPS 16384x20",
+        "20 MSPS IQ; waterfall FFT 16,384 (1500 Hz target bin width, 8x \
+         averaging); 20 chunks = 40 frames = 5 display rows",
+        nominal,
         samples,
         "samples",
         samples * 8 + output_size,
@@ -349,8 +380,8 @@ fn bench_spectrogram(device: &wgpu::Device, queue: &wgpu::Queue) {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [chunks, chunk, 1]).unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [2 * chunks, chunk, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [CHUNKS, chunk, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [2 * CHUNKS, chunk, 1]).unwrap(),
                     [scratch[0].slice(..), scratch[1].slice(..)],
                     encoder,
                 )
@@ -360,24 +391,28 @@ fn bench_spectrogram(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_reassigned(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let chunk = FFT_CHUNK as u64;
-    let chunks = 128;
-    let samples = chunks * chunk;
-    let mut stage =
-        ReassignedSpectrogram::<f32>::new(device, FFT_CHUNK).expect("ReassignedSpectrogram::new");
+    const CHUNKS: u64 = 20;
+    let chunk = WATERFALL_FFT as u64;
+    let samples = CHUNKS * chunk;
+    let nominal = samples as f64 / RADIO_RATE_HZ;
+    let mut stage = ReassignedSpectrogram::<f32>::new(device, WATERFALL_FFT)
+        .expect("ReassignedSpectrogram::new");
     let input = buffer(device, samples * 8);
     upload(queue, &input, &complex_data(samples as usize, 3));
-    let output_size = stage.output_size(chunks);
+    let output_size = stage.output_size(CHUNKS);
     let output = buffer(device, output_size);
-    let spectrum_size = stage.scratch_size(chunks);
-    let cell_size = stage.cell_scratch_size(chunks);
+    let spectrum_size = stage.scratch_size(CHUNKS);
+    let cell_size = stage.cell_scratch_size(CHUNKS);
     let scratch: Vec<wgpu::Buffer> = (0..5)
         .map(|index| buffer(device, if index < 4 { spectrum_size } else { cell_size }))
         .collect();
     measure(
         device,
         queue,
-        "ReassignedSpectrogram<f32> 1024x128",
+        "ReassignedSpectrogram 20MSPS 16384x20",
+        "20 MSPS IQ; high-resolution reassigned analysis FFT 16,384; 20 chunks \
+         = 40 frames = 5 display rows",
+        nominal,
         samples,
         "samples",
         samples * 8 + output_size,
@@ -385,8 +420,8 @@ fn bench_reassigned(device: &wgpu::Device, queue: &wgpu::Queue) {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [chunks, chunk, 1]).unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [2 * chunks, chunk, 4]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [CHUNKS, chunk, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [2 * CHUNKS, chunk, 4]).unwrap(),
                     std::array::from_fn(|index| scratch[index].slice(..)),
                     encoder,
                 )
@@ -396,12 +431,28 @@ fn bench_reassigned(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const ROWS: u64 = 512;
-    const INPUT_WIDTH: u64 = FFT_CHUNK as u64;
-    const OUTPUT_CHUNK: u64 = 512;
-    const SYNTHESIS_LENGTH: u64 = 256;
-    let mut stage =
-        Istft::new(device, 384, 256, 0, 0, OUTPUT_CHUNK as usize, 0.0).expect("Istft::new");
+    // ADS-B channel extraction at 20 MSPS: 8192-bin STFT, 2 MHz band (820
+    // signal bins), 8x frequency-domain upsampling -> synthesis length 6560,
+    // with 2870 guard bins on each side.
+    const CHUNKS: u64 = 37;
+    const ROWS: u64 = 2 * CHUNKS;
+    const INPUT_WIDTH: u64 = FRONT_END_FFT as u64;
+    const START_BIN: usize = 3686;
+    const N_BINS: usize = 820;
+    const PAD: usize = 2870;
+    const SYNTHESIS_LENGTH: u64 = 6560;
+    const OUTPUT_CHUNK: u64 = 1024;
+    let nominal = (CHUNKS * INPUT_WIDTH) as f64 / RADIO_RATE_HZ;
+    let mut stage = Istft::new(
+        device,
+        START_BIN,
+        N_BINS,
+        PAD,
+        PAD,
+        OUTPUT_CHUNK as usize,
+        0.0,
+    )
+    .expect("Istft::new");
     let input = buffer(device, ROWS * INPUT_WIDTH * 8);
     upload(
         queue,
@@ -414,12 +465,17 @@ fn bench_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
     let output = buffer(device, max_chunks * OUTPUT_CHUNK * 8);
     let scratch_size = stage.scratch_size(ROWS);
     let scratch = [buffer(device, scratch_size), buffer(device, scratch_size)];
-    let bytes = ROWS * INPUT_WIDTH * 8 + ROWS / 2 * SYNTHESIS_LENGTH * 8;
+    let produced = ROWS / 2 * SYNTHESIS_LENGTH;
+    let bytes = ROWS * INPUT_WIDTH * 8 + produced * 8;
     measure(
         device,
         queue,
-        "Istft rows=512 bins=256 chunk=512",
-        ROWS / 2 * SYNTHESIS_LENGTH,
+        "Istft ADS-B 8192fft rows=74 K=6560",
+        "20 MSPS IQ; ADS-B channel extraction: 8192-bin front-end STFT, \
+         820-bin band + 2x2870 guard bins -> 6560-sample synthesis; 74 rows \
+         from 37 chunks, output chunk 1024",
+        nominal,
+        produced,
         "samples",
         bytes,
         |encoder| {
@@ -438,20 +494,28 @@ fn bench_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_real_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let chunk = FFT_CHUNK as u64;
-    let chunks = FFT_CHUNKS;
-    let samples = chunks * chunk;
-    let mut stage = RealStft::new(device, FFT_CHUNK).expect("RealStft::new");
+    // FM broadcast channel chain at 20 MSPS: 200 kHz bandwidth, 8192-bin
+    // front-end STFT, 92-sample synthesis -> 224.61 kSPS real baseband.
+    const CHUNK: usize = 1024;
+    const CHUNKS: u64 = 3;
+    const BASEBAND_RATE_HZ: f64 = 224_609.375;
+    let chunk = CHUNK as u64;
+    let samples = CHUNKS * chunk;
+    let nominal = samples as f64 / BASEBAND_RATE_HZ;
+    let mut stage = RealStft::new(device, CHUNK).expect("RealStft::new");
     let input = buffer(device, samples * 4);
     upload(queue, &input, &real_data(samples as usize, 5));
-    let output_size = stage.output_size(chunks);
+    let output_size = stage.output_size(CHUNKS);
     let output = buffer(device, output_size);
-    let scratch = buffer(device, stage.scratch_size(chunks));
-    let bins = FFT_CHUNK as u64 / 2 + 1;
+    let scratch = buffer(device, stage.scratch_size(CHUNKS));
+    let bins = (CHUNK / 2 + 1) as u64;
     measure(
         device,
         queue,
-        "RealStft chunk=1024 chunks=256",
+        "RealStft FM baseband 1024x3",
+        "20 MSPS -> 200 kHz FM channel (8192-bin STFT, 92-sample synthesis \
+         -> 224.61 kSPS baseband); 3 chunks of 1024 real samples",
+        nominal,
         samples,
         "samples",
         samples * 4 + output_size,
@@ -459,8 +523,8 @@ fn bench_real_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [chunks, chunk, 1]).unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [2 * chunks, bins, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [CHUNKS, chunk, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [2 * CHUNKS, bins, 1]).unwrap(),
                     scratch.slice(..),
                     encoder,
                 )
@@ -470,28 +534,39 @@ fn bench_real_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_real_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const ROWS: u64 = 512;
-    const INPUT_WIDTH: u64 = FFT_CHUNK as u64 / 2 + 1;
-    const OUTPUT_CHUNK: u64 = 512;
-    let mut stage =
-        RealIstft::new(device, 256, 257, 0, 0, OUTPUT_CHUNK as usize).expect("RealIstft::new");
+    // FM audio band from the 224.61 kSPS baseband: 6 rows (3 real STFT chunks),
+    // 13-bin lattice selecting 101 bins with 10 guard bins, output chunk 220
+    // -> 48.26 kSPS audio.
+    const ROWS: u64 = 6;
+    const INPUT_WIDTH: u64 = 513;
+    const AUDIO_BINS: usize = 101;
+    const AUDIO_GUARD: usize = 10;
+    const SYNTHESIS_LENGTH: u64 = 111;
+    const OUTPUT_CHUNK: u64 = 220;
+    const AUDIO_RATE_HZ: f64 = 48_255.920_410_156_25;
+    let produced = (ROWS / 2) * 2 * (SYNTHESIS_LENGTH - 1);
+    let nominal = produced as f64 / AUDIO_RATE_HZ;
+    let mut stage = RealIstft::new(device, 0, AUDIO_BINS, 0, AUDIO_GUARD, OUTPUT_CHUNK as usize)
+        .expect("RealIstft::new");
     let input = buffer(device, ROWS * INPUT_WIDTH * 8);
     upload(
         queue,
         &input,
         &complex_data((ROWS * INPUT_WIDTH) as usize, 6),
     );
-    let half = 256;
-    let max_chunks = (ROWS / 2) * (2 * half) / OUTPUT_CHUNK + 2;
+    let max_chunks = (ROWS / 2) * 2 * (SYNTHESIS_LENGTH - 1) / OUTPUT_CHUNK + 2;
     let output = buffer(device, max_chunks * OUTPUT_CHUNK * 4);
     let scratch_size = stage.scratch_size(ROWS);
     let scratch = [buffer(device, scratch_size), buffer(device, scratch_size)];
-    let produced = (ROWS / 2) * 2 * half;
     let bytes = ROWS * INPUT_WIDTH * 8 + produced * 4;
     measure(
         device,
         queue,
-        "RealIstft rows=512 bins=257 chunk=512",
+        "RealIstft FM audio rows=6 chunk=220",
+        "FM audio band from 224.61 kSPS baseband: 6 spectral rows (3 chunks), \
+         13-bin lattice selecting 101 bins + 10 guard bins, output chunk 220 \
+         -> 48.26 kSPS",
+        nominal,
         produced,
         "samples",
         bytes,
@@ -513,8 +588,9 @@ fn bench_real_istft(device: &wgpu::Device, queue: &wgpu::Queue) {
 // --- Resamplers -----------------------------------------------------------
 
 fn bench_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
-    let rate = 48_000.0 / 44_100.0;
+    const SAMPLES: u64 = 300_000;
+    let rate = 20_000_000.0 / 16_000_000.0;
+    let nominal = SAMPLES as f64 / RADIO_RATE_HZ;
     let mut stage = Resampler::new(device, rate).expect("Resampler::new");
     let input = buffer(device, SAMPLES * 8);
     upload(queue, &input, &complex_data(SAMPLES as usize, 7));
@@ -524,7 +600,10 @@ fn bench_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "Resampler 48k->44.1k",
+        "Resampler 20MSPS->16MSPS",
+        "20 MSPS HackRF complex IQ resampled to 16 MSPS (rate 1.25); \
+         300,000 complex samples",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 8 + output_size,
@@ -544,8 +623,12 @@ fn bench_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_real_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
-    let rate = 48_000.0 / 44_100.0;
+    // ADS-B channel: 20 MSPS -> 6560/8192 synthesis at 16.015625 MSPS,
+    // resampled to the 16 MSPS target (2 MHz * 8x upsampling).
+    const SAMPLES: u64 = 242_688;
+    const INPUT_RATE_HZ: f64 = 16_015_625.0;
+    let rate = INPUT_RATE_HZ / 16_000_000.0;
+    let nominal = SAMPLES as f64 / INPUT_RATE_HZ;
     let mut stage = RealResampler::new(device, rate).expect("RealResampler::new");
     let input = buffer(device, SAMPLES * 4);
     upload(queue, &input, &real_data(SAMPLES as usize, 8));
@@ -554,7 +637,10 @@ fn bench_real_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "RealResampler 48k->44.1k",
+        "RealResampler ADS-B 16.016->16MSPS",
+        "ADS-B channel at 16.015625 MSPS (20 MSPS * 6560/8192) resampled to \
+         16 MSPS (rate 1.00098); 242,688 real samples = 237 rows of 1024",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 4 + output_size,
@@ -574,23 +660,28 @@ fn bench_real_resampler(device: &wgpu::Device, queue: &wgpu::Queue) {
 
 // --- Row/spectrum reductions ---------------------------------------------
 
-const ROWS: u64 = 1024;
-const WIDTH: u64 = 1024;
-const TOTAL_SAMPLES: u64 = ROWS * WIDTH;
-
 fn bench_row_power(device: &wgpu::Device, queue: &wgpu::Queue) {
+    // FM channel output: 3 full ISTFT rows of 1024 complex baseband samples.
+    const ROWS: u64 = 3;
+    const WIDTH: u64 = 1024;
+    const BASEBAND_RATE_HZ: f64 = 224_609.375;
+    let total = ROWS * WIDTH;
+    let nominal = total as f64 / BASEBAND_RATE_HZ;
     let mut stage = RowPowerSum::new(device).expect("RowPowerSum::new");
-    let input = buffer(device, TOTAL_SAMPLES * 8);
-    upload(queue, &input, &complex_data(TOTAL_SAMPLES as usize, 9));
+    let input = buffer(device, total * 8);
+    upload(queue, &input, &complex_data(total as usize, 9));
     let output_size = stage.output_size(ROWS);
     let output = buffer(device, output_size);
     measure(
         device,
         queue,
-        "RowPowerSum 1024x1024",
-        TOTAL_SAMPLES,
+        "RowPowerSum FM 3x1024",
+        "FM demod channel power over 3 ISTFT rows of 1024 complex baseband \
+         samples at 224.61 kSPS (one 15 ms source batch)",
+        nominal,
+        total,
         "samples",
-        TOTAL_SAMPLES * 8 + output_size,
+        total * 8 + output_size,
         |encoder| {
             stage
                 .encode(
@@ -605,26 +696,35 @@ fn bench_row_power(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_spectrum_averager(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const GROUP: u64 = 4;
-    let rows = 4096;
-    let total = rows * WIDTH;
+    // Waterfall: 40 spectra rows (20 hops of 8192 samples) averaged 8:1 into
+    // 5 display rows.
+    const INPUT_ROWS: u64 = 40;
+    const GROUP: u64 = WATERFALL_AVERAGING as u64;
+    let width = WATERFALL_FFT as u64;
+    let rows = INPUT_ROWS;
+    let total = rows * width;
+    let nominal = (rows * (WATERFALL_FFT as u64 / 2)) as f64 / RADIO_RATE_HZ;
     let mut stage = SpectrumAverager::new(device, GROUP as usize).expect("SpectrumAverager::new");
     let input = buffer(device, total * 4);
     upload(queue, &input, &real_data(total as usize, 10));
-    let output = buffer(device, (rows / GROUP) * WIDTH * 4);
+    let output_bytes = (rows / GROUP) * width * 4;
+    let output = buffer(device, output_bytes);
     measure(
         device,
         queue,
-        "SpectrumAverager group=4 4096x1024",
+        "SpectrumAverager 16384x40 group=8",
+        "20 MSPS waterfall: 16,384-bin FFT hop, 8-frame averaging; 40 input \
+         spectra = 5 display rows (20 chunks of 16,384 samples)",
+        nominal,
         total,
-        "samples",
-        total * 4 + (rows / GROUP) * WIDTH * 4,
+        "cells",
+        total * 4 + output_bytes,
         |encoder| {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [rows, WIDTH, 1]).unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [rows / GROUP, WIDTH, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [rows, width, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [rows / GROUP, width, 1]).unwrap(),
                     encoder,
                 )
                 .unwrap();
@@ -633,23 +733,32 @@ fn bench_spectrum_averager(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_row_quantiles(device: &wgpu::Device, queue: &wgpu::Queue) {
+    // Waterfall display rows: 5 averaged rows of 16,384 power bins.
+    const ROWS: u64 = 5;
+    let width = WATERFALL_FFT as u64;
+    let total = ROWS * width;
+    let nominal =
+        (ROWS * WATERFALL_AVERAGING as u64 * (WATERFALL_FFT as u64 / 2)) as f64 / RADIO_RATE_HZ;
     let mut stage = RowQuantiles::new(device, 0.1, 0.999, -140.0, 0.0).expect("RowQuantiles::new");
-    let input = buffer(device, TOTAL_SAMPLES * 4);
-    upload(queue, &input, &real_data(TOTAL_SAMPLES as usize, 11));
+    let input = buffer(device, total * 4);
+    upload(queue, &input, &real_data(total as usize, 11));
     let output_size = stage.output_size(ROWS);
     let output = buffer(device, output_size);
     measure(
         device,
         queue,
-        "RowQuantiles 1024x1024",
-        TOTAL_SAMPLES,
-        "samples",
-        TOTAL_SAMPLES * 4 + output_size,
+        "RowQuantiles 16384x5",
+        "20 MSPS waterfall: 16,384-bin FFT, 8x averaging (40 frames = 5 \
+         display rows); 5 rows of 16,384 power bins",
+        nominal,
+        total,
+        "cells",
+        total * 4 + output_size,
         |encoder| {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [ROWS, WIDTH, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [ROWS, width, 1]).unwrap(),
                     TypedBufferSlice::new(output.slice(..), [ROWS, 2, 1]).unwrap(),
                     encoder,
                 )
@@ -659,9 +768,14 @@ fn bench_row_quantiles(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_spectrogram_levels(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const ROWS: u64 = 4096;
+    // Waterfall adaptive levels: 5 display rows per 15 ms batch, row period
+    // 8 * (16384/2) / 20e6 = 3.28 ms, 1 s smoothing time constant.
+    const ROWS: u64 = 5;
+    let row_period = WATERFALL_AVERAGING as f64 * (WATERFALL_FFT as f64 / 2.0) / RADIO_RATE_HZ;
+    let alpha = (row_period / (1.0 + row_period)) as f32;
+    let nominal = ROWS as f64 * row_period;
     let mut stage =
-        SpectrogramLevels::new(device, 0.25, -140.0, 0.0).expect("SpectrogramLevels::new");
+        SpectrogramLevels::new(device, alpha, -140.0, 0.0).expect("SpectrogramLevels::new");
     let raw = real_data(ROWS as usize * 2, 24);
     let mut data = Vec::with_capacity(ROWS as usize * 2);
     for pair in raw.as_chunks::<2>().0 {
@@ -675,7 +789,10 @@ fn bench_spectrogram_levels(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "SpectrogramLevels rows=4096",
+        "SpectrogramLevels rows=5",
+        "20 MSPS waterfall: 16,384-bin FFT, 8x averaging (3.28 ms/display row), \
+         1 s smoothing time constant (alpha ~0.00327); 5 quantile rows",
+        nominal,
         ROWS,
         "rows",
         ROWS * 8 + stage.output_size(),
@@ -693,23 +810,33 @@ fn bench_spectrogram_levels(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_iq_power_peak(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let mut stage = IqPowerPeak::<f32>::new(device, WIDTH as usize, 2).expect("IqPowerPeak::new");
-    let input = buffer(device, TOTAL_SAMPLES * 8);
-    upload(queue, &input, &complex_data(TOTAL_SAMPLES as usize, 12));
+    // Receive meter: 1024-sample windows, rank 2 (P99.9); 293 windows cover
+    // 300,032 samples of a 20 MSPS stream.
+    const SET_SIZE: u64 = 1024;
+    const ROWS: u64 = 293;
+    let total = ROWS * SET_SIZE;
+    let nominal = total as f64 / RADIO_RATE_HZ;
+    let mut stage =
+        IqPowerPeak::<f32>::new(device, SET_SIZE as usize, 2).expect("IqPowerPeak::new");
+    let input = buffer(device, total * 8);
+    upload(queue, &input, &complex_data(total as usize, 12));
     let output_size = stage.output_size(ROWS);
     let output = buffer(device, output_size);
     measure(
         device,
         queue,
-        "IqPowerPeak<f32> 1024x1024 rank=2",
-        TOTAL_SAMPLES,
+        "IqPowerPeak<f32> meter 293x1024",
+        "20 MSPS receive stream meter: 1024-sample windows, rank 2 (P99.9); \
+         293 windows = 300,032 complex samples",
+        nominal,
+        total,
         "samples",
-        TOTAL_SAMPLES * 8 + output_size,
+        total * 8 + output_size,
         |encoder| {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [ROWS, WIDTH, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [ROWS, SET_SIZE, 1]).unwrap(),
                     TypedBufferSlice::new(output.slice(..), [ROWS, 1, 1]).unwrap(),
                     encoder,
                 )
@@ -721,26 +848,35 @@ fn bench_iq_power_peak(device: &wgpu::Device, queue: &wgpu::Queue) {
 // --- Demodulators, gain, power, and conversion ---------------------------
 
 fn bench_fm_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
-    let mut stage =
-        FmDemodulator::new(device, 0.1, std::f32::consts::PI).expect("FmDemodulator::new");
-    let input = buffer(device, SAMPLES * 8);
-    upload(queue, &input, &complex_data(SAMPLES as usize, 13));
-    let output_size = stage.output_size(SAMPLES);
+    // FM broadcast channel: 3 rows of 1024 complex baseband samples at
+    // 224.61 kSPS, 75 kHz maximum deviation.
+    const ROWS: u64 = 3;
+    const WIDTH: u64 = 1024;
+    const BASEBAND_RATE_HZ: f64 = 224_609.375;
+    let samples = ROWS * WIDTH;
+    let nominal = samples as f64 / BASEBAND_RATE_HZ;
+    let omega_max = (std::f64::consts::TAU * 75_000.0 / BASEBAND_RATE_HZ) as f32;
+    let mut stage = FmDemodulator::new(device, 0.0, omega_max).expect("FmDemodulator::new");
+    let input = buffer(device, samples * 8);
+    upload(queue, &input, &complex_data(samples as usize, 13));
+    let output_size = stage.output_size(samples);
     let output = buffer(device, output_size);
     measure(
         device,
         queue,
-        "FmDemodulator n=1M",
-        SAMPLES,
+        "FmDemodulator FM 3x1024",
+        "200 kHz FM broadcast channel at 20 MSPS -> 224.61 kSPS baseband, \
+         75 kHz max deviation; 3 rows of 1024 complex samples",
+        nominal,
+        samples,
         "samples",
-        SAMPLES * 8 + output_size,
+        samples * 8 + output_size,
         |encoder| {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [SAMPLES, 1, 1]).unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [SAMPLES, 1, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [ROWS, WIDTH, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [ROWS, WIDTH, 1]).unwrap(),
                     encoder,
                 )
                 .unwrap();
@@ -749,25 +885,33 @@ fn bench_fm_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_am_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
+    // ADS-B channel: 237 ISTFT rows of 1024 complex samples at 16.016 MSPS.
+    const ROWS: u64 = 237;
+    const WIDTH: u64 = 1024;
+    const CHANNEL_RATE_HZ: f64 = 16_015_625.0;
+    let samples = ROWS * WIDTH;
+    let nominal = samples as f64 / CHANNEL_RATE_HZ;
     let mut stage = AmDemodulator::new(device).expect("AmDemodulator::new");
-    let input = buffer(device, SAMPLES * 8);
-    upload(queue, &input, &complex_data(SAMPLES as usize, 14));
-    let output_size = stage.output_size(SAMPLES);
+    let input = buffer(device, samples * 8);
+    upload(queue, &input, &complex_data(samples as usize, 14));
+    let output_size = stage.output_size(samples);
     let output = buffer(device, output_size);
     measure(
         device,
         queue,
-        "AmDemodulator n=1M",
-        SAMPLES,
+        "AmDemodulator ADS-B 237x1024",
+        "ADS-B channel magnitude at 16.016 MSPS (20 MSPS, 6560/8192 synthesis); \
+         237 rows of 1024 complex samples",
+        nominal,
+        samples,
         "samples",
-        SAMPLES * 8 + output_size,
+        samples * 8 + output_size,
         |encoder| {
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [SAMPLES, 1, 1]).unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [SAMPLES, 1, 1]).unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [ROWS, WIDTH, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [ROWS, WIDTH, 1]).unwrap(),
                     encoder,
                 )
                 .unwrap();
@@ -776,7 +920,12 @@ fn bench_am_demodulator(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_real_gain(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
+    // 48 kHz demodulated audio: 655 samples produced by the RealResampler
+    // from the 3-row FM audio batch; 10 ms gain-down, 100 ms gain-up,
+    // 500 ms DC time constants, 0.8 target amplitude.
+    const SAMPLES: u64 = 655;
+    const AUDIO_RATE_HZ: f64 = 48_000.0;
+    let nominal = SAMPLES as f64 / AUDIO_RATE_HZ;
     let mut stage = RealGain::new(device, 4800.0, 480.0, 24000.0, 0.8).expect("RealGain::new");
     let input = buffer(device, SAMPLES * 4);
     upload(queue, &input, &real_data(SAMPLES as usize, 15));
@@ -785,7 +934,10 @@ fn bench_real_gain(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "RealGain n=1M",
+        "RealGain 48kHz audio 655",
+        "48 kHz demodulated audio (655 samples from one 3-row FM batch); \
+         100 ms gain-up, 10 ms gain-down, 500 ms DC time constants, target 0.8",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 4 + output_size,
@@ -803,7 +955,8 @@ fn bench_real_gain(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_complex_power(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
+    const SAMPLES: u64 = 300_000;
+    let nominal = SAMPLES as f64 / RADIO_RATE_HZ;
     let mut stage = ComplexPower::new(device).expect("ComplexPower::new");
     let input = buffer(device, SAMPLES * 8);
     upload(queue, &input, &complex_data(SAMPLES as usize, 16));
@@ -812,7 +965,9 @@ fn bench_complex_power(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "ComplexPower n=1M",
+        "ComplexPower 20MSPS 300k",
+        "20 MSPS HackRF IQ stream; 300,000 complex samples",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 8 + output_size,
@@ -830,7 +985,8 @@ fn bench_complex_power(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_iq_convert(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
+    const SAMPLES: u64 = 300_000;
+    let nominal = SAMPLES as f64 / RADIO_RATE_HZ;
     let mut stage = IqConvert::<i16>::new(device, 32768.0).expect("IqConvert::new");
     let input = buffer(device, SAMPLES * 8);
     upload(queue, &input, &complex_data(SAMPLES as usize, 17));
@@ -839,7 +995,10 @@ fn bench_iq_convert(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "IqConvert<i16> n=1M",
+        "IqConvert<i16> 20MSPS 300k",
+        "20 MSPS clip IQ converted from f32 to complex i16 (full scale \
+         32768); 300,000 complex samples",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 8 + output_size,
@@ -858,8 +1017,10 @@ fn bench_iq_convert(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_dc_blocker(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
-    let mut stage = DcBlocker::<f32>::new(device, 1.2e5).expect("DcBlocker::new");
+    const SAMPLES: u64 = 300_000;
+    let time_constant = (RADIO_RATE_HZ * 0.05) as f32;
+    let nominal = SAMPLES as f64 / RADIO_RATE_HZ;
+    let mut stage = DcBlocker::<f32>::new(device, time_constant).expect("DcBlocker::new");
     let input = buffer(device, SAMPLES * 8);
     upload(queue, &input, &complex_data(SAMPLES as usize, 18));
     let output_size = stage.output_size(SAMPLES);
@@ -867,7 +1028,10 @@ fn bench_dc_blocker(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "DcBlocker<f32> n=1M",
+        "DcBlocker<f32> 20MSPS 300k",
+        "20 MSPS HackRF IQ with receive DC blocking (0.05 s time constant = \
+         1,000,000 samples); 300,000 complex samples",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 8 + output_size,
@@ -886,10 +1050,28 @@ fn bench_dc_blocker(device: &wgpu::Device, queue: &wgpu::Queue) {
 
 // --- Correlation, peak detection, slicing, copy, region edit -------------
 
+/// ADS-B preamble template (16 chips, each repeated by the 8x upsampling
+/// factor) normalized like the processor's preamble correlator template.
+fn adsb_preamble_signal() -> Vec<f32> {
+    const PREAMBLE: &str = "1010000101000000";
+    const UPSAMPLING: usize = 8;
+    let mut raw = Vec::with_capacity(PREAMBLE.len() * UPSAMPLING);
+    for chip in PREAMBLE.chars() {
+        let value = if chip == '1' { 1.0f32 } else { 0.0f32 };
+        raw.extend(std::iter::repeat_n(value, UPSAMPLING));
+    }
+    normalized_signal(&raw).expect("normalized_signal")
+}
+
 fn bench_cross_correlator(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
-    let test_signal = normalized_signal(&real_data(64, 19)).expect("normalized_signal");
-    let mut stage = CrossCorrelator::new(device, &test_signal).expect("CrossCorrelator::new");
+    // ADS-B resampled stream at 16 MSPS: 242,450 samples are produced from the
+    // 237-row batch by the 1.00098x real resampler.
+    const SAMPLES: u64 = 242_450;
+    const OUTPUT_RATE_HZ: f64 = 16_000_000.0;
+    let nominal = SAMPLES as f64 / OUTPUT_RATE_HZ;
+    let test_signal = adsb_preamble_signal();
+    let mut stage = CrossCorrelator::with_options(device, &test_signal, false, true, 0.0064)
+        .expect("CrossCorrelator::with_options");
     let input = buffer(device, SAMPLES * 4);
     upload(queue, &input, &real_data(SAMPLES as usize, 20));
     let output_len = stage.output_len(SAMPLES);
@@ -898,7 +1080,11 @@ fn bench_cross_correlator(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "CrossCorrelator len=64 n=1M",
+        "CrossCorrelator ADS-B preamble",
+        "ADS-B preamble correlation at 16 MSPS: 128-sample normalized template \
+         (16 chips x 8x), energy-normalized with minimum window energy 0.0064; \
+         242,450 samples",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 4 + output_size,
@@ -916,11 +1102,17 @@ fn bench_cross_correlator(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_peak_detector(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
-    const CAPACITY: u64 = 1024;
-    let mut stage = PeakDetector::new(device, 0.8, 16, 64).expect("PeakDetector::new");
+    // ADS-B peak detection on the correlator output at 16 MSPS: -8 dBFS
+    // threshold, 128-sample preamble window, 1920-sample packet holdoff,
+    // capacity 64 peaks per batch.
+    const SAMPLES: u64 = 242_450;
+    const CAPACITY: u64 = 64;
+    const OUTPUT_RATE_HZ: f64 = 16_000_000.0;
+    let threshold = 10f32.powf(-8.0 / 20.0);
+    let nominal = SAMPLES as f64 / OUTPUT_RATE_HZ;
+    let mut stage = PeakDetector::new(device, threshold, 128, 1920).expect("PeakDetector::new");
     let input = buffer(device, SAMPLES * 4);
-    upload(queue, &input, &pulsed_data(SAMPLES as usize, 21));
+    upload(queue, &input, &pulsed_data(SAMPLES as usize, 21, 4096));
     let output_size = stage.output_size(CAPACITY);
     let peaks = buffer(device, output_size);
     let count = buffer(device, 4);
@@ -930,7 +1122,11 @@ fn bench_peak_detector(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "PeakDetector window=16 holdoff=64 n=1M",
+        "PeakDetector ADS-B 242k",
+        "ADS-B correlator output at 16 MSPS: -8 dBFS threshold, 128-sample \
+         preamble window, 1920-sample packet holdoff, 64-peak capacity; \
+         242,450 samples",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 4 + output_size,
@@ -950,25 +1146,39 @@ fn bench_peak_detector(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_slicer(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const SAMPLES: u64 = 1_048_576;
-    const OFFSET_COUNT: u64 = 4096;
-    const CAPACITY: u64 = 4096;
-    let mut stage = Slicer::new(device, 0..1024, 0..64).expect("Slicer::new");
+    // ADS-B packet slicer at 16 MSPS: 1920-sample packets (127-sample
+    // preamble lead-in + packet), 32-packet output capacity, 64 peak offsets.
+    const SAMPLES: u64 = 242_450;
+    const OFFSET_COUNT: u64 = 64;
+    const VALID_OFFSETS: usize = 32;
+    const CAPACITY: u64 = 32;
+    const SLICE_START: i32 = -127;
+    const SLICE_END: i32 = 1793;
+    const OUTPUT_RATE_HZ: f64 = 16_000_000.0;
+    let nominal = SAMPLES as f64 / OUTPUT_RATE_HZ;
+    let offset_range = SLICE_START..(i32::MAX / 2);
+    let mut stage = Slicer::new(device, offset_range, SLICE_START..SLICE_END).expect("Slicer::new");
     let input = buffer(device, SAMPLES * 4);
     upload(queue, &input, &real_data(SAMPLES as usize, 22));
-    let offsets_data: Vec<i32> = (0..OFFSET_COUNT)
-        .map(|index| ((index * 97) % 1024) as i32)
-        .collect();
+    let slice_len = stage.slice_len();
+    let stride = ((SAMPLES - (slice_len + 128)) / VALID_OFFSETS as u64).max(1);
+    let mut offsets_data = vec![i32::MIN; OFFSET_COUNT as usize];
+    for (index, offset) in offsets_data.iter_mut().take(VALID_OFFSETS).enumerate() {
+        *offset = (index as u64 * stride) as i32;
+    }
     let offsets = buffer(device, OFFSET_COUNT * 4);
     upload(queue, &offsets, &offsets_data);
-    let slice_len = stage.slice_len();
     let output_size = stage.output_size(CAPACITY);
     let output = buffer(device, output_size);
     let count = buffer(device, 4);
     measure(
         device,
         queue,
-        "Slicer offsets=4096 slice=64 n=1M",
+        "Slicer ADS-B 242k",
+        "ADS-B packet slicing at 16 MSPS: 242,450-sample stream, 64 peak \
+         offsets (32 valid), 32-packet capacity, 1920-sample slices (-127 \
+         lead-in .. 1793)",
+        nominal,
         SAMPLES,
         "samples",
         SAMPLES * 4 + output_size,
@@ -988,7 +1198,9 @@ fn bench_slicer(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_byte_copy(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const BYTES: u64 = 16 * 1024 * 1024;
+    // HackRF native CS8: 2 bytes per complex sample, 300,000 samples in 15 ms.
+    const BYTES: u64 = 600_000;
+    let nominal = (BYTES / 2) as f64 / RADIO_RATE_HZ;
     let mut stage = ByteCopy::new(device).expect("ByteCopy::new");
     let input = buffer(device, BYTES);
     let source: Vec<u8> = (0..BYTES).map(|index| index as u8).collect();
@@ -997,7 +1209,10 @@ fn bench_byte_copy(device: &wgpu::Device, queue: &wgpu::Queue) {
     measure(
         device,
         queue,
-        "ByteCopy 16 MiB",
+        "ByteCopy 600kB CS8",
+        "20 MSPS HackRF CS8 clip copy (2 bytes per complex sample): 600,000 \
+         bytes = 300,000 samples",
+        nominal,
         BYTES,
         "bytes",
         BYTES * 2,
@@ -1015,43 +1230,48 @@ fn bench_byte_copy(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 fn bench_spectrum_edit(device: &wgpu::Device, queue: &wgpu::Queue) {
-    const FFT_SIZE: usize = 1024;
-    const EDIT_ROWS: u64 = 1024;
+    // Waterfall clip conversion: 20 chunks of 16,384 samples -> 40 spectral
+    // rows; noise-edit the center half of the spectrum over 24 rows.
+    const CHUNKS: u64 = 20;
+    const ROWS: u64 = 2 * CHUNKS;
+    let fft_size = WATERFALL_FFT;
+    let nominal = (CHUNKS * fft_size as u64) as f64 / RADIO_RATE_HZ;
     let mut stage = SpectrumRegionEdit::new(
         device,
         SpectrumEditConfig {
-            fft_size: FFT_SIZE,
-            row_start: 128,
-            row_end: 768,
-            first_bin: 128,
-            last_bin: 896,
+            fft_size,
+            row_start: 8,
+            row_end: 32,
+            first_bin: 4096,
+            last_bin: 12_287,
             kind: SpectrumEditKind::Noise,
             noise_amplitude: 0.01,
             seed: 1,
         },
     )
     .expect("SpectrumRegionEdit::new");
-    let samples = EDIT_ROWS * FFT_SIZE as u64;
-    let input = buffer(device, samples * 8);
-    upload(queue, &input, &complex_data(samples as usize, 23));
-    let output = buffer(device, samples * 8);
+    let cells = ROWS * fft_size as u64;
+    let input = buffer(device, cells * 8);
+    upload(queue, &input, &complex_data(cells as usize, 23));
+    let output = buffer(device, cells * 8);
     measure(
         device,
         queue,
-        "SpectrumRegionEdit 1024x1024 noise",
-        samples,
+        "SpectrumRegionEdit 16384fft 40rows",
+        "20 MSPS clip spectra at 16,384-bin FFT: 40 rows from 20 chunks; \
+         noise-edit (amplitude 0.01) rows 8..32 and center bins 4096..=12287",
+        nominal,
+        cells,
         "cells",
-        samples * 8 * 2,
+        cells * 8 * 2,
         |encoder| {
             // Restart the row cursor so every call edits the same region.
             stage.reset_state(encoder);
             stage
                 .encode(
                     device,
-                    TypedBufferSlice::new(input.slice(..), [EDIT_ROWS, FFT_SIZE as u64, 1])
-                        .unwrap(),
-                    TypedBufferSlice::new(output.slice(..), [EDIT_ROWS, FFT_SIZE as u64, 1])
-                        .unwrap(),
+                    TypedBufferSlice::new(input.slice(..), [ROWS, fft_size as u64, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [ROWS, fft_size as u64, 1]).unwrap(),
                     encoder,
                 )
                 .unwrap();
