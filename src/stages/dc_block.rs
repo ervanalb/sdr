@@ -14,8 +14,9 @@
 //! `full_scale`, and `f32` samples pass through unchanged. The real and
 //! imaginary components of the DC estimate are therefore always tracked as a
 //! complex `f32` in normalized `[-1, 1)` units, independent of the storage
-//! format. The state is accumulated with compensated (Kahan) summation so
-//! small per-sample updates remain accurate even at high sample rates.
+//! format. The state is accumulated with compensated (Kahan) summation within
+//! each scan segment so small per-sample updates remain accurate even at high
+//! sample rates.
 //!
 //! Complex `f32` samples use the leaky integrator directly with no dithering
 //! or rounding. For integer formats, the blocked normalized sample is scaled
@@ -72,8 +73,18 @@
 //! [`DcBlocker::reset_state`] clears the offset and restarts the dither
 //! sequence.
 //!
-//! Because each sample depends on the previous state, the raveled sequence is
-//! processed in order by one invocation per call.
+//! The stage computes the recurrence with a parallel segment scan rather than
+//! one serial invocation over the whole input. Each segment of samples has an
+//! affine transform from its starting DC estimate to its ending estimate:
+//! `dc_end = exp(-len / tau) * dc_start + local_dc`. One dispatch computes
+//! those transforms in parallel, a compact prefix pass composes them with the
+//! persistent stream state to obtain each segment's starting DC estimate, and
+//! a final dispatch applies the recurrence and produces outputs in parallel.
+//! Segment lengths are even and derived from the call's sample count, and
+//! Kahan compensation restarts at each segment boundary; the persistent DC
+//! estimate and deterministic dither counter carry across calls. Integer `i8`
+//! samples are packed in pairs inside each segment so segment boundaries never
+//! split a storage word.
 //!
 //! # Buffer contract
 //!
@@ -102,6 +113,11 @@ use crate::slice::{TypedBufferSlice, TypedElement};
 
 use super::shared;
 
+/// Largest number of scan segments per `encode` call.
+const MAX_SEGMENTS: u64 = 4096;
+/// Workgroup size for the segment transform and apply dispatches.
+const SCAN_WORKGROUP_SIZE: u32 = 64;
+
 /// A complex receive DC blocking stage.
 ///
 /// `T` is the complex sample scalar type: `f32`, `i8`, or `i16`. Use
@@ -119,9 +135,13 @@ pub struct DcBlocker<T> {
     state: [wgpu::Buffer; 2],
     /// Index of the buffer holding the current state.
     active: usize,
+    /// Per-segment transforms and starting DC estimates for the active call.
+    scratch: Option<wgpu::Buffer>,
 
     bind_group_layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    transform_pipeline: wgpu::ComputePipeline,
+    prefix_pipeline: wgpu::ComputePipeline,
+    apply_pipeline: wgpu::ComputePipeline,
 
     bind: shared::BindLimits,
     _format: PhantomData<T>,
@@ -143,12 +163,45 @@ impl DcKind {
         }
     }
 
-    fn shader(self, alpha: f32) -> String {
-        match self {
-            DcKind::I8 => i8_shader(alpha),
-            DcKind::I16 { full_scale_bits } => i16_shader(alpha, f32::from_bits(full_scale_bits)),
-            DcKind::F32 => f32_shader(alpha),
-        }
+    fn shader(self, alpha: f32, inv_time_constant: f32) -> String {
+        let (input_type, output_type, format_constants, format_functions) = match self {
+            DcKind::F32 => (
+                "array<vec2<f32>>",
+                "array<vec2<f32>>",
+                String::new(),
+                f32_format_functions(),
+            ),
+            DcKind::I16 { full_scale_bits } => {
+                let full_scale = f32::from_bits(full_scale_bits);
+                (
+                    "array<u32>",
+                    "array<u32>",
+                    format!(
+                        "const FULL_SCALE: f32 = {full_scale:.9e};\n\
+                         const INV_FULL_SCALE: f32 = {inv_full_scale:.9e};",
+                        inv_full_scale = 1.0 / f64::from(full_scale),
+                    ),
+                    i16_format_functions(),
+                )
+            }
+            DcKind::I8 => (
+                "array<u32>",
+                "array<u32>",
+                "const FULL_SCALE: f32 = 128.0;\nconst INV_FULL_SCALE: f32 = 1.0 / 128.0;"
+                    .to_string(),
+                i8_format_functions(),
+            ),
+        };
+        shader_template()
+            .replace("@INPUT_TYPE@", input_type)
+            .replace("@OUTPUT_TYPE@", output_type)
+            .replace("@ALPHA@", &format!("{alpha:?}"))
+            .replace("@INV_TIME_CONSTANT@", &format!("{inv_time_constant:.9e}"))
+            .replace("@FORMAT_CONSTANTS@", &format_constants)
+            .replace(
+                "@FORMAT_FUNCTIONS@",
+                &format!("{INTEGER_COMMON_WGSL}{format_functions}"),
+            )
     }
 }
 
@@ -177,12 +230,7 @@ impl<T> DcBlocker<T> {
 
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let write = wgpu::BufferBindingType::Storage { read_only: false };
-        let mut bindings = vec![read, write, read, write];
-        if kind == DcKind::I8 {
-            // Per-call sample count lets the i8 shader handle an odd final
-            // sample while keeping both bindings whole 32-bit words.
-            bindings.push(read);
-        }
+        let bindings = [read, write, read, write, write, read];
         let bind_group_layout =
             shared::create_bind_group_layout(device, "dc blocker bind group layout", &bindings);
         let pipeline_layout = shared::create_pipeline_layout(
@@ -190,19 +238,37 @@ impl<T> DcBlocker<T> {
             "dc blocker pipeline layout",
             &bind_group_layout,
         );
-        let pipeline = shared::create_pipeline(
-            device,
-            &pipeline_layout,
-            &kind.shader(time_constant_alpha(time_constant_samples)),
-            "dc blocker",
+        let source = kind.shader(
+            time_constant_alpha(time_constant_samples),
+            1.0 / time_constant_samples,
         );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dc blocker"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let make_pipeline = |entry_point: &'static str, label: &'static str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let transform_pipeline = make_pipeline("transform_main", "dc blocker transform");
+        let prefix_pipeline = make_pipeline("prefix_main", "dc blocker prefix");
+        let apply_pipeline = make_pipeline("apply_main", "dc blocker apply");
 
         Ok(Self {
             kind,
             state,
             active: 0,
+            scratch: None,
             bind_group_layout,
-            pipeline,
+            transform_pipeline,
+            prefix_pipeline,
+            apply_pipeline,
             bind: limits.bind,
             _format: PhantomData,
         })
@@ -249,7 +315,7 @@ impl<T> DcBlocker<T> {
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
     /// `device` must be the device this stage was constructed with; it is
-    /// used only to create the per-call bind group.
+    /// used only to create the per-call bind group and scratch buffers.
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -321,42 +387,87 @@ impl<T> DcBlocker<T> {
         self.bind.check("input", &input, bind_bytes)?;
         self.bind.check("output", &output, bind_bytes)?;
 
-        let params = (self.kind == DcKind::I8).then(|| {
-            shared::storage_buffer(
-                device,
-                "dc blocker params",
-                &(elements as u32).to_le_bytes(),
-                wgpu::BufferUsages::STORAGE,
-            )
-        });
+        let (segment_samples, segment_count) = scan_geometry(elements);
+        let scratch_bytes =
+            u64::from(segment_count)
+                .checked_mul(16)
+                .ok_or(Error::AddressOverflow {
+                    what: "scan scratch size",
+                })?;
+        if self
+            .scratch
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < scratch_bytes)
+        {
+            self.scratch = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dc blocker scan scratch"),
+                size: scratch_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
+        }
+        let scratch = self
+            .scratch
+            .as_ref()
+            .expect("scan scratch allocated above")
+            .clone();
+
+        let mut param_bytes = Vec::with_capacity(16);
+        for value in [elements as u32, segment_samples, segment_count, 0u32] {
+            param_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let params = shared::storage_buffer(
+            device,
+            "dc blocker params",
+            &param_bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
+
         let input_binding = shared::bind_slice(&input, bind_bytes);
         let output_binding = shared::bind_slice(&output, bind_bytes);
         let active = self.active;
         let next = 1 - active;
-        let mut resources = vec![
-            wgpu::BindingResource::Buffer(input_binding),
-            wgpu::BindingResource::Buffer(output_binding),
-            self.state[active].as_entire_binding(),
-            self.state[next].as_entire_binding(),
-        ];
-        if let Some(params) = &params {
-            resources.push(params.as_entire_binding());
-        }
         let bind_group = shared::create_bind_group(
             device,
             &self.bind_group_layout,
             "dc blocker bind group",
-            &resources,
+            &[
+                wgpu::BindingResource::Buffer(input_binding),
+                wgpu::BindingResource::Buffer(output_binding),
+                self.state[active].as_entire_binding(),
+                self.state[next].as_entire_binding(),
+                scratch.as_entire_binding(),
+                params.as_entire_binding(),
+            ],
         );
 
+        let workgroups = segment_count.div_ceil(SCAN_WORKGROUP_SIZE).max(1);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("dc blocker"),
+                label: Some("dc blocker segment transforms"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.transform_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("dc blocker prefix scan"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.prefix_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("dc blocker apply"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.apply_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
         }
         self.active = next;
         Ok(())
@@ -415,48 +526,132 @@ fn time_constant_alpha(time_constant_samples: f32) -> f32 {
     (1.0 - (-1.0 / f64::from(time_constant_samples)).exp()) as f32
 }
 
-const LEAKY_UPDATE_WGSL: &str = r#"
+/// Segment geometry for a non-empty call with `samples` complex samples.
+///
+/// Segment lengths are even so `i8` storage words stay inside one segment;
+/// very small inputs still use at least one segment of two samples.
+fn scan_geometry(samples: u64) -> (u32, u32) {
+    debug_assert!(samples > 0);
+    let mut segment_samples = samples.div_ceil(MAX_SEGMENTS).max(1);
+    if !segment_samples.is_multiple_of(2) {
+        segment_samples += 1;
+    }
+    let segment_count = samples.div_ceil(segment_samples);
+    (segment_samples as u32, segment_count as u32)
+}
+
+fn shader_template() -> &'static str {
+    r#"
+@group(0) @binding(0) var<storage, read> input: @INPUT_TYPE@;
+@group(0) @binding(1) var<storage, read_write> output: @OUTPUT_TYPE@;
+@group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> state_out: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> segments: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> params: array<u32>;
+
+const ALPHA: f32 = @ALPHA@;
+const INV_TIME_CONSTANT: f32 = @INV_TIME_CONSTANT@;
+@FORMAT_CONSTANTS@
+
 fn leaky_update(dc: f32, comp: f32, sample: f32) -> vec2<f32> {
     let delta = ALPHA * (sample - dc) - comp;
     let sum = dc + delta;
     let next_comp = (sum - dc) - delta;
     return vec2<f32>(sum, next_comp);
 }
-"#;
 
-fn f32_shader(alpha: f32) -> String {
-    format!(
-        r#"
-@group(0) @binding(0) var<storage, read> input: array<vec2<f32>>;
-@group(0) @binding(1) var<storage, read_write> output: array<vec2<f32>>;
-@group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> state_out: array<vec4<f32>>;
+fn advance(dc: vec2<f32>, comp: vec2<f32>, sample: vec2<f32>) -> vec4<f32> {
+    let re = leaky_update(dc.x, comp.x, sample.x);
+    let im = leaky_update(dc.y, comp.y, sample.y);
+    return vec4<f32>(re.x, im.x, re.y, im.y);
+}
 
-const ALPHA: f32 = {alpha:?};
+fn segment_bounds(seg: u32) -> vec2<u32> {
+    let sample_count = params[0];
+    let segment_samples = params[1];
+    let start = seg * segment_samples;
+    return vec2<u32>(start, min(start + segment_samples, sample_count));
+}
 
-{leaky_update}
+@FORMAT_FUNCTIONS@
+
+@compute @workgroup_size(64, 1, 1)
+fn transform_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let segment_count = params[2];
+    if (id.x >= segment_count) {
+        return;
+    }
+    let bounds = segment_bounds(id.x);
+    let local_dc = transform_segment(bounds.x, bounds.y);
+    let length = f32(bounds.y - bounds.x);
+    segments[id.x] = vec4<f32>(
+        exp(-length * INV_TIME_CONSTANT),
+        local_dc.x,
+        local_dc.y,
+        0.0,
+    );
+}
 
 @compute @workgroup_size(1, 1, 1)
-fn main() {{
-    let total = arrayLength(&input);
-    let state = state_in[0];
-    var dc = state.xy;
-    var comp = state.zw;
-    for (var index = 0u; index < total; index = index + 1u) {{
+fn prefix_main() {
+    let sample_count = params[0];
+    let segment_count = params[2];
+    var dc = state_in[0].xy;
+    for (var seg = 0u; seg < segment_count; seg = seg + 1u) {
+        let transform = segments[seg];
+        segments[seg] = vec4<f32>(dc.x, dc.y, 0.0, 0.0);
+        dc = vec2<f32>(
+            transform.x * dc.x + transform.y,
+            transform.x * dc.y + transform.z,
+        );
+    }
+    state_out[0] = vec4<f32>(dc.x, dc.y, 0.0, 0.0);
+    let counter = bitcast<u32>(state_in[1].x);
+    state_out[1] = vec4<f32>(
+        bitcast<f32>(counter + sample_count),
+        0.0,
+        0.0,
+        0.0,
+    );
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn apply_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let segment_count = params[2];
+    if (id.x >= segment_count) {
+        return;
+    }
+    let bounds = segment_bounds(id.x);
+    apply_segment(id.x, bounds.x, bounds.y);
+}
+"#
+}
+
+fn f32_format_functions() -> &'static str {
+    r#"
+fn transform_segment(start: u32, end: u32) -> vec2<f32> {
+    var dc = vec2<f32>(0.0);
+    var comp = vec2<f32>(0.0);
+    for (var index = start; index < end; index = index + 1u) {
+        let next_state = advance(dc, comp, input[index]);
+        dc = next_state.xy;
+        comp = next_state.zw;
+    }
+    return dc;
+}
+
+fn apply_segment(seg: u32, start: u32, end: u32) {
+    var dc = segments[seg].xy;
+    var comp = vec2<f32>(0.0);
+    for (var index = start; index < end; index = index + 1u) {
         let sample = input[index];
-        let re = leaky_update(dc.x, comp.x, sample.x);
-        let im = leaky_update(dc.y, comp.y, sample.y);
-        dc = vec2<f32>(re.x, im.x);
-        comp = vec2<f32>(re.y, im.y);
+        let next_state = advance(dc, comp, sample);
+        dc = next_state.xy;
+        comp = next_state.zw;
         output[index] = sample - dc;
-    }}
-    state_out[0] = vec4<f32>(dc, comp);
-    state_out[1] = state_in[1];
-}}
-"#,
-        alpha = alpha,
-        leaky_update = LEAKY_UPDATE_WGSL,
-    )
+    }
+}
+"#
 }
 
 const INTEGER_COMMON_WGSL: &str = r#"
@@ -486,40 +681,35 @@ fn round_half_away(x: f32) -> f32 {
 }
 "#;
 
-fn i16_shader(alpha: f32, full_scale: f32) -> String {
-    format!(
-        r#"
-@group(0) @binding(0) var<storage, read> input: array<u32>;
-@group(0) @binding(1) var<storage, read_write> output: array<u32>;
-@group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> state_out: array<vec4<f32>>;
+fn i16_format_functions() -> &'static str {
+    r#"
+fn decode_i16(word: u32) -> vec2<f32> {
+    let re = f32(bitcast<i32>(word << 16u) >> 16u);
+    let im = f32(bitcast<i32>(word) >> 16u);
+    return vec2<f32>(re, im) * INV_FULL_SCALE;
+}
 
-const ALPHA: f32 = {alpha:?};
-const FULL_SCALE: f32 = {full_scale:.9e};
-const INV_FULL_SCALE: f32 = {inv_full_scale:.9e};
+fn transform_segment(start: u32, end: u32) -> vec2<f32> {
+    var dc = vec2<f32>(0.0);
+    var comp = vec2<f32>(0.0);
+    for (var index = start; index < end; index = index + 1u) {
+        let next_state = advance(dc, comp, decode_i16(input[index]));
+        dc = next_state.xy;
+        comp = next_state.zw;
+    }
+    return dc;
+}
 
-{leaky_update}
-{common}
-
-@compute @workgroup_size(1, 1, 1)
-fn main() {{
-    let total = arrayLength(&input);
-    let state = state_in[0];
-    var dc = state.xy;
-    var comp = state.zw;
-    var counter = bitcast<u32>(state_in[1].x);
-    for (var index = 0u; index < total; index = index + 1u) {{
-        let word = input[index];
-        let sample = vec2<f32>(
-            f32(bitcast<i32>(word << 16u) >> 16u),
-            f32(bitcast<i32>(word) >> 16u),
-        ) * INV_FULL_SCALE;
-        let re = leaky_update(dc.x, comp.x, sample.x);
-        let im = leaky_update(dc.y, comp.y, sample.y);
-        dc = vec2<f32>(re.x, im.x);
-        comp = vec2<f32>(re.y, im.y);
-        let key = counter;
-        counter = counter + 1u;
+fn apply_segment(seg: u32, start: u32, end: u32) {
+    let counter_start = bitcast<u32>(state_in[1].x);
+    var dc = segments[seg].xy;
+    var comp = vec2<f32>(0.0);
+    for (var index = start; index < end; index = index + 1u) {
+        let sample = decode_i16(input[index]);
+        let next_state = advance(dc, comp, sample);
+        dc = next_state.xy;
+        comp = next_state.zw;
+        let key = counter_start + index;
         let noisy = (sample - dc) * FULL_SCALE + vec2<f32>(
             unit_dither(key ^ DITHER_RE_SEED),
             unit_dither(key ^ DITHER_IM_SEED),
@@ -528,77 +718,71 @@ fn main() {{
         let im_out = i32(round_half_away(clamp(noisy.y, -32768.0, 32767.0)));
         output[index] = (bitcast<u32>(re_out) & 0xffffu)
             | ((bitcast<u32>(im_out) & 0xffffu) << 16u);
-    }}
-    state_out[0] = vec4<f32>(dc, comp);
-    state_out[1] = vec4<f32>(bitcast<f32>(counter), 0.0, 0.0, 0.0);
-}}
-"#,
-        alpha = alpha,
-        full_scale = full_scale,
-        inv_full_scale = 1.0 / f64::from(full_scale),
-        leaky_update = LEAKY_UPDATE_WGSL,
-        common = INTEGER_COMMON_WGSL,
-    )
+    }
+}
+"#
 }
 
-fn i8_shader(alpha: f32) -> String {
-    format!(
-        r#"
-@group(0) @binding(0) var<storage, read> input: array<u32>;
-@group(0) @binding(1) var<storage, read_write> output: array<u32>;
-@group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> state_out: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> params: array<u32>;
+fn i8_format_functions() -> &'static str {
+    r#"
+fn decode_i8_pair(bits: u32) -> vec2<f32> {
+    let re = f32(bitcast<i32>((bits & 0xffu) << 24u) >> 24u);
+    let im = f32(bitcast<i32>(((bits >> 8u) & 0xffu) << 24u) >> 24u);
+    return vec2<f32>(re, im) * INV_FULL_SCALE;
+}
 
-const ALPHA: f32 = {alpha:?};
-const FULL_SCALE: f32 = 128.0;
-const INV_FULL_SCALE: f32 = 1.0 / 128.0;
-
-{leaky_update}
-{common}
-
-fn read_i8(word: u32) -> f32 {{
-    return f32(bitcast<i32>((word & 0xffu) << 24u) >> 24u);
-}}
-
-fn encode_i8(x: f32) -> u32 {{
+fn encode_i8(x: f32) -> u32 {
     let rounded = i32(round_half_away(clamp(x, -128.0, 127.0)));
     return bitcast<u32>(rounded) & 0xffu;
-}}
+}
 
-@compute @workgroup_size(1, 1, 1)
-fn main() {{
-    let sample_count = params[0];
-    let total_words = (sample_count + 1u) / 2u;
-    let state = state_in[0];
-    var dc = state.xy;
-    var comp = state.zw;
-    var counter = bitcast<u32>(state_in[1].x);
-    for (var word_index = 0u; word_index < total_words; word_index = word_index + 1u) {{
+fn transform_segment(start: u32, end: u32) -> vec2<f32> {
+    var dc = vec2<f32>(0.0);
+    var comp = vec2<f32>(0.0);
+    let first_word = start >> 1u;
+    let last_word = (end + 1u) >> 1u;
+    for (var word_index = first_word; word_index < last_word; word_index = word_index + 1u) {
         let word = input[word_index];
+        let sample_index = word_index * 2u;
+        let next0 = advance(dc, comp, decode_i8_pair(word));
+        dc = next0.xy;
+        comp = next0.zw;
+        if (sample_index + 1u < end) {
+            let next1 = advance(dc, comp, decode_i8_pair(word >> 16u));
+            dc = next1.xy;
+            comp = next1.zw;
+        }
+    }
+    return dc;
+}
 
-        let sample0 = vec2<f32>(read_i8(word), read_i8(word >> 8u)) * INV_FULL_SCALE;
-        let re0 = leaky_update(dc.x, comp.x, sample0.x);
-        let im0 = leaky_update(dc.y, comp.y, sample0.y);
-        dc = vec2<f32>(re0.x, im0.x);
-        comp = vec2<f32>(re0.y, im0.y);
-        let key0 = counter;
-        counter = counter + 1u;
+fn apply_segment(seg: u32, start: u32, end: u32) {
+    let counter_start = bitcast<u32>(state_in[1].x);
+    var dc = segments[seg].xy;
+    var comp = vec2<f32>(0.0);
+    let first_word = start >> 1u;
+    let last_word = (end + 1u) >> 1u;
+    for (var word_index = first_word; word_index < last_word; word_index = word_index + 1u) {
+        let word = input[word_index];
+        let sample_index = word_index * 2u;
+
+        let sample0 = decode_i8_pair(word);
+        let next0 = advance(dc, comp, sample0);
+        dc = next0.xy;
+        comp = next0.zw;
+        let key0 = counter_start + sample_index;
         let noisy0 = (sample0 - dc) * FULL_SCALE + vec2<f32>(
             unit_dither(key0 ^ DITHER_RE_SEED),
             unit_dither(key0 ^ DITHER_IM_SEED),
         );
         let low_word = encode_i8(noisy0.x) | (encode_i8(noisy0.y) << 8u);
 
-        if (word_index * 2u + 1u < sample_count) {{
-            let sample1 = vec2<f32>(read_i8(word >> 16u), read_i8(word >> 24u))
-                * INV_FULL_SCALE;
-            let re1 = leaky_update(dc.x, comp.x, sample1.x);
-            let im1 = leaky_update(dc.y, comp.y, sample1.y);
-            dc = vec2<f32>(re1.x, im1.x);
-            comp = vec2<f32>(re1.y, im1.y);
-            let key1 = counter;
-            counter = counter + 1u;
+        if (sample_index + 1u < end) {
+            let sample1 = decode_i8_pair(word >> 16u);
+            let next1 = advance(dc, comp, sample1);
+            dc = next1.xy;
+            comp = next1.zw;
+            let key1 = counter_start + sample_index + 1u;
             let noisy1 = (sample1 - dc) * FULL_SCALE + vec2<f32>(
                 unit_dither(key1 ^ DITHER_RE_SEED),
                 unit_dither(key1 ^ DITHER_IM_SEED),
@@ -606,18 +790,12 @@ fn main() {{
             output[word_index] = low_word
                 | (encode_i8(noisy1.x) << 16u)
                 | (encode_i8(noisy1.y) << 24u);
-        }} else {{
+        } else {
             output[word_index] = low_word;
-        }}
-    }}
-    state_out[0] = vec4<f32>(dc, comp);
-    state_out[1] = vec4<f32>(bitcast<f32>(counter), 0.0, 0.0, 0.0);
-}}
-"#,
-        alpha = alpha,
-        leaky_update = LEAKY_UPDATE_WGSL,
-        common = INTEGER_COMMON_WGSL,
-    )
+        }
+    }
+}
+"#
 }
 
 #[cfg(test)]
@@ -637,7 +815,9 @@ mod tests {
             DcKind::F32,
         ] {
             for tau in [1.0f32, 1000.0, 1.2e6, 1e7] {
-                crate::stages::shared::validate_wgsl(&kind.shader(time_constant_alpha(tau)));
+                crate::stages::shared::validate_wgsl(
+                    &kind.shader(time_constant_alpha(tau), 1.0 / tau),
+                );
             }
         }
     }
@@ -647,5 +827,21 @@ mod tests {
         assert_eq!(time_constant_alpha(1.0), (1.0 - (-1.0f64).exp()) as f32);
         let small = time_constant_alpha(1e7);
         assert!(small > 0.0 && small < 1e-6);
+    }
+
+    #[test]
+    fn scan_geometry_covers_samples_with_even_segments() {
+        assert_eq!(scan_geometry(1), (2, 1));
+        assert_eq!(scan_geometry(3), (2, 2));
+        assert_eq!(scan_geometry(200), (2, 100));
+        assert_eq!(scan_geometry(512), (2, 256));
+        assert_eq!(scan_geometry(262_144), (64, 4096));
+        for samples in [1u64, 3, 199, 200, 511, 512, 262_144, 4_194_304] {
+            let (segment_samples, segment_count) = scan_geometry(samples);
+            assert_eq!(segment_samples % 2, 0);
+            assert!(u64::from(segment_count) <= MAX_SEGMENTS);
+            assert!(u64::from(segment_count - 1) * u64::from(segment_samples) < samples);
+            assert!(u64::from(segment_count) * u64::from(segment_samples) >= samples);
+        }
     }
 }
