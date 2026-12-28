@@ -150,6 +150,9 @@ struct SdrApp {
     channels: ChannelPlanCatalog,
     loop_confirmation_pending: Option<PendingLoopAction>,
     preferences_window_open: bool,
+    /// Whether the left (hardware) and right (processor) side panels are open.
+    left_sidebar_open: bool,
+    right_sidebar_open: bool,
     /// Open per-clip spectrogram settings windows keyed by clip id. This is
     /// GUI-only state; it is never part of the document.
     clip_settings_windows: BTreeMap<ClipId, ClipSettingsWindowState>,
@@ -302,6 +305,8 @@ impl SdrApp {
             bands_info,
             channels: ChannelPlanCatalog::system(),
             preferences_window_open: false,
+            left_sidebar_open: true,
+            right_sidebar_open: true,
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
             clip_edit_dialogs: BTreeMap::new(),
@@ -2324,12 +2329,54 @@ impl eframe::App for SdrApp {
                 .collect();
 
         let mut hardware_edits = Vec::new();
-        egui::Panel::left("left_sidebar")
+        let device_names = sdr::hardware::minimal_device_names(&self.core.hardware_params.devices);
+        let mut left_sidebar_open = self.left_sidebar_open;
+        let mut left_sidebar_toggled = false;
+        let sidebar_fill = egui::Color32::from_gray(40);
+        let left_collapsed = egui::Panel::left("left_sidebar_collapsed")
+            .exact_size(26.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::side_top_panel(root_ui.style())
+                    .fill(sidebar_fill)
+                    .inner_margin(egui::Margin::symmetric(4, 6)),
+            );
+        let left_expanded = egui::Panel::left("left_sidebar")
             .default_size(300.0)
-            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
-            .show(root_ui, |ui| {
+            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill));
+        egui::Panel::show_switched(
+            root_ui,
+            &mut left_sidebar_open,
+            left_collapsed,
+            left_expanded,
+            |ui, expanded| {
+                if !expanded {
+                    if ui
+                        .add_sized(
+                            egui::vec2(ui.available_width(), 24.0),
+                            egui::Button::new(">"),
+                        )
+                        .on_hover_text("Expand hardware panel")
+                        .clicked()
+                    {
+                        left_sidebar_toggled = true;
+                    }
+                    return;
+                }
                 ui.add_space(8.0);
-                ui.heading("Hardware Control");
+                ui.horizontal(|ui| {
+                    ui.heading("Hardware Control");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("<")
+                            .on_hover_text("Collapse hardware panel")
+                            .clicked()
+                        {
+                            left_sidebar_toggled = true;
+                        }
+                    });
+                });
                 ui.separator();
 
                 if ui.button("Enumerate Devices").clicked() {
@@ -2354,7 +2401,11 @@ impl eframe::App for SdrApp {
                             .fill(ui.visuals().window_fill)
                             .show(ui, |ui| {
                                 ui.push_id(device_id, |ui| {
-                                    ui.label(format!("Device: {}", device_id));
+                                    let display_name = device_names
+                                        .get(device_id)
+                                        .map(String::as_str)
+                                        .unwrap_or(device_id);
+                                    ui.label(format!("Device: {display_name}"));
                                     let mut device_active = device_params.active;
                                     if ui.checkbox(&mut device_active, "Active").changed() {
                                         hardware_edits.push(HardwareEditIntent::SetActive {
@@ -2456,15 +2507,9 @@ impl eframe::App for SdrApp {
                                                             device_id,
                                                             stream_index,
                                                         ))
-                                                        .selected_text(format!(
-                                                            "{}{}",
+                                                        .selected_text(
                                                             selected_format.as_str(),
-                                                            if Some(selected_format) == native_format {
-                                                                " (native)"
-                                                            } else {
-                                                                ""
-                                                            }
-                                                        ))
+                                                        )
                                                         .show_ui(ui, |ui| {
                                                             for format in &format_choices {
                                                                 let label = if Some(*format)
@@ -2520,13 +2565,6 @@ impl eframe::App for SdrApp {
                                                              512 for 10-bit).",
                                                         );
                                                     }
-                                                    if let Some(native) = native_format {
-                                                        ui.small(format!(
-                                                            "Native format: {}",
-                                                            native.as_str()
-                                                        ));
-                                                    }
-
                                                     let dither_scale = stream_patch
                                                         .full_scale
                                                         .unwrap_or_else(|| {
@@ -2586,42 +2624,31 @@ impl eframe::App for SdrApp {
                                                     if let Some(frequency) = stream.frequency {
                                                         let mut frequency = frequency;
                                                         ui.horizontal(|ui| {
-                                                            let slider_changed = ui
-                                                                .add(
-                                                                    egui::Slider::new(
-                                                                        &mut frequency,
-                                                                        frequency_range.clone(),
-                                                                    )
-                                                                    .text("Frequency (Hz)"),
-                                                                )
-                                                                .changed();
-                                                            let drag_changed = ui
+                                                            ui.label("Frequency");
+                                                            if ui
                                                                 .add(sdr::ui::frequency_drag_value(
                                                                     &mut frequency,
                                                                     frequency_range,
                                                                     None,
                                                                 ))
-                                                                .changed();
-                                                            if slider_changed || drag_changed {
+                                                                .changed()
+                                                            {
                                                                 stream_patch.frequency =
                                                                     Some(frequency);
                                                             }
                                                         });
-                                                        ui.label(sdr::format::format_freq_fixed(
-                                                            frequency, 3,
-                                                        ));
                                                     }
 
                                                     if let Some(sample_rate) = stream.sample_rate {
                                                         let mut sample_rate = sample_rate;
                                                         ui.horizontal(|ui| {
+                                                            ui.label("Sample Rate");
                                                             let slider_changed = ui
                                                                 .add(
                                                                     egui::Slider::new(
                                                                         &mut sample_rate,
                                                                         sample_rate_range.clone(),
                                                                     )
-                                                                    .text("Sample Rate (Hz)")
                                                                     .logarithmic(true),
                                                                 )
                                                                 .changed();
@@ -2637,22 +2664,18 @@ impl eframe::App for SdrApp {
                                                                     Some(sample_rate);
                                                             }
                                                         });
-                                                        ui.label(format!(
-                                                            "{:.3} Msps",
-                                                            sample_rate / 1e6
-                                                        ));
                                                     }
 
                                                     if let Some(bandwidth) = stream.bandwidth {
                                                         let mut bandwidth = bandwidth;
                                                         ui.horizontal(|ui| {
+                                                            ui.label("Bandwidth");
                                                             let slider_changed = ui
                                                                 .add(
                                                                     egui::Slider::new(
                                                                         &mut bandwidth,
                                                                         bandwidth_range.clone(),
                                                                     )
-                                                                    .text("Bandwidth (Hz)")
                                                                     .logarithmic(true),
                                                                 )
                                                                 .changed();
@@ -2668,9 +2691,6 @@ impl eframe::App for SdrApp {
                                                                     Some(bandwidth);
                                                             }
                                                         });
-                                                        ui.label(sdr::format::format_freq_fixed(
-                                                            bandwidth, 3,
-                                                        ));
                                                     }
 
                                                     // Gain controls
@@ -2756,18 +2776,63 @@ impl eframe::App for SdrApp {
                         ui.label("No devices enumerated. Click 'Enumerate Devices' to scan.");
                     }
                 });
-            });
+            },
+        );
+        if left_sidebar_toggled {
+            left_sidebar_open = !left_sidebar_open;
+        }
+        self.left_sidebar_open = left_sidebar_open;
         apply_hardware_edits(&mut self.core, hardware_edits);
 
-        egui::Panel::right("right_sidebar")
+        let mut right_sidebar_open = self.right_sidebar_open;
+        let mut right_sidebar_toggled = false;
+        let right_collapsed = egui::Panel::right("right_sidebar_collapsed")
+            .exact_size(26.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::side_top_panel(root_ui.style())
+                    .fill(sidebar_fill)
+                    .inner_margin(egui::Margin::symmetric(4, 6)),
+            );
+        let right_expanded = egui::Panel::right("right_sidebar")
             .default_size(450.0)
-            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(egui::Color32::from_gray(40)))
-            .show(root_ui, |ui| {
+            .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill));
+        egui::Panel::show_switched(
+            root_ui,
+            &mut right_sidebar_open,
+            right_collapsed,
+            right_expanded,
+            |ui, expanded| {
+                if !expanded {
+                    if ui
+                        .add_sized(
+                            egui::vec2(ui.available_width(), 24.0),
+                            egui::Button::new("<"),
+                        )
+                        .on_hover_text("Expand processor panel")
+                        .clicked()
+                    {
+                        right_sidebar_toggled = true;
+                    }
+                    return;
+                }
                 let Self {
                     core,
                     processor_graphics,
                     ..
                 } = self;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(">")
+                            .on_hover_text("Collapse processor panel")
+                            .clicked()
+                        {
+                            right_sidebar_toggled = true;
+                        }
+                    });
+                });
                 let document_id = core.document_id;
                 let continuous_start_time = core.loop_enabled.then_some(core.playhead);
                 let edits = processor_graphics.ui(
@@ -2778,7 +2843,12 @@ impl eframe::App for SdrApp {
                     continuous_start_time,
                 );
                 apply_document_edits(core, edits);
-            });
+            },
+        );
+        if right_sidebar_toggled {
+            right_sidebar_open = !right_sidebar_open;
+        }
+        self.right_sidebar_open = right_sidebar_open;
 
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
             self.document_memory_status_ui(ui);
@@ -3459,6 +3529,8 @@ mod tests {
             channels: ChannelPlanCatalog::system(),
             loop_confirmation_pending: None,
             preferences_window_open: false,
+            left_sidebar_open: true,
+            right_sidebar_open: true,
             clip_settings_windows: BTreeMap::new(),
             convert_dialogs: BTreeMap::new(),
             clip_edit_dialogs: BTreeMap::new(),

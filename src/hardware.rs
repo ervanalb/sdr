@@ -4,10 +4,9 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "hardware")]
 use log::{info, warn};
 use num_complex::Complex;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
 #[cfg(feature = "hardware")]
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "hardware")]
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -399,12 +398,287 @@ pub struct GainRange {
     pub max: f64,
 }
 
+/// Descriptive identity of a radio device.
+///
+/// Identity fields support tiered matching between saved state and enumerated
+/// devices (device type, then device type and product, then serial) and
+/// minimal unambiguous display names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardwareDeviceInfo {
+    /// Device type / driver key reported by the source, e.g. `rtlsdr`.
+    pub device_type: String,
+    /// Product name reported by the source, if available.
+    pub product: Option<String>,
+    /// Device serial number reported by the source, if available.
+    pub serial: Option<String>,
+}
+
+impl HardwareDeviceInfo {
+    pub fn synthetic() -> Self {
+        Self {
+            device_type: "synthetic".to_string(),
+            product: None,
+            serial: None,
+        }
+    }
+
+    /// Human-readable device type label, e.g. `RTL-SDR`.
+    pub fn type_label(&self) -> String {
+        device_type_label(&self.device_type)
+    }
+}
+
+/// A normalized device type key used for matching and grouping devices.
+fn normalized_device_type(device_type: &str) -> String {
+    device_type
+        .chars()
+        .filter(|character| !matches!(character, '-' | '_' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn same_device_type(a: &HardwareDeviceInfo, b: &HardwareDeviceInfo) -> bool {
+    normalized_device_type(&a.device_type) == normalized_device_type(&b.device_type)
+}
+
+fn same_device_product(a: &HardwareDeviceInfo, b: &HardwareDeviceInfo) -> bool {
+    same_device_type(a, b) && a.product == b.product
+}
+
+/// Human-readable label for a device type key.
+pub fn device_type_label(device_type: &str) -> String {
+    let trimmed = device_type.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match normalized_device_type(trimmed).as_str() {
+        "rtlsdr" => "RTL-SDR".to_string(),
+        "hackrf" => "HackRF".to_string(),
+        "airspy" => "Airspy".to_string(),
+        "airspyhf" => "Airspy HF".to_string(),
+        "lime" | "limesdr" => "LimeSDR".to_string(),
+        "sdrplay" => "SDRplay".to_string(),
+        "uhd" | "usrp" => "USRP".to_string(),
+        "plutosdr" | "pluto" => "PlutoSDR".to_string(),
+        "synthetic" => "Synthetic".to_string(),
+        _ => {
+            let mut characters = trimmed.chars();
+            match characters.next() {
+                Some(first) => first.to_uppercase().chain(characters).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "hardware", test))]
+fn device_info_from_fields(
+    driver: Option<&str>,
+    manufacturer: Option<&str>,
+    product: Option<&str>,
+    label: Option<&str>,
+    serial: Option<&str>,
+) -> HardwareDeviceInfo {
+    let non_empty = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let device_type = non_empty(driver).unwrap_or_default();
+    let manufacturer = non_empty(manufacturer);
+    let product = non_empty(product).or_else(|| non_empty(label));
+    let product = match (manufacturer, product) {
+        (Some(manufacturer), Some(product))
+            if !product
+                .to_ascii_lowercase()
+                .starts_with(&manufacturer.to_ascii_lowercase()) =>
+        {
+            Some(format!("{manufacturer} {product}"))
+        }
+        (_, Some(product)) => Some(product),
+        _ => None,
+    };
+    HardwareDeviceInfo {
+        device_type,
+        product,
+        serial: non_empty(serial),
+    }
+}
+
+#[cfg(feature = "hardware")]
+impl HardwareDeviceInfo {
+    fn from_soapy_args(args: &soapysdr::Args) -> Self {
+        device_info_from_fields(
+            args.get("driver"),
+            args.get("manufacturer"),
+            args.get("product"),
+            args.get("label"),
+            args.get("serial"),
+        )
+    }
+}
+
+/// Minimal unambiguous display name for one device among `live`.
+pub fn minimal_device_name(
+    id: &str,
+    info: &HardwareDeviceInfo,
+    live: &[(HardwareDeviceId, HardwareDeviceInfo)],
+) -> String {
+    let type_label = info.type_label();
+    let has_type_label = !type_label.is_empty();
+    let type_fallback = if has_type_label {
+        type_label
+    } else {
+        id.to_string()
+    };
+    let type_count = live
+        .iter()
+        .filter(|(_, other)| same_device_type(other, info))
+        .count();
+    if type_count <= 1 {
+        return type_fallback;
+    }
+
+    let base = info
+        .product
+        .as_deref()
+        .filter(|product| !product.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| type_fallback.clone());
+    let product_count = live
+        .iter()
+        .filter(|(_, other)| same_device_product(other, info))
+        .count();
+    if product_count == 1 {
+        return base;
+    }
+
+    if let Some(serial) = info.serial.as_deref().filter(|serial| !serial.is_empty()) {
+        let characters: Vec<char> = serial.chars().collect();
+        for length in 1..=characters.len() {
+            let suffix: String = characters[characters.len() - length..].iter().collect();
+            let unique = live.iter().all(|(other_id, other)| {
+                other_id == id
+                    || !same_device_product(other, info)
+                    || other
+                        .serial
+                        .as_deref()
+                        .is_none_or(|other_serial| !other_serial.ends_with(&suffix))
+            });
+            if unique {
+                return format!("{base} ({suffix})");
+            }
+        }
+    }
+
+    if info.product.is_none() && !has_type_label {
+        id.to_string()
+    } else {
+        format!("{base} ({id})")
+    }
+}
+
+/// Compute minimal unambiguous display names for all live devices.
+pub fn minimal_device_names(
+    devices: &HashMap<HardwareDeviceId, HardwareDeviceParams>,
+) -> HashMap<HardwareDeviceId, String> {
+    let live: Vec<_> = devices
+        .iter()
+        .map(|(id, device)| (id.clone(), device.info.clone()))
+        .collect();
+    live.iter()
+        .map(|(id, info)| (id.clone(), minimal_device_name(id, info, &live)))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceMatchTier {
+    Type,
+    Product,
+    Serial,
+}
+
+fn device_identity_matches(
+    a: &HardwareDeviceInfo,
+    b: &HardwareDeviceInfo,
+    tier: DeviceMatchTier,
+) -> bool {
+    if !same_device_type(a, b) {
+        return false;
+    }
+    match tier {
+        DeviceMatchTier::Type => true,
+        DeviceMatchTier::Product => a.product == b.product,
+        DeviceMatchTier::Serial => a.product == b.product && a.serial == b.serial,
+    }
+}
+
+fn device_keys_unique(
+    devices: &[(HardwareDeviceId, HardwareDeviceInfo)],
+    tier: DeviceMatchTier,
+) -> bool {
+    for (index, (_, a)) in devices.iter().enumerate() {
+        for (_, b) in &devices[index + 1..] {
+            if device_identity_matches(a, b, tier) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Match live enumerated devices to saved devices using the lowest tier at
+/// which both sets are unambiguous.
+///
+/// The result maps each matched live device ID to its saved state ID.
+pub fn match_saved_device_ids(
+    live: &[(HardwareDeviceId, HardwareDeviceInfo)],
+    saved: &[(HardwareDeviceId, HardwareDeviceInfo)],
+) -> HashMap<HardwareDeviceId, HardwareDeviceId> {
+    let mut matches = HashMap::new();
+    let tier = [
+        DeviceMatchTier::Type,
+        DeviceMatchTier::Product,
+        DeviceMatchTier::Serial,
+    ]
+    .into_iter()
+    .find(|tier| device_keys_unique(live, *tier) && device_keys_unique(saved, *tier));
+
+    if let Some(tier) = tier {
+        for (live_id, live_info) in live {
+            if let Some((saved_id, _)) = saved
+                .iter()
+                .find(|(_, saved_info)| device_identity_matches(live_info, saved_info, tier))
+            {
+                matches.insert(live_id.clone(), saved_id.clone());
+            }
+        }
+    }
+
+    // Preserve exact-ID associations for legacy or sparse identities.
+    let mut used_saved: BTreeSet<HardwareDeviceId> = matches.values().cloned().collect();
+    for (live_id, _) in live {
+        if matches.contains_key(live_id) {
+            continue;
+        }
+        if saved.iter().any(|(saved_id, _)| saved_id == live_id) && !used_saved.contains(live_id) {
+            matches.insert(live_id.clone(), live_id.clone());
+            used_saved.insert(live_id.clone());
+        }
+    }
+    matches
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HardwareDeviceParams {
     /// Requested active state.
     pub active: bool,
     /// Runtime-reported state.
     pub state: HardwareDeviceState,
+    /// Identity reported by the source.
+    pub info: HardwareDeviceInfo,
     pub rx_streams: Vec<HardwareDeviceRxStreamParams>,
     pub tx_streams: Vec<HardwareDeviceTxStreamParams>,
 }
@@ -414,6 +688,7 @@ impl Default for HardwareDeviceParams {
         Self {
             active: true,
             state: HardwareDeviceState::Inactive,
+            info: HardwareDeviceInfo::default(),
             rx_streams: Default::default(),
             tx_streams: Default::default(),
         }
@@ -663,6 +938,7 @@ impl Hardware {
         // Call update on each device
         for (id, device_params) in params.devices.iter_mut() {
             if let Some(device) = self.devices.get_mut(id) {
+                device_params.info = device.info.clone();
                 device.update(device_params);
             }
         }
@@ -1044,6 +1320,7 @@ impl SyntheticSource {
             .devices
             .entry(Self::DEVICE_ID.to_string())
             .or_default();
+        device.info = HardwareDeviceInfo::synthetic();
         if device.rx_streams.is_empty() {
             let mut stream = HardwareDeviceRxStreamParams {
                 sample_rate: Some(self.sample_rate),
@@ -1259,6 +1536,7 @@ impl SignalSource for SyntheticSource {
 struct HardwareDevice {
     device_id: HardwareDeviceId,
     args: String,
+    info: HardwareDeviceInfo,
     active: HardwareState<ActiveHardwareDevice>,
     receive_stream_sender: SyncSender<ReceiveStreamOutputMessage>,
     receive_stream_id_factory: Arc<Mutex<IdFactory>>,
@@ -1309,9 +1587,11 @@ impl HardwareDevice {
         chunk_sink: Option<ChunkSink>,
         batch_target_ms: Option<Arc<AtomicU64>>,
     ) -> Self {
+        let info = HardwareDeviceInfo::from_soapy_args(&args);
         HardwareDevice {
             device_id,
             args: format!("{args}"),
+            info,
             active: HardwareState::Inactive,
             receive_stream_sender,
             receive_stream_id_factory,
@@ -2382,6 +2662,170 @@ fn snap_to_ranges(ranges: &[soapysdr::Range], value: f64) -> f64 {
         .unwrap();
 
     snap_to_range(closest_range, value)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    fn info(device_type: &str, product: Option<&str>, serial: Option<&str>) -> HardwareDeviceInfo {
+        HardwareDeviceInfo {
+            device_type: device_type.to_string(),
+            product: product.map(ToOwned::to_owned),
+            serial: serial.map(ToOwned::to_owned),
+        }
+    }
+
+    #[test]
+    fn names_use_the_minimal_unambiguous_identity() {
+        let one = vec![(
+            "a".to_string(),
+            info("rtlsdr", Some("Nooelec NESDR SMArt"), Some("23")),
+        )];
+        assert_eq!(minimal_device_name("a", &one[0].1, &one), "RTL-SDR");
+
+        let different_products = vec![
+            (
+                "a".to_string(),
+                info("rtlsdr", Some("Nooelec NESDR SMArt"), Some("23")),
+            ),
+            (
+                "b".to_string(),
+                info("rtlsdr", Some("Realtek RTL2838UHIDIR"), Some("24")),
+            ),
+        ];
+        assert_eq!(
+            minimal_device_name("a", &different_products[0].1, &different_products),
+            "Nooelec NESDR SMArt"
+        );
+        assert_eq!(
+            minimal_device_name("b", &different_products[1].1, &different_products),
+            "Realtek RTL2838UHIDIR"
+        );
+
+        let same_product = vec![
+            (
+                "a".to_string(),
+                info("rtlsdr", Some("RTL2838UHIDIR"), Some("00000023")),
+            ),
+            (
+                "b".to_string(),
+                info("rtlsdr", Some("RTL2838UHIDIR"), Some("00000024")),
+            ),
+        ];
+        assert_eq!(
+            minimal_device_name("a", &same_product[0].1, &same_product),
+            "RTL2838UHIDIR (3)"
+        );
+        assert_eq!(
+            minimal_device_name("b", &same_product[1].1, &same_product),
+            "RTL2838UHIDIR (4)"
+        );
+
+        let shared_tail = vec![
+            (
+                "a".to_string(),
+                info("rtlsdr", Some("RTL2838UHIDIR"), Some("000123")),
+            ),
+            (
+                "b".to_string(),
+                info("rtlsdr", Some("RTL2838UHIDIR"), Some("000223")),
+            ),
+        ];
+        assert_eq!(
+            minimal_device_name("a", &shared_tail[0].1, &shared_tail),
+            "RTL2838UHIDIR (123)"
+        );
+        assert_eq!(
+            minimal_device_name("b", &shared_tail[1].1, &shared_tail),
+            "RTL2838UHIDIR (223)"
+        );
+    }
+
+    #[test]
+    fn matching_uses_the_lowest_unambiguous_tier() {
+        let live = vec![(
+            "new-id".to_string(),
+            info("rtlsdr", Some("Other Product"), Some("999")),
+        )];
+        let saved = vec![(
+            "old-id".to_string(),
+            info("rtlsdr", Some("Nooelec NESDR SMArt"), Some("23")),
+        )];
+        let matches = match_saved_device_ids(&live, &saved);
+        assert_eq!(matches.get("new-id"), Some(&"old-id".to_string()));
+
+        let live = vec![
+            (
+                "live-a".to_string(),
+                info("rtlsdr", Some("Product A"), Some("90")),
+            ),
+            (
+                "live-b".to_string(),
+                info("rtlsdr", Some("Product B"), Some("91")),
+            ),
+        ];
+        let saved = vec![
+            (
+                "saved-a".to_string(),
+                info("rtlsdr", Some("Product A"), Some("1")),
+            ),
+            (
+                "saved-b".to_string(),
+                info("rtlsdr", Some("Product B"), Some("2")),
+            ),
+        ];
+        let matches = match_saved_device_ids(&live, &saved);
+        assert_eq!(matches.get("live-a"), Some(&"saved-a".to_string()));
+        assert_eq!(matches.get("live-b"), Some(&"saved-b".to_string()));
+
+        let live = vec![
+            (
+                "live-1".to_string(),
+                info("rtlsdr", Some("Product A"), Some("1")),
+            ),
+            (
+                "live-2".to_string(),
+                info("rtlsdr", Some("Product A"), Some("2")),
+            ),
+        ];
+        let saved = vec![
+            (
+                "saved-2".to_string(),
+                info("rtlsdr", Some("Product A"), Some("2")),
+            ),
+            (
+                "saved-1".to_string(),
+                info("rtlsdr", Some("Product A"), Some("1")),
+            ),
+        ];
+        let matches = match_saved_device_ids(&live, &saved);
+        assert_eq!(matches.get("live-1"), Some(&"saved-1".to_string()));
+        assert_eq!(matches.get("live-2"), Some(&"saved-2".to_string()));
+    }
+
+    #[test]
+    fn product_name_combines_manufacturer_and_product_once() {
+        let combined = device_info_from_fields(
+            Some("rtlsdr"),
+            Some("Nooelec"),
+            Some("NESDR SMArt"),
+            None,
+            Some("23"),
+        );
+        assert_eq!(combined.product.as_deref(), Some("Nooelec NESDR SMArt"));
+        let already_qualified = device_info_from_fields(
+            Some("rtlsdr"),
+            Some("Nooelec"),
+            Some("Nooelec NESDR SMArt"),
+            None,
+            Some("23"),
+        );
+        assert_eq!(
+            already_qualified.product.as_deref(),
+            Some("Nooelec NESDR SMArt")
+        );
+    }
 }
 
 #[cfg(all(test, feature = "hardware"))]

@@ -36,8 +36,9 @@ use crate::clipboard::{self, ClipClipboard};
 use crate::core_state::{CoreState, SharedState, StateEffects, TransportSettings};
 use crate::document::{ClipData, ClipId, Document, DocumentId, ProcessorId, RecordingId};
 use crate::hardware::{
-    HardwareDeviceParams, HardwareDeviceState, HardwareParams, HardwareRxStreamState,
-    IqSampleFormat, SignalSource, StreamId, effective_full_scale,
+    HardwareDeviceId, HardwareDeviceParams, HardwareDeviceState, HardwareParams,
+    HardwareRxStreamState, IqSampleFormat, SignalSource, StreamId, effective_full_scale,
+    match_saved_device_ids, minimal_device_names,
 };
 use crate::history::DocumentHistory;
 use crate::preferences::{Preferences, PreferencesStore};
@@ -656,6 +657,43 @@ fn restore_saved_device_state(saved: &DeviceState, device: &mut HardwareDevicePa
     }
 }
 
+/// Restore saved settings onto the named live devices using tiered identity
+/// matching across all live and saved devices.
+fn restore_matching_saved_devices(
+    hardware_params: &mut HardwareParams,
+    saved_devices: &BTreeMap<HardwareDeviceId, DeviceState>,
+    device_ids: &[HardwareDeviceId],
+) -> bool {
+    if device_ids.is_empty() {
+        return false;
+    }
+    let live: Vec<_> = hardware_params
+        .devices
+        .iter()
+        .map(|(id, device)| (id.clone(), device.info.clone()))
+        .collect();
+    let saved: Vec<_> = saved_devices
+        .iter()
+        .map(|(id, device)| (id.clone(), device.info.clone()))
+        .collect();
+    let matches = match_saved_device_ids(&live, &saved);
+    let mut restored = false;
+    for device_id in device_ids {
+        let Some(saved_id) = matches.get(device_id) else {
+            continue;
+        };
+        let Some(saved) = saved_devices.get(saved_id) else {
+            continue;
+        };
+        let Some(device) = hardware_params.devices.get_mut(device_id) else {
+            continue;
+        };
+        restore_saved_device_state(saved, device);
+        restored = true;
+    }
+    restored
+}
+
 impl Core {
     pub fn new(
         mode: AppMode,
@@ -680,10 +718,15 @@ impl Core {
         };
         state.preferences = Some(preferences.clone());
         let mut hardware_params = HardwareParams::default();
-        for (device_id, saved) in &state.hardware.devices {
-            hardware_params
-                .devices
-                .insert(device_id.clone(), saved.to_params());
+        // A source enumerates the live devices on its first update; saved
+        // settings are matched onto those live devices once they appear.
+        // Without a source, expose the saved devices directly.
+        if source.is_none() {
+            for (device_id, saved) in &state.hardware.devices {
+                hardware_params
+                    .devices
+                    .insert(device_id.clone(), saved.to_params());
+            }
         }
         let viewport = Viewport::new();
         let pending_viewport_frequency = state.viewport.frequency.as_ref().and_then(|saved| {
@@ -843,14 +886,21 @@ impl Core {
             if let Some(source) = &mut self.source {
                 let previous_devices: BTreeSet<String> =
                     self.hardware_params.devices.keys().cloned().collect();
-                let hardware_results = source.update(&mut self.hardware_params);
-                for (device_id, device) in self.hardware_params.devices.iter_mut() {
-                    if previous_devices.contains(device_id) {
-                        continue;
-                    }
-                    if let Some(saved) = self.state.hardware.devices.get(device_id) {
-                        restore_saved_device_state(saved, device);
-                    }
+                let mut hardware_results = source.update(&mut self.hardware_params);
+                let new_devices: Vec<HardwareDeviceId> = self
+                    .hardware_params
+                    .devices
+                    .keys()
+                    .filter(|device_id| !previous_devices.contains(*device_id))
+                    .cloned()
+                    .collect();
+                if restore_matching_saved_devices(
+                    &mut self.hardware_params,
+                    &self.state.hardware.devices,
+                    &new_devices,
+                ) {
+                    // Apply restored settings to the source in the same tick.
+                    hardware_results = source.update(&mut self.hardware_params);
                 }
                 self.last_hardware_error = source.last_error();
                 self.last_active_streams = hardware_results.active_streams.clone();
@@ -1072,14 +1122,17 @@ impl Core {
             let previous_devices: BTreeSet<String> =
                 self.hardware_params.devices.keys().cloned().collect();
             let mut params = status.params.clone();
-            for (device_id, device) in params.devices.iter_mut() {
-                if previous_devices.contains(device_id) {
-                    continue;
-                }
-                if let Some(saved) = self.state.hardware.devices.get(device_id) {
-                    restore_saved_device_state(saved, device);
-                }
-            }
+            let new_devices: Vec<HardwareDeviceId> = params
+                .devices
+                .keys()
+                .filter(|device_id| !previous_devices.contains(*device_id))
+                .cloned()
+                .collect();
+            let _ = restore_matching_saved_devices(
+                &mut params,
+                &self.state.hardware.devices,
+                &new_devices,
+            );
             if self.hardware_params != params {
                 self.hardware_params = params;
             }
@@ -1508,8 +1561,32 @@ impl Core {
     /// missing from `hardware_params` are not present and are left out; their
     /// saved state remains for when the source reports them again.
     fn seed_hardware_params_from_state(&mut self) {
-        for (device_id, saved) in &self.state.hardware.devices {
-            let Some(device) = self.hardware_params.devices.get_mut(device_id) else {
+        let live: Vec<_> = self
+            .hardware_params
+            .devices
+            .iter()
+            .map(|(id, device)| (id.clone(), device.info.clone()))
+            .collect();
+        let saved: Vec<_> = self
+            .state
+            .hardware
+            .devices
+            .iter()
+            .map(|(id, device)| (id.clone(), device.info.clone()))
+            .collect();
+        let matches = match_saved_device_ids(&live, &saved);
+        for (device_id, device) in &mut self.hardware_params.devices {
+            let saved_id = matches.get(device_id).cloned().or_else(|| {
+                self.state
+                    .hardware
+                    .devices
+                    .contains_key(device_id)
+                    .then(|| device_id.clone())
+            });
+            let Some(saved_id) = saved_id else {
+                continue;
+            };
+            let Some(saved) = self.state.hardware.devices.get(&saved_id) else {
                 continue;
             };
             if device.rx_streams.is_empty() && !saved.rx_streams.is_empty() {
@@ -1519,13 +1596,35 @@ impl Core {
     }
 
     fn sync_hardware_state(&mut self, authoritative_device_active: bool) -> bool {
-        let updates: Vec<(String, DeviceState)> = self
+        let live: Vec<_> = self
+            .hardware_params
+            .devices
+            .iter()
+            .map(|(id, device)| (id.clone(), device.info.clone()))
+            .collect();
+        let saved_infos: Vec<_> = self
+            .state
+            .hardware
+            .devices
+            .iter()
+            .map(|(id, device)| (id.clone(), device.info.clone()))
+            .collect();
+        let matches = match_saved_device_ids(&live, &saved_infos);
+        let updates: Vec<(HardwareDeviceId, Option<HardwareDeviceId>, DeviceState)> = self
             .hardware_params
             .devices
             .iter()
             .map(|(device_id, params)| {
+                let saved_id = matches.get(device_id).cloned().or_else(|| {
+                    (self.state.hardware.devices.contains_key(device_id)
+                        && !matches.values().any(|saved_id| saved_id == device_id))
+                    .then(|| device_id.clone())
+                });
                 let mut saved = DeviceState::from_params(params);
-                if let Some(previous) = self.state.hardware.devices.get(device_id) {
+                if let Some(previous) = saved_id
+                    .as_ref()
+                    .and_then(|saved_id| self.state.hardware.devices.get(saved_id))
+                {
                     if !authoritative_device_active && previous.active && !saved.active {
                         saved.active = true;
                     }
@@ -1537,11 +1636,17 @@ impl Core {
                         }
                     }
                 }
-                (device_id.clone(), saved)
+                (device_id.clone(), saved_id, saved)
             })
             .collect();
         let mut changed = false;
-        for (device_id, saved) in updates {
+        for (device_id, previous_id, saved) in updates {
+            if let Some(previous_id) = previous_id
+                && previous_id != device_id
+                && self.state.hardware.devices.remove(&previous_id).is_some()
+            {
+                changed = true;
+            }
             if self.state.hardware.devices.get(&device_id) != Some(&saved) {
                 self.state.hardware.devices.insert(device_id, saved);
                 changed = true;
@@ -3720,6 +3825,7 @@ impl Core {
     }
 
     pub fn hardware_state_json(&self) -> Value {
+        let device_names = minimal_device_names(&self.hardware_params.devices);
         let devices: Vec<Value> = self
             .hardware_params
             .devices
@@ -3756,6 +3862,10 @@ impl Core {
                     .collect();
                 json!({
                     "id": id,
+                    "name": device_names.get(id).cloned().unwrap_or_else(|| id.clone()),
+                    "device_type": device.info.device_type,
+                    "product": device.info.product,
+                    "serial": device.info.serial,
                     "active": device.active,
                     "state": serde_json::to_value(&device.state).unwrap_or(Value::Null),
                     "rx_streams": streams,
@@ -4364,6 +4474,7 @@ mod tests {
                     SyntheticSource::DEVICE_ID.to_string(),
                     DeviceState {
                         active: true,
+                        info: crate::hardware::HardwareDeviceInfo::synthetic(),
                         rx_streams: vec![RxStreamState {
                             active: true,
                             sample_rate: Some(1_200_000.0),
@@ -4418,10 +4529,21 @@ mod tests {
 
         // The restored values remain the persisted state.
         let reloaded = store.load().state;
-        assert_eq!(
-            reloaded.hardware.devices[SyntheticSource::DEVICE_ID],
-            saved.hardware.devices[SyntheticSource::DEVICE_ID]
-        );
+        let restored = &reloaded.hardware.devices[SyntheticSource::DEVICE_ID];
+        let saved_device = &saved.hardware.devices[SyntheticSource::DEVICE_ID];
+        assert_eq!(restored.active, saved_device.active);
+        assert_eq!(restored.info, saved_device.info);
+        let restored_stream = &restored.rx_streams[0];
+        let saved_stream = &saved_device.rx_streams[0];
+        assert_eq!(restored_stream.sample_rate, saved_stream.sample_rate);
+        assert_eq!(restored_stream.frequency, saved_stream.frequency);
+        assert_eq!(restored_stream.bandwidth, saved_stream.bandwidth);
+        assert_eq!(restored_stream.sample_format, saved_stream.sample_format);
+        assert_eq!(restored_stream.full_scale, saved_stream.full_scale);
+        assert_eq!(restored_stream.dc_block, saved_stream.dc_block);
+        for (name, value) in &saved_stream.gains {
+            assert_eq!(restored_stream.gains.get(name), Some(value));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4525,6 +4647,7 @@ mod tests {
                         "radio".to_string(),
                         DeviceState {
                             active: false,
+                            info: Default::default(),
                             rx_streams: vec![RxStreamState {
                                 active: true,
                                 sample_rate: Some(1_500_000.0),
@@ -4541,6 +4664,7 @@ mod tests {
                         "disconnected-radio".to_string(),
                         DeviceState {
                             active: false,
+                            info: Default::default(),
                             rx_streams: vec![RxStreamState {
                                 active: true,
                                 sample_rate: Some(2_000_000.0),

@@ -957,7 +957,7 @@ mod tests {
         let stream = &configured["devices"][0]["rx_streams"][0];
         assert_eq!(stream["frequency"], 110_000_000.0);
         assert_eq!(stream["sample_rate"], 20_000_000.0);
-        assert_eq!(stream["gains"]["LNA"]["value"], 24.0);
+        assert_eq!(stream["gains"]["LNA"], 24.0);
 
         let third = execute_command(&mut core, &commands[2]).unwrap();
         let stream = &third["devices"][0]["rx_streams"][0];

@@ -40,16 +40,30 @@ pub(crate) enum MessageKind {
     SurfacePosition,
     AirbornePosition,
     AirborneVelocity,
-    Other,
+    AllCallReply,
+    TestMessage,
+    SurfaceSystemStatus,
+    AircraftStatus,
+    TargetStateAndStatus,
+    OperationalStatus,
+    ReservedExtendedSquitter,
+    UncheckedCrc,
 }
 
 impl MessageKind {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Identification,
         Self::SurfacePosition,
         Self::AirbornePosition,
         Self::AirborneVelocity,
-        Self::Other,
+        Self::AllCallReply,
+        Self::TestMessage,
+        Self::SurfaceSystemStatus,
+        Self::AircraftStatus,
+        Self::TargetStateAndStatus,
+        Self::OperationalStatus,
+        Self::ReservedExtendedSquitter,
+        Self::UncheckedCrc,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -58,7 +72,14 @@ impl MessageKind {
             Self::SurfacePosition => "Surface position",
             Self::AirbornePosition => "Airborne position",
             Self::AirborneVelocity => "Airborne velocity",
-            Self::Other => "Other",
+            Self::AllCallReply => "All-call reply",
+            Self::TestMessage => "Test message",
+            Self::SurfaceSystemStatus => "Surface system status",
+            Self::AircraftStatus => "Aircraft status",
+            Self::TargetStateAndStatus => "Target state and status",
+            Self::OperationalStatus => "Operational status",
+            Self::ReservedExtendedSquitter => "Reserved/unknown",
+            Self::UncheckedCrc => "Unchecked CRC",
         }
     }
 
@@ -68,7 +89,14 @@ impl MessageKind {
             Self::SurfacePosition => 1,
             Self::AirbornePosition => 2,
             Self::AirborneVelocity => 3,
-            Self::Other => 4,
+            Self::AllCallReply => 4,
+            Self::TestMessage => 5,
+            Self::SurfaceSystemStatus => 6,
+            Self::AircraftStatus => 7,
+            Self::TargetStateAndStatus => 8,
+            Self::OperationalStatus => 9,
+            Self::ReservedExtendedSquitter => 10,
+            Self::UncheckedCrc => 11,
         }
     }
 }
@@ -699,10 +727,18 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                 48,
                 hex_bits(bit_slice(me, 8, 56)),
             ));
+            let kind = match tc {
+                23 => MessageKind::TestMessage,
+                24 => MessageKind::SurfaceSystemStatus,
+                28 => MessageKind::AircraftStatus,
+                29 => MessageKind::TargetStateAndStatus,
+                31 => MessageKind::OperationalStatus,
+                _ => MessageKind::ReservedExtendedSquitter,
+            };
             (
                 fields,
                 format!("{}, subtype {subtype}", type_code_name(tc)),
-                MessageKind::Other,
+                kind,
             )
         }
         _ => {
@@ -711,7 +747,11 @@ fn decode_me(me: &[u8]) -> (Vec<DecodedField>, String, MessageKind) {
                 51,
                 hex_bits(bit_slice(me, 5, 56)),
             ));
-            (fields, format!("Type code {tc}"), MessageKind::Other)
+            (
+                fields,
+                format!("Type code {tc}"),
+                MessageKind::ReservedExtendedSquitter,
+            )
         }
     }
 }
@@ -784,7 +824,7 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
                 children.push(DecodedField::new("AA", 24, format!("0x{address:06X}")));
             }
             children.push(parity_field("PI", parity, crc_status, remainder));
-            ("All-call reply".to_string(), MessageKind::Other)
+            ("All-call reply".to_string(), MessageKind::AllCallReply)
         }
         4 | 5 | 20 | 21 => {
             let fs = get_bits(bits, 5, 3);
@@ -814,7 +854,7 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
             children.push(parity_field("AP", parity, crc_status, remainder));
             (
                 format!("{}, unverified address parity", df_name(df)),
-                MessageKind::Other,
+                MessageKind::UncheckedCrc,
             )
         }
         0 | 16 => {
@@ -847,7 +887,7 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
                 ));
             }
             children.push(parity_field("AP", parity, crc_status, remainder));
-            (df_name(df).to_string(), MessageKind::Other)
+            (df_name(df).to_string(), MessageKind::UncheckedCrc)
         }
         _ => {
             children.push(parity_field(
@@ -856,7 +896,7 @@ pub(crate) fn decode_adsb(bits: &[u8]) -> DecodedPacket {
                 crc_status,
                 remainder,
             ));
-            (df_name(df).to_string(), MessageKind::Other)
+            (df_name(df).to_string(), MessageKind::UncheckedCrc)
         }
     };
 
@@ -1017,5 +1057,6 @@ mod tests {
         assert_eq!(decoded.icao, Some(address));
         assert_eq!(decoded.report.bits, 56);
         assert_eq!(value(&decoded, "AA"), Some("0xABC123"));
+        assert_eq!(decoded.kind, MessageKind::AllCallReply);
     }
 }

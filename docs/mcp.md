@@ -63,17 +63,21 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 |---|---|---|
 | `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns `{ "enumerate_requested": true }`. |
 | `hardware_list` | none | Hardware state (alias of `hardware_get_state`). |
-| `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. Each device and RX stream reports a requested `active` flag plus a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Active RX streams carry normalized capabilities under `state.active` (`sample_rate_min`/`max`, `frequency_min`/`max`, `bandwidth_min`/`max`, `native_sample_format`, `native_full_scale`, `available_sample_formats`, and gain ranges). |
+| `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. Each device reports its `id`, a minimal unambiguous display `name`, identity fields (`device_type`, `product`, `serial`), a requested `active` flag, and a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Each RX stream reports a requested `active` flag plus a runtime `state`, and active RX streams carry normalized capabilities under `state.active` (`sample_rate_min`/`max`, `frequency_min`/`max`, `bandwidth_min`/`max`, `native_sample_format`, `native_full_scale`, `available_sample_formats`, and gain ranges). |
 | `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `dc_block?`, `active?` | Validated hardware state. All values are checked before any field changes. A stream is initializing when `active` is true and `state` is `"inactive"`; the native format and available formats appear under `state.active` once initialization completes. |
 | `hardware_set_active` | `device_id?`, `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
 
 Hardware settings for known radios and the user's preferences are persisted in
 `state.json` beside `preferences.json` in the user config directory and
 restored at startup; hardware settings are restored when a radio is
-enumerated at startup or reconnects. The file records each device's active
-flag and per-stream active state, frequency, sample rate, bandwidth, gains,
-sample format, full scale, and DC block, along with the mirrored preferences; the
-synthetic headless source does not read or write the hardware state.
+enumerated at startup or reconnects. Saved devices and enumerated devices are
+matched at the lowest unambiguous identity tier: device type, then device type
+and product, then device type, product, and serial; the same minimal
+unambiguous form names devices in the GUI. The file records each device's
+identity, active flag, and per-stream active state, frequency, sample rate,
+bandwidth, gains, sample format, full scale, and DC block, along with the
+mirrored preferences; the synthetic headless source does not read or write the
+hardware state.
 
 ### Viewport
 

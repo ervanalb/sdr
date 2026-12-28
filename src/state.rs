@@ -10,8 +10,8 @@
 //! viewport is not persisted. State is never stored in `.sdr` documents.
 
 use crate::hardware::{
-    HardwareDeviceId, HardwareDeviceParams, HardwareDeviceRxStreamParams, HardwareDeviceState,
-    HardwareDeviceTxStreamParams,
+    HardwareDeviceId, HardwareDeviceInfo, HardwareDeviceParams, HardwareDeviceRxStreamParams,
+    HardwareDeviceState, HardwareDeviceTxStreamParams,
 };
 use crate::preferences::{CONFIG_DIR_NAME, Preferences};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,8 @@ impl RxStreamState {
 pub struct DeviceState {
     #[serde(default = "default_true")]
     pub active: bool,
+    /// Device identity used for tiered matching and display naming.
+    pub info: HardwareDeviceInfo,
     pub rx_streams: Vec<RxStreamState>,
 }
 
@@ -105,6 +107,7 @@ impl Default for DeviceState {
     fn default() -> Self {
         Self {
             active: true,
+            info: HardwareDeviceInfo::default(),
             rx_streams: Vec::new(),
         }
     }
@@ -114,6 +117,7 @@ impl DeviceState {
     pub fn from_params(params: &HardwareDeviceParams) -> Self {
         Self {
             active: params.active,
+            info: params.info.clone(),
             rx_streams: params
                 .rx_streams
                 .iter()
@@ -126,6 +130,7 @@ impl DeviceState {
         HardwareDeviceParams {
             active: self.active,
             state: HardwareDeviceState::Inactive,
+            info: self.info.clone(),
             rx_streams: self
                 .rx_streams
                 .iter()
@@ -483,6 +488,11 @@ mod tests {
             "driver=test,serial=42".to_string(),
             DeviceState {
                 active: true,
+                info: HardwareDeviceInfo {
+                    device_type: "rtlsdr".to_string(),
+                    product: Some("Nooelec NESDR SMArt".to_string()),
+                    serial: Some("42".to_string()),
+                },
                 rx_streams: vec![RxStreamState {
                     active: true,
                     sample_rate: Some(2_400_000.0),

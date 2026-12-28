@@ -1314,11 +1314,13 @@ struct AdsbUi {
 #[cfg(feature = "ui")]
 impl Default for AdsbUi {
     fn default() -> Self {
+        let mut visible_kinds = [true; MessageKind::ALL.len()];
+        visible_kinds[MessageKind::UncheckedCrc.index()] = false;
         Self {
             selected: None,
             last_plotted_packet: None,
             show_bad_crc: false,
-            visible_kinds: [true, true, true, true, false],
+            visible_kinds,
         }
     }
 }
@@ -1995,7 +1997,7 @@ mod tests {
                 parity: 0,
                 crc_remainder: 0,
                 icao: None,
-                kind: MessageKind::Other,
+                kind: MessageKind::UncheckedCrc,
                 summary: String::new(),
                 report: adsb_decode::DecodedField::new("Report", 0, ""),
             },
