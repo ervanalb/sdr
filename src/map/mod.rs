@@ -2,7 +2,7 @@
 //!
 //! Natural Earth 1:10m map archives are downloaded on demand into the same
 //! user config directory as application state (`sdr/maps/`). Opening the map
-//! panel parses the five downloaded layers on a background thread, uploads
+//! panel parses the six downloaded layers on a background thread, uploads
 //! compact fill/line/place geometry into GPU buffers once, and frees both the
 //! CPU geometry and GPU resources when the panel closes.
 
@@ -18,8 +18,9 @@ pub use download::{MapDownloadProgress, MapDownloadState, MapDownloadStatus};
 pub use panel::MapPanel;
 pub use renderer::{MapGpuData, MapViewParams, render_map_png};
 pub use source::{
-    LINE_ADMIN1, LINE_COUNTRIES, LINE_LAKES, LINE_LAYER_COUNT, LINE_RIVERS, LineSegment,
-    MapGeometry, PlaceLabel, PlacePoint, files_present, labels_memory_bytes, load_map_geometry,
+    LINE_ADMIN1, LINE_COUNTRIES, LINE_LAKES, LINE_LAYER_COUNT, LINE_RIVERS, LINE_ROADS,
+    LineSegment, MapGeometry, PlaceLabel, PlacePoint, files_present, labels_memory_bytes,
+    load_map_geometry,
 };
 pub use state::{
     MAX_MAP_SCALE, MIN_MAP_SCALE, MapLoadStatus, MapMemoryStatus, MapState, MapViewState,
@@ -42,8 +43,8 @@ pub struct MapLayer {
     pub dbf_name: Option<&'static str>,
 }
 
-/// The five Natural Earth layers loaded by the map panel.
-pub const MAP_LAYERS: [MapLayer; 5] = [
+/// The six Natural Earth layers loaded by the map panel.
+pub const MAP_LAYERS: [MapLayer; 6] = [
     MapLayer {
         display_name: "Admin 0 (countries)",
         url: "https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip",
@@ -78,6 +79,13 @@ pub const MAP_LAYERS: [MapLayer; 5] = [
         archive_name: "ne_10m_rivers_lake_centerlines.zip",
         shp_name: "ne_10m_rivers_lake_centerlines.shp",
         dbf_name: None,
+    },
+    MapLayer {
+        display_name: "Roads",
+        url: "https://naciscdn.org/naturalearth/10m/cultural/ne_10m_roads.zip",
+        archive_name: "ne_10m_roads.zip",
+        shp_name: "ne_10m_roads.shp",
+        dbf_name: Some("ne_10m_roads.dbf"),
     },
 ];
 

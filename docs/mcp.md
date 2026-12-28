@@ -96,8 +96,11 @@ center/span fields are omitted from `viewport_get` because no canvas is drawn.
 
 The pop-out map panel is GUI-only view state stored on the core. Opening it
 parses the downloaded Natural Earth 1:10m layers (Admin 0, Admin 1, populated
-places, lakes, and rivers) on a background thread into GPU buffers; closing it
-frees both CPU labels and GPU buffers. The map archives live in
+places, lakes, rivers, and roads) on a background thread into GPU buffers;
+closing it frees both CPU labels and GPU buffers. The panel renders an
+orthographic north-up globe: north is up at the view center, the whole sphere
+and its curvature are visible, and the far hemisphere is clipped. The view
+`scale` is logical pixels per degree at the globe center. The map archives live in
 `<config>/sdr/maps/` beside `state.json`. Map data loading, downloading, and
 `map_render_png` are available in both GUI and headless modes; the panel
 open/view tools are GUI only and return `unavailable` in headless.
@@ -106,9 +109,9 @@ open/view tools are GUI only and return `unavailable` in headless.
 |---|---|---|
 | `map_get_state` | none | `mode`, `open` (false in headless), `downloaded_files`, `load_status` (`closed`/`missing`/`loading`/`loaded`/`failed`), optional `load_error`, `memory_bytes`, `view` (`center_lon`, `center_lat`, `scale`, `zoom`; scale/zoom are null before the panel draws), and `download` (`status` `idle`/`running`/`completed`/`failed`, plus `layer_index`, `layer_count`, `layer`, `downloaded_bytes`, `layer_downloaded_bytes`, `layer_total_bytes`, `fraction` while running, or `error` on failure). |
 | `map_set_open` | `open` | Opens or closes the pop-out map panel; returns the map state. GUI only. |
-| `map_set_view` | `center_lon?` (-180..180), `center_lat?` (-90..90), `scale?` (0.01..2048 logical pixels per degree) | Updates any supplied view fields (omitted fields keep their values) and returns the map state. GUI only. |
-| `map_download` | none | Starts downloading or re-downloading all five Natural Earth archives; returns the map state plus `started`. Progress is reported by `map_get_state`. |
-| `map_render_png` | `bounds?` (`[min_lon, min_lat, max_lon, max_lat]` in degrees), `width?` (16..4096, default 1024), `height?` (16..4096, default 512), `output?` (optional PNG path) | Returns an MCP `image` content block (`image/png`) plus metadata: `width`, `height`, `bounds`, `center_lon`, `center_lat`, `scale_x`, `scale_y`, `png_bytes`, and `output` when saved. Bounds default to the current GUI map view when the map panel is open and drawn, otherwise world bounds. Rendering uses the same GPU map pipeline as the panel; populated-place dots are included but text labels are omitted. |
+| `map_set_view` | `center_lon?` (-180..180), `center_lat?` (-90..90), `scale?` (0.01..2048 logical pixels per degree at the globe center) | Updates any supplied view fields (omitted fields keep their values) and returns the map state. GUI only. |
+| `map_download` | none | Starts downloading or re-downloading all six Natural Earth archives; returns the map state plus `started`. Progress is reported by `map_get_state`. |
+| `map_render_png` | `bounds?` (`[min_lon, min_lat, max_lon, max_lat]` in degrees), `width?` (16..4096, default 1024), `height?` (16..4096, default 512), `output?` (optional PNG path) | Returns an MCP `image` content block (`image/png`) plus metadata: `width`, `height`, `bounds`, `center_lon`, `center_lat`, `scale` (logical pixels per degree at the globe center), `radius_px`, `png_bytes`, and `output` when saved. Renders the same orthographic globe as the panel, centered on the bounds midpoint and zoomed so the bounds fit; with bounds omitted it uses the current GUI view when the map panel is open and drawn, otherwise a whole-world globe. Populated-place dots are included but text labels are omitted. |
 
 ### Selection
 
@@ -267,8 +270,8 @@ picker).
 | GUI action | Location | MCP coverage | Status |
 |---|---|---|---|
 | Map toggle button (pop out / collapse) | `src/bin/main.rs` | `map_set_open` | Covered |
-| Drag pan on map canvas | map panel | `map_set_view` (`center_lon`, `center_lat`) | Covered as a final view. |
-| Wheel / pinch zoom on map canvas | map panel | `map_set_view` (`scale`) | Covered as a final view. |
+| Drag rotate globe on map canvas | map panel | `map_set_view` (`center_lon`, `center_lat`) | Covered as a final view. |
+| Wheel / pinch zoom around pointer on globe | map panel | `map_set_view` (`scale`) | Covered as a final view. |
 | Download map data button (when files are missing) | map panel | `map_download`, `map_get_state` | Covered; progress is reported by `map_get_state.download`. |
 | Map data re-download button and progress bar | preferences window | `map_download`, `map_get_state` | Covered |
 | Map image capture for an agent | map panel / headless | `map_render_png` | Covered; returns a PNG image content block (labels omitted). |

@@ -21,7 +21,8 @@ pub const LINE_COUNTRIES: usize = 0;
 pub const LINE_ADMIN1: usize = 1;
 pub const LINE_RIVERS: usize = 2;
 pub const LINE_LAKES: usize = 3;
-pub const LINE_LAYER_COUNT: usize = 4;
+pub const LINE_ROADS: usize = 4;
+pub const LINE_LAYER_COUNT: usize = 5;
 
 /// A single line segment stored in the GPU storage buffer.
 #[repr(C)]
@@ -108,6 +109,7 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
     let places = MAP_LAYERS[2];
     let lakes = MAP_LAYERS[3];
     let rivers = MAP_LAYERS[4];
+    let roads = MAP_LAYERS[5];
 
     // Admin 0: land fill plus country border segments.
     let shp = read_layer_shp(dir, &admin0)?;
@@ -167,6 +169,23 @@ pub fn load_map_geometry(dir: &FsPath, cancel: &AtomicBool) -> Result<MapGeometr
         .extend(lake_fill.indices.iter().map(|index| index + base));
     geometry.lake_indices = lake_index_start..geometry.fill_indices.len() as u32;
     drop(shp);
+
+    // Roads (skip Natural Earth ferry routes, which are not roads).
+    let start = geometry.lines.len() as u32;
+    geometry.line_ranges[LINE_ROADS] = start..start;
+    let shp = read_layer_shp(dir, &roads)?;
+    let dbf_name = roads
+        .dbf_name
+        .ok_or_else(|| "roads layer has no DBF file".to_string())?;
+    let dbf = read_archive_entry(dir, roads.archive_name, dbf_name)?;
+    check_cancel(cancel)?;
+    let columns = parse_dbf_header(&dbf)?;
+    load_polyline_layer_filtered(&shp, &mut geometry.lines, cancel, |index| {
+        columns.is_ferry(&dbf, index)
+    })?;
+    geometry.line_ranges[LINE_ROADS].end = geometry.lines.len() as u32;
+    drop(shp);
+    drop(dbf);
 
     // Populated places.
     check_cancel(cancel)?;
@@ -587,13 +606,22 @@ fn load_polyline_layer(
     lines: &mut Vec<LineSegment>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    load_polyline_layer_filtered(data, lines, cancel, |_| false)
+}
+
+fn load_polyline_layer_filtered(
+    data: &[u8],
+    lines: &mut Vec<LineSegment>,
+    cancel: &AtomicBool,
+    skip_record: impl Fn(usize) -> bool,
+) -> Result<(), String> {
     let mut records = 0usize;
-    each_shp_record(data, |_index, shape_type, content| {
+    each_shp_record(data, |index, shape_type, content| {
         records += 1;
         if records.is_multiple_of(64) {
             check_cancel(cancel)?;
         }
-        if shape_type == 0 {
+        if skip_record(index) || shape_type == 0 {
             return Ok(());
         }
         let parts = parse_parts(content, shape_type)?;
@@ -619,6 +647,8 @@ struct DbfColumns {
     record_count: usize,
     name: Option<DbfField>,
     min_zoom: Option<DbfField>,
+    feature_class: Option<DbfField>,
+    feature_type: Option<DbfField>,
 }
 
 fn parse_dbf_header(data: &[u8]) -> Result<DbfColumns, String> {
@@ -635,6 +665,8 @@ fn parse_dbf_header(data: &[u8]) -> Result<DbfColumns, String> {
     let mut field_offset = 1usize;
     let mut name = None;
     let mut min_zoom = None;
+    let mut feature_class = None;
+    let mut feature_type = None;
     while offset + 32 <= header_len {
         if data[offset] == 0x0d {
             break;
@@ -655,6 +687,10 @@ fn parse_dbf_header(data: &[u8]) -> Result<DbfColumns, String> {
             }
         } else if field_name == "MIN_ZOOM" {
             min_zoom = Some(field);
+        } else if field_name == "FEATURECLA" {
+            feature_class = Some(field);
+        } else if field_name == "TYPE" {
+            feature_type = Some(field);
         }
         field_offset = field_offset.saturating_add(field_len);
         offset += 32;
@@ -665,6 +701,8 @@ fn parse_dbf_header(data: &[u8]) -> Result<DbfColumns, String> {
         record_count,
         name,
         min_zoom,
+        feature_class,
+        feature_type,
     })
 }
 
@@ -698,6 +736,16 @@ impl DbfColumns {
             .and_then(|text| text.parse::<f32>().ok())
             .filter(|value| value.is_finite())
             .unwrap_or(5.0)
+    }
+
+    fn is_ferry(&self, data: &[u8], record: usize) -> bool {
+        let contains_ferry = |field: &Option<DbfField>| {
+            field
+                .as_ref()
+                .and_then(|field| self.read_text(data, record, field))
+                .is_some_and(|text| text.to_ascii_lowercase().contains("ferry"))
+        };
+        contains_ferry(&self.feature_class) || contains_ferry(&self.feature_type)
     }
 }
 

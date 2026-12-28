@@ -12,8 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const OCEAN_COLOR: egui::Color32 = egui::Color32::from_rgb(22, 38, 56);
-
 enum SceneLoad {
     Missing,
     Loading {
@@ -151,7 +149,7 @@ impl MapPanel {
             }
             PanelMode::Missing => {
                 centered_message(ui, |ui| {
-                    ui.label("Natural Earth 1:10m map data is not downloaded.");
+                    ui.label("Natural Earth 1:10m map data (countries, states, places, lakes, rivers, roads) is not downloaded.");
                     ui.add_space(6.0);
                     map_state.download_ui(ui);
                 });
@@ -269,8 +267,7 @@ impl MapPanel {
         let view_params = MapViewParams {
             center_lon: map_state.view.center_lon as f32,
             center_lat: map_state.view.center_lat as f32,
-            scale_x: map_state.view.scale as f32,
-            scale_y: map_state.view.scale as f32,
+            scale: map_state.view.scale as f32,
             pixels_per_point,
             viewport_width: size.x,
             viewport_height: size.y,
@@ -278,7 +275,6 @@ impl MapPanel {
         let zoom_level = map_state.view.zoom_level().unwrap_or(0.0);
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, OCEAN_COLOR);
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             MapCallback {
@@ -296,10 +292,13 @@ impl MapPanel {
             if label.min_zoom > zoom_level - 0.5 {
                 continue;
             }
-            let local =
+            let Some(local) =
                 map_state
                     .view
-                    .project(label.position[0], label.position[1], size.x, size.y);
+                    .project(label.position[0], label.position[1], size.x, size.y)
+            else {
+                continue;
+            };
             let position = rect.min + egui::vec2(local.0, local.1);
             if !rect.expand(80.0).contains(position) {
                 continue;

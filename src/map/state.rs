@@ -33,13 +33,16 @@ impl Default for MapViewState {
 }
 
 impl MapViewState {
+    /// Logical points per degree at the globe center for a fit of the whole
+    /// sphere in the panel.
     pub fn fit_scale(width: f32, height: f32) -> f64 {
         let width = width.max(1.0) as f64;
         let height = height.max(1.0) as f64;
-        ((width / 360.0).min(height / 180.0)).max(0.001) * FIT_MARGIN
+        let radius = width.min(height) * 0.5 * FIT_MARGIN;
+        (radius * std::f64::consts::PI / 180.0).max(0.001)
     }
 
-    /// Fit the whole world once the panel has a size. A center set by MCP
+    /// Fit the whole globe once the panel has a size. A center set by MCP
     /// before the first draw is preserved.
     pub fn ensure_initialized(&mut self, width: f32, height: f32) {
         if !self.has_scale {
@@ -49,32 +52,52 @@ impl MapViewState {
     }
 
     pub fn clamp_center(&mut self) {
-        self.center_lon = self.center_lon.clamp(-180.0, 180.0);
+        self.center_lon = wrap_lon_deg(self.center_lon);
         self.center_lat = self.center_lat.clamp(-90.0, 90.0);
     }
 
-    pub fn project(&self, lon: f32, lat: f32, width: f32, height: f32) -> (f32, f32) {
-        (
-            ((lon as f64 - self.center_lon) * self.scale + width as f64 * 0.5) as f32,
-            ((self.center_lat - lat as f64) * self.scale + height as f64 * 0.5) as f32,
-        )
+    fn radius_px(&self) -> f64 {
+        self.scale * 180.0 / std::f64::consts::PI
     }
 
-    pub fn lon_lat_at(&self, local_x: f32, local_y: f32, width: f32, height: f32) -> (f64, f64) {
-        let lon = self.center_lon + (local_x as f64 - width as f64 * 0.5) / self.scale;
-        let lat = self.center_lat - (local_y as f64 - height as f64 * 0.5) / self.scale;
-        (lon, lat)
+    /// Orthographic projection of a point on the globe to panel-local logical
+    /// pixels. Returns `None` when the point is on the far hemisphere or too
+    /// close to the limb to label.
+    pub fn project(&self, lon: f32, lat: f32, width: f32, height: f32) -> Option<(f32, f32)> {
+        let (east, north, forward) = view_rows(self.center_lon, self.center_lat);
+        let point = sphere_point(lon as f64, lat as f64);
+        let visibility = dot(forward, point);
+        if visibility <= 0.02 {
+            return None;
+        }
+        let x = dot(east, point);
+        let y = dot(north, point);
+        let radius = self.radius_px();
+        Some((
+            (width as f64 * 0.5 + x * radius) as f32,
+            (height as f64 * 0.5 - y * radius) as f32,
+        ))
     }
 
+    /// Drag panning: rotating the globe under the pointer while keeping the
+    /// north direction up at the view center.
     pub fn pan(&mut self, delta_x: f32, delta_y: f32) {
         if self.scale <= 0.0 {
             return;
         }
-        self.center_lon -= delta_x as f64 / self.scale;
-        self.center_lat += delta_y as f64 / self.scale;
-        self.clamp_center();
+        let radius = self.radius_px();
+        if radius <= 0.0 {
+            return;
+        }
+        let cos_lat = self.center_lat.to_radians().cos().abs().max(0.15);
+        let delta_lon = -(delta_x as f64) / (radius * cos_lat);
+        let delta_lat = delta_y as f64 / radius;
+        self.center_lon = wrap_lon_deg(self.center_lon + delta_lon.to_degrees());
+        self.center_lat = (self.center_lat + delta_lat.to_degrees()).clamp(-90.0, 90.0);
     }
 
+    /// Zoom around a panel-local pointer anchor, keeping the globe point under
+    /// the anchor at the same screen position when both disks contain it.
     pub fn zoom(
         &mut self,
         factor: f64,
@@ -87,15 +110,47 @@ impl MapViewState {
         if !factor.is_finite() || factor <= 0.0 || self.scale <= 0.0 {
             return;
         }
-        let (anchor_lon, anchor_lat) = self.lon_lat_at(anchor_x, anchor_y, width, height);
-        let new_scale = (self.scale * factor).clamp(min_scale.min(MAX_MAP_SCALE), MAX_MAP_SCALE);
-        if new_scale == self.scale {
+        let old_scale = self.scale;
+        let new_scale = (old_scale * factor).clamp(min_scale.min(MAX_MAP_SCALE), MAX_MAP_SCALE);
+        if new_scale == old_scale {
             return;
         }
+        let old_radius = old_scale * 180.0 / std::f64::consts::PI;
+        let new_radius = new_scale * 180.0 / std::f64::consts::PI;
+        let offset_x = anchor_x as f64 - width as f64 * 0.5;
+        let offset_y = anchor_y as f64 - height as f64 * 0.5;
+        let distance_sq = offset_x * offset_x + offset_y * offset_y;
+
+        if old_radius > 0.0
+            && new_radius > 0.0
+            && distance_sq <= old_radius * old_radius
+            && distance_sq <= new_radius * new_radius
+        {
+            let view_x = offset_x / old_radius;
+            let view_y = -offset_y / old_radius;
+            let view_z = (1.0 - view_x * view_x - view_y * view_y).max(0.0).sqrt();
+            let (east, north, forward) = view_rows(self.center_lon, self.center_lat);
+            let point = [
+                east[0] * view_x + north[0] * view_y + forward[0] * view_z,
+                east[1] * view_x + north[1] * view_y + forward[1] * view_z,
+                east[2] * view_x + north[2] * view_y + forward[2] * view_z,
+            ];
+            let target_x = offset_x / new_radius;
+            let target_y = -offset_y / new_radius;
+            let target_z = (1.0 - target_x * target_x - target_y * target_y)
+                .max(0.0)
+                .sqrt();
+            if let Some((lon, lat)) =
+                center_for_anchor(point, target_x, target_y, target_z, self.center_lon)
+            {
+                self.scale = new_scale;
+                self.center_lon = lon;
+                self.center_lat = lat;
+                self.clamp_center();
+                return;
+            }
+        }
         self.scale = new_scale;
-        self.center_lon = anchor_lon - (anchor_x as f64 - width as f64 * 0.5) / self.scale;
-        self.center_lat = anchor_lat + (anchor_y as f64 - height as f64 * 0.5) / self.scale;
-        self.clamp_center();
     }
 
     /// Effective Natural Earth label zoom, with the panel-zoom bias applied.
@@ -105,6 +160,80 @@ impl MapViewState {
         }
         Some(((self.scale * 360.0 / 256.0).log2() + 1.5) as f32)
     }
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn wrap_lon_deg(lon: f64) -> f64 {
+    let wrapped = (lon + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 && lon > 0.0 {
+        180.0
+    } else {
+        wrapped
+    }
+}
+
+fn sphere_point(lon_deg: f64, lat_deg: f64) -> [f64; 3] {
+    let lon = lon_deg.to_radians();
+    let lat = lat_deg.to_radians();
+    let cos_lat = lat.cos();
+    [cos_lat * lon.cos(), cos_lat * lon.sin(), lat.sin()]
+}
+
+/// Orthographic view basis for a center point: east, north tangent, and the
+/// direction toward the viewer (the center point itself).
+fn view_rows(center_lon_deg: f64, center_lat_deg: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let lon = center_lon_deg.to_radians();
+    let lat = center_lat_deg.to_radians();
+    let east = [-lon.sin(), lon.cos(), 0.0];
+    let forward = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+    let north = [-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()];
+    (east, north, forward)
+}
+
+/// Find a north-up view center that maps the ECEF sphere point `point` to
+/// the desired view coordinates `(target_x, target_y, target_z)`.
+fn center_for_anchor(
+    point: [f64; 3],
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    current_lon_deg: f64,
+) -> Option<(f64, f64)> {
+    let rho = (point[0] * point[0] + point[1] * point[1]).sqrt();
+    if rho < 1e-7 {
+        // A pole has no horizontal longitude component; keep the current
+        // longitude and solve latitude from the projected y/z coordinates.
+        if target_x.abs() > 1e-5 {
+            return None;
+        }
+        let pz = point[2];
+        let sin_lat = (target_z / pz).clamp(-1.0, 1.0);
+        let cos_lat = (target_y / pz).clamp(-1.0, 1.0);
+        if cos_lat < 0.0 {
+            return None;
+        }
+        let lat = sin_lat.atan2(cos_lat).to_degrees();
+        return Some((current_lon_deg, lat));
+    }
+    let denominator = target_y * target_y + target_z * target_z;
+    if denominator < 1e-12 {
+        return None;
+    }
+    let x_abs = (rho * rho - target_x * target_x).max(0.0).sqrt();
+    let cos_lat_pos = (target_z * x_abs + target_y * point[2]) / denominator;
+    let x = if cos_lat_pos >= 0.0 { x_abs } else { -x_abs };
+    let cos_lat = (target_z * x + target_y * point[2]) / denominator;
+    let sin_lat = (target_z * point[2] - target_y * x) / denominator;
+    if cos_lat < 0.0 {
+        return None;
+    }
+    let lat = sin_lat.atan2(cos_lat);
+    let delta = (-target_x).atan2(x);
+    let alpha = point[1].atan2(point[0]);
+    Some(((alpha + delta).to_degrees(), lat.to_degrees()))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -315,26 +444,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn view_fit_zoom_and_projection_roundtrip() {
+    fn view_fit_projection_and_visibility() {
         let mut view = MapViewState::default();
         view.ensure_initialized(720.0, 360.0);
         assert!(view.has_scale);
-        assert!((view.scale - 1.92).abs() < 1e-9);
+        let expected_radius = 360.0 * 0.5 * FIT_MARGIN;
+        assert!((view.radius_px() - expected_radius).abs() < 1e-6);
 
-        let (x, y) = view.project(0.0, 0.0, 720.0, 360.0);
+        let (x, y) = view.project(0.0, 0.0, 720.0, 360.0).unwrap();
         assert!((x - 360.0).abs() < 1e-4);
         assert!((y - 180.0).abs() < 1e-4);
-        let (lon, lat) = view.lon_lat_at(x, y, 720.0, 360.0);
-        assert!(lon.abs() < 1e-9 && lat.abs() < 1e-9);
+        // The far side of the globe is not projected.
+        assert!(view.project(180.0, 0.0, 720.0, 360.0).is_none());
 
         view.ensure_initialized(720.0, 360.0);
-        assert!((view.scale - 1.92).abs() < 1e-9);
+        assert!((view.radius_px() - expected_radius).abs() < 1e-6);
+    }
 
-        let before = view.lon_lat_at(100.0, 200.0, 720.0, 360.0);
-        view.zoom(2.0, 100.0, 200.0, 720.0, 360.0, 0.1);
-        let after = view.lon_lat_at(100.0, 200.0, 720.0, 360.0);
-        assert!((before.0 - after.0).abs() < 1e-6);
-        assert!((before.1 - after.1).abs() < 1e-6);
+    #[test]
+    fn zoom_keeps_the_anchor_point_under_the_pointer() {
+        let mut view = MapViewState {
+            center_lon: 10.0,
+            center_lat: 45.0,
+            scale: 4.0,
+            has_scale: true,
+        };
+        let width = 800.0;
+        let height = 400.0;
+        let (anchor_x, anchor_y) = view.project(14.0, 49.0, width, height).unwrap();
+        view.zoom(2.0, anchor_x, anchor_y, width, height, 0.1);
+        let (new_x, new_y) = view.project(14.0, 49.0, width, height).unwrap();
+        assert!((new_x - anchor_x).abs() < 0.05, "{new_x} vs {anchor_x}");
+        assert!((new_y - anchor_y).abs() < 0.05, "{new_y} vs {anchor_y}");
+        assert!((view.scale - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pan_moves_the_center_on_the_globe() {
+        let mut view = MapViewState {
+            center_lon: 0.0,
+            center_lat: 0.0,
+            scale: 4.0,
+            has_scale: true,
+        };
+        let radius = view.radius_px();
+        view.pan(radius as f32, 0.0);
+        assert!((view.center_lon + 180.0 / std::f64::consts::PI).abs() < 0.1);
+        view.pan(0.0, radius as f32);
+        assert!((view.center_lat - 180.0 / std::f64::consts::PI).abs() < 0.1);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! positions and expand line/point quads in screen space.
 
 use super::source::{
-    LINE_ADMIN1, LINE_COUNTRIES, LINE_LAKES, LINE_LAYER_COUNT, LINE_RIVERS, MapGeometry,
+    LINE_ADMIN1, LINE_COUNTRIES, LINE_LAKES, LINE_LAYER_COUNT, LINE_RIVERS, LINE_ROADS, MapGeometry,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -13,7 +13,9 @@ use std::sync::Arc;
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct ViewUniform {
-    center_scale: [f32; 4],
+    view_x: [f32; 4],
+    view_y: [f32; 4],
+    view_z: [f32; 4],
     viewport: [f32; 4],
 }
 
@@ -29,10 +31,8 @@ struct StyleUniform {
 pub struct MapViewParams {
     pub center_lon: f32,
     pub center_lat: f32,
-    /// Logical points per degree of longitude.
-    pub scale_x: f32,
-    /// Logical points per degree of latitude.
-    pub scale_y: f32,
+    /// Logical points per degree at the globe center.
+    pub scale: f32,
     pub pixels_per_point: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
@@ -86,6 +86,7 @@ struct MapStyles {
 
 /// GPU-resident map geometry and pipelines for one open map panel.
 pub struct MapGpuData {
+    ocean_pipeline: wgpu::RenderPipeline,
     fill_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     point_pipeline: wgpu::RenderPipeline,
@@ -165,6 +166,12 @@ impl MapGpuData {
             bind_group_layouts: &[Some(&view_layout), Some(&style_layout)],
             immediate_size: 0,
         });
+        let ocean_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Map Ocean Pipeline Layout"),
+                bind_group_layouts: &[Some(&view_layout)],
+                immediate_size: 0,
+            });
         let geometry_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Map Geometry Pipeline Layout"),
@@ -222,6 +229,14 @@ impl MapGpuData {
                 })
             };
 
+        let ocean_pipeline = pipeline(
+            "Map Ocean Pipeline",
+            &ocean_pipeline_layout,
+            "ocean_vs",
+            "ocean_fs",
+            wgpu::PrimitiveTopology::TriangleList,
+            &[],
+        );
         let fill_pipeline = pipeline(
             "Map Fill Pipeline",
             &fill_pipeline_layout,
@@ -344,6 +359,7 @@ impl MapGpuData {
             (LINE_ADMIN1, [88, 108, 120, 180], 0.55_f32),
             (LINE_RIVERS, [66, 120, 168, 220], 0.75_f32),
             (LINE_LAKES, [88, 132, 172, 220], 0.55_f32),
+            (LINE_ROADS, [138, 114, 86, 190], 0.45_f32),
         ];
         let mut built_styles: Vec<Option<wgpu::BindGroup>> =
             (0..LINE_LAYER_COUNT).map(|_| None).collect();
@@ -355,6 +371,7 @@ impl MapGpuData {
                     LINE_ADMIN1 => "Map Admin 1 Border Style",
                     LINE_RIVERS => "Map River Style",
                     LINE_LAKES => "Map Lake Outline Style",
+                    LINE_ROADS => "Map Road Style",
                     _ => "Map Line Style",
                 },
                 color,
@@ -381,6 +398,7 @@ impl MapGpuData {
             + style_buffers.iter().map(wgpu::Buffer::size).sum::<u64>();
 
         Self {
+            ocean_pipeline,
             fill_pipeline,
             line_pipeline,
             point_pipeline,
@@ -413,24 +431,31 @@ impl MapGpuData {
     }
 
     fn write_view(&self, queue: &wgpu::Queue, view: &MapViewParams) {
+        let lon = (view.center_lon as f64).to_radians();
+        let lat = (view.center_lat as f64).to_radians();
+        let east = [-lon.sin(), lon.cos(), 0.0];
+        let north = [-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()];
+        let forward = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+        let radius_px = view.scale.max(1e-6) as f64 * 180.0 / std::f64::consts::PI;
         let uniform = ViewUniform {
-            center_scale: [
-                view.center_lon,
-                view.center_lat,
-                view.scale_x.max(1e-6),
-                view.scale_y.max(1e-6),
-            ],
+            view_x: [east[0] as f32, east[1] as f32, east[2] as f32, 0.0],
+            view_y: [north[0] as f32, north[1] as f32, north[2] as f32, 0.0],
+            view_z: [forward[0] as f32, forward[1] as f32, forward[2] as f32, 0.0],
             viewport: [
                 view.viewport_width.max(1.0),
                 view.viewport_height.max(1.0),
                 view.pixels_per_point.max(1.0),
-                0.0,
+                radius_px as f32,
             ],
         };
         queue.write_buffer(&self.view_buffer, 0, bytemuck::cast_slice(&[uniform]));
     }
 
     pub fn render(&self, render_pass: &mut wgpu::RenderPass) {
+        render_pass.set_pipeline(&self.ocean_pipeline);
+        render_pass.set_bind_group(0, &self.view_bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+
         render_pass.set_pipeline(&self.fill_pipeline);
         render_pass.set_bind_group(0, &self.view_bind_group, &[]);
         render_pass.set_vertex_buffer(0, self.fill_vertex_buffer.slice(..));
@@ -544,10 +569,10 @@ impl MapGpuData {
             label: Some("Map PNG Encoder"),
         });
         {
-            let ocean = wgpu::Color {
-                r: 22.0 / 255.0,
-                g: 38.0 / 255.0,
-                b: 56.0 / 255.0,
+            let background = wgpu::Color {
+                r: 27.0 / 255.0,
+                g: 27.0 / 255.0,
+                b: 27.0 / 255.0,
                 a: 1.0,
             };
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -557,7 +582,7 @@ impl MapGpuData {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(ocean),
+                        load: wgpu::LoadOp::Clear(background),
                         store: wgpu::StoreOp::Store,
                     },
                 })],

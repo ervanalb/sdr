@@ -2972,30 +2972,7 @@ impl Core {
         height: Option<u32>,
         output: Option<PathBuf>,
     ) -> CoreReply {
-        let ui_view_bounds = if bounds.is_none()
-            && self.mode == AppMode::Gui
-            && self.map.open
-            && self.map.view.has_scale
-            && self.map.view.scale > 0.0
-            && self.map.viewport_size.is_some()
-        {
-            let (viewport_width, viewport_height) = self.map.viewport_size.unwrap_or((0.0, 0.0));
-            let half_lon = viewport_width as f64 * 0.5 / self.map.view.scale;
-            let half_lat = viewport_height as f64 * 0.5 / self.map.view.scale;
-            Some((
-                [
-                    self.map.view.center_lon - half_lon,
-                    self.map.view.center_lat - half_lat,
-                    self.map.view.center_lon + half_lon,
-                    self.map.view.center_lat + half_lat,
-                ],
-                viewport_width,
-                viewport_height,
-            ))
-        } else {
-            None
-        };
-        let (bounds, default_width, default_height) = match bounds {
+        let explicit_bounds = match bounds {
             Some([min_lon, min_lat, max_lon, max_lat]) => {
                 if ![min_lon, min_lat, max_lon, max_lat]
                     .iter()
@@ -3015,19 +2992,39 @@ impl Core {
                          [-180, 180] longitude and [-90, 90] latitude with min < max",
                     ));
                 }
-                ([min_lon, min_lat, max_lon, max_lat], 1024u32, 512u32)
+                Some([min_lon, min_lat, max_lon, max_lat])
             }
-            None => {
-                if let Some((bounds, viewport_width, viewport_height)) = ui_view_bounds {
+            None => None,
+        };
+        let ui_view = if explicit_bounds.is_none()
+            && self.mode == AppMode::Gui
+            && self.map.open
+            && self.map.view.has_scale
+            && self.map.view.scale > 0.0
+        {
+            self.map
+                .viewport_size
+                .map(|(viewport_width, viewport_height)| {
                     (
-                        bounds,
-                        viewport_width.round().clamp(16.0, 4096.0) as u32,
-                        viewport_height.round().clamp(16.0, 4096.0) as u32,
+                        self.map.view.center_lon,
+                        self.map.view.center_lat,
+                        self.map.view.scale,
+                        viewport_width,
+                        viewport_height,
                     )
-                } else {
-                    ([-180.0, -90.0, 180.0, 90.0], 1024u32, 512u32)
-                }
-            }
+                })
+        } else {
+            None
+        };
+        let (default_width, default_height) = if explicit_bounds.is_some() {
+            (1024u32, 512u32)
+        } else if let Some((_, _, _, viewport_width, viewport_height)) = ui_view {
+            (
+                viewport_width.round().clamp(16.0, 4096.0) as u32,
+                viewport_height.round().clamp(16.0, 4096.0) as u32,
+            )
+        } else {
+            (1024u32, 512u32)
         };
         let width = width.unwrap_or(default_width);
         let height = height.unwrap_or(default_height);
@@ -3036,6 +3033,56 @@ impl Core {
                 "width and height must be between 16 and 4096",
             ));
         }
+
+        // Resolve an orthographic globe view: center, pixels per degree at the
+        // center, and globe radius in pixels.
+        let (center_lon, center_lat, scale, bounds): (f64, f64, f64, [f64; 4]) =
+            if let Some([min_lon, min_lat, max_lon, max_lat]) = explicit_bounds {
+                let center_lon = (min_lon + max_lon) * 0.5;
+                let center_lat = (min_lat + max_lat) * 0.5;
+                let half_lon = ((max_lon - min_lon) * 0.5).to_radians();
+                let half_lat = ((max_lat - min_lat) * 0.5).to_radians();
+                let x_extent = if half_lon >= std::f64::consts::FRAC_PI_2 {
+                    1.0
+                } else {
+                    half_lon.sin().max(1e-6)
+                };
+                let y_extent = if half_lat >= std::f64::consts::FRAC_PI_2 {
+                    1.0
+                } else {
+                    half_lat.sin().max(1e-6)
+                };
+                let radius = (width as f64 * 0.5 / x_extent)
+                    .min(height as f64 * 0.5 / y_extent)
+                    .max(1.0);
+                let scale = radius * std::f64::consts::PI / 180.0;
+                (
+                    center_lon,
+                    center_lat,
+                    scale,
+                    [min_lon, min_lat, max_lon, max_lat],
+                )
+            } else if let Some((lon, lat, view_scale, viewport_width, viewport_height)) = ui_view {
+                let view_radius = view_scale * 180.0 / std::f64::consts::PI;
+                let ratio = (width as f64 / viewport_width.max(1.0) as f64)
+                    .min(height as f64 / viewport_height.max(1.0) as f64)
+                    .max(1e-6);
+                let radius = (view_radius * ratio).max(1.0);
+                let scale = radius * std::f64::consts::PI / 180.0;
+                let half_lon = width as f64 * 0.5 / scale;
+                let half_lat = height as f64 * 0.5 / scale;
+                let min_lon = (lon - half_lon).clamp(-180.0, 180.0);
+                let max_lon = (lon + half_lon).clamp(-180.0, 180.0);
+                let min_lat = (lat - half_lat).clamp(-90.0, 90.0);
+                let max_lat = (lat + half_lat).clamp(-90.0, 90.0);
+                (lon, lat, scale, [min_lon, min_lat, max_lon, max_lat])
+            } else {
+                let radius = width.min(height) as f64 * 0.5 * 0.96;
+                let scale = (radius * std::f64::consts::PI / 180.0).max(0.001);
+                (0.0, 0.0, scale, [-180.0, -90.0, 180.0, 90.0])
+            };
+        let radius_px = scale * 180.0 / std::f64::consts::PI;
+
         let Some(dir) = crate::map::data_dir() else {
             return Err(CoreError::Unavailable {
                 message: "no user config directory is available for map data".to_string(),
@@ -3057,16 +3104,10 @@ impl Core {
                 message: "map rendering requires a GPU device".to_string(),
             });
         };
-        let [min_lon, min_lat, max_lon, max_lat] = bounds;
-        let center_lon = ((min_lon + max_lon) * 0.5) as f32;
-        let center_lat = ((min_lat + max_lat) * 0.5) as f32;
-        let scale_x = (width as f64 / (max_lon - min_lon)) as f32;
-        let scale_y = (height as f64 / (max_lat - min_lat)) as f32;
         let view = crate::map::MapViewParams {
-            center_lon,
-            center_lat,
-            scale_x,
-            scale_y,
+            center_lon: center_lon as f32,
+            center_lat: center_lat as f32,
+            scale: scale as f32,
             pixels_per_point: 1.0,
             viewport_width: width as f32,
             viewport_height: height as f32,
@@ -3093,8 +3134,8 @@ impl Core {
             "bounds": bounds,
             "center_lon": center_lon,
             "center_lat": center_lat,
-            "scale_x": scale_x,
-            "scale_y": scale_y,
+            "scale": scale,
+            "radius_px": radius_px,
             "png_bytes": png.len(),
             "png_base64": crate::map::base64_encode(&png),
         });

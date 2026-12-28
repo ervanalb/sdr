@@ -1964,12 +1964,12 @@ pub fn tools() -> Value {
         },
         {
             "name": "map_set_view",
-            "description": "Set the map view center longitude/latitude and/or scale in logical pixels per degree. Omitted fields keep their current values. GUI only.",
+            "description": "Set the orthographic globe view center longitude/latitude and/or scale in logical pixels per degree at the globe center. Omitted fields keep their current values. GUI only.",
             "inputSchema": schema_object(
                 json!({
                     "center_lon": { "type": "number", "minimum": -180, "maximum": 180, "description": "View center longitude in degrees." },
                     "center_lat": { "type": "number", "minimum": -90, "maximum": 90, "description": "View center latitude in degrees." },
-                    "scale": { "type": "number", "exclusiveMinimum": 0.01, "maximum": 2048, "description": "Logical pixels per degree." },
+                    "scale": { "type": "number", "exclusiveMinimum": 0.01, "maximum": 2048, "description": "Logical pixels per degree at the globe center." },
                 }),
                 json!([]),
             ),
@@ -1981,7 +1981,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "map_render_png",
-            "description": "Render the Natural Earth map for explicit geographic bounds and canvas size, or the current GUI map view when bounds are omitted, and return a PNG image content block plus metadata. Works in headless mode as well. Place labels are omitted; map geometry and populated-place dots are rendered.",
+            "description": "Render the orthographic Natural Earth globe for explicit geographic bounds and canvas size, or the current GUI map view when bounds are omitted, and return a PNG image content block plus metadata. Works in headless mode as well. Place labels are omitted; map geometry and populated-place dots are rendered.",
             "inputSchema": schema_object(
                 json!({
                     "bounds": {

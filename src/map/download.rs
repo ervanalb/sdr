@@ -1,7 +1,7 @@
 //! Background download of the Natural Earth map archives.
 //!
 //! Downloads run sequentially into `.part` files next to the final archives,
-//! then rename all five files into place together. Progress is shared through
+//! then rename all six files into place together. Progress is shared through
 //! an `Arc<Mutex<...>>` so both the map panel and the preferences window can
 //! display the same progress bar.
 

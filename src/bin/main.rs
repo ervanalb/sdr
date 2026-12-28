@@ -566,7 +566,7 @@ impl SdrApp {
                 ui.heading("Map data");
                 ui.label(
                     "Natural Earth 1:10m map data loaded on demand by the map panel: \
-                     Admin 0, Admin 1, populated places, lakes, and rivers.",
+                     Admin 0, Admin 1, populated places, lakes, rivers, and roads.",
                 );
                 map_state.download_ui(ui);
             });
