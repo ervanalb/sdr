@@ -5,8 +5,10 @@
 //! panel parses the six downloaded layers on a background thread, uploads
 //! compact fill/line/place geometry into GPU buffers once, and frees both the
 //! CPU geometry and GPU resources when the panel closes. The panel also draws
-//! derived ADS-B aircraft icons, tracks, and selection information over the
-//! map at the current playhead time.
+//! derived ADS-B aircraft icons, traces, update dots, identifiers, and
+//! airborne altitude/vertical-rate labels over the map at the current playhead
+//! time, with an aircraft list on the left and a detail panel on the right when
+//! an aircraft is selected.
 
 pub mod download;
 #[cfg(feature = "ui")]
@@ -17,7 +19,7 @@ pub mod state;
 
 pub use download::{MapDownloadProgress, MapDownloadState, MapDownloadStatus};
 #[cfg(feature = "ui")]
-pub use panel::MapPanel;
+pub use panel::{MapPanel, MapPanelAction};
 pub use renderer::{MapGpuData, MapViewParams, render_map_png};
 pub use source::{
     LINE_ADMIN1, LINE_COUNTRIES, LINE_LAKES, LINE_LAYER_COUNT, LINE_RIVERS, LINE_ROADS,

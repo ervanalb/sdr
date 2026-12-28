@@ -105,7 +105,11 @@ and rivers use Natural Earth `MIN_ZOOM` values so they thin out when zoomed
 out; line segments are filtered in the GPU line shader from a per-segment zoom
 buffer. The map archives live in `<config>/sdr/maps/` beside `state.json`. Map data loading, downloading, and
 `map_render_png` are available in both GUI and headless modes; the panel
-open/view tools are GUI only and return `unavailable` in headless.
+open/view tools are GUI only and return `unavailable` in headless. Aircraft
+derived from ADS-B output are listed in a left panel of the map, drawn with
+always-on traces and labels, and summarized in a right detail panel when
+selected; clicking a detail field or trace dot selects the associated ADSB
+message, and clicking a trace seeks the playhead while stopped.
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -279,7 +283,7 @@ picker).
 | Map image capture for an agent | map panel / headless | `map_render_png` | Covered; returns a PNG image content block (labels omitted). |
 | Map memory usage display | status bar | `map_get_state.memory_bytes` | Covered while the panel is open. |
 | Map labels rendered over GPU geometry | map panel | none | Intentional gap: label overlay is visual rendering, not state. |
-| Aircraft icons, historical track, and info pop-up | map panel | none | Intentional gap: derived ADS-B aircraft overlay is visual rendering and playhead-relative selection; `map_render_png` renders the base map only. |
+| Aircraft icons, traces, labels, update dots, aircraft list/detail panels, and message selection | map panel | none | Intentional gap: derived ADS-B aircraft overlay and side panels are GUI visual rendering and playhead-relative selection; `map_render_png` renders the base map only. |
 
 ### Processors
 

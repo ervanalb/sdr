@@ -15,7 +15,7 @@ use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{
     Hardware, HardwareDeviceState, HardwareRxStreamState, IqSampleFormat, effective_full_scale,
 };
-use sdr::map::{MapMemoryStatus, MapPanel};
+use sdr::map::{MapMemoryStatus, MapPanel, MapPanelAction};
 use sdr::preferences::PreferencesStore;
 use sdr::processor_graphics::ProcessorGraphics;
 use sdr::receive_meter::{METER_DB_CEILING, METER_DB_FLOOR};
@@ -2389,6 +2389,52 @@ impl eframe::App for SdrApp {
         let device_names = sdr::hardware::minimal_device_names(&self.core.hardware_params.devices);
         let sidebar_fill = egui::Color32::from_gray(40);
         let content_rect = root_ui.available_rect_before_wrap();
+
+        egui::Panel::bottom("status_bar").show(root_ui, |ui| {
+            self.document_memory_status_ui(ui);
+        });
+
+        let mut map_action = MapPanelAction::default();
+        self.map_panel.sync_closed(&mut self.core.map);
+        if self.core.map.open {
+            egui::Panel::bottom("map_panel")
+                .default_size(300.0)
+                .resizable(true)
+                .size_range(140.0..=700.0)
+                .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill))
+                .show(root_ui, |ui| {
+                    let Self {
+                        core, map_panel, ..
+                    } = self;
+                    let document_id = core.document_id;
+                    let playhead = core.playhead;
+                    let aircraft = Arc::clone(&core.document.aircraft);
+                    map_action = map_panel.ui(
+                        ui,
+                        &wgpu_render_state.device,
+                        &wgpu_render_state.queue,
+                        wgpu_render_state.target_format,
+                        &mut core.map,
+                        &aircraft,
+                        playhead,
+                        document_id,
+                    );
+                });
+        }
+        if let Some(time) = map_action.seek_time
+            && self.core.playback_state.is_none()
+        {
+            self.core.set_playhead(time);
+        }
+        if let Some(packet) = map_action.reveal_packet {
+            self.processor_graphics.select_packet(
+                &self.core.document.histories,
+                packet.processor_id,
+                packet.clip_id,
+                packet.packet_id,
+            );
+        }
+
         let mut left_panel_rect: Option<egui::Rect> = None;
         if self.left_sidebar_open {
             let response = egui::Panel::left("left_sidebar")
@@ -2833,34 +2879,6 @@ impl eframe::App for SdrApp {
                     apply_document_edits(core, edits);
                 });
             right_panel_rect = Some(response.response.rect);
-        }
-
-        egui::Panel::bottom("status_bar").show(root_ui, |ui| {
-            self.document_memory_status_ui(ui);
-        });
-
-        self.map_panel.sync_closed(&mut self.core.map);
-        if self.core.map.open {
-            egui::Panel::bottom("map_panel")
-                .default_size(300.0)
-                .resizable(true)
-                .size_range(140.0..=700.0)
-                .frame(egui::Frame::side_top_panel(root_ui.style()).fill(sidebar_fill))
-                .show(root_ui, |ui| {
-                    let document_id = self.core.document_id;
-                    let playhead = self.core.playhead;
-                    let aircraft = Arc::clone(&self.core.document.aircraft);
-                    self.map_panel.ui(
-                        ui,
-                        &wgpu_render_state.device,
-                        &wgpu_render_state.queue,
-                        wgpu_render_state.target_format,
-                        &mut self.core.map,
-                        &aircraft,
-                        playhead,
-                        document_id,
-                    );
-                });
         }
 
         let mut pending_convert: Option<ConvertDialogOpen> = None;

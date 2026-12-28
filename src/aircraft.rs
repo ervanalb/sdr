@@ -2,12 +2,13 @@
 //!
 //! An [`AircraftState`] maps ICAO addresses to [`Aircraft`] parameter sets.
 //! Changing parameters (position, altitude, speed, heading, vertical rate, and
-//! ground status) keep a sorted history of `(timestamp, value, packet)` updates;
-//! persistent parameters (flight ID, emitter category, transceiver
-//! capabilities, and the raw CPR cache) keep the latest timestamped value.
-//! CPR latitude/longitude is retained only as the persistent decode cache that
-//! produces the changing [`Aircraft::position`] history, which is the source
-//! of truth for location.
+//! ground status) keep a sorted history of `(timestamp, value, packet)` updates
+//! that is subject to live recording retention; persistent parameters (flight
+//! ID, emitter category, transceiver capabilities, and the raw CPR cache) keep
+//! the latest timestamped value and are never expired. The last-message record
+//! is likewise retained. CPR latitude/longitude is retained only as the
+//! persistent decode cache that produces the changing [`Aircraft::position`]
+//! history, which is the source of truth for location.
 
 use crate::document::{ClipId, ProcessorId};
 use crate::processor::adsb_decode::{
@@ -24,6 +25,14 @@ pub struct PacketReference {
     pub processor_id: ProcessorId,
     pub clip_id: ClipId,
     pub packet_id: usize,
+}
+
+/// The most recent decoded message for an aircraft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LastMessage {
+    /// Document time of the message, in seconds.
+    pub time: f64,
+    pub packet: PacketReference,
 }
 
 /// One entry in a changing parameter's history.
@@ -82,18 +91,24 @@ impl<T> ParameterHistory<T> {
         }
     }
 
-    /// Value in effect at `time`: the latest sample at or before `time`, or
+    /// Sample in effect at `time`: the latest sample at or before `time`, or
     /// the earliest sample when `time` precedes the history.
-    pub fn value_at(&self, time: f64) -> Option<&T> {
+    pub fn sample_at(&self, time: f64) -> Option<&ParameterSample<T>> {
         if self.samples.is_empty() {
             return None;
         }
         let index = self.samples.partition_point(|sample| sample.time <= time);
         if index == 0 {
-            Some(&self.samples[0].value)
+            Some(&self.samples[0])
         } else {
-            Some(&self.samples[index - 1].value)
+            Some(&self.samples[index - 1])
         }
+    }
+
+    /// Value in effect at `time`: the latest sample at or before `time`, or
+    /// the earliest sample when `time` precedes the history.
+    pub fn value_at(&self, time: f64) -> Option<&T> {
+        self.sample_at(time).map(|sample| &sample.value)
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&ParameterSample<T>) -> bool) {
@@ -189,6 +204,8 @@ pub struct CprCache {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aircraft {
     pub id: AircraftId,
+    /// Most recent decoded message time and provenance; never expired.
+    pub last_message: Option<LastMessage>,
     /// Persistent ICAO flight identification.
     pub flight_id: Option<PersistentParameter<String>>,
     /// Persistent emitter category description.
@@ -219,6 +236,7 @@ impl Aircraft {
     pub fn new(id: AircraftId) -> Self {
         Self {
             id,
+            last_message: None,
             flight_id: None,
             emitter_category: None,
             transceiver_capabilities: None,
@@ -236,7 +254,8 @@ impl Aircraft {
 
     /// Whether the aircraft holds no parameter data at all.
     pub fn is_empty(&self) -> bool {
-        self.flight_id.is_none()
+        self.last_message.is_none()
+            && self.flight_id.is_none()
             && self.emitter_category.is_none()
             && self.transceiver_capabilities.is_none()
             && self.cpr.is_none()
@@ -258,6 +277,77 @@ impl Aircraft {
         self.transceiver_capabilities
             .as_ref()
             .map(|entry| &entry.value)
+    }
+
+    /// Display identifier: the callsign when known, otherwise the ICAO
+    /// address as six hexadecimal digits.
+    pub fn identifier(&self) -> String {
+        match self
+            .flight_id_value()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => name.to_string(),
+            None => format!("{:06X}", self.id),
+        }
+    }
+
+    /// Most recent message at or before `time`. Falls back to the latest
+    /// parameter sample when the latest message is after `time`.
+    pub fn last_message_at(&self, time: f64) -> Option<LastMessage> {
+        if let Some(message) = self.last_message
+            && message.time <= time
+        {
+            return Some(message);
+        }
+        self.latest_data_message(Some(time))
+    }
+
+    /// Every time at which a changing parameter was updated, with the message
+    /// that caused the update. Duplicate updates from one message are merged.
+    pub fn changing_updates(&self) -> Vec<(f64, Option<PacketReference>)> {
+        let mut updates = Vec::new();
+        fn collect<T>(
+            history: &ParameterHistory<T>,
+            updates: &mut Vec<(f64, Option<PacketReference>)>,
+        ) {
+            updates.extend(
+                history
+                    .samples
+                    .iter()
+                    .map(|sample| (sample.time, sample.packet)),
+            );
+        }
+        collect(&self.position, &mut updates);
+        collect(&self.altitude, &mut updates);
+        collect(&self.ground_speed, &mut updates);
+        collect(&self.track, &mut updates);
+        collect(&self.heading, &mut updates);
+        collect(&self.airspeed, &mut updates);
+        collect(&self.vertical_rate, &mut updates);
+        collect(&self.on_ground, &mut updates);
+        updates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        updates.dedup();
+        updates
+    }
+
+    /// Latest parameter value/message timestamp at or before `limit`, when
+    /// given.
+    fn latest_data_message(&self, limit: Option<f64>) -> Option<LastMessage> {
+        let mut best = None;
+        collect_history_latest(&self.position, limit, &mut best);
+        collect_history_latest(&self.altitude, limit, &mut best);
+        collect_history_latest(&self.ground_speed, limit, &mut best);
+        collect_history_latest(&self.track, limit, &mut best);
+        collect_history_latest(&self.heading, limit, &mut best);
+        collect_history_latest(&self.airspeed, limit, &mut best);
+        collect_history_latest(&self.vertical_rate, limit, &mut best);
+        collect_history_latest(&self.on_ground, limit, &mut best);
+        collect_persistent_latest(&self.flight_id, limit, &mut best);
+        collect_persistent_latest(&self.emitter_category, limit, &mut best);
+        collect_persistent_latest(&self.transceiver_capabilities, limit, &mut best);
+        collect_persistent_latest(&self.cpr, limit, &mut best);
+        best
     }
 
     pub fn altitude_at(&self, time: f64) -> Option<Altitude> {
@@ -402,14 +492,7 @@ impl Aircraft {
         expire_history(&mut self.airspeed, retain_time, active_clips);
         expire_history(&mut self.vertical_rate, retain_time, active_clips);
         expire_history(&mut self.on_ground, retain_time, active_clips);
-        expire_persistent(&mut self.flight_id, retain_time, active_clips);
-        expire_persistent(&mut self.emitter_category, retain_time, active_clips);
-        expire_persistent(
-            &mut self.transceiver_capabilities,
-            retain_time,
-            active_clips,
-        );
-        expire_persistent(&mut self.cpr, retain_time, active_clips);
+        // Persistent parameters and the last-message record never expire.
     }
 
     fn remove_source(&mut self, source_removed: impl Fn(&PacketReference) -> bool) {
@@ -425,6 +508,12 @@ impl Aircraft {
         remove_persistent_source(&mut self.emitter_category, &source_removed);
         remove_persistent_source(&mut self.transceiver_capabilities, &source_removed);
         remove_persistent_source(&mut self.cpr, &source_removed);
+        if self
+            .last_message
+            .is_some_and(|message| source_removed(&message.packet))
+        {
+            self.last_message = self.latest_data_message(None);
+        }
     }
 }
 
@@ -476,6 +565,7 @@ impl AircraftState {
             packet_id,
         };
         let aircraft = self.aircraft.entry(id).or_insert_with(|| Aircraft::new(id));
+        aircraft.last_message = Some(LastMessage { time, packet });
 
         if let Some(header) = &decoded.header_capability {
             let entry = aircraft.transceiver_capabilities.get_or_insert_with(|| {
@@ -604,7 +694,8 @@ impl AircraftState {
         self.aircraft.retain(|_, aircraft| !aircraft.is_empty());
     }
 
-    /// Expire data older than `retain_time` from every source.
+    /// Expire changing-parameter data older than `retain_time`; persistent
+    /// parameters and last-message records stay.
     pub fn expire(&mut self, retain_time: f64) {
         for aircraft in self.aircraft.values_mut() {
             aircraft.expire(retain_time, None);
@@ -677,16 +768,40 @@ fn remove_history_source<T>(
     });
 }
 
-fn expire_persistent<T>(
-    slot: &mut Option<PersistentParameter<T>>,
-    retain_time: f64,
-    active_clips: Option<&BTreeSet<ClipId>>,
+fn consider_latest(
+    best: &mut Option<LastMessage>,
+    time: f64,
+    packet: Option<PacketReference>,
+    limit: Option<f64>,
 ) {
-    if slot
-        .as_ref()
-        .is_some_and(|entry| sample_expired(&entry.packet, entry.time, retain_time, active_clips))
-    {
-        *slot = None;
+    let Some(packet) = packet else {
+        return;
+    };
+    if limit.is_some_and(|limit| time > limit) {
+        return;
+    }
+    if best.is_none_or(|current| time > current.time) {
+        *best = Some(LastMessage { time, packet });
+    }
+}
+
+fn collect_history_latest<T>(
+    history: &ParameterHistory<T>,
+    limit: Option<f64>,
+    best: &mut Option<LastMessage>,
+) {
+    for sample in &history.samples {
+        consider_latest(best, sample.time, sample.packet, limit);
+    }
+}
+
+fn collect_persistent_latest<T>(
+    slot: &Option<PersistentParameter<T>>,
+    limit: Option<f64>,
+    best: &mut Option<LastMessage>,
+) {
+    if let Some(entry) = slot {
+        consider_latest(best, entry.time, entry.packet, limit);
     }
 }
 
@@ -914,25 +1029,50 @@ mod tests {
     }
 
     #[test]
-    fn expiry_removes_old_changes_and_persistent_values_then_deletes_empty_aircraft() {
+    fn expiry_removes_old_changes_but_keeps_persistent_values() {
         let ident = decode_adsb(&bits_from_hex("8D4840D6202CC371C32CE0576098"));
+        let even = decode_adsb(&bits_from_hex("8D40621D58C382D690C8AC2863A7"));
+        let odd = decode_adsb(&bits_from_hex("8D40621D58C386435CC412692AD6"));
         let mut state = AircraftState::new();
         state.ingest_packet(1, 10, 1, 1.0, &ident);
-        state.ingest_packet(1, 20, 2, 1.0, &ident);
+        state.ingest_packet(2, 10, 2, 1.0, &odd);
+        state.ingest_packet(2, 10, 3, 1.5, &even);
+        state.ingest_packet(1, 20, 4, 1.0, &ident);
 
         let active = BTreeSet::from([10]);
         state.expire_recording_clips(4.0, &active);
-        assert_eq!(state.len(), 1);
-        let aircraft = state.get(0x4840D6).unwrap();
+        assert_eq!(state.len(), 2);
+        let identified = state.get(0x4840D6).unwrap();
         // The latest identifier came from the non-recording clip and stays.
-        assert_eq!(aircraft.flight_id_value(), Some("KLM1023"));
-        assert!(aircraft.transceiver_capabilities.is_some());
+        assert_eq!(identified.flight_id_value(), Some("KLM1023"));
+        assert_eq!(identified.identifier(), "KLM1023");
+        assert!(identified.transceiver_capabilities.is_some());
+        assert_eq!(
+            identified.last_message.map(|message| message.time),
+            Some(1.0)
+        );
 
-        // Expiring the remaining clip clears persistent data and deletes the
-        // aircraft once no parameters remain.
+        let positioned = state.get(0x40621D).unwrap();
+        assert!(positioned.position.is_empty());
+        assert!(positioned.altitude.is_empty());
+        assert!(positioned.on_ground.is_empty());
+        assert!(positioned.position_at(1.5).is_none());
+        assert!(positioned.cpr.is_some());
+        assert_eq!(positioned.identifier(), "40621D");
+        assert_eq!(
+            positioned.last_message.map(|message| message.time),
+            Some(1.5)
+        );
+
+        // Persistent data remains even when every active clip expires.
         let active = BTreeSet::from([20]);
         state.expire_recording_clips(4.0, &active);
-        assert!(state.is_empty());
+        assert_eq!(state.len(), 2);
+        assert_eq!(
+            state.get(0x4840D6).unwrap().flight_id_value(),
+            Some("KLM1023")
+        );
+        assert!(state.get(0x40621D).unwrap().cpr.is_some());
     }
 
     #[test]

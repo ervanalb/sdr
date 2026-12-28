@@ -249,6 +249,13 @@ struct ProcessorUiEntry {
     ui: Box<dyn ProcessorUi>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingPacketSelection {
+    processor_id: ProcessorId,
+    clip_id: ClipId,
+    packet_id: usize,
+}
+
 pub struct ProcessorGraphics {
     uis: BTreeMap<ProcessorId, ProcessorUiEntry>,
     filter_enabled: bool,
@@ -258,6 +265,8 @@ pub struct ProcessorGraphics {
     selected: Option<ProcessorSelection>,
     /// Clip whose drawn copy of the selected band was interacted with.
     selected_clip: Option<ClipId>,
+    /// Packet selection requested for a processor UI that has not drawn yet.
+    pending_packet: Option<PendingPacketSelection>,
 }
 
 impl ProcessorGraphics {
@@ -268,7 +277,66 @@ impl ProcessorGraphics {
             band_drag: None,
             selected: None,
             selected_clip: None,
+            pending_packet: None,
         }
+    }
+
+    /// Select a packet in a processor's history UI. The selection is applied
+    /// immediately when the processor UI exists, otherwise it is applied when
+    /// that processor next draws.
+    pub fn select_packet(
+        &mut self,
+        histories: &BTreeMap<
+            ProcessorId,
+            (
+                usize,
+                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
+            ),
+        >,
+        processor_id: ProcessorId,
+        clip_id: ClipId,
+        packet_id: usize,
+    ) -> bool {
+        self.pending_packet = Some(PendingPacketSelection {
+            processor_id,
+            clip_id,
+            packet_id,
+        });
+        self.apply_pending_packet(histories)
+    }
+
+    fn apply_pending_packet(
+        &mut self,
+        histories: &BTreeMap<
+            ProcessorId,
+            (
+                usize,
+                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
+            ),
+        >,
+    ) -> bool {
+        let Some(pending) = self.pending_packet else {
+            return false;
+        };
+        let Some((instance_id, handle)) = histories.get(&pending.processor_id) else {
+            self.pending_packet = None;
+            return false;
+        };
+        let Some(entry) = self.uis.get_mut(&pending.processor_id) else {
+            return false;
+        };
+        if entry.instance_id != *instance_id {
+            self.pending_packet = None;
+            return false;
+        }
+        let mut guard = handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let selected = entry
+            .ui
+            .select_packet(&mut guard, pending.clip_id, pending.packet_id);
+        self.pending_packet = None;
+        selected
     }
 
     /// Clear the selected canvas band. Called when a click lands outside every
@@ -324,6 +392,7 @@ impl ProcessorGraphics {
         continuous_start_time: Option<f64>,
     ) -> Vec<DocumentEditIntent> {
         let mut edits = Vec::new();
+        let mut pending_packet = self.pending_packet.take();
         ui.add_space(8.0);
         let processors_root_ui_id = ui.scope_id();
 
@@ -516,6 +585,19 @@ impl ProcessorGraphics {
                                     entry.instance_id = *instance_id;
                                     entry.ui.on_processor_replaced();
                                 }
+                                if pending_packet
+                                    .as_ref()
+                                    .is_some_and(|pending| pending.processor_id == *processor_id)
+                                {
+                                    let pending = pending_packet.take();
+                                    if let Some(pending) = pending {
+                                        entry.ui.select_packet(
+                                            history,
+                                            pending.clip_id,
+                                            pending.packet_id,
+                                        );
+                                    }
+                                }
                                 active_processor_ids.insert(*processor_id);
                                 entry
                                     .ui
@@ -544,6 +626,15 @@ impl ProcessorGraphics {
         // Clean up UIs for processors that are no longer active
         self.uis
             .retain(|processor_id, _| active_processor_ids.contains(processor_id));
+
+        if let Some(pending) = pending_packet
+            && document
+                .document
+                .processors
+                .contains_key(&pending.processor_id)
+        {
+            self.pending_packet = Some(pending);
+        }
 
         edits
     }

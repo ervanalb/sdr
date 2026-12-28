@@ -524,6 +524,18 @@ pub trait ProcessorUi {
         dt: f64,
     );
 
+    /// Select a processor output message by packet reference, returning
+    /// whether the message exists in this history and was selected.
+    #[allow(unused_variables)]
+    fn select_packet(
+        &mut self,
+        history: &mut Box<dyn ProcessorHistory>,
+        clip_id: ClipId,
+        packet_id: usize,
+    ) -> bool {
+        false
+    }
+
     /// Called when the processor instance backing this UI is replaced, for
     /// example after a parameter edit recreates its DSP pipelines and history.
     /// Implementations can keep view state while dropping history-specific

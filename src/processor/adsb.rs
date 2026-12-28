@@ -1668,6 +1668,32 @@ impl crate::processor::ProcessorUi for AdsbUi {
         }
     }
 
+    fn select_packet(
+        &mut self,
+        history: &mut Box<dyn crate::processor::ProcessorHistory>,
+        clip_id: ClipId,
+        packet_id: usize,
+    ) -> bool {
+        let history = history
+            .as_any_mut()
+            .downcast_mut::<AdsbHistory>()
+            .expect("AdsbUi should only be used with AdsbHistory");
+        let Some(packet) = history.packets.get(&packet_id) else {
+            return false;
+        };
+        if packet.clip_id != clip_id {
+            return false;
+        }
+        if packet.decoded.crc_status == CrcStatus::Invalid {
+            self.show_bad_crc = true;
+        }
+        if let Some(visible) = self.visible_kinds.get_mut(packet.decoded.kind.index()) {
+            *visible = true;
+        }
+        self.selected = Some(packet_id);
+        true
+    }
+
     fn on_processor_replaced(&mut self) {
         self.selected = None;
         self.last_plotted_packet = None;
