@@ -1693,9 +1693,9 @@ impl crate::processor::ProcessorUi for AdsbUi {
             }
             let selected = self.selected == Some(packet_id);
             let stroke_color = if selected {
-                egui::Color32::WHITE
-            } else {
                 egui::Color32::from_rgb(255, 150, 40)
+            } else {
+                egui::Color32::WHITE
             };
             figure_painter.line_segment(
                 [egui::pos2(x, line_top), egui::pos2(x, line_bottom)],
@@ -1721,9 +1721,9 @@ impl crate::processor::ProcessorUi for AdsbUi {
             let is_selected = self.selected == Some(packet_id);
             if is_selected || response.hovered() {
                 let fill = if is_selected {
-                    egui::Color32::WHITE
+                    egui::Color32::from_rgb(255, 150, 40)
                 } else {
-                    stroke_color
+                    egui::Color32::WHITE
                 };
                 let text = packet_flag_text(packet);
                 draw_packet_flag(figure_painter, x, line_top, figure_rect, &text, fill);
