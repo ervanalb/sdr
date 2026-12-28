@@ -273,6 +273,10 @@ impl MapPanel {
             viewport_height: size.y,
         };
         let zoom_level = map_state.view.zoom_level().unwrap_or(0.0);
+        // Natural Earth MIN_ZOOM values target web-map zoom levels; the panel
+        // zoom has a +1.5 bias for place dots, so remove that bias here to
+        // keep labels thinner when zoomed out.
+        let label_zoom = zoom_level - 1.5;
 
         let painter = ui.painter_at(rect);
         painter.add(egui_wgpu::Callback::new_paint_callback(
@@ -288,7 +292,7 @@ impl MapPanel {
         let font_id = egui::FontId::proportional(10.0);
         let label_color = egui::Color32::WHITE;
         for label in &scene.labels {
-            if label.min_zoom > zoom_level - 0.5 {
+            if label.min_zoom > label_zoom {
                 continue;
             }
             let Some(local) =
