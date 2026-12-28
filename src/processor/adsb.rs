@@ -1935,12 +1935,11 @@ impl crate::processor::ProcessorUi for AdsbUi {
             const REFERENCE_PREAMBLE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 215, 120);
             const REFERENCE_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 220, 130);
 
-            use egui_plot::{Legend, Line, Plot, PlotBounds};
+            use egui_plot::{Line, Plot, PlotBounds};
             let plot_response = Plot::new(id.with("adsb_packet"))
                 .width(ui.available_width().max(200.0))
                 .height(220.0)
                 .auto_bounds(false)
-                .legend(Legend::default())
                 .show(ui, |plot_ui| {
                     if packet_changed {
                         plot_ui.set_plot_bounds(PlotBounds::from_min_max(
