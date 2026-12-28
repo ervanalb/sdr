@@ -2456,9 +2456,12 @@ impl eframe::App for SdrApp {
                                                     );
                                                 }
                                                 ui.label(format!("RX Stream {}", stream_index));
+                                                if stream.runtime.reconfiguring {
+                                                    ui.small("Applying...");
+                                                }
                                             });
                                             ui.indent(("rx_stream", stream_index), |ui| {
-                                                    match &stream.state {
+                                                    match &stream.runtime.state {
                                                         HardwareRxStreamState::Error(message) => {
                                                             ui.colored_label(
                                                                 egui::Color32::from_rgb(230, 90, 80),
@@ -2472,7 +2475,7 @@ impl eframe::App for SdrApp {
                                                         }
                                                         _ => {}
                                                     }
-                                                    let Some(active_info) = stream.active_info()
+                                                    let Some(active_info) = stream.capabilities()
                                                     else {
                                                         return;
                                                     };

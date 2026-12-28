@@ -357,9 +357,9 @@ pub enum HardwareDeviceState {
     Error(String),
 }
 
-/// Runtime-reported state for one hardware receive stream.
+/// Runtime-reported lifecycle state for one hardware receive stream.
 ///
-/// The requested `active` flag is tracked separately on
+/// The requested parameters live separately on
 /// [`HardwareDeviceRxStreamParams`]. A stream is initializing when `active` is
 /// true and `state` is [`HardwareRxStreamState::Inactive`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -367,14 +367,13 @@ pub enum HardwareDeviceState {
 pub enum HardwareRxStreamState {
     #[default]
     Inactive,
-    Active(ActiveRxStreamInfo),
+    Active,
     Error(String),
 }
 
-/// Hardware capabilities and normalized metadata available once a receive
-/// stream is active.
+/// Hardware capabilities and normalized metadata reported by a receive stream.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ActiveRxStreamInfo {
+pub struct RxStreamCapabilities {
     pub sample_rate_min: f64,
     pub sample_rate_max: f64,
     pub frequency_min: f64,
@@ -389,6 +388,18 @@ pub struct ActiveRxStreamInfo {
     pub available_sample_formats: Vec<IqSampleFormat>,
     /// Per-gain adjustment ranges reported by the device.
     pub gains: BTreeMap<String, GainRange>,
+}
+
+/// Runtime-reported status for one hardware receive stream.
+///
+/// Capabilities are cached across reconfiguration so the UI can continue to
+/// render controls from the requested parameters while a change is applied.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HardwareRxStreamRuntime {
+    pub state: HardwareRxStreamState,
+    pub capabilities: Option<RxStreamCapabilities>,
+    /// True while a requested stream restart is being applied.
+    pub reconfiguring: bool,
 }
 
 /// Inclusive adjustment range for one hardware gain element.
@@ -699,8 +710,7 @@ impl Default for HardwareDeviceParams {
 pub struct HardwareDeviceRxStreamParams {
     /// Requested active state.
     pub active: bool,
-    /// Runtime-reported state.
-    pub state: HardwareRxStreamState,
+    /// Requested stream tuning and format settings.
     pub sample_rate: Option<f64>,
     pub frequency: Option<f64>,
     pub bandwidth: Option<f64>,
@@ -715,13 +725,14 @@ pub struct HardwareDeviceRxStreamParams {
     pub full_scale: Option<f64>,
     /// Whether captured chunks remove their tracked DC offset on the GPU.
     pub dc_block: bool,
+    /// Runtime-reported lifecycle, capabilities, and reconfiguration status.
+    pub runtime: HardwareRxStreamRuntime,
 }
 
 impl Default for HardwareDeviceRxStreamParams {
     fn default() -> Self {
         Self {
             active: true,
-            state: HardwareRxStreamState::Inactive,
             sample_rate: None,
             frequency: None,
             bandwidth: None,
@@ -729,16 +740,16 @@ impl Default for HardwareDeviceRxStreamParams {
             sample_format: None,
             full_scale: None,
             dc_block: false,
+            runtime: HardwareRxStreamRuntime::default(),
         }
     }
 }
 
 impl HardwareDeviceRxStreamParams {
-    pub fn active_info(&self) -> Option<&ActiveRxStreamInfo> {
-        match &self.state {
-            HardwareRxStreamState::Active(info) => Some(info),
-            _ => None,
-        }
+    /// Cached hardware capabilities reported by the stream, if the device has
+    /// been opened.
+    pub fn capabilities(&self) -> Option<&RxStreamCapabilities> {
+        self.runtime.capabilities.as_ref()
     }
 }
 
@@ -1340,8 +1351,8 @@ impl SyntheticSource {
         }
     }
 
-    fn active_info() -> ActiveRxStreamInfo {
-        ActiveRxStreamInfo {
+    fn active_info() -> RxStreamCapabilities {
+        RxStreamCapabilities {
             // Wide ranges so agents and tests can retune without a radio.
             sample_rate_min: 1.0,
             sample_rate_max: 100_000_000.0,
@@ -1446,11 +1457,13 @@ impl SyntheticSource {
             if let Some(stream) = device.rx_streams.first_mut() {
                 stream.sample_format = Some(selected_format);
                 stream.full_scale = Some(full_scale);
-                stream.state = if active {
-                    HardwareRxStreamState::Active(Self::active_info())
+                stream.runtime.capabilities = Some(Self::active_info());
+                stream.runtime.state = if active {
+                    HardwareRxStreamState::Active
                 } else {
                     HardwareRxStreamState::Inactive
                 };
+                stream.runtime.reconfiguring = false;
             }
         }
     }
@@ -1762,18 +1775,15 @@ impl HardwareDevice {
                             .rx_streams
                             .iter()
                             .filter(|stream| stream.active)
-                            .find_map(|stream| match &stream.state {
+                            .find_map(|stream| match &stream.runtime.state {
                                 HardwareRxStreamState::Error(message) => Some(message.clone()),
                                 _ => None,
                             });
                         if let Some(message) = stream_error {
                             params.state = HardwareDeviceState::Error(message);
-                        } else if params
-                            .rx_streams
-                            .iter()
-                            .filter(|stream| stream.active)
-                            .all(|stream| matches!(stream.state, HardwareRxStreamState::Active(_)))
-                        {
+                        } else if params.rx_streams.iter().filter(|stream| stream.active).all(
+                            |stream| matches!(stream.runtime.state, HardwareRxStreamState::Active),
+                        ) {
                             self.initialized = true;
                             params.state = HardwareDeviceState::Active;
                         } else {
@@ -1868,6 +1878,7 @@ struct HardwareDeviceRxStream {
     chunk_sink: Option<ChunkSink>,
     batch_target_ms: Option<Arc<AtomicU64>>,
     reported_ready: bool,
+    awaiting_restart: bool,
 }
 
 #[cfg(feature = "hardware")]
@@ -2007,10 +2018,12 @@ impl HardwareDeviceRxStream {
             chunk_sink,
             batch_target_ms,
             reported_ready: false,
+            awaiting_restart: false,
         })
     }
 
     fn update(&mut self, params: &mut HardwareDeviceRxStreamParams) {
+        let was_active = matches!(params.runtime.state, HardwareRxStreamState::Active);
         // Resolve and snap the requested settings before starting or
         // reconfiguring the worker so a newly activated stream opens once with
         // its final configuration.
@@ -2083,12 +2096,14 @@ impl HardwareDeviceRxStream {
         self.bandwidth = desired_bandwidth;
         self.sample_format = selected;
         self.full_scale = effective_scale;
+        params.runtime.capabilities = Some(self.active_info());
 
         let mut worker_error = None;
         match &mut self.active {
             // Handle state transitions
             HardwareState::Inactive => {
-                if params.active && !matches!(params.state, HardwareRxStreamState::Error(_)) {
+                if params.active && !matches!(params.runtime.state, HardwareRxStreamState::Error(_))
+                {
                     // Start new thread with the final normalized settings.
                     let device_id = self.device_id.clone();
                     let stream_index = self.stream_index;
@@ -2127,6 +2142,7 @@ impl HardwareDeviceRxStream {
                     });
 
                     self.reported_ready = false;
+                    self.awaiting_restart = false;
                     self.active = HardwareState::Active(ActiveHardwareDeviceRxStream {
                         join_handle,
                         control_sender,
@@ -2148,6 +2164,7 @@ impl HardwareDeviceRxStream {
                         );
                     }
                     self.reported_ready = false;
+                    self.awaiting_restart = false;
                     self.active.shutdown();
                 } else if active.join_handle.is_finished() {
                     self.active.shutdown();
@@ -2168,9 +2185,13 @@ impl HardwareDeviceRxStream {
                         }
                     }
                     self.reported_ready = false;
+                    self.awaiting_restart = false;
                 } else {
-                    // Apply changes to the running worker.
-                    let mut restarting = false;
+                    // Apply changes to the running worker. Frequency, bandwidth,
+                    // and gain are live-retune controls; sample rate and format
+                    // require restarting the stream and wait for a new stream
+                    // descriptor before clearing the reconfiguring indicator.
+                    let mut restart_requested = false;
                     if sample_rate_changed {
                         if let Err(error) = active.control_sender.send(
                             HardwareDeviceRxStreamControlMessage::SetSampleRate(self.sample_rate),
@@ -2183,7 +2204,7 @@ impl HardwareDeviceRxStream {
                                 ),
                             );
                         }
-                        restarting = true;
+                        restart_requested = true;
                     }
                     if frequency_changed {
                         if let Err(error) = active.control_sender.send(
@@ -2197,7 +2218,6 @@ impl HardwareDeviceRxStream {
                                 ),
                             );
                         }
-                        restarting = true;
                     }
                     if bandwidth_changed {
                         if let Err(error) = active.control_sender.send(
@@ -2211,7 +2231,6 @@ impl HardwareDeviceRxStream {
                                 ),
                             );
                         }
-                        restarting = true;
                     }
                     if format_changed {
                         if let Err(error) = active.control_sender.send(
@@ -2228,7 +2247,7 @@ impl HardwareDeviceRxStream {
                                 ),
                             );
                         }
-                        restarting = true;
+                        restart_requested = true;
                     }
                     for (gain_name, gain_value) in gain_changes {
                         if let Err(error) = active.control_sender.send(
@@ -2242,10 +2261,10 @@ impl HardwareDeviceRxStream {
                                 ),
                             );
                         }
-                        restarting = true;
                     }
-                    if restarting {
+                    if restart_requested {
                         self.reported_ready = false;
+                        self.awaiting_restart = true;
                     }
                 }
             }
@@ -2263,29 +2282,39 @@ impl HardwareDeviceRxStream {
                         );
                     }
                     self.reported_ready = false;
+                    self.awaiting_restart = false;
                 }
             }
         };
 
         if !params.active {
-            params.state = HardwareRxStreamState::Inactive;
+            params.runtime.state = HardwareRxStreamState::Inactive;
+            params.runtime.reconfiguring = false;
         } else if let Some(message) = worker_error {
-            params.state = HardwareRxStreamState::Error(message);
-        } else if matches!(params.state, HardwareRxStreamState::Error(_)) {
+            params.runtime.state = HardwareRxStreamState::Error(message);
+            params.runtime.reconfiguring = false;
+        } else if matches!(params.runtime.state, HardwareRxStreamState::Error(_)) {
             // Preserve an error until the request is lowered and raised again.
+            params.runtime.reconfiguring = false;
         } else if matches!(self.active, HardwareState::Active(_)) {
-            params.state = if self.reported_ready {
-                HardwareRxStreamState::Active(self.active_info())
+            if self.reported_ready {
+                params.runtime.state = HardwareRxStreamState::Active;
+                params.runtime.reconfiguring = false;
+            } else if was_active {
+                params.runtime.state = HardwareRxStreamState::Active;
+                params.runtime.reconfiguring = self.awaiting_restart;
             } else {
-                HardwareRxStreamState::Inactive
-            };
+                params.runtime.state = HardwareRxStreamState::Inactive;
+                params.runtime.reconfiguring = false;
+            }
         } else {
-            params.state = HardwareRxStreamState::Inactive;
+            params.runtime.state = HardwareRxStreamState::Inactive;
+            params.runtime.reconfiguring = false;
         }
     }
 
-    fn active_info(&self) -> ActiveRxStreamInfo {
-        ActiveRxStreamInfo {
+    fn active_info(&self) -> RxStreamCapabilities {
+        RxStreamCapabilities {
             sample_rate_min: self.sample_rate_min,
             sample_rate_max: self.sample_rate_max,
             frequency_min: self.frequency_min,
@@ -2317,6 +2346,7 @@ impl HardwareDeviceRxStream {
             && descriptor.sample_rate == self.sample_rate
         {
             self.reported_ready = true;
+            self.awaiting_restart = false;
         }
     }
 

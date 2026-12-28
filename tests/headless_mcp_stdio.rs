@@ -406,7 +406,7 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
             panic!("hardware_get_state failed: {state}");
         }
         let candidate = state["structuredContent"]["devices"][0]["rx_streams"][0].clone();
-        if candidate["state"]["active"].is_object() {
+        if candidate["state"] == "active" && candidate["capabilities"].is_object() {
             stream = candidate;
             break;
         }
@@ -416,10 +416,10 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
         stream["sample_format"].is_string(),
         "synthetic stream missing: {stream}"
     );
-    assert_eq!(stream["state"]["active"]["native_sample_format"], "f32");
+    assert_eq!(stream["capabilities"]["native_sample_format"], "f32");
     assert_eq!(stream["sample_format"], "f32");
     assert_eq!(
-        stream["state"]["active"]["available_sample_formats"],
+        stream["capabilities"]["available_sample_formats"],
         json!(["i8", "i16", "f32"])
     );
 
@@ -456,7 +456,7 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
         let stream = &selected["structuredContent"]["devices"][0]["rx_streams"][0];
         assert_eq!(stream["sample_format"], format);
         assert_eq!(stream["full_scale"], scale);
-        assert_eq!(stream["state"]["active"]["native_sample_format"], "f32");
+        assert_eq!(stream["capabilities"]["native_sample_format"], "f32");
     }
 
     // Select i16 with a 12-bit full scale and record a short clip.
@@ -469,7 +469,7 @@ fn stdio_controls_sample_format_i16_converts_and_moves_clips() {
     let stream = &configured["structuredContent"]["devices"][0]["rx_streams"][0];
     assert_eq!(stream["sample_format"], "i16");
     assert_eq!(stream["full_scale"], 2048.0);
-    assert_eq!(stream["state"]["active"]["native_sample_format"], "f32");
+    assert_eq!(stream["capabilities"]["native_sample_format"], "f32");
     assert_eq!(stream["dc_block"], false);
 
     // Enable GPU DC blocking for the recording below.

@@ -1758,7 +1758,7 @@ fn present_radio_channel_frequency_range(hardware_params: &HardwareParams) -> Op
             continue;
         }
         for stream in &device.rx_streams {
-            if !matches!(stream.state, HardwareRxStreamState::Active(_)) {
+            if !matches!(stream.runtime.state, HardwareRxStreamState::Active) {
                 continue;
             }
             let Some(frequency) = stream.frequency.filter(|value| value.is_finite()) else {
@@ -2381,7 +2381,13 @@ pub fn ui(
             .unwrap_or(device_id);
         let multiple_streams = device_params.rx_streams.len() > 1;
         for (channel_idx, rx_channel_params) in device_params.rx_streams.iter().enumerate() {
-            let HardwareRxStreamState::Active(active_info) = &rx_channel_params.state else {
+            if !matches!(
+                rx_channel_params.runtime.state,
+                HardwareRxStreamState::Active
+            ) {
+                continue;
+            }
+            let Some(active_info) = rx_channel_params.capabilities() else {
                 continue;
             };
             let (Some(current_freq), Some(sample_rate)) =

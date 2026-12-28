@@ -3249,7 +3249,7 @@ impl Core {
             });
             if let Some(stream) = stream {
                 let index = stream_index.expect("stream resolved above");
-                let info = stream.active_info();
+                let info = stream.capabilities();
                 if let Some(value) = frequency {
                     if let Some(info) = info {
                         Self::validate_hardware_value(
@@ -3343,6 +3343,7 @@ impl Core {
             .get_mut(&device_id)
             .expect("device resolved above");
         if let Some(index) = stream_index {
+            let device_was_active = device.active;
             if active == Some(true) {
                 device.active = true;
             }
@@ -3359,7 +3360,7 @@ impl Core {
             if let Some(format) = sample_format {
                 let format_changed = stream.sample_format != Some(format);
                 let (native_format, native_full_scale) = stream
-                    .active_info()
+                    .capabilities()
                     .map(|info| (info.native_sample_format, info.native_full_scale))
                     .unwrap_or((None, None));
                 stream.sample_format = Some(format);
@@ -3385,11 +3386,14 @@ impl Core {
             }
             if let Some(active) = active {
                 let changed = stream.active != active
-                    || matches!(stream.state, HardwareRxStreamState::Error(_));
+                    || matches!(stream.runtime.state, HardwareRxStreamState::Error(_));
                 stream.active = active;
                 if changed {
-                    stream.state = HardwareRxStreamState::Inactive;
-                    device.state = HardwareDeviceState::Inactive;
+                    stream.runtime.state = HardwareRxStreamState::Inactive;
+                    stream.runtime.reconfiguring = false;
+                    if !device_was_active && active {
+                        device.state = HardwareDeviceState::Inactive;
+                    }
                 }
             }
         } else if let Some(active) = active {
@@ -3403,7 +3407,8 @@ impl Core {
             if !active {
                 for stream in &mut device.rx_streams {
                     stream.active = false;
-                    stream.state = HardwareRxStreamState::Inactive;
+                    stream.runtime.state = HardwareRxStreamState::Inactive;
+                    stream.runtime.reconfiguring = false;
                 }
             }
         }
@@ -3429,19 +3434,20 @@ impl Core {
                 .devices
                 .get_mut(&device_id)
                 .expect("device resolved above");
+            let device_was_active = device.active;
             if active {
                 device.active = true;
             }
             let stream = &mut device.rx_streams[index];
-            let changed =
-                stream.active != active || matches!(stream.state, HardwareRxStreamState::Error(_));
+            let changed = stream.active != active
+                || matches!(stream.runtime.state, HardwareRxStreamState::Error(_));
             stream.active = active;
             if changed {
-                stream.state = HardwareRxStreamState::Inactive;
-                device.state = HardwareDeviceState::Inactive;
-            }
-            if active {
-                device.active = true;
+                stream.runtime.state = HardwareRxStreamState::Inactive;
+                stream.runtime.reconfiguring = false;
+                if !device_was_active && active {
+                    device.state = HardwareDeviceState::Inactive;
+                }
             }
         } else {
             let device = self
@@ -3458,7 +3464,8 @@ impl Core {
             if !active {
                 for stream in &mut device.rx_streams {
                     stream.active = false;
-                    stream.state = HardwareRxStreamState::Inactive;
+                    stream.runtime.state = HardwareRxStreamState::Inactive;
+                    stream.runtime.reconfiguring = false;
                 }
             }
         }
@@ -3836,20 +3843,24 @@ impl Core {
                     .iter()
                     .enumerate()
                     .map(|(index, stream)| {
-                        let active_info = stream.active_info();
+                        let capabilities = stream.capabilities();
                         let selected_format = stream.sample_format;
                         let full_scale = selected_format.map(|format| {
                             effective_full_scale(
                                 format,
                                 stream.full_scale,
-                                active_info.and_then(|info| info.native_sample_format),
-                                active_info.and_then(|info| info.native_full_scale),
+                                capabilities.and_then(|info| info.native_sample_format),
+                                capabilities.and_then(|info| info.native_full_scale),
                             )
                         });
                         json!({
                             "index": index,
                             "active": stream.active,
-                            "state": serde_json::to_value(&stream.state).unwrap_or(Value::Null),
+                            "state": serde_json::to_value(&stream.runtime.state)
+                                .unwrap_or(Value::Null),
+                            "reconfiguring": stream.runtime.reconfiguring,
+                            "capabilities": serde_json::to_value(&stream.runtime.capabilities)
+                                .unwrap_or(Value::Null),
                             "sample_rate": stream.sample_rate,
                             "frequency": stream.frequency,
                             "bandwidth": stream.bandwidth,
@@ -4300,11 +4311,35 @@ mod tests {
         assert_eq!(stream["gains"]["VGA"], 30.0);
         assert_eq!(stream["gains"]["AMP"], 10.0);
         assert_eq!(stream["active"], true);
+        assert_eq!(stream["state"], "active");
+        assert_eq!(stream["reconfiguring"], false);
+        assert_eq!(stream["capabilities"]["native_sample_format"], "f32");
 
         // The next tick applies the configuration to the emitted descriptor.
         core.tick();
         assert_eq!(core.last_active_streams[0].1.frequency, 110_000_000.0);
         assert_eq!(core.last_active_streams[0].1.sample_rate, 20_000_000.0);
+
+        // Deactivating the requested stream keeps the cached capabilities so
+        // the UI can keep showing requested controls.
+        let state = core
+            .execute(CoreCommand::HardwareConfigure {
+                device_id: None,
+                stream_index: Some(0),
+                frequency: None,
+                sample_rate: None,
+                bandwidth: None,
+                gains: None,
+                sample_format: None,
+                full_scale: None,
+                dc_block: None,
+                active: Some(false),
+            })
+            .unwrap();
+        let stream = &state["devices"][0]["rx_streams"][0];
+        assert_eq!(stream["active"], false);
+        assert_eq!(stream["state"], "inactive");
+        assert!(stream["capabilities"].is_object());
     }
 
     #[test]

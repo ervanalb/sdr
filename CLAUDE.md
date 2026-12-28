@@ -169,10 +169,12 @@ threads are:
   parameter updates, enumerates/activates devices, and publishes normalized
   `HardwareStatus` on its source-poll cadence. Hardware devices and RX streams
   carry a requested `active` flag plus a runtime `state` enum of
-  `inactive`/`active`/`error`; active streams carry normalized capabilities
-  (`ActiveRxStreamInfo`), and the UI/canvas render hardware controls and bars
-  only for reported-active devices/streams. Activating a device reports
-  `active` only after the device open, parameter normalization, and every
+  `inactive`/`active`/`error`. RX streams keep requested tuning fields separate
+  from `HardwareRxStreamRuntime` (`state`, cached `RxStreamCapabilities`, and
+  `reconfiguring`); the UI renders controls from requested parameters and cached
+  capabilities, while the canvas draws bars only for reported-active streams.
+  Activating a device reports `active` only after the device open, parameter
+  normalization, and every
   requested-active stream worker activation complete. The runtime message enum has
   three variants: `CapturedWork` (one consolidated chunk), `Wake` (reconcile
   shared-state control requests), and `Shutdown`. Source attachment, hardware
