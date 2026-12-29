@@ -5,8 +5,8 @@
 //! [`Resampler`], [`RealResampler`], [`RowPowerSum`], [`SpectrumAverager`],
 //! [`RowQuantiles`], [`IqPowerPeak`], [`FmDemodulator`], [`AmDemodulator`],
 //! [`RealGain`], [`ComplexPower`], [`CrossCorrelator`], [`PeakDetector`], [`Slicer`],
-//! [`ByteCopy`], [`IqConvert`], [`SpectrumRegionEdit`], [`DcBlocker`], and
-//! [`SpectrogramLevels`].
+//! [`ByteCopy`], [`IqConvert`], [`SpectrumRegionEdit`], [`DcBlocker`],
+//! [`SpectrogramLevels`], and [`TxConverter`].
 //! They share FFT stage rendering, input readers, buffer validation, and other
 //! low-level plumbing through the private helpers in this module.
 //!
@@ -40,6 +40,7 @@
 //! | [`PeakDetector`]         | real `f32`                     | indices of threshold-triggered window maxima |
 //! | [`Slicer`]               | real `f32` + `i32` offsets     | fixed-length slices at those offsets |
 //! | [`DcBlocker`]            | complex `i8`, `i16`, or `f32`  | complex samples with tracked DC removed |
+//! | [`TxConverter`]          | complex `i8`, `i16`, or `f32`  | resampled, frequency-shifted fixed frames |
 //!
 //! Complex input stages accept `f32`, `i8` (two bytes per sample,
 //! normalized by dividing by 128), or `i16` (four bytes per sample, normalized
@@ -129,6 +130,7 @@ pub mod spectrum_average;
 pub mod spectrum_edit;
 pub mod spectrum_paste;
 pub mod stft;
+pub mod tx_converter;
 
 pub use am::AmDemodulator;
 pub use byte_copy::ByteCopy;
@@ -155,3 +157,4 @@ pub use spectrum_average::SpectrumAverager;
 pub use spectrum_edit::{SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit};
 pub use spectrum_paste::SpectrumPaste;
 pub use stft::Stft;
+pub use tx_converter::TxConverter;

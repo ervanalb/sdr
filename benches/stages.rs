@@ -26,7 +26,7 @@ use sdr::{
     FrequencyShift, IqConvert, IqPowerPeak, Istft, PeakDetector, RealGain, RealIstft,
     RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Slicer,
     Spectrogram, SpectrogramLevels, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind,
-    SpectrumPaste, SpectrumRegionEdit, Stft, TypedBufferSlice, normalized_signal,
+    SpectrumPaste, SpectrumRegionEdit, Stft, TxConverter, TypedBufferSlice, normalized_signal,
 };
 
 /// HackRF nominal radio sample rate assumed by the benchmarks.
@@ -111,6 +111,7 @@ fn main() {
     run!("RealGain", bench_real_gain);
     run!("ComplexPower", bench_complex_power);
     run!("FrequencyShift", bench_frequency_shift);
+    run!("TxConverter<i8>", bench_tx_converter);
     run!("CrossCorrelator", bench_cross_correlator);
     run!("PeakDetector", bench_peak_detector);
     run!("Slicer", bench_slicer);
@@ -140,6 +141,7 @@ const BENCHMARK_NAMES: &[&str] = &[
     "RealGain",
     "ComplexPower",
     "FrequencyShift",
+    "TxConverter<i8>",
     "CrossCorrelator",
     "PeakDetector",
     "Slicer",
@@ -1004,6 +1006,53 @@ fn bench_frequency_shift(device: &wgpu::Device, queue: &wgpu::Queue) {
                     device,
                     TypedBufferSlice::new(input.slice(..), [SAMPLES, 1, 1]).unwrap(),
                     TypedBufferSlice::new(output.slice(..), [SAMPLES, 1, 1]).unwrap(),
+                    encoder,
+                )
+                .unwrap();
+        },
+    );
+}
+
+/// Use case: 2.4 MSPS transmit clip converted for a 20 MSPS TX channel at the
+/// default 2500 Hz target bin width (8192-point ISTFT, 988-sample STFT frame,
+/// resample rate 2.4e6 / (988 * 2441.40625) = 0.99498); 36,000 complex i8
+/// samples (15 ms of clip audio)
+fn bench_tx_converter(device: &wgpu::Device, queue: &wgpu::Queue) {
+    const SAMPLES: u64 = 36_000;
+    const FRAME_SIZE: u64 = 988;
+    const CLIP_RATE_HZ: f64 = 2_400_000.0;
+    const RATE: f64 = CLIP_RATE_HZ / (FRAME_SIZE as f64 * (20_000_000.0 / 8192.0));
+    const OMEGA: f64 = 0.001;
+    let nominal = SAMPLES as f64 / CLIP_RATE_HZ;
+    let mut stage =
+        TxConverter::<i8>::new(device, FRAME_SIZE as usize, RATE, OMEGA).expect("TxConverter::new");
+    let mut input_bytes = Vec::with_capacity(SAMPLES as usize * 2);
+    for index in 0..SAMPLES {
+        let re = ((index * 37) % 251) as i16 - 125;
+        let im = ((index * 53) % 241) as i16 - 120;
+        input_bytes.push(re as i8 as u8);
+        input_bytes.push(im as i8 as u8);
+    }
+    let input = buffer(device, SAMPLES * 2);
+    upload(queue, &input, &input_bytes);
+    let max_frames = (SAMPLES as f64 / RATE / FRAME_SIZE as f64).ceil() as u64 + 4;
+    let output = buffer(device, max_frames * FRAME_SIZE * 8);
+    let output_bytes = (SAMPLES as f64 / RATE) as u64 * 8;
+    measure(
+        device,
+        queue,
+        "TxConverter<i8> 2.4MSPS 36k",
+        nominal,
+        SAMPLES,
+        "samples",
+        SAMPLES * 2 + output_bytes,
+        |encoder| {
+            let frames = stage.frame_count(SAMPLES);
+            stage
+                .encode(
+                    device,
+                    TypedBufferSlice::new(input.slice(..), [SAMPLES, 1, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [frames, FRAME_SIZE, 1]).unwrap(),
                     encoder,
                 )
                 .unwrap();

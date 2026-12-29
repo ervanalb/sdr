@@ -134,5 +134,5 @@ pub use stages::{
     RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Slicer,
     Spectrogram, SpectrogramLevels, SpectrogramLevelsPipelines, SpectrogramPipelines,
     SpectrumAverager, SpectrumEditConfig, SpectrumEditKind, SpectrumPaste, SpectrumRegionEdit,
-    Stft, normalize_signal_in_place, normalized_signal,
+    Stft, TxConverter, normalize_signal_in_place, normalized_signal,
 };

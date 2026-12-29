@@ -999,18 +999,10 @@ fn sync_tx_stream(
             break;
         }
         let batch_end = batch_start + batch_pairs as u64;
-        let spectrum_size = (2 * batch_pairs as u64) * synth.istft.size as u64 * 8;
-        let spectrum = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx large spectrum"),
-            size: spectrum_size.max(8),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.clear_buffer(&spectrum, 0, None);
+        let mut produced = Vec::new();
         let mut produced_any = false;
         let mut produced_pairs_end = 0usize;
-        for clip in &mut synth.clips {
+        for (clip_index, clip) in synth.clips.iter_mut().enumerate() {
             if clip.producer.finished() {
                 continue;
             }
@@ -1025,21 +1017,10 @@ fn sync_tx_stream(
             match clip.producer.produce_pairs(device, queue, wanted) {
                 Ok(Some((small, pairs))) => {
                     let offset_pairs = (next - batch_start as i64) as usize;
-                    if let Err(error) = clip.producer.paste_into(
-                        device,
-                        &small,
-                        pairs,
-                        &spectrum,
-                        2 * batch_pairs,
-                        offset_pairs * 2,
-                        &mut encoder,
-                    ) {
-                        log::warn!("transmit spectrum paste failed: {error}");
-                        continue;
-                    }
                     clip.next_global_pair += pairs as i64;
                     produced_any = true;
                     produced_pairs_end = produced_pairs_end.max(offset_pairs + pairs);
+                    produced.push((clip_index, offset_pairs, small, pairs));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -1047,7 +1028,6 @@ fn sync_tx_stream(
                 }
             }
         }
-        queue.submit([encoder.finish()]);
         let all_finished = synth.clips.iter().all(|clip| clip.producer.finished());
         if !produced_any && all_finished {
             break;
@@ -1057,6 +1037,29 @@ fn sync_tx_stream(
         } else {
             batch_pairs
         };
+        let spectrum_size = (2 * render_pairs as u64) * synth.istft.size as u64 * 8;
+        let spectrum = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tx large spectrum"),
+            size: spectrum_size.max(8),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&spectrum, 0, None);
+        for (clip_index, offset_pairs, small, pairs) in produced {
+            if let Err(error) = synth.clips[clip_index].producer.paste_into(
+                device,
+                &small,
+                pairs,
+                &spectrum,
+                2 * render_pairs,
+                offset_pairs * 2,
+                &mut encoder,
+            ) {
+                log::warn!("transmit spectrum paste failed: {error}");
+            }
+        }
+        queue.submit([encoder.finish()]);
         let output = match synth
             .istft
             .synthesize(device, queue, &spectrum, render_pairs)

@@ -33,3 +33,4 @@ mod spectrum_average;
 mod spectrum_edit;
 mod spectrum_paste;
 mod stft;
+mod tx_converter;

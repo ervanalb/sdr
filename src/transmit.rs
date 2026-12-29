@@ -1,28 +1,31 @@
 //! Transmit clip conversion planning and GPU pipeline.
 //!
 //! The coordinator converts transmit clips into hardware-rate baseband samples
-//! through five stages:
+//! through five GPU steps:
 //!
-//! 1. cubic resampling to the rate implied by the chosen ISTFT bin slice,
+//! 1. decoding the clip's complex storage samples to normalized complex `f32`
+//!    and cubic resampling to the rate implied by the chosen ISTFT bin slice,
 //! 2. complex-exponential frequency conversion to align the clip center,
 //! 3. a non-power-of-two STFT at the shared target bin width,
 //! 4. pasting (and summing) those bins into a large power-of-two ISTFT
 //!    spectrum, and
 //! 5. the large power-of-two ISTFT at the hardware TX rate.
 //!
-//! This module computes the conversion parameters from a clip and hardware TX
-//! stream (`plan_tx_conversion`) and owns the per-clip streaming stages.
-
-use std::collections::VecDeque;
+//! Steps 1-3 run through the streaming [`TxConverter`] stage and [`Stft`];
+//! source chunks, resampled and shifted samples, framed STFT input, and the
+//! small and large spectra stay in GPU buffers throughout. Host memory is used
+//! only for the final ISTFT output packet handoff. This module computes the
+//! conversion parameters from a clip and hardware TX stream
+//! (`plan_tx_conversion`) and owns the per-clip streaming stages.
 
 use num_complex::Complex;
-use wgpu::BufferUsages;
+use wgpu::{BufferUsages, CommandEncoder};
 
 use crate::{
     TypedBufferSlice,
-    document::ClipData,
-    hardware::RawIqSamples,
-    stages::{FrequencyShift, Istft, Resampler, SpectrumPaste, Stft},
+    batch::IqFormat,
+    document::{Chunk, ClipData},
+    stages::{Istft, SpectrumPaste, Stft, TxConverter},
 };
 
 /// Conversion parameters for one transmit clip on one hardware TX channel.
@@ -174,33 +177,6 @@ pub(crate) fn plan_tx_conversion(
     })
 }
 
-fn raw_iq_to_cf32(samples: &RawIqSamples) -> Vec<Complex<f32>> {
-    match samples {
-        RawIqSamples::CS8(samples) => samples
-            .iter()
-            .map(|sample| Complex::new(f32::from(sample.re) / 128.0, f32::from(sample.im) / 128.0))
-            .collect(),
-        RawIqSamples::CF32(samples) => samples.to_vec(),
-        RawIqSamples::CS16 {
-            samples,
-            full_scale,
-        } => {
-            let scale = f64::from(*full_scale);
-            let scale = if scale.is_finite() && scale > 0.0 {
-                scale
-            } else {
-                32768.0
-            } as f32;
-            samples
-                .iter()
-                .map(|sample| {
-                    Complex::new(f32::from(sample.re) / scale, f32::from(sample.im) / scale)
-                })
-                .collect()
-        }
-    }
-}
-
 fn read_buffer_f32(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -239,18 +215,150 @@ fn read_buffer_f32(
     Ok(bytemuck::cast_slice(&data[..bytes as usize]).to_vec())
 }
 
+enum TxClipConverter {
+    F32(TxConverter<f32>),
+    I8(TxConverter<i8>),
+    I16(TxConverter<i16>),
+}
+
+impl TxClipConverter {
+    fn new(
+        device: &wgpu::Device,
+        format: IqFormat,
+        plan: &TxConversionPlan,
+    ) -> Result<Self, String> {
+        let frame_size = plan.stft_size;
+        match format {
+            IqFormat::F32 => {
+                TxConverter::<f32>::new(device, frame_size, plan.resample_rate, plan.mix_omega)
+                    .map(Self::F32)
+                    .map_err(|error| format!("tx converter: {error}"))
+            }
+            IqFormat::Cs8 => {
+                TxConverter::<i8>::new(device, frame_size, plan.resample_rate, plan.mix_omega)
+                    .map(Self::I8)
+                    .map_err(|error| format!("tx converter: {error}"))
+            }
+            IqFormat::Cs16 { .. } => {
+                let scale = format.full_scale();
+                let full_scale = if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    32768.0
+                };
+                TxConverter::<i16>::new(
+                    device,
+                    frame_size,
+                    plan.resample_rate,
+                    plan.mix_omega,
+                    full_scale,
+                )
+                .map(Self::I16)
+                .map_err(|error| format!("tx converter: {error}"))
+            }
+        }
+    }
+
+    fn frame_count(&self, samples: u64) -> u64 {
+        match self {
+            Self::F32(stage) => stage.frame_count(samples),
+            Self::I8(stage) => stage.frame_count(samples),
+            Self::I16(stage) => stage.frame_count(samples),
+        }
+    }
+
+    fn flush_frames(&self) -> u64 {
+        match self {
+            Self::F32(stage) => stage.flush_frames(),
+            Self::I8(stage) => stage.flush_frames(),
+            Self::I16(stage) => stage.flush_frames(),
+        }
+    }
+
+    fn encode_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        chunk: &Chunk,
+        sample_offset: usize,
+        sample_count: usize,
+        output: TypedBufferSlice<'_, Complex<f32>>,
+        encoder: &mut CommandEncoder,
+    ) -> Result<(), String> {
+        let format = chunk.format();
+        let bytes_per_sample = format.bytes_per_sample();
+        let start_byte = sample_offset
+            .checked_mul(bytes_per_sample)
+            .ok_or_else(|| "tx source sample offset overflow".to_string())?;
+        let byte_len = sample_count
+            .checked_mul(bytes_per_sample)
+            .ok_or_else(|| "tx source sample length overflow".to_string())?;
+        let end_byte = start_byte
+            .checked_add(byte_len)
+            .ok_or_else(|| "tx source sample range overflow".to_string())?;
+        if end_byte as u64 > chunk.buffer().size() {
+            return Err(format!(
+                "tx source range {start_byte}..{end_byte} exceeds chunk buffer {}",
+                chunk.buffer().size()
+            ));
+        }
+        let slice = chunk.buffer().slice(start_byte as u64..end_byte as u64);
+        let shape = [sample_count as u64, 1, 1];
+        match (self, format) {
+            (Self::F32(stage), IqFormat::F32) => {
+                let input = TypedBufferSlice::<Complex<f32>>::new(slice, shape)
+                    .map_err(|error| error.to_string())?;
+                stage
+                    .encode(device, input, output, encoder)
+                    .map_err(|error| error.to_string())
+            }
+            (Self::I8(stage), IqFormat::Cs8) => {
+                let input = TypedBufferSlice::<Complex<i8>>::new(slice, shape)
+                    .map_err(|error| error.to_string())?;
+                stage
+                    .encode(device, input, output, encoder)
+                    .map_err(|error| error.to_string())
+            }
+            (Self::I16(stage), IqFormat::Cs16 { .. }) => {
+                let input = TypedBufferSlice::<Complex<i16>>::new(slice, shape)
+                    .map_err(|error| error.to_string())?;
+                stage
+                    .encode(device, input, output, encoder)
+                    .map_err(|error| error.to_string())
+            }
+            _ => Err("transmit clip combines different IQ sample formats".to_string()),
+        }
+    }
+
+    fn flush(
+        &mut self,
+        device: &wgpu::Device,
+        output: TypedBufferSlice<'_, Complex<f32>>,
+        encoder: &mut CommandEncoder,
+    ) -> Result<(), String> {
+        match self {
+            Self::F32(stage) => stage.flush(device, output, encoder),
+            Self::I8(stage) => stage.flush(device, output, encoder),
+            Self::I16(stage) => stage.flush(device, output, encoder),
+        }
+        .map_err(|error| error.to_string())
+    }
+}
+
 /// Streaming per-clip pipeline for steps 1-4 of the transmit chain.
+///
+/// Source clip chunks, the resampled/shifted stream, and the framed STFT rows
+/// all stay in GPU memory; the only CPU involvement is recording stages and
+/// copying handles.
 pub(crate) struct TxClipProducer {
     plan: TxConversionPlan,
-    source_chunks: Vec<crate::document::Chunk>,
+    source_chunks: Vec<Chunk>,
     next_source_chunk: usize,
-    resampler: Resampler,
-    shift: FrequencyShift,
+    next_source_sample: usize,
+    converter: TxClipConverter,
     stft: Stft<f32>,
     paste: SpectrumPaste,
-    pending: VecDeque<Complex<f32>>,
-    input_finished: bool,
-    tail_pairs_remaining: Option<usize>,
+    input_flushed: bool,
+    tail_frames_remaining: usize,
     finished: bool,
 }
 
@@ -260,10 +368,13 @@ impl TxClipProducer {
         clip: &ClipData,
         plan: TxConversionPlan,
     ) -> Result<Self, String> {
-        let resampler = Resampler::new(device, plan.resample_rate)
-            .map_err(|error| format!("tx resampler: {error}"))?;
-        let shift = FrequencyShift::new(device, plan.mix_omega)
-            .map_err(|error| format!("tx frequency shift: {error}"))?;
+        let format = clip
+            .chunks
+            .iter()
+            .next()
+            .map(|chunk| chunk.format())
+            .unwrap_or(IqFormat::F32);
+        let converter = TxClipConverter::new(device, format, &plan)?;
         let stft = Stft::<f32>::new(device, plan.stft_size)
             .map_err(|error| format!("tx stft: {error}"))?;
         let paste = SpectrumPaste::new(
@@ -278,13 +389,12 @@ impl TxClipProducer {
             plan,
             source_chunks: clip.chunks.iter().cloned().collect(),
             next_source_chunk: 0,
-            resampler,
-            shift,
+            next_source_sample: 0,
+            converter,
             stft,
             paste,
-            pending: VecDeque::new(),
-            input_finished: false,
-            tail_pairs_remaining: None,
+            input_flushed: false,
+            tail_frames_remaining: 0,
             finished: false,
         })
     }
@@ -293,148 +403,50 @@ impl TxClipProducer {
         self.finished
     }
 
-    fn feed_resampler(
-        &mut self,
+    fn ensure_frames_capacity(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        samples: &[Complex<f32>],
+        encoder: &mut CommandEncoder,
+        frames: &mut wgpu::Buffer,
+        capacity_frames: &mut usize,
+        frames_so_far: usize,
+        needed_frames: usize,
+        frame_size: u64,
     ) -> Result<(), String> {
-        if samples.is_empty() {
+        if needed_frames <= *capacity_frames {
             return Ok(());
         }
-        let n = samples.len() as u64;
-        let out_len = self.resampler.output_len(n);
-        let input_bytes = n * 8;
-        let output_bytes = out_len * 8;
-        let input = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx clip input"),
-            size: input_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&input, 0, bytemuck::cast_slice(samples));
-        let resampled = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx resampled"),
-            size: output_bytes.max(8),
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let shifted = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx shifted"),
-            size: output_bytes.max(8),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        self.resampler
-            .encode(
-                device,
-                TypedBufferSlice::new(input.slice(..), [n, 1, 1])
-                    .map_err(|error| error.to_string())?,
-                TypedBufferSlice::new(resampled.slice(0..output_bytes), [out_len, 1, 1])
-                    .map_err(|error| error.to_string())?,
-                &mut encoder,
-            )
-            .map_err(|error| error.to_string())?;
-        if out_len > 0 {
-            self.shift
-                .encode(
-                    device,
-                    TypedBufferSlice::new(resampled.slice(0..output_bytes), [out_len, 1, 1])
-                        .map_err(|error| error.to_string())?,
-                    TypedBufferSlice::new(shifted.slice(0..output_bytes), [out_len, 1, 1])
-                        .map_err(|error| error.to_string())?,
-                    &mut encoder,
-                )
-                .map_err(|error| error.to_string())?;
+        let mut new_capacity = (*capacity_frames).max(1);
+        while new_capacity < needed_frames {
+            new_capacity = new_capacity
+                .checked_mul(2)
+                .ok_or_else(|| "tx frame buffer capacity overflow".to_string())?;
         }
-        queue.submit([encoder.finish()]);
-        if out_len > 0 {
-            let values = read_buffer_f32(device, queue, &shifted, output_bytes)?;
-            self.pending.extend(
-                bytemuck::cast_slice::<f32, Complex<f32>>(&values)
-                    .iter()
-                    .copied(),
+        let size = (new_capacity as u64)
+            .checked_mul(frame_size)
+            .and_then(|samples| samples.checked_mul(8))
+            .ok_or_else(|| "tx frame buffer size overflow".to_string())?;
+        let new_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tx clip frames"),
+            size,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        if frames_so_far > 0 {
+            encoder.copy_buffer_to_buffer(
+                frames,
+                0,
+                &new_buffer,
+                0,
+                frames_so_far as u64 * frame_size * 8,
             );
         }
+        *frames = new_buffer;
+        *capacity_frames = new_capacity;
         Ok(())
     }
 
-    fn flush_resampler(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Result<(), String> {
-        let flush_len = self.resampler.flush_len();
-        let output_bytes = flush_len * 8;
-        let resampled = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx resampler flush"),
-            size: output_bytes.max(8),
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let shifted = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx shift flush"),
-            size: output_bytes.max(8),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        self.resampler
-            .flush(
-                device,
-                TypedBufferSlice::new(resampled.slice(0..output_bytes), [flush_len, 1, 1])
-                    .map_err(|error| error.to_string())?,
-                &mut encoder,
-            )
-            .map_err(|error| error.to_string())?;
-        if flush_len > 0 {
-            self.shift
-                .encode(
-                    device,
-                    TypedBufferSlice::new(resampled.slice(0..output_bytes), [flush_len, 1, 1])
-                        .map_err(|error| error.to_string())?,
-                    TypedBufferSlice::new(shifted.slice(0..output_bytes), [flush_len, 1, 1])
-                        .map_err(|error| error.to_string())?,
-                    &mut encoder,
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        queue.submit([encoder.finish()]);
-        if flush_len > 0 {
-            let values = read_buffer_f32(device, queue, &shifted, output_bytes)?;
-            self.pending.extend(
-                bytemuck::cast_slice::<f32, Complex<f32>>(&values)
-                    .iter()
-                    .copied(),
-            );
-        }
-        Ok(())
-    }
-
-    fn pull_until(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        needed: usize,
-    ) -> Result<(), String> {
-        while self.pending.len() < needed && !self.input_finished {
-            if self.next_source_chunk < self.source_chunks.len() {
-                let chunk = self.source_chunks[self.next_source_chunk].clone();
-                self.next_source_chunk += 1;
-                let raw = chunk.read_samples()?;
-                let samples = raw_iq_to_cf32(&raw);
-                self.feed_resampler(device, queue, &samples)?;
-            } else {
-                self.flush_resampler(device, queue)?;
-                self.input_finished = true;
-            }
-        }
-        Ok(())
-    }
-
-    /// Produce up to `max_pairs` pairs of small STFT rows. Returns the GPU
-    /// spectrum buffer shaped `[2 * pairs, stft_size, 1]` and the pair count.
+    /// Produce up to `max_pairs` pairs of small STFT rows. All source data,
+    /// resampling, shifting, framing, and STFT work stays on the GPU.
     pub(crate) fn produce_pairs(
         &mut self,
         device: &wgpu::Device,
@@ -444,77 +456,181 @@ impl TxClipProducer {
         if max_pairs == 0 || self.finished {
             return Ok(None);
         }
-        let n = self.plan.stft_size;
-        let mut samples = Vec::with_capacity(max_pairs * n);
-        let mut pairs = 0usize;
-        while pairs < max_pairs {
-            if self.pending.len() < n && !self.input_finished {
-                self.pull_until(device, queue, n)?;
-            }
-            if self.pending.len() >= n {
-                samples.extend(self.pending.drain(..n));
-                pairs += 1;
-                continue;
-            }
-            if !self.pending.is_empty() && self.input_finished {
-                let mut chunk: Vec<Complex<f32>> = self.pending.drain(..).collect();
-                chunk.resize(n, Complex::new(0.0, 0.0));
-                samples.extend(chunk);
-                pairs += 1;
-                continue;
-            }
-            if self.pending.is_empty() && self.input_finished {
-                let remaining = *self.tail_pairs_remaining.get_or_insert(2);
-                if remaining > 0 {
-                    *self.tail_pairs_remaining.as_mut().unwrap() = remaining - 1;
-                    samples.extend(std::iter::repeat_n(Complex::new(0.0, 0.0), n));
-                    pairs += 1;
+        let frame_size = self.plan.stft_size as u64;
+        let mut capacity_frames = max_pairs;
+        let frames_size = (capacity_frames as u64)
+            .checked_mul(frame_size)
+            .and_then(|samples| samples.checked_mul(8))
+            .ok_or_else(|| "tx frame buffer size overflow".to_string())?;
+        let mut frames_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tx clip frames"),
+            size: frames_size.max(8),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tx clip conversion"),
+        });
+        let mut frames_so_far = 0usize;
+
+        while frames_so_far < max_pairs && !self.finished {
+            if !self.input_flushed {
+                let mut consumed_any = false;
+                while self.next_source_chunk < self.source_chunks.len() && !consumed_any {
+                    let chunk = self.source_chunks[self.next_source_chunk].clone();
+                    let remaining = chunk.len().saturating_sub(self.next_source_sample);
+                    if remaining == 0 {
+                        self.next_source_chunk += 1;
+                        self.next_source_sample = 0;
+                        continue;
+                    }
+                    let budget_pairs = (max_pairs - frames_so_far) as u64;
+                    let take = if self.converter.frame_count(remaining as u64) <= budget_pairs {
+                        remaining
+                    } else if self.converter.frame_count(1) > budget_pairs {
+                        1
+                    } else {
+                        let mut lo = 1usize;
+                        let mut hi = remaining;
+                        while lo < hi {
+                            let mid = lo + (hi - lo + 1) / 2;
+                            if self.converter.frame_count(mid as u64) <= budget_pairs {
+                                lo = mid;
+                            } else {
+                                hi = mid - 1;
+                            }
+                        }
+                        lo
+                    };
+                    let frames = self.converter.frame_count(take as u64) as usize;
+                    Self::ensure_frames_capacity(
+                        device,
+                        &mut encoder,
+                        &mut frames_buf,
+                        &mut capacity_frames,
+                        frames_so_far,
+                        frames_so_far + frames,
+                        frame_size,
+                    )?;
+                    let base = frames_so_far as u64 * frame_size * 8;
+                    let frame_bytes = frames as u64 * frame_size * 8;
+                    let output_slice = if frames == 0 {
+                        frames_buf.slice(..)
+                    } else {
+                        frames_buf.slice(base..base + frame_bytes)
+                    };
+                    let output = TypedBufferSlice::<Complex<f32>>::new(
+                        output_slice,
+                        [frames as u64, frame_size, 1],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    self.converter.encode_chunk(
+                        device,
+                        &chunk,
+                        self.next_source_sample,
+                        take,
+                        output,
+                        &mut encoder,
+                    )?;
+                    self.next_source_sample += take;
+                    if self.next_source_sample >= chunk.len() {
+                        self.next_source_chunk += 1;
+                        self.next_source_sample = 0;
+                    }
+                    frames_so_far += frames;
+                    consumed_any = true;
+                }
+                if consumed_any {
                     continue;
                 }
-                self.finished = true;
-                break;
+                let flush_frames = self.converter.flush_frames() as usize;
+                Self::ensure_frames_capacity(
+                    device,
+                    &mut encoder,
+                    &mut frames_buf,
+                    &mut capacity_frames,
+                    frames_so_far,
+                    frames_so_far + flush_frames,
+                    frame_size,
+                )?;
+                let base = frames_so_far as u64 * frame_size * 8;
+                let frame_bytes = flush_frames as u64 * frame_size * 8;
+                let output_slice = if flush_frames == 0 {
+                    frames_buf.slice(..)
+                } else {
+                    frames_buf.slice(base..base + frame_bytes)
+                };
+                let output = TypedBufferSlice::<Complex<f32>>::new(
+                    output_slice,
+                    [flush_frames as u64, frame_size, 1],
+                )
+                .map_err(|error| error.to_string())?;
+                self.converter.flush(device, output, &mut encoder)?;
+                frames_so_far += flush_frames;
+                self.input_flushed = true;
+                self.tail_frames_remaining = 2;
+                continue;
             }
-            break;
+            if self.tail_frames_remaining > 0 {
+                let take_tail = self.tail_frames_remaining.min(max_pairs - frames_so_far);
+                if take_tail > 0 {
+                    Self::ensure_frames_capacity(
+                        device,
+                        &mut encoder,
+                        &mut frames_buf,
+                        &mut capacity_frames,
+                        frames_so_far,
+                        frames_so_far + take_tail,
+                        frame_size,
+                    )?;
+                    let base = frames_so_far as u64 * frame_size * 8;
+                    encoder.clear_buffer(
+                        &frames_buf,
+                        base,
+                        Some(take_tail as u64 * frame_size * 8),
+                    );
+                    frames_so_far += take_tail;
+                    self.tail_frames_remaining -= take_tail;
+                }
+                if self.tail_frames_remaining == 0 {
+                    self.finished = true;
+                }
+                continue;
+            }
+            self.finished = true;
         }
+        let pairs = frames_so_far;
         if pairs == 0 {
             return Ok(None);
         }
-        let input_bytes = (samples.len() * 8) as u64;
-        let input = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx stft input"),
-            size: input_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
-        let output_size = 2 * pairs as u64 * n as u64 * 8;
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tx stft output"),
-            size: output_size,
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
         let scratch_size = self.stft.scratch_size(pairs as u64).max(4);
         let scratch = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tx stft scratch"),
             size: scratch_size,
-            usage: BufferUsages::STORAGE,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let spectrum_size = 2 * pairs as u64 * frame_size * 8;
+        let spectrum = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tx clip spectrum"),
+            size: spectrum_size.max(8),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let input_slice = frames_buf.slice(0..pairs as u64 * frame_size * 8);
         self.stft
             .encode(
                 device,
-                TypedBufferSlice::new(input.slice(..), [pairs as u64, n as u64, 1])
+                TypedBufferSlice::new(input_slice, [pairs as u64, frame_size, 1])
                     .map_err(|error| error.to_string())?,
-                TypedBufferSlice::new(output.slice(..), [2 * pairs as u64, n as u64, 1])
+                TypedBufferSlice::new(spectrum.slice(..), [2 * pairs as u64, frame_size, 1])
                     .map_err(|error| error.to_string())?,
                 scratch.slice(..),
                 &mut encoder,
             )
             .map_err(|error| error.to_string())?;
         queue.submit([encoder.finish()]);
-        Ok(Some((output, pairs)))
+        Ok(Some((spectrum, pairs)))
     }
 
     /// Paste a produced small-spectrum buffer into the large spectrum at

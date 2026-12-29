@@ -43,6 +43,7 @@ cargo build --lib --no-default-features
 | `SpectrumRegionEdit` | complex `f32` spectra | spectra with a row/bin region zeroed or noised |
 | `SpectrumPaste` | complex `f32` spectrum rows | a narrow slice pasted/accumulated into a wider spectrum |
 | `DcBlocker<T>` | complex `i8`, `i16`, or `f32` samples | complex samples with tracked DC offset removed |
+| `TxConverter<T>` | complex `i8`, `i16`, or `f32` samples | resampled, frequency-shifted fixed-size frames |
 
 Complex input stages take `f32`, `i8` (two bytes per sample, divided by
 128), or `i16` (four bytes per sample, divided by a caller-supplied
@@ -53,9 +54,11 @@ express; `SpectrumRegionEdit` streams spectra with consecutive row
 numbering across calls to zero or noise a selected time/frequency region; and
 `DcBlocker<T>` subtracts a leaky-integrator DC estimate from a complex stream
 using a parallel segment scan, adding 1 LSB peak-to-peak uniform dithering for
-integer sample formats; and `SpectrogramLevels` smooths adaptive display-level
+integer sample formats; `SpectrogramLevels` smooths adaptive display-level
 pairs with the same shared EMA segment scan, writing the rendered level buffer
-the waterfall shader reads.
+the waterfall shader reads; and `TxConverter<T>` chains input decoding,
+streaming cubic resampling, frequency shifting, and fixed-frame packing
+entirely on the GPU for transmit clip conversion.
 
 Each stage's module documentation contains an overview, a complete example,
 and its exact buffer contract. Run `cargo doc --open` to read it.
