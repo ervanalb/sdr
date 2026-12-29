@@ -287,11 +287,13 @@ impl DocumentGraphics {
             if !document.clips.contains_key(clip_id) {
                 continue;
             }
+            // Time moves keep the same core pipeline, generation, and row
+            // numbering; only the descriptor's reference time shifts, which
+            // `update_meta` applies to the retained rows in place.
             let needs_reset = self.clips.get(clip_id).is_none_or(|clip| {
                 clip.generation != meta.generation
                     || clip.fft_size != meta.fft_size
                     || clip.row_period != meta.row_period
-                    || clip.descriptor.reference_time != meta.descriptor.reference_time
             });
             if needs_reset {
                 self.clips
