@@ -1,20 +1,22 @@
-//! Background coordination and signal-processing engines.
+//! Background core runtime.
 //!
-//! Centralized state behind [`SharedState`] is the single authority. The
-//! coordinator owns the hardware source and its lifecycle, uploads and
-//! DC-blocks individual chunks delivered by RX workers or synthetic sources,
-//! mutates the document through short state locks, submits receive-meter GPU
-//! work and blocks for each readback, advancing the meter filter by captured
-//! signal duration, advances the playhead (hardware capture extent while
-//! streams are active, wall-clock only as a no-stream fallback), and expires
-//! continuous-mode data on a timer. Its message enum has three variants:
-//! `CapturedWork` (one consolidated chunk), `Wake` (reconcile shared-state
-//! control requests), and `Shutdown`; source attachment, hardware parameters,
-//! reset requests, and recording stops are handed over through
-//! [`CoordinatorControl`]. Processor and spectrogram engines wait on
-//! their own condition variables, lock state to compare the document with
-//! completed work and copy one work item's inputs, execute outside the lock,
-//! then re-lock to validate before publishing.
+//! Centralized state behind [`SharedState`] is the single authority. One core
+//! thread owns the hardware source and its lifecycle, the processor engine,
+//! and the spectrogram engine; it uses one shared GPU device and queue instead
+//! of splitting those stages across threads. The core uploads and DC-blocks
+//! individual chunks delivered by RX workers or synthetic sources, mutates the
+//! document through short state locks, submits receive-meter GPU work and
+//! blocks for each readback, advancing the meter filter by captured signal
+//! duration, advances the playhead (hardware capture extent while streams are
+//! active, wall-clock only as a no-stream fallback), and expires continuous-mode
+//! data on a timer. Its message enum has three variants: `CapturedWork` (one
+//! consolidated chunk), `Wake` (reconcile shared-state control requests), and
+//! `Shutdown`; source attachment, hardware parameters, reset requests, and
+//! recording stops are handed over through [`CoordinatorControl`]. Processor
+//! and spectrogram work is inferred from the document: each step locks state
+//! to compare the document with completed work and copy one work item's
+//! inputs, executes outside the lock, then re-locks to validate before
+//! publishing.
 
 use std::{
     any::Any,
@@ -22,7 +24,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
@@ -338,6 +340,8 @@ const MAX_TX_PAIRS_PER_CALL: usize = 256;
 struct Coordinator {
     device: Device,
     queue: Queue,
+    processor: ProcessorEngine,
+    spectrogram: SpectrogramEngine,
     shared: Arc<SharedState>,
     command_sender: Sender<RuntimeCommand>,
     control: Arc<CoordinatorControl>,
@@ -361,22 +365,18 @@ struct Coordinator {
 impl Coordinator {
     fn run(mut self, receiver: Receiver<RuntimeCommand>) {
         let mut last_housekeeping = Instant::now();
+        let mut pending_command = None;
         loop {
-            let now = Instant::now();
-            let next_housekeeping = last_housekeeping + HOUSEKEEPING_INTERVAL;
-            let deadline = if self.source.is_some() {
-                self.next_source_poll.min(next_housekeeping)
-            } else {
-                next_housekeeping
-            };
-            let timeout = deadline.saturating_duration_since(now);
-            let command = match receiver.recv_timeout(timeout) {
-                Ok(command) => Some(command),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.shutdown_source();
-                    break;
-                }
+            let command = match pending_command.take() {
+                Some(command) => Some(command),
+                None => match receiver.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.shutdown_source();
+                        break;
+                    }
+                },
             };
             let handled_command = match command {
                 Some(command) => {
@@ -395,6 +395,83 @@ impl Coordinator {
             if self.source.is_some() && Instant::now() >= self.next_source_poll {
                 self.poll_source();
             }
+            let processor_work = self.run_processor_work();
+            let spectrogram_work = self.run_spectrogram_work();
+            if handled_command || processor_work || spectrogram_work {
+                continue;
+            }
+            let now = Instant::now();
+            let next_housekeeping = last_housekeeping + HOUSEKEEPING_INTERVAL;
+            let deadline = if self.source.is_some() {
+                self.next_source_poll.min(next_housekeeping)
+            } else {
+                next_housekeeping
+            };
+            let timeout = deadline.saturating_duration_since(now);
+            match receiver.recv_timeout(timeout) {
+                Ok(command) => pending_command = Some(command),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.shutdown_source();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn run_processor_work(&mut self) -> bool {
+        let shared = Arc::clone(&self.shared);
+        let mut state = shared.lock();
+        if let Some(item) = self.processor.sync_and_select(&mut state) {
+            let drops = state.take_deferred_drops();
+            drop(state);
+            drop(drops);
+            self.processor.flush_deferred();
+            let execution = self.processor.execute(&item);
+            state = shared.lock();
+            let committed = self.processor.commit(&mut state, item, execution);
+            let drops = state.take_deferred_drops();
+            drop(state);
+            drop(drops);
+            shared.notify_ui();
+            if !committed {
+                log::debug!("processor engine discarded invalidated work");
+            }
+            true
+        } else {
+            let drops = state.take_deferred_drops();
+            drop(state);
+            drop(drops);
+            self.processor.flush_deferred();
+            false
+        }
+    }
+
+    fn run_spectrogram_work(&mut self) -> bool {
+        let shared = Arc::clone(&self.shared);
+        let mut state = shared.lock();
+        if let Some(item) = self.spectrogram.sync_and_select(&mut state) {
+            let drops = state.take_deferred_drops();
+            drop(state);
+            drop(drops);
+            self.spectrogram.flush_deferred();
+            let execution = self.spectrogram.execute(&item);
+            state = shared.lock();
+            let committed = self.spectrogram.commit(&mut state, item, execution);
+            let drops = state.take_deferred_drops();
+            drop(state);
+            drop(drops);
+            shared.notify_ui();
+            if !committed {
+                log::debug!("spectrogram engine discarded invalidated work");
+            }
+            true
+        } else {
+            let drops = state.take_deferred_drops();
+            drop(state);
+            drop(drops);
+            self.spectrogram.flush_deferred();
+            false
         }
     }
 
@@ -1098,138 +1175,34 @@ pub(crate) fn spawn_runtime(
     error_slot: Arc<Mutex<Option<AnalysisError>>>,
 ) -> Result<RuntimeThread, AnalysisError> {
     let (command_sender, command_receiver) = mpsc::channel();
-    let engine_stop = Arc::new(AtomicBool::new(false));
-    let processor_stop = Arc::clone(&engine_stop);
-    let spectrogram_stop = Arc::clone(&engine_stop);
-    let processor_shared = Arc::clone(&shared);
-    let spectrogram_shared = Arc::clone(&shared);
-    let processor_device = device.clone();
-    let processor_queue = queue.clone();
-    let spectrogram_device = device.clone();
-    let spectrogram_queue = queue.clone();
-    let processor_error = Arc::clone(&error_slot);
-    let spectrogram_error = Arc::clone(&error_slot);
-    let processor_handle = match thread::Builder::new()
-        .name("sdr-processor".to_string())
-        .spawn(move || {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                let mut engine = ProcessorEngine::new(processor_device, processor_queue);
-                let mut state = processor_shared.lock();
-                loop {
-                    if processor_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Some(item) = engine.sync_and_select(&mut state) {
-                        let drops = state.take_deferred_drops();
-                        drop(state);
-                        drop(drops);
-                        engine.flush_deferred();
-                        let execution = engine.execute(&item);
-                        state = processor_shared.lock();
-                        let committed = engine.commit(&mut state, item, execution);
-                        let drops = state.take_deferred_drops();
-                        drop(state);
-                        drop(drops);
-                        processor_shared.notify_ui();
-                        if !committed {
-                            log::debug!("processor engine discarded invalidated work");
-                        }
-                        state = processor_shared.lock();
-                        continue;
-                    }
-                    let drops = state.take_deferred_drops();
-                    drop(state);
-                    drop(drops);
-                    engine.flush_deferred();
-                    state = processor_shared
-                        .processor_cv
-                        .wait(processor_shared.lock())
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-            })) {
-                let message = panic_payload_message(payload);
-                if let Ok(mut slot) = processor_error.lock() {
-                    *slot = Some(AnalysisError::WorkerPanicked { message });
-                }
-            }
-        }) {
-        Ok(handle) => handle,
-        Err(error) => {
-            return Err(AnalysisError::Unavailable {
-                message: format!("could not start processor engine thread: {error}"),
-            });
-        }
-    };
-    let spectrogram_handle = match thread::Builder::new()
-        .name("sdr-spectrogram".to_string())
-        .spawn(move || {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                let mut engine = SpectrogramEngine::new(spectrogram_device, spectrogram_queue);
-                let mut state = spectrogram_shared.lock();
-                loop {
-                    if spectrogram_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Some(item) = engine.sync_and_select(&mut state) {
-                        let drops = state.take_deferred_drops();
-                        drop(state);
-                        drop(drops);
-                        engine.flush_deferred();
-                        let execution = engine.execute(&item);
-                        state = spectrogram_shared.lock();
-                        let committed = engine.commit(&mut state, item, execution);
-                        let drops = state.take_deferred_drops();
-                        drop(state);
-                        drop(drops);
-                        spectrogram_shared.notify_ui();
-                        if !committed {
-                            log::debug!("spectrogram engine discarded invalidated work");
-                        }
-                        state = spectrogram_shared.lock();
-                        continue;
-                    }
-                    let drops = state.take_deferred_drops();
-                    drop(state);
-                    drop(drops);
-                    engine.flush_deferred();
-                    state = spectrogram_shared
-                        .spectrogram_cv
-                        .wait(spectrogram_shared.lock())
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-            })) {
-                let message = panic_payload_message(payload);
-                if let Ok(mut slot) = spectrogram_error.lock() {
-                    *slot = Some(AnalysisError::WorkerPanicked { message });
-                }
-            }
-        }) {
-        Ok(handle) => handle,
-        Err(error) => {
-            engine_stop.store(true, Ordering::SeqCst);
-            shared.notify_all();
-            let _ = processor_handle.join();
-            return Err(AnalysisError::Unavailable {
-                message: format!("could not start spectrogram engine thread: {error}"),
-            });
-        }
-    };
     let panic_message = Arc::new(Mutex::new(None));
     let panic_slot = Arc::clone(&panic_message);
     let error_slot_thread = Arc::clone(&error_slot);
     let coordinator_shared = Arc::clone(&shared);
     let coordinator_device = device.clone();
     let coordinator_queue = queue.clone();
+    let coordinator_processor_device = device.clone();
+    let coordinator_processor_queue = queue.clone();
+    let coordinator_spectrogram_device = device.clone();
+    let coordinator_spectrogram_queue = queue.clone();
     let coordinator_command_sender = command_sender.clone();
     let coordinator_control = Arc::clone(&control);
     let coordinator_batch_target_ms = control.batch_target_ms();
     let handle = match thread::Builder::new()
-        .name("sdr-processing".to_string())
+        .name("core".to_string())
         .spawn(move || {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                let processor =
+                    ProcessorEngine::new(coordinator_processor_device, coordinator_processor_queue);
+                let spectrogram = SpectrogramEngine::new(
+                    coordinator_spectrogram_device,
+                    coordinator_spectrogram_queue,
+                );
                 let coordinator = Coordinator {
                     device: coordinator_device,
                     queue: coordinator_queue,
+                    processor,
+                    spectrogram,
                     shared: coordinator_shared,
                     command_sender: coordinator_command_sender,
                     control: coordinator_control,
@@ -1264,20 +1237,14 @@ pub(crate) fn spawn_runtime(
         }) {
         Ok(handle) => handle,
         Err(error) => {
-            engine_stop.store(true, Ordering::SeqCst);
-            shared.notify_all();
-            let _ = processor_handle.join();
-            let _ = spectrogram_handle.join();
             return Err(AnalysisError::Unavailable {
-                message: format!("could not start signal-processing thread: {error}"),
+                message: format!("could not start core thread: {error}"),
             });
         }
     };
     Ok(RuntimeThread {
         command_sender,
         handle: Some(handle),
-        engine_stop,
-        engine_handles: vec![processor_handle, spectrogram_handle],
         shared,
         panic_message,
     })
@@ -1286,8 +1253,6 @@ pub(crate) fn spawn_runtime(
 pub(crate) struct RuntimeThread {
     pub command_sender: Sender<RuntimeCommand>,
     handle: Option<JoinHandle<()>>,
-    engine_stop: Arc<AtomicBool>,
-    engine_handles: Vec<JoinHandle<()>>,
     shared: Arc<SharedState>,
     panic_message: Arc<Mutex<Option<String>>>,
 }
@@ -1299,8 +1264,6 @@ impl RuntimeThread {
         RuntimeThread {
             command_sender,
             handle: None,
-            engine_stop: Arc::new(AtomicBool::new(true)),
-            engine_handles: Vec::new(),
             shared,
             panic_message: Arc::new(Mutex::new(None)),
         }
@@ -1311,11 +1274,7 @@ impl RuntimeThread {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        self.engine_stop.store(true, Ordering::SeqCst);
         self.shared.notify_all();
-        for handle in self.engine_handles.drain(..) {
-            let _ = handle.join();
-        }
     }
 
     pub(crate) fn panic_message(&self) -> Option<String> {

@@ -1,12 +1,12 @@
 //! Frontend handle to the background signal-processing runtime.
 //!
 //! The core owns an [`Analysis`] holding the GPU device/queue, the shared
-//! centralized state handle, and the runtime command handle. The coordinator,
-//! processor engine, and spectrogram engine threads are spawned by
-//! [`Analysis::new`] and coordinate through runtime commands and
-//! [`SharedState`] condition variables; the coordinator owns the attached
-//! `SignalSource` and its device lifecycle. Frontends never submit document snapshots: they mutate the
-//! shared document directly under short locks and notify the engines.
+//! centralized state handle, and the runtime command handle. [`Analysis::new`]
+//! starts one `core` thread that runs the coordinator, processor engine, and
+//! spectrogram engine over the shared GPU queue; the core thread owns the
+//! attached `SignalSource` and its device lifecycle. Frontends never submit
+//! document snapshots: they mutate the shared document directly under short
+//! locks and notify the core thread.
 
 use crate::{
     core_state::SharedState,
@@ -195,8 +195,9 @@ impl Analysis {
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
     }
 
-    /// Notify engines and frontends after a document mutation.
+    /// Notify the core runtime and frontends after a document mutation.
     pub(crate) fn notify_document_changed(&self) {
+        let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
         self.shared.notify_processors();
         self.shared.notify_spectrogram();
         self.shared.notify_ui();
