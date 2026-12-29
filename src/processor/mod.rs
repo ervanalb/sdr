@@ -13,7 +13,7 @@ use fm::FmProcessorParameters;
 use crate::viewport::Viewport;
 use crate::{
     batch::IqFormat,
-    document::{ClipDescriptor, ClipId},
+    document::{ClipDescriptor, ClipDirection, ClipId},
     format::format_freq_compact,
 };
 use serde::{Deserialize, Serialize};
@@ -374,9 +374,12 @@ impl ProcessorParameters {
 
     /// Whether this processor should receive events for `clip_id`.
     ///
-    /// The clip must be in the processor's association and its frequency range
-    /// must contain the processor's center frequency.
+    /// The clip must be a receive clip in the processor's association, and its
+    /// frequency range must contain the processor's center frequency.
     pub fn processes_clip(&self, clip_id: ClipId, clip: &ClipDescriptor) -> bool {
+        if clip.direction != ClipDirection::Receive {
+            return false;
+        }
         let association_matches = self
             .associated_clip
             .map_or(true, |associated| associated == clip_id);
@@ -601,6 +604,11 @@ mod tests {
         assert!(!associated.processes_clip(1, &clip.descriptor));
         assert!(associated.processes_clip(2, &clip.descriptor));
         assert!(!associated.processes_clip(99, &clip.descriptor));
+
+        let mut transmit = clip;
+        transmit.descriptor.direction = ClipDirection::Transmit;
+        assert!(!all.processes_clip(1, &transmit.descriptor));
+        assert!(!associated.processes_clip(2, &transmit.descriptor));
     }
 
     #[test]
