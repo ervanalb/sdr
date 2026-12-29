@@ -1262,6 +1262,7 @@ mod tests {
         ClipData {
             descriptor: ClipDescriptor {
                 name: "Tone".to_string(),
+                direction: crate::document::ClipDirection::Receive,
                 frequency: 100_000_000.0,
                 sample_rate,
                 reference_time: 0.0,

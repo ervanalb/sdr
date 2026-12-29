@@ -348,6 +348,7 @@ mod tests {
         let clip = ClipData {
             descriptor: ClipDescriptor {
                 name: "odd".into(),
+                direction: crate::document::ClipDirection::Receive,
                 frequency: 0.0,
                 sample_rate: 3.0,
                 reference_time: 0.0,

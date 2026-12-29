@@ -29,7 +29,7 @@ use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
     clip_gpu::{ConvertStage, copy_bytes, copy_clip_samples},
-    document::{Chunk, ClipData, ClipDescriptor},
+    document::{Chunk, ClipData, ClipDescriptor, ClipDirection},
     spectrogram_config::{MIN_FFT_SIZE, SpectrogramTargets, resolve_for_device},
 };
 use num_complex::Complex;
@@ -812,6 +812,7 @@ pub fn convert_clip(
     let converted = ClipData {
         descriptor: ClipDescriptor {
             name,
+            direction: ClipDirection::Transmit,
             frequency: new_center_frequency,
             sample_rate: new_sample_rate,
             reference_time: output_reference_time,
@@ -1432,6 +1433,7 @@ mod tests {
         ClipData {
             descriptor: ClipDescriptor {
                 name: "tone".into(),
+                direction: crate::document::ClipDirection::Receive,
                 frequency: 100e6,
                 sample_rate,
                 reference_time: 0.0,
@@ -1472,6 +1474,7 @@ mod tests {
         )
         .unwrap();
         eprintln!("metadata: {metadata:?}");
+        assert_eq!(converted.descriptor.direction, ClipDirection::Transmit);
         assert_eq!(metadata.fft_size, 128);
         assert_eq!(metadata.bin_count, 128);
         assert!((metadata.sample_rate - sample_rate).abs() < 1e-9);
@@ -1596,6 +1599,7 @@ mod tests {
         ClipData {
             descriptor: ClipDescriptor {
                 name: "tones".into(),
+                direction: crate::document::ClipDirection::Receive,
                 frequency: 100e6,
                 sample_rate,
                 reference_time: 0.0,

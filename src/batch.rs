@@ -276,6 +276,7 @@ mod tests {
     fn processor_and_spectrogram_quanta_are_independent() {
         let mut descriptor = ClipDescriptor {
             name: "Clip".into(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 2_400_000.0,
             reference_time: 0.0,

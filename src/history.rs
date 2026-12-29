@@ -171,6 +171,7 @@ mod tests {
         let mut document = Document::new();
         let descriptor = crate::document::ClipDescriptor {
             name: name.to_string(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 2.4e6,
             reference_time: 0.0,
@@ -275,6 +276,7 @@ mod tests {
         let make_clip = |name: &str, chunks: &[ChunkId]| {
             let mut clip = Clip::new(crate::document::ClipDescriptor {
                 name: name.to_string(),
+                direction: crate::document::ClipDirection::Receive,
                 frequency: 100e6,
                 sample_rate: 2.4e6,
                 reference_time: 0.0,

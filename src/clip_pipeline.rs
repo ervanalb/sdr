@@ -1992,6 +1992,7 @@ mod tests {
     fn descriptor(name: &str, fft_size: usize) -> ClipDescriptor {
         ClipDescriptor {
             name: name.to_string(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 2.4e6,
             reference_time: 0.0,

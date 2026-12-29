@@ -3844,6 +3844,7 @@ mod tests {
     fn clip_descriptor(fft_size: usize, averaging_count: usize) -> sdr::document::ClipDescriptor {
         sdr::document::ClipDescriptor {
             name: "Clip 0".into(),
+            direction: sdr::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 2.4e6,
             reference_time: 0.0,

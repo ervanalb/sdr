@@ -16,8 +16,8 @@ use crate::{
     batch::IqFormat,
     chunked_deque::ChunkedDeque,
     document::{
-        Chunk, ChunkId, ChunkRepository, Clip, ClipData, ClipDescriptor, ClipId, Document,
-        DocumentId, LoadError, ProcessorId, RecordingId, RecordingUpdateError, SaveError,
+        Chunk, ChunkId, ChunkRepository, Clip, ClipData, ClipDescriptor, ClipDirection, ClipId,
+        Document, DocumentId, LoadError, ProcessorId, RecordingId, RecordingUpdateError, SaveError,
         StoredDocument, validate_clip_descriptor, validate_stored_for_device,
         write_stored_document,
     },
@@ -964,6 +964,7 @@ impl CoreState {
                 item.stream_id,
                 ClipDescriptor {
                     name: String::new(),
+                    direction: ClipDirection::Receive,
                     frequency: stream_descriptor.frequency,
                     sample_rate: stream_descriptor.sample_rate,
                     reference_time: recording.document_start_time + elapsed,
@@ -1250,6 +1251,7 @@ mod tests {
     fn descriptor(name: &str) -> ClipDescriptor {
         ClipDescriptor {
             name: name.to_string(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 2.4e6,
             reference_time: 0.0,

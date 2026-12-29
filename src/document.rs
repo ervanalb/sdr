@@ -38,9 +38,47 @@ pub type ChunkId = usize;
 /// a document allocates a fresh identifier.
 pub type DocumentId = u64;
 
+/// Direction of a clip: a received recording meant for analysis or a
+/// synthesized clip meant for transmission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipDirection {
+    /// Generated from recording; analyzed.
+    #[default]
+    Receive,
+    /// Synthesized; meant for transmission.
+    Transmit,
+}
+
+impl ClipDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClipDirection::Receive => "receive",
+            ClipDirection::Transmit => "transmit",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "receive" | "rx" => Some(ClipDirection::Receive),
+            "transmit" | "tx" => Some(ClipDirection::Transmit),
+            _ => None,
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            ClipDirection::Receive => ClipDirection::Transmit,
+            ClipDirection::Transmit => ClipDirection::Receive,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClipDescriptor {
     pub name: String,
+    /// Receive/transmit direction of the clip.
+    pub direction: ClipDirection,
     pub frequency: f64,
     pub sample_rate: f64,
     pub reference_time: f64,
@@ -95,6 +133,7 @@ impl ClipVersions {
     /// `new`.
     pub fn record_descriptor_change(&mut self, old: &ClipDescriptor, new: &ClipDescriptor) {
         if old.name != new.name
+            || old.direction != new.direction
             || old.frequency != new.frequency
             || old.sample_rate != new.sample_rate
             || old.reference_time != new.reference_time

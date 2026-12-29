@@ -991,6 +991,7 @@ mod tests {
     fn descriptor() -> ClipDescriptor {
         ClipDescriptor {
             name: "Test".into(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 48_000.0,
             reference_time: 0.0,

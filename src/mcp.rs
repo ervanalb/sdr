@@ -1423,6 +1423,18 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             clip_id: required_usize(arguments, "clip_id")?,
             name: required_str(arguments, "name")?.to_string(),
         },
+        "document_set_clip_direction" => {
+            let text = required_str(arguments, "direction")?;
+            let direction = crate::document::ClipDirection::parse(text).ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "direction must be one of \"receive\" or \"transmit\" (got {text:?})"
+                ))
+            })?;
+            CoreCommand::DocumentSetClipDirection {
+                clip_id: required_usize(arguments, "clip_id")?,
+                direction,
+            }
+        }
         "document_move_clips" => CoreCommand::DocumentMoveClips {
             clip_ids: required_usize_array(arguments, "clip_ids")?,
             time_delta: optional_f64(arguments, "time_delta")?,
@@ -2287,6 +2299,21 @@ pub fn tools() -> Value {
             ),
         },
         {
+            "name": "document_set_clip_direction",
+            "description": "Set a clip's receive/transmit direction. Receive clips come from recordings and are analyzed; transmit clips are synthesized for transmission. Active recording clips are refused.",
+            "inputSchema": schema_object(
+                json!({
+                    "clip_id": u64_property("Document-scoped clip ID."),
+                    "direction": {
+                        "type": "string",
+                        "enum": ["receive", "transmit"],
+                        "description": "Clip direction.",
+                    },
+                }),
+                json!(["clip_id", "direction"]),
+            ),
+        },
+        {
             "name": "document_move_clips",
             "description": "Move one or more clips together by the same time and/or frequency delta. Active recording clips are refused.",
             "inputSchema": schema_object(
@@ -2563,6 +2590,7 @@ mod tests {
             "document_undo",
             "document_redo",
             "document_set_clip_name",
+            "document_set_clip_direction",
             "document_move_clips",
             "document_convert_clip",
             "document_zero_clip_region",
@@ -2743,6 +2771,7 @@ mod tests {
             .insert_clip_data(crate::document::ClipData {
                 descriptor: crate::document::ClipDescriptor {
                     name: "Original".to_string(),
+                    direction: crate::document::ClipDirection::Receive,
                     frequency: 100e6,
                     sample_rate: 2.4e6,
                     reference_time: 0.0,
@@ -2788,6 +2817,30 @@ mod tests {
         let redone = execute_tool(&mut core, "document_redo", &json!({})).unwrap();
         assert_eq!(redone["redone"], true);
 
+        let flagged = execute_tool(
+            &mut core,
+            "document_set_clip_direction",
+            &json!({ "clip_id": clip_id, "direction": "transmit" }),
+        )
+        .unwrap();
+        assert_eq!(flagged["direction"], "transmit");
+        assert_eq!(
+            execute_tool(
+                &mut core,
+                "document_get_clip",
+                &json!({ "clip_id": clip_id })
+            )
+            .unwrap()["direction"],
+            "transmit"
+        );
+        let invalid_flag = execute_tool(
+            &mut core,
+            "document_set_clip_direction",
+            &json!({ "clip_id": clip_id, "direction": "sideways" }),
+        )
+        .unwrap_err();
+        assert!(matches!(invalid_flag, CoreError::InvalidArgument { .. }));
+
         let cut = execute_tool(
             &mut core,
             "document_cut_clips",
@@ -2806,6 +2859,7 @@ mod tests {
         let clip_id = core.shared.lock().insert_clip_data(ClipData {
             descriptor: ClipDescriptor {
                 name: "Clip".into(),
+                direction: crate::document::ClipDirection::Receive,
                 frequency: 0.0,
                 sample_rate: 128.0,
                 reference_time: 0.0,

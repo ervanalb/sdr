@@ -6,7 +6,7 @@ use crate::box_select::{
 use crate::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
 use crate::clip_convert::{ClipEditKind, ConvertPrefill};
 use crate::core::DocumentView;
-use crate::document::{ClipDescriptor, ClipId, ProcessorId};
+use crate::document::{ClipDescriptor, ClipDirection, ClipId, ProcessorId};
 use crate::document_graphics::DocumentGraphics;
 use crate::format::{
     format_duration_compact, format_freq, format_freq_fixed, format_frequency_delta, format_time,
@@ -1481,6 +1481,7 @@ fn clip_context_menu(
     target: ClipContextTarget,
     processor_id: Option<ProcessorId>,
     clip_is_recording: bool,
+    clip_direction: ClipDirection,
 ) {
     match target {
         ClipContextTarget::Clip => {
@@ -1504,6 +1505,32 @@ fn clip_context_menu(
                 ui.close();
             }
         }
+    }
+    let (next_direction, next_label, next_icon) = match clip_direction {
+        ClipDirection::Receive => (
+            ClipDirection::Transmit,
+            "Convert to Transmit",
+            ui_glyphs::OUTBOX,
+        ),
+        ClipDirection::Transmit => (
+            ClipDirection::Receive,
+            "Convert to Receive",
+            ui_glyphs::INBOX,
+        ),
+    };
+    if ui
+        .add_enabled(
+            !clip_is_recording,
+            egui::Button::new(format!("{next_icon} {next_label}")),
+        )
+        .on_disabled_hover_text("A recording clip stays Receive.")
+        .clicked()
+    {
+        document_edits.push(DocumentEditIntent::SetClipDirection {
+            clip_id,
+            direction: next_direction,
+        });
+        ui.close();
     }
     ui.separator();
     let prefill = region.unwrap_or(ConvertPrefill {
@@ -3059,6 +3086,12 @@ pub fn ui(
                             ClipContextTarget::Region,
                             Some(processor_id),
                             clip_is_recording,
+                            document
+                                .document
+                                .clips
+                                .get(&menu_clip_id)
+                                .map(|clip| clip.descriptor.direction)
+                                .unwrap_or_default(),
                         );
                     };
                 processor_graphics.draw_clip(
@@ -3135,6 +3168,12 @@ pub fn ui(
                             ClipContextTarget::Region,
                             Some(band_processor_id),
                             clip_is_recording,
+                            document
+                                .document
+                                .clips
+                                .get(&clip_id)
+                                .map(|clip| clip.descriptor.direction)
+                                .unwrap_or_default(),
                         );
                         ui.separator();
                         let time = ui
@@ -3310,6 +3349,12 @@ pub fn ui(
                     target,
                     None,
                     clip_is_recording,
+                    document
+                        .document
+                        .clips
+                        .get(&clip_id)
+                        .map(|clip| clip.descriptor.direction)
+                        .unwrap_or_default(),
                 );
             });
             if let Some(head_bar_response) = &head_bar_response {
@@ -3351,6 +3396,12 @@ pub fn ui(
                         target,
                         None,
                         clip_is_recording,
+                        document
+                            .document
+                            .clips
+                            .get(&clip_id)
+                            .map(|clip| clip.descriptor.direction)
+                            .unwrap_or_default(),
                     );
                 });
             }
@@ -3714,6 +3765,12 @@ pub fn ui(
                     ClipContextTarget::Region,
                     None,
                     document.active_clips.contains(&region_prefill.clip_id),
+                    document
+                        .document
+                        .clips
+                        .get(&region_prefill.clip_id)
+                        .map(|clip| clip.descriptor.direction)
+                        .unwrap_or_default(),
                 );
             });
             if !playhead_scrub_active
@@ -4134,6 +4191,7 @@ mod tests {
     fn drag_original() -> ClipDescriptor {
         ClipDescriptor {
             name: "Clip".to_string(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 2.4e6,
             reference_time: 3.0,

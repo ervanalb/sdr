@@ -1,5 +1,5 @@
 use crate::{
-    document::{ClipId, Document},
+    document::{ClipDirection, ClipId, Document},
     spectrogram_config::ClipMemory,
     spectrogram_pipeline::ClipGraphics,
     ui::{CLIP_NAME_BAR_HEIGHT, Viewport},
@@ -325,11 +325,16 @@ impl ClipGraphics {
                     egui::pos2(visible_bar_rect.max.x - padding, visible_bar_rect.max.y),
                 );
 
-                // Draw the clip name
+                // Draw the flag icon followed by the clip name.
+                let icon = match self.descriptor.direction {
+                    ClipDirection::Receive => crate::ui_glyphs::INBOX,
+                    ClipDirection::Transmit => crate::ui_glyphs::OUTBOX,
+                };
+                let title = format!("{icon} {}", self.descriptor.name);
                 crate::ui::paint_elided_text(
                     &figure_painter,
                     text_rect,
-                    &self.descriptor.name,
+                    &title,
                     egui::FontId::proportional(14.0),
                     egui::Color32::BLACK,
                     false,

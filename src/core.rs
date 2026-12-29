@@ -34,7 +34,9 @@ use crate::analysis::{Analysis, AnalysisError};
 use crate::clip_convert::{ClipEditKind, ClipEditRequest, ConvertPrefill};
 use crate::clipboard::{self, ClipClipboard};
 use crate::core_state::{CoreState, SharedState, StateEffects, TransportSettings};
-use crate::document::{ClipData, ClipId, Document, DocumentId, ProcessorId, RecordingId};
+use crate::document::{
+    ClipData, ClipDirection, ClipId, Document, DocumentId, ProcessorId, RecordingId,
+};
 use crate::hardware::{
     HardwareDeviceId, HardwareDeviceParams, HardwareDeviceState, HardwareParams,
     HardwareStreamState, IqSampleFormat, SignalSource, StreamDirection, StreamId,
@@ -337,6 +339,11 @@ pub enum CoreCommand {
         clip_id: ClipId,
         name: String,
     },
+    /// Change a clip's receive/transmit direction.
+    DocumentSetClipDirection {
+        clip_id: ClipId,
+        direction: ClipDirection,
+    },
     /// Move one or more clips by the same time and/or frequency delta.
     DocumentMoveClips {
         clip_ids: Vec<ClipId>,
@@ -419,6 +426,10 @@ pub enum DocumentEditIntent {
     },
     RemoveProcessor {
         processor_id: ProcessorId,
+    },
+    SetClipDirection {
+        clip_id: ClipId,
+        direction: ClipDirection,
     },
     MoveClips {
         clip_ids: Vec<ClipId>,
@@ -1349,6 +1360,12 @@ impl Core {
                 self.remove_processor(processor_id);
                 None
             }
+            DocumentEditIntent::SetClipDirection { clip_id, direction } => {
+                if let Err(error) = self.set_clip_direction(clip_id, direction) {
+                    log::warn!("ignoring clip direction edit: {error:?}");
+                }
+                None
+            }
             DocumentEditIntent::MoveClips {
                 clip_ids,
                 time_delta,
@@ -1506,6 +1523,40 @@ impl Core {
             self.finish_state_change(true);
         }
         changed
+    }
+
+    /// Set one clip's receive/transmit direction as one document revision.
+    /// Active recording clips are refused. Returns whether the direction changed.
+    pub fn set_clip_direction(
+        &mut self,
+        clip_id: ClipId,
+        direction: ClipDirection,
+    ) -> Result<bool, CoreError> {
+        let changed = {
+            let mut state = self.shared.lock();
+            if state.active_clips().contains(&clip_id) {
+                return Err(CoreError::invalid(format!(
+                    "clip {clip_id} is still recording"
+                )));
+            }
+            let Some(clip) = state.document.clips.get(&clip_id) else {
+                return Err(CoreError::not_found("clip", clip_id));
+            };
+            if clip.descriptor.direction == direction {
+                false
+            } else {
+                let mut descriptor = clip.descriptor.clone();
+                descriptor.direction = direction;
+                let before = state.document.clone();
+                let _ = state.update_clip_descriptor(clip_id, descriptor);
+                state.history.record_before(before);
+                true
+            }
+        };
+        if changed {
+            self.finish_state_change(true);
+        }
+        Ok(changed)
     }
 
     /// Move one or more clips by the same time and/or frequency delta as one
@@ -2375,6 +2426,13 @@ impl Core {
                 Ok(json!({
                     "clip_id": clip_id,
                     "name": name,
+                }))
+            }
+            CoreCommand::DocumentSetClipDirection { clip_id, direction } => {
+                self.set_clip_direction(clip_id, direction)?;
+                Ok(json!({
+                    "clip_id": clip_id,
+                    "direction": direction.as_str(),
                 }))
             }
             CoreCommand::DocumentMoveClips {
@@ -3254,6 +3312,7 @@ impl Core {
                 | CoreCommand::DocumentUndo
                 | CoreCommand::DocumentRedo
                 | CoreCommand::DocumentSetClipName { .. }
+                | CoreCommand::DocumentSetClipDirection { .. }
                 | CoreCommand::DocumentMoveClips { .. }
                 | CoreCommand::DocumentConvertClip { .. }
                 | CoreCommand::DocumentEditClipRegion { .. }
@@ -4485,6 +4544,7 @@ fn clip_json(
     json!({
         "clip_id": clip_id,
         "name": descriptor.name,
+        "direction": descriptor.direction.as_str(),
         "frequency": descriptor.frequency,
         "sample_rate": descriptor.sample_rate,
         "reference_time": descriptor.reference_time,
@@ -4570,6 +4630,7 @@ mod tests {
     fn test_descriptor(name: &str, reference_time: f64) -> crate::document::ClipDescriptor {
         crate::document::ClipDescriptor {
             name: name.to_string(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: 100e6,
             sample_rate: 2.4e6,
             reference_time,
@@ -5978,6 +6039,7 @@ mod tests {
                 StoredClip {
                     descriptor: ClipDescriptor {
                         name: "Clip 0".into(),
+                        direction: crate::document::ClipDirection::Receive,
                         frequency: 100e6,
                         sample_rate: 2.4e6,
                         reference_time: 0.0,
@@ -6203,6 +6265,7 @@ mod tests {
         for reference_time in [0.0, 10.0] {
             let descriptor = ClipDescriptor {
                 name: format!("Clip {}", clip_ids.len() + 1),
+                direction: crate::document::ClipDirection::Receive,
                 frequency: 100e6,
                 sample_rate: 2.4e6,
                 reference_time,
@@ -6339,6 +6402,7 @@ mod tests {
         let clips = result["clips"].as_array().unwrap();
         assert!(!clips.is_empty());
         assert_eq!(clips[0]["name"], "External");
+        assert_eq!(clips[0]["direction"], "receive");
     }
 
     #[test]
@@ -6440,6 +6504,48 @@ mod tests {
         })
         .unwrap();
         assert!(!core.can_redo());
+    }
+
+    #[test]
+    fn clip_direction_defaults_receive_and_toggles_with_undo() {
+        let mut core = Core::without_gpu(None);
+        let clip_id = insert_test_clip(&mut core, "Clip", 0.0);
+        assert_eq!(
+            core.document.document.clips[&clip_id].descriptor.direction,
+            ClipDirection::Receive
+        );
+
+        let unchanged = core
+            .execute(CoreCommand::DocumentSetClipDirection {
+                clip_id,
+                direction: ClipDirection::Receive,
+            })
+            .unwrap();
+        assert_eq!(unchanged["direction"], "receive");
+        assert_eq!(core.history.undo_len(), 0);
+
+        let changed = core
+            .execute(CoreCommand::DocumentSetClipDirection {
+                clip_id,
+                direction: ClipDirection::Transmit,
+            })
+            .unwrap();
+        assert_eq!(changed["direction"], "transmit");
+        assert_eq!(core.history.undo_len(), 1);
+        let clip = core
+            .execute(CoreCommand::DocumentGetClip { clip_id })
+            .unwrap();
+        assert_eq!(clip["direction"], "transmit");
+        assert_eq!(
+            core.document.document.clips[&clip_id].descriptor.direction,
+            ClipDirection::Transmit
+        );
+
+        core.execute(CoreCommand::DocumentUndo).unwrap();
+        assert_eq!(
+            core.document.document.clips[&clip_id].descriptor.direction,
+            ClipDirection::Receive
+        );
     }
 
     #[test]

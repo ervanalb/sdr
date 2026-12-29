@@ -567,6 +567,7 @@ mod tests {
         ClipData {
             descriptor: ClipDescriptor {
                 name: "clip".into(),
+                direction: crate::document::ClipDirection::Receive,
                 frequency,
                 sample_rate,
                 reference_time: 0.0,

@@ -179,6 +179,7 @@ fn load_raw(
     Ok(Input {
         descriptor: ClipDescriptor {
             name: "raw".into(),
+            direction: sdr::document::ClipDirection::Receive,
             frequency: center_frequency,
             sample_rate,
             reference_time: 0.0,
@@ -245,6 +246,7 @@ fn synthetic(sample_rate: f64, center_frequency: f64, seconds: f64, format: &str
     Input {
         descriptor: ClipDescriptor {
             name: "synthetic".into(),
+            direction: sdr::document::ClipDirection::Receive,
             frequency: center_frequency,
             sample_rate,
             reference_time: 0.0,

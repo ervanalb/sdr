@@ -63,6 +63,7 @@ const TOOLS: &[&str] = &[
     "document_undo",
     "document_redo",
     "document_set_clip_name",
+    "document_set_clip_direction",
     "document_move_clips",
     "document_convert_clip",
     "document_zero_clip_region",
@@ -295,6 +296,7 @@ fn stdio_opens_fixture_renders_records_and_waits_for_processors() {
         .find(|clip| clip["clip_id"] == 0)
         .expect("fixture clip 0");
     assert_eq!(clip["name"], "Clip 1");
+    assert_eq!(clip["direction"], "receive");
     assert_eq!(clip["sample_rate"], 2_400_000.0);
     assert_eq!(clip["fft_size"], 8192);
     assert_eq!(clip["averaging_count"], 3);

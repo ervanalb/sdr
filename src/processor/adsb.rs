@@ -2308,6 +2308,7 @@ mod tests {
         let clip_rate = 8_000_000.0;
         let descriptor = ClipDescriptor {
             name: "ADSB test".into(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: ADSB_DEFAULT_FREQUENCY_HZ,
             sample_rate: clip_rate,
             reference_time: 0.0,
@@ -2440,6 +2441,7 @@ mod tests {
         let clip_rate = 8_000_000.0;
         let descriptor = ClipDescriptor {
             name: "Shared chain test".into(),
+            direction: crate::document::ClipDirection::Receive,
             frequency: ADSB_DEFAULT_FREQUENCY_HZ,
             sample_rate: clip_rate,
             reference_time: 0.0,

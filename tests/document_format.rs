@@ -37,6 +37,7 @@ fn temporary_path(name: &str) -> PathBuf {
 fn descriptor(name: &str, sample_rate: f64, chunk_size: usize) -> ClipDescriptor {
     ClipDescriptor {
         name: name.to_string(),
+        direction: sdr::document::ClipDirection::Receive,
         frequency: 100e6,
         sample_rate,
         reference_time: 12.5,
