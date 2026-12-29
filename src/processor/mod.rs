@@ -502,6 +502,18 @@ pub trait ProcessorHistory: Send {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
+/// File export requested by a processor UI while drawing its history. The
+/// bytes are built under the state lock; the file dialog and write happen
+/// after the lock is released.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone)]
+pub struct ProcessorExportRequest {
+    pub file_name: String,
+    pub filter_label: String,
+    pub extension: String,
+    pub bytes: Vec<u8>,
+}
+
 #[cfg(feature = "ui")]
 pub trait ProcessorUi {
     /// Draw UI for a given clip onto the canvas. `region_menu` renders the
@@ -558,6 +570,12 @@ pub trait ProcessorUi {
     /// Implementations can keep view state while dropping history-specific
     /// references.
     fn on_processor_replaced(&mut self) {}
+
+    /// Take a file export requested during the most recent draw. The caller
+    /// performs the file dialog and write after releasing the state lock.
+    fn take_export_request(&mut self) -> Option<ProcessorExportRequest> {
+        None
+    }
 }
 
 #[cfg(test)]

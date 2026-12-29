@@ -220,7 +220,7 @@ fn emit_chunk_events(
 fn resolved_batch_target_ms(target: &Option<Arc<AtomicU64>>) -> f64 {
     match target {
         Some(target) => f64::from_bits(target.load(Ordering::Relaxed)),
-        None => crate::batch::processing_batch_target_ms(),
+        None => crate::preferences::DEFAULT_PROCESSING_BATCH_TARGET_MS,
     }
 }
 
@@ -934,6 +934,17 @@ pub struct HardwareStatus {
     pub active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
     /// Most recent source failure, if any.
     pub last_error: Option<String>,
+}
+
+impl Default for HardwareStatus {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            params: HardwareParams::default(),
+            active_streams: Vec::new(),
+            last_error: None,
+        }
+    }
 }
 
 /// A source of IQ chunks that the core can poll every tick.

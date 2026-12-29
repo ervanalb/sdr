@@ -31,14 +31,17 @@ compiled; without `app` the crate is a lightweight GPU DSP library:
 - `app` — the application library engine: documents, analysis, processors,
   spectrogram pipeline, preferences, state, the hardware trait/synthetic
   source, and Natural Earth map data/download/offscreen rendering (no UI, MCP,
-  SoapySDR, or audio output).
+  SoapySDR, or audio output). It includes the single core runtime thread and
+  its own wgpu device; frontends and the GUI's eframe renderer own separate
+  device instances, and one-shot GPU work is scheduled on the core thread's
+  FIFO queue for both native and WebGPU/wasm portability.
 - `ui` — desktop UI modules and widgets (`eframe`/`egui`); implies `app` and
   `audio`.
 - `audio` — `cpal` audio playback output; implies `app`.
 - `mcp` — the MCP stdio server and tool surface; implies `app`.
 - `hardware` — the SoapySDR-backed radio source; implies `app`.
-- `cli` — native binary runtime support (logging, blocking GPU initialization,
-  signal handling); implies `app`.
+- `cli` — native binary runtime support (logging, signal handling); implies
+  `app`.
 
 ```console
 # Lightweight GPU DSP library (no app engine, UI, MCP, audio, or SoapySDR)

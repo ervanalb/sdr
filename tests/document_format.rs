@@ -30,6 +30,15 @@ fn gpu() -> Option<&'static TestGpu> {
         .as_ref()
 }
 
+fn load_with_gpu(
+    state: &mut CoreState,
+    stored: StoredDocument,
+    gpu: &TestGpu,
+) -> Result<(), LoadError> {
+    let uploads = CoreState::upload_stored_chunks(&stored, &gpu.device, &gpu.queue);
+    state.load_from_stored(stored, Some(&uploads)).map(|_| ())
+}
+
 fn temporary_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("sdr-format-v3-{}-{name}", std::process::id()))
 }
@@ -129,7 +138,7 @@ fn load_state(bytes: &[u8], name: &str) -> Result<CoreState, LoadError> {
     let mut state = CoreState::new(wgpu::Limits::default().max_storage_buffer_binding_size);
     match gpu() {
         Some(gpu) => {
-            state.load_from_stored(stored, Some((&gpu.device, &gpu.queue)))?;
+            load_with_gpu(&mut state, stored, gpu)?;
         }
         None => {
             state.load_from_stored(stored, None)?;
@@ -247,9 +256,7 @@ fn round_trip_assigns_fresh_ids_zeroes_versions_and_preserves_payloads() {
     state.save_to_file(&path).unwrap();
     let stored = read_stored_document(&path).unwrap();
     let _ = std::fs::remove_file(&path);
-    state
-        .load_from_stored(stored, Some((&gpu.device, &gpu.queue)))
-        .unwrap();
+    load_with_gpu(&mut state, stored, gpu).unwrap();
     let loaded = state;
 
     assert_ne!(loaded.document_id, old_document_id);
@@ -469,7 +476,10 @@ fn loader_rejects_trailing_bytes_and_validation_errors() {
         .descriptor
         .sample_rate = 1e-308;
     assert!(matches!(
-        CoreState::new(u64::MAX).load_from_stored(invalid, Some((&gpu.device, &gpu.queue))),
+        {
+            let mut state = CoreState::new(u64::MAX);
+            load_with_gpu(&mut state, invalid, &gpu)
+        },
         Err(LoadError::InvalidClipDescriptor {
             field: "sample_rate",
             ..
@@ -483,7 +493,10 @@ fn loader_rejects_trailing_bytes_and_validation_errors() {
         .descriptor
         .averaging_count = 0;
     assert!(matches!(
-        CoreState::new(u64::MAX).load_from_stored(invalid, Some((&gpu.device, &gpu.queue))),
+        {
+            let mut state = CoreState::new(u64::MAX);
+            load_with_gpu(&mut state, invalid, &gpu)
+        },
         Err(LoadError::InvalidClipDescriptor {
             field: "averaging_count",
             ..
@@ -494,7 +507,10 @@ fn loader_rejects_trailing_bytes_and_validation_errors() {
     let mut invalid = stored.clone();
     invalid.processors.get_mut(&fm_id).unwrap().start_time = Some(f64::NAN);
     assert!(matches!(
-        CoreState::new(u64::MAX).load_from_stored(invalid, Some((&gpu.device, &gpu.queue))),
+        {
+            let mut state = CoreState::new(u64::MAX);
+            load_with_gpu(&mut state, invalid, &gpu)
+        },
         Err(LoadError::InvalidProcessorParameters {
             field: "start_time",
             ..
@@ -505,7 +521,10 @@ fn loader_rejects_trailing_bytes_and_validation_errors() {
     let mut invalid = stored.clone();
     invalid.processors.get_mut(&fm_id).unwrap().associated_clip = Some(999);
     assert!(matches!(
-        CoreState::new(u64::MAX).load_from_stored(invalid, Some((&gpu.device, &gpu.queue))),
+        {
+            let mut state = CoreState::new(u64::MAX);
+            load_with_gpu(&mut state, invalid, &gpu)
+        },
         Err(LoadError::InvalidProcessorParameters {
             field: "associated_clip",
             ..
@@ -523,7 +542,10 @@ fn loader_rejects_trailing_bytes_and_validation_errors() {
         })
     ));
     assert!(matches!(
-        CoreState::new(131_072).load_from_stored(invalid, Some((&gpu.device, &gpu.queue))),
+        {
+            let mut state = CoreState::new(131_072);
+            load_with_gpu(&mut state, invalid, &gpu)
+        },
         Err(LoadError::InvalidClipSpectrogramSettings {
             field: "fft_size",
             ..

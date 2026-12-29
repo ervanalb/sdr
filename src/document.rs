@@ -509,6 +509,13 @@ impl Document {
         Document::default()
     }
 
+    /// Whether any clip in the document is a transmit clip.
+    pub fn has_transmit_clips(&self) -> bool {
+        self.clips
+            .values()
+            .any(|clip| clip.descriptor.direction == ClipDirection::Transmit)
+    }
+
     pub fn earliest_time(&self) -> Option<f64> {
         self.clips
             .values()
@@ -558,6 +565,10 @@ impl StoredChunk {
 
     pub fn samples(&self) -> &RawIqSamples {
         self.0.as_ref()
+    }
+
+    pub(crate) fn samples_arc(&self) -> Arc<RawIqSamples> {
+        Arc::clone(&self.0)
     }
 
     pub(crate) fn allocation_id(&self) -> usize {

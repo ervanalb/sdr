@@ -201,6 +201,11 @@ per-stream state such as overlap history lives inside the stage, so
 consecutive calls continue a stream seamlessly. Query size helpers such as
 `output_size`, `output_len`, and `flush_len` immediately before each call.
 
+In the application, the single core thread owns its wgpu device and queue and
+schedules all stage work on that FIFO queue (including frontend-requested
+one-shot operations at the lowest priority); frontends never share the core
+device/queue across threads, and the GUI's eframe renderer has its own device.
+
 ## Requirements
 
 - Rust 1.85 or newer (edition 2024).

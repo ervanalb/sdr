@@ -598,6 +598,16 @@ impl SdrApp {
             StateStore::system(),
         );
 
+        // The UI and core each own a wgpu device on their own adapter; cap
+        // clip validation to the smaller binding limit so both devices can
+        // handle every accepted spectrogram size.
+        let mut core = core;
+        if let Some(render_state) = cc.wgpu_render_state.as_ref() {
+            core.cap_storage_buffer_binding_size(
+                render_state.device.limits().max_storage_buffer_binding_size,
+            );
+        }
+
         // `sdr-gui --mcp stdio` serves MCP on the same live session. The
         // server thread only submits commands; the core stays on this thread.
         let mcp_stdio = std::env::args()
@@ -1847,15 +1857,30 @@ fn apply_clip_settings_edits(
     use sdr::spectrogram_config::{resolve_for_device, validate_spectrogram_settings};
     let mut changed_any = false;
     let mut error = None;
+    let playing = core.is_playing_transport();
     {
         let mut state = core.shared.lock();
+        let active = state.active_clips();
         let targets = state.spectrogram_targets;
         let mut updates = Vec::new();
-        let mut failed = None;
+        let mut failed: Option<String> = None;
         for clip_id in selection {
             let Some(clip) = state.document.clips.get(clip_id) else {
                 continue;
             };
+            if active.contains(clip_id) {
+                failed = Some(format!(
+                    "cannot change settings for recording clip {clip_id}"
+                ));
+                break;
+            }
+            if playing && clip.descriptor.direction == sdr::document::ClipDirection::Transmit {
+                failed = Some(
+                    "cannot change settings for a transmit clip while playback is active"
+                        .to_string(),
+                );
+                break;
+            }
             let current_fft = clip.descriptor.fft_size;
             let current_averaging = clip.descriptor.averaging_count;
             let mut fft_size = current_fft;
@@ -1871,7 +1896,7 @@ fn apply_clip_settings_edits(
                         averaging = a;
                     }
                     Err(e) => {
-                        failed = Some(e);
+                        failed = Some(e.to_string());
                         break;
                     }
                 }
@@ -1889,7 +1914,7 @@ fn apply_clip_settings_edits(
                         averaging = a;
                     }
                     Err(e) => {
-                        failed = Some(e);
+                        failed = Some(e.to_string());
                         break;
                     }
                 }
@@ -1907,7 +1932,7 @@ fn apply_clip_settings_edits(
                         averaging = a;
                     }
                     Err(e) => {
-                        failed = Some(e);
+                        failed = Some(e.to_string());
                         break;
                     }
                 }
@@ -1915,7 +1940,7 @@ fn apply_clip_settings_edits(
             updates.push((*clip_id, fft_size, averaging));
         }
         if let Some(e) = failed {
-            error = Some(e.to_string());
+            error = Some(e);
         } else {
             for (clip_id, fft_size, averaging) in updates {
                 let Some(clip) = state.document.clips.get(&clip_id) else {
@@ -2127,18 +2152,20 @@ fn apply_clipboard_action(
             }
             (changed, None)
         }
-        ClipboardAction::Paste => {
-            let pasted = core.paste_at(core.playhead);
-            if pasted.is_empty() {
-                (false, None)
-            } else {
+        ClipboardAction::Paste => match core.paste_at(core.playhead) {
+            Ok(pasted) if pasted.is_empty() => (false, None),
+            Ok(pasted) => {
                 document_graphics.selected = pasted.iter().copied().collect();
                 for clip_id in pasted {
                     document_graphics.bring_to_top(clip_id);
                 }
                 (true, None)
             }
-        }
+            Err(error) => {
+                log::warn!("paste refused: {error:?}");
+                (false, None)
+            }
+        },
     }
 }
 
@@ -2845,7 +2872,7 @@ impl eframe::App for SdrApp {
         }
         if let Some(packet) = map_action.reveal_packet {
             self.processor_graphics.select_packet(
-                &self.core.document.histories,
+                &self.core.shared,
                 packet.processor_id,
                 packet.clip_id,
                 packet.packet_id,
@@ -3058,6 +3085,7 @@ impl eframe::App for SdrApp {
                     let document_id = core.document_id;
                     let continuous_start_time = core.loop_enabled.then_some(core.playhead);
                     let edits = processor_graphics.ui(
+                        &core.shared,
                         ui,
                         &core.document,
                         dt,
@@ -3270,10 +3298,12 @@ impl eframe::App for SdrApp {
                     document_id,
                     loop_enabled,
                     preferences,
+                    shared,
                     ..
                 } = core;
                 let continuous_start_time = loop_enabled.then_some(*playhead);
                 sdr::ui::canvas::ui(
+                    shared,
                     ui,
                     viewport,
                     pending_viewport_frequency,
@@ -3485,10 +3515,7 @@ impl eframe::App for SdrApp {
 
         // The clip settings windows belong to the canvas; show them after the
         // panel so they float above the clip content.
-        let max_storage_buffer_binding_size = wgpu_render_state
-            .device
-            .limits()
-            .max_storage_buffer_binding_size;
+        let max_storage_buffer_binding_size = self.core.max_storage_buffer_binding_size;
         self.clip_settings_windows(&ctx, max_storage_buffer_binding_size);
         self.convert_dialog_windows(&ctx, max_storage_buffer_binding_size);
         self.clip_edit_dialog_windows(&ctx, max_storage_buffer_binding_size);

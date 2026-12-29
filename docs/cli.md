@@ -34,12 +34,12 @@ Command and flag names accept both kebab-case (`hardware-configure`,
 | Command | Arguments | Result |
 |---|---|---|
 | `app-status` | none | Application status JSON, matching the MCP `app_status` result. |
-| `hardware-enumerate` | none | Requests a fresh hardware scan, ticks once, and returns `{ "enumerate_requested": true }`. |
+| `hardware-enumerate` | none | Requests a fresh hardware scan, ticks once, and returns `{ "enumerate_requested": true }`. Refused while a recording is active. |
 | `hardware-list` / `hardware-get-state` | none | Ticks once and returns the current hardware state. |
-| `hardware-configure` | `--device-id ID`, `--direction rx\|tx`, `--stream-index N`, `--frequency HZ`, `--sample-rate HZ`, `--bandwidth HZ`, `--gain NAME=DB` (repeatable), `--sample-format i8\|i16\|f32`, `--full-scale N`, `--dc-block true\|false`, `--active true\|false`; all optional (`--direction` defaults to `rx`, and `--dc-block` is receive-only) | Waits up to two seconds for the requested device/stream when a field changes, applies the same validation as MCP `hardware_configure`, and returns the hardware state. |
-| `hardware-set-active` | `--active true\|false` (required), `--device-id ID`, `--direction rx\|tx`, `--stream-index N` | Waits for the target and activates or deactivates the device or the selected receive/transmit stream. |
+| `hardware-configure` | `--device-id ID`, `--direction rx\|tx`, `--stream-index N`, `--frequency HZ`, `--sample-rate HZ`, `--bandwidth HZ`, `--gain NAME=DB` (repeatable), `--sample-format i8\|i16\|f32`, `--full-scale N`, `--dc-block true\|false`, `--active true\|false`; all optional (`--direction` defaults to `rx`, and `--dc-block` is receive-only) | Waits up to two seconds for the requested device/stream when a field changes, applies the same validation as MCP `hardware_configure`, and returns the hardware state. Refused while a recording is active. |
+| `hardware-set-active` | `--active true\|false` (required), `--device-id ID`, `--direction rx\|tx`, `--stream-index N` | Waits for the target and activates or deactivates the device or the selected receive/transmit stream. Refused while a recording is active. |
 | `preferences-get` | none | Current preferences. |
-| `preferences-set` | `--target-bin-width-hz HZ`, `--averaging-count N`, `--processor-target-bin-width-hz HZ`, `--processing-batch-target-ms MS`, `--continuous-recording-duration-seconds S`, `--transmit-buffer-size-ms MS`; all optional | Validated, persisted preferences. Changing the processor target bin width rebuilds existing processors. |
+| `preferences-set` | `--target-bin-width-hz HZ`, `--averaging-count N`, `--processor-target-bin-width-hz HZ`, `--processing-batch-target-ms MS`, `--continuous-recording-duration-seconds S`, `--transmit-buffer-size-ms MS`; all optional | Validated, persisted preferences. Changing the processor target bin width rebuilds existing processors. Refused while a recording is active. |
 
 ### Documents
 
@@ -84,4 +84,6 @@ sdr-cli --source synthetic \
 command that fails stops the stream with a non-zero exit status. GPU
 initialization failures are reported on stderr, and `spectrogram-render-png`
 fails with an `unavailable` error when no GPU adapter is present; document and
-hardware commands still run in that case.
+hardware commands still run in that case. `sdr-cli` does not compute
+spectrograms for recording or display; offscreen rendering is the only
+spectrogram path.

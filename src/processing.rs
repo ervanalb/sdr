@@ -9,23 +9,27 @@
 //! blocks for each readback, advancing the meter filter by captured signal
 //! duration, advances the playhead (hardware capture extent while streams are
 //! active, wall-clock only as a no-stream fallback), and expires continuous-mode
-//! data on a timer. Its message enum has three variants: `CapturedWork` (one
-//! consolidated chunk), `Wake` (reconcile shared-state control requests), and
-//! `Shutdown`; source attachment, hardware parameters, reset requests, and
-//! recording stops are handed over through [`CoordinatorControl`]. Processor
-//! and spectrogram work is inferred from the document: each step locks state
-//! to compare the document with completed work and copy one work item's
-//! inputs, executes outside the lock, then re-locks to validate before
-//! publishing.
+//! data on a timer. Its message enum has four variants: `CapturedWork` (one
+//! consolidated chunk), `Wake` (reconcile shared-state control requests),
+//! `Shutdown`, and `OneShot` (frontend-requested GPU work); source attachment,
+//! hardware parameters, reset requests, recording stops, and runtime failure
+//! reporting are handed over through [`CoordinatorControl`]. Processor and
+//! spectrogram work is inferred from the document: each step locks state to
+//! compare the document with completed work and copy one work item's inputs,
+//! executes outside the lock, then re-locks to validate before publishing.
 //!
 //! Each core loop iteration selects one work item from the first non-empty
 //! source in strict priority order: transmit synthesis, queued receive chunks,
-//! spectrogram work, then processor work. Housekeeping and source polling run
-//! on their timers before the selection.
+//! spectrogram work, processor work, then one-shot frontend GPU requests.
+//! Housekeeping and source polling run on their timers before the selection.
+//! Blocking on GPU completion/readback inside a work item is intentional: the
+//! core is a coordinator thread scheduling one FIFO GPU queue, which is the
+//! model WebGPU/wasm requires, and making these waits async would not change
+//! queue ordering or throughput.
 
 use std::{
     any::Any,
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
@@ -114,6 +118,7 @@ pub(crate) struct CoordinatorControl {
 }
 
 struct ControlState {
+    failure: Option<AnalysisError>,
     pending_source: Option<PendingSource>,
     attach_requested: u64,
     attach_completed: u64,
@@ -130,7 +135,6 @@ pub(crate) struct PendingSource {
     source: Box<dyn SignalSource>,
     params: HardwareParams,
     revision: u64,
-    status: Arc<Mutex<HardwareStatus>>,
     request_id: u64,
 }
 
@@ -145,6 +149,7 @@ impl CoordinatorControl {
     pub(crate) fn new(batch_target_ms: Arc<AtomicU64>) -> Self {
         Self {
             state: Mutex::new(ControlState {
+                failure: None,
                 pending_source: None,
                 attach_requested: 0,
                 attach_completed: 0,
@@ -170,7 +175,6 @@ impl CoordinatorControl {
         source: Box<dyn SignalSource>,
         params: HardwareParams,
         revision: u64,
-        status: Arc<Mutex<HardwareStatus>>,
     ) -> u64 {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.attach_requested = state.attach_requested.wrapping_add(1).max(1);
@@ -179,10 +183,29 @@ impl CoordinatorControl {
             source,
             params,
             revision,
-            status,
             request_id,
         });
         request_id
+    }
+
+    pub(crate) fn set_failure(&self, error: AnalysisError) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.failure.is_none() {
+            state.failure = Some(error);
+        }
+    }
+
+    pub(crate) fn failure(&self) -> Option<AnalysisError> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.failure.clone())
+    }
+
+    pub(crate) fn set_batch_target_ms(&self, target_ms: f64) {
+        let target_ms = crate::preferences::normalize_processing_batch_target_ms(target_ms);
+        self.batch_target_ms
+            .store(target_ms.to_bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn wait_attach(&self, request_id: u64, timeout: Duration) -> bool {
@@ -297,10 +320,15 @@ impl CoordinatorControl {
 // Coordinator commands, runtime handle, and engine threads
 // ---------------------------------------------------------------------------
 
+pub(crate) type OneShotJob = Box<dyn FnOnce(&Device, &Queue) + Send>;
+
 pub(crate) enum RuntimeCommand {
     CapturedWork(StreamChunkEvent),
     Wake,
     Shutdown,
+    /// One-shot GPU work requested by the frontend, executed on the core
+    /// thread at the lowest priority.
+    OneShot(OneShotJob),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +353,35 @@ struct TxClipMeta {
     sample_rate: f64,
     start_time: f64,
     end_time: f64,
+    content_version: u64,
+}
+
+/// Identity of a rejected transmit clip attempt. A clip is retried only after
+/// its descriptor or content changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TxRejectSig {
+    frequency_bits: u64,
+    sample_rate_bits: u64,
+    start_time_bits: u64,
+    end_time_bits: u64,
+    content_version: u64,
+}
+
+impl TxClipMeta {
+    fn reject_sig(&self) -> TxRejectSig {
+        TxRejectSig {
+            frequency_bits: self.frequency.to_bits(),
+            sample_rate_bits: self.sample_rate.to_bits(),
+            start_time_bits: self.start_time.to_bits(),
+            end_time_bits: self.end_time.to_bits(),
+            content_version: self.content_version,
+        }
+    }
+}
+
+struct TxStreamRejections {
+    config_key: TxStreamKey,
+    clips: BTreeMap<ClipId, TxRejectSig>,
 }
 
 struct CoordTxClip {
@@ -357,7 +414,6 @@ struct Coordinator {
     source: Option<Box<dyn SignalSource>>,
     hardware_params: HardwareParams,
     hardware_revision: u64,
-    hardware_status: Option<Arc<Mutex<HardwareStatus>>>,
     batch_target_ms: Arc<AtomicU64>,
     source_poll_interval: Duration,
     next_source_poll: Instant,
@@ -367,9 +423,11 @@ struct Coordinator {
     active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
     active_stream_ids: BTreeSet<StreamId>,
     tx_synths: HashMap<(HardwareDeviceId, usize), TxStreamSynth>,
+    tx_rejections: HashMap<(HardwareDeviceId, usize), TxStreamRejections>,
     tx_playing: bool,
     tx_last_playhead: f64,
     rx_queue: VecDeque<StreamChunkEvent>,
+    oneshots: VecDeque<OneShotJob>,
     core_utilization: f64,
     last_utilization_publish: Instant,
 }
@@ -395,6 +453,9 @@ impl Coordinator {
                     match receiver.try_recv() {
                         Ok(RuntimeCommand::CapturedWork(event)) => {
                             self.rx_queue.push_back(event);
+                        }
+                        Ok(RuntimeCommand::OneShot(job)) => {
+                            self.oneshots.push_back(job);
                         }
                         Ok(RuntimeCommand::Wake) => {
                             if self.rx_queue.is_empty() {
@@ -427,18 +488,17 @@ impl Coordinator {
             }
 
             // Strict priority: one work item from the first non-empty source.
-            let did_work = if self.service_tx_work() {
-                true
-            } else if let Some(event) = self.rx_queue.pop_front() {
-                self.handle_chunk(event);
-                true
-            } else if self.run_spectrogram_work() {
-                true
-            } else if self.run_processor_work() {
-                true
-            } else {
-                false
-            };
+            let did_work = self.service_tx_work()
+                || match self.rx_queue.pop_front() {
+                    Some(event) => {
+                        self.handle_chunk(event);
+                        true
+                    }
+                    None => false,
+                }
+                || self.run_spectrogram_work()
+                || self.run_processor_work()
+                || self.run_oneshot_work();
             if did_work || handled_control {
                 self.record_core_timing(compute_start.elapsed(), Duration::ZERO);
                 continue;
@@ -458,6 +518,7 @@ impl Coordinator {
             self.record_core_timing(compute, waiting);
             match received {
                 Ok(RuntimeCommand::CapturedWork(event)) => self.rx_queue.push_back(event),
+                Ok(RuntimeCommand::OneShot(job)) => self.oneshots.push_back(job),
                 Ok(RuntimeCommand::Wake) => {
                     pending_wake = true;
                 }
@@ -505,8 +566,8 @@ impl Coordinator {
             state = shared.lock();
             let committed = self.processor.commit(&mut state, item, execution);
             state.busy_processors = self.processor.busy_processors();
-            state.processing_busy =
-                !state.busy_processors.is_empty() || self.spectrogram.has_pending_work();
+            state.processing_busy = !state.busy_processors.is_empty()
+                || (state.spectrogram_handoff && self.spectrogram.has_pending_work());
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
@@ -515,8 +576,8 @@ impl Coordinator {
             }
             true
         } else {
-            state.processing_busy =
-                !state.busy_processors.is_empty() || self.spectrogram.has_pending_work();
+            state.processing_busy = !state.busy_processors.is_empty()
+                || (state.spectrogram_handoff && self.spectrogram.has_pending_work());
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
@@ -528,6 +589,15 @@ impl Coordinator {
     fn run_spectrogram_work(&mut self) -> bool {
         let shared = Arc::clone(&self.shared);
         let mut state = shared.lock();
+        if !state.spectrogram_handoff {
+            // Headless/CLI modes have no UI to upload waterfall tiles; do not
+            // compute spectrograms that would be discarded.
+            let drops = state.take_deferred_drops();
+            drop(state);
+            drop(drops);
+            self.spectrogram.flush_deferred();
+            return false;
+        }
         if let Some(item) = self.spectrogram.sync_and_select(&mut state) {
             state.processing_busy = true;
             let drops = state.take_deferred_drops();
@@ -554,6 +624,19 @@ impl Coordinator {
             self.spectrogram.flush_deferred();
             false
         }
+    }
+
+    fn run_oneshot_work(&mut self) -> bool {
+        let Some(job) = self.oneshots.pop_front() else {
+            return false;
+        };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| job(&self.device, &self.queue))) {
+            let message = panic_payload_message(payload);
+            log::error!("core one-shot GPU job failed: {message}");
+            self.control
+                .set_failure(AnalysisError::WorkerPanicked { message });
+        }
+        true
     }
 
     fn shutdown_source(&mut self) {
@@ -603,7 +686,6 @@ impl Coordinator {
         self.source = Some(source);
         self.hardware_params = request.params;
         self.hardware_revision = request.revision;
-        self.hardware_status = Some(request.status);
         self.publish_status(Vec::new(), last_error);
         self.next_source_poll = Instant::now();
         self.poll_source();
@@ -615,17 +697,12 @@ impl Coordinator {
         active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
         last_error: Option<String>,
     ) {
-        let Some(status) = &self.hardware_status else {
-            return;
+        self.shared.lock().hardware_status = HardwareStatus {
+            revision: self.hardware_revision,
+            params: self.hardware_params.clone(),
+            active_streams,
+            last_error,
         };
-        if let Ok(mut slot) = status.lock() {
-            *slot = HardwareStatus {
-                revision: self.hardware_revision,
-                params: self.hardware_params.clone(),
-                active_streams,
-                last_error,
-            };
-        }
     }
 
     fn poll_source(&mut self) {
@@ -738,11 +815,8 @@ impl Coordinator {
                     }
                 }
                 if trimmed_any {
-                    for slot in state.histories.values() {
-                        slot.history
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .expire_recording_clips(retain_time, &active);
+                    for slot in state.histories.values_mut() {
+                        slot.history.expire_recording_clips(retain_time, &active);
                     }
                     if !state.aircraft.is_empty() {
                         std::sync::Arc::make_mut(&mut state.aircraft)
@@ -795,12 +869,12 @@ impl Coordinator {
         let mut state = self.shared.lock();
         if state.meter_readings != readings {
             state.meter_readings = readings;
-            drop(state);
         }
     }
 
     fn reset_tx(&mut self) {
         self.tx_synths.clear();
+        self.tx_rejections.clear();
         if let Some(source) = self.source.as_mut() {
             source.clear_tx_buffers();
         }
@@ -863,6 +937,7 @@ impl Coordinator {
                     sample_rate: clip.descriptor.sample_rate,
                     start_time: clip.descriptor.time(clip.chunks.start_index() as f64),
                     end_time: clip.descriptor.time(clip.chunks.end_index() as f64),
+                    content_version: clip.versions.content,
                 })
                 .collect();
             (playing, playhead, buffer_ms, bin_width, clips)
@@ -900,6 +975,7 @@ impl Coordinator {
         }
         if clear_buffers {
             self.tx_synths.clear();
+            self.tx_rejections.clear();
             if let Some(source) = self.source.as_mut() {
                 source.clear_tx_buffers();
             }
@@ -907,18 +983,40 @@ impl Coordinator {
 
         let mut did_work = false;
         for spec in specs {
-            if sync_tx_stream_batch(
+            let map_key = (spec.device_id.clone(), spec.stream_index);
+            let stream_key = TxStreamKey {
+                frequency_bits: spec.frequency.to_bits(),
+                sample_rate_bits: spec.sample_rate.to_bits(),
+                target_bin_width_bits: bin_width.to_bits(),
+            };
+            let mut rejections =
+                self.tx_rejections
+                    .remove(&map_key)
+                    .unwrap_or_else(|| TxStreamRejections {
+                        config_key: stream_key.clone(),
+                        clips: BTreeMap::new(),
+                    });
+            if rejections.config_key != stream_key {
+                rejections = TxStreamRejections {
+                    config_key: stream_key,
+                    clips: BTreeMap::new(),
+                };
+            }
+            let worked = sync_tx_stream_batch(
                 &self.device,
                 &self.queue,
                 &self.shared,
                 &mut self.source,
                 &mut self.tx_synths,
+                &mut rejections.clips,
                 spec,
                 playhead,
                 buffer_ms,
                 bin_width,
                 &clips,
-            ) {
+            );
+            self.tx_rejections.insert(map_key, rejections);
+            if worked {
                 did_work = true;
                 break;
             }
@@ -982,7 +1080,6 @@ impl Coordinator {
                     log::error!("recording clip creation failed: {message}");
                 }
             }
-            drops.append(&mut state.take_deferred_drops());
         }
         drop(drops);
     }
@@ -995,6 +1092,7 @@ fn sync_tx_stream_batch(
     shared: &Arc<SharedState>,
     source: &mut Option<Box<dyn SignalSource>>,
     synths: &mut HashMap<(HardwareDeviceId, usize), TxStreamSynth>,
+    rejected_clips: &mut BTreeMap<ClipId, TxRejectSig>,
     spec: TxStreamSpec,
     playhead: f64,
     buffer_ms: f64,
@@ -1007,12 +1105,14 @@ fn sync_tx_stream_batch(
         sample_rate_bits: spec.sample_rate.to_bits(),
         target_bin_width_bits: target_bin_width_hz.to_bits(),
     };
+    rejected_clips.retain(|clip_id, _| clips.iter().any(|meta| meta.clip_id == *clip_id));
     let mut synth = synths.remove(&map_key);
     if synth
         .as_ref()
         .is_some_and(|existing| existing.config_key != config_key)
     {
         synth = None;
+        rejected_clips.clear();
     }
     let half_rate = spec.sample_rate * 0.5;
     let channel_matches = |meta: &TxClipMeta| {
@@ -1024,6 +1124,9 @@ fn sync_tx_stream_batch(
             channel_matches(meta)
                 && playhead >= meta.start_time
                 && playhead <= meta.end_time
+                && !rejected_clips
+                    .get(&meta.clip_id)
+                    .is_some_and(|sig| *sig == meta.reject_sig())
                 && synth.as_ref().is_none_or(|existing| {
                     !existing
                         .clips
@@ -1037,23 +1140,37 @@ fn sync_tx_stream_batch(
         return false;
     }
     let mut did_work = false;
+    let mut newly_created = false;
     if synth.is_none() {
-        let first = &new_clips[0];
-        let Some(plan) = plan_tx_conversion(
-            first.frequency,
-            first.sample_rate,
-            spec.frequency,
-            spec.sample_rate,
-            target_bin_width_hz,
-        ) else {
+        let mut initialized = None;
+        for meta in &new_clips {
+            let Some(plan) = plan_tx_conversion(
+                meta.frequency,
+                meta.sample_rate,
+                spec.frequency,
+                spec.sample_rate,
+                target_bin_width_hz,
+            ) else {
+                log::warn!(
+                    "transmit clip {} has no usable conversion plan",
+                    meta.clip_id
+                );
+                rejected_clips.insert(meta.clip_id, meta.reject_sig());
+                continue;
+            };
+            let istft = match TxIstftStage::new(device, plan.istft_size) {
+                Ok(istft) => istft,
+                Err(error) => {
+                    log::warn!("transmit ISTFT unavailable: {error}");
+                    rejected_clips.insert(meta.clip_id, meta.reject_sig());
+                    continue;
+                }
+            };
+            initialized = Some((meta.clone(), plan, istft));
+            break;
+        }
+        let Some((first, plan, istft)) = initialized else {
             return false;
-        };
-        let istft = match TxIstftStage::new(device, plan.istft_size) {
-            Ok(istft) => istft,
-            Err(error) => {
-                log::warn!("transmit ISTFT unavailable: {error}");
-                return false;
-            }
         };
         synth = Some(TxStreamSynth {
             config_key: config_key.clone(),
@@ -1063,6 +1180,7 @@ fn sync_tx_stream_batch(
             clips: Vec::new(),
             istft,
         });
+        newly_created = true;
         did_work = true;
     }
     let Some(mut synth) = synth.take() else {
@@ -1072,11 +1190,19 @@ fn sync_tx_stream_batch(
         .clips
         .retain(|clip| clips.iter().any(|meta| meta.clip_id == clip.clip_id));
     for meta in new_clips {
+        if rejected_clips
+            .get(&meta.clip_id)
+            .is_some_and(|sig| *sig == meta.reject_sig())
+        {
+            continue;
+        }
         let clip = {
             let state = shared.lock();
             state.resolve_clip(meta.clip_id)
         };
         let Some(clip) = clip else {
+            log::warn!("transmit clip {} could not be resolved", meta.clip_id);
+            rejected_clips.insert(meta.clip_id, meta.reject_sig());
             continue;
         };
         let Some(plan) = plan_tx_conversion(
@@ -1086,6 +1212,11 @@ fn sync_tx_stream_batch(
             spec.sample_rate,
             target_bin_width_hz,
         ) else {
+            log::warn!(
+                "transmit clip {} has no usable conversion plan",
+                meta.clip_id
+            );
+            rejected_clips.insert(meta.clip_id, meta.reject_sig());
             continue;
         };
         if plan.istft_size != synth.istft.size {
@@ -1095,12 +1226,14 @@ fn sync_tx_stream_batch(
                 plan.istft_size,
                 synth.istft.size
             );
+            rejected_clips.insert(meta.clip_id, meta.reject_sig());
             continue;
         }
         let producer = match TxClipProducer::new(device, &clip, plan) {
             Ok(producer) => producer,
             Err(error) => {
                 log::warn!("transmit clip {} pipeline failed: {error}", meta.clip_id);
+                rejected_clips.insert(meta.clip_id, meta.reject_sig());
                 continue;
             }
         };
@@ -1115,6 +1248,12 @@ fn sync_tx_stream_batch(
         did_work = true;
     }
     if synth.clips.is_empty() {
+        // Keep rejections only when the synth was created in this call; an
+        // existing synth may have lost its clips, so retry remaining clips
+        // with a fresh plan on the next service.
+        if !newly_created {
+            rejected_clips.clear();
+        }
         return did_work;
     }
     // Keep the synth while all clips have finished so the same clip is not
@@ -1249,6 +1388,7 @@ fn sync_tx_stream(
     target_bin_width_hz: f64,
     clips: &[TxClipMeta],
 ) {
+    let mut rejected_clips = BTreeMap::new();
     for _ in 0..64 {
         if !sync_tx_stream_batch(
             device,
@@ -1256,6 +1396,7 @@ fn sync_tx_stream(
             shared,
             source,
             synths,
+            &mut rejected_clips,
             spec.clone(),
             playhead,
             buffer_ms,
@@ -1298,15 +1439,12 @@ fn create_core_gpu() -> Result<(Device, Queue), AnalysisError> {
 
 pub(crate) fn spawn_runtime(
     control: Arc<CoordinatorControl>,
-    error_slot: Arc<Mutex<Option<AnalysisError>>>,
 ) -> Result<(RuntimeThread, RuntimeInit), AnalysisError> {
     let (command_sender, command_receiver) = mpsc::channel();
     let (init_sender, init_receiver) = mpsc::channel::<Result<RuntimeInit, AnalysisError>>();
-    let panic_message = Arc::new(Mutex::new(None));
-    let panic_slot = Arc::clone(&panic_message);
-    let error_slot_thread = Arc::clone(&error_slot);
     let coordinator_command_sender = command_sender.clone();
     let coordinator_control = Arc::clone(&control);
+    let panic_control = Arc::clone(&control);
     let coordinator_batch_target_ms = control.batch_target_ms();
     let handle = match thread::Builder::new()
         .name("core".to_string())
@@ -1319,15 +1457,8 @@ pub(crate) fn spawn_runtime(
                 }
                 Err(payload) => {
                     let message = panic_payload_message(payload);
-                    if let Ok(mut slot) = panic_slot.lock() {
-                        *slot = Some(message.clone());
-                    }
                     let error = AnalysisError::WorkerPanicked { message };
-                    if let Ok(mut slot) = error_slot_thread.lock()
-                        && slot.is_none()
-                    {
-                        *slot = Some(error.clone());
-                    }
+                    coordinator_control.set_failure(error.clone());
                     let _ = init_sender.send(Err(error));
                     return;
                 }
@@ -1352,7 +1483,6 @@ pub(crate) fn spawn_runtime(
                 source: None,
                 hardware_params: HardwareParams::default(),
                 hardware_revision: 0,
-                hardware_status: None,
                 batch_target_ms: coordinator_batch_target_ms,
                 source_poll_interval: IDLE_CAPTURE_POLL,
                 next_source_poll: Instant::now(),
@@ -1362,9 +1492,11 @@ pub(crate) fn spawn_runtime(
                 active_streams: Vec::new(),
                 active_stream_ids: BTreeSet::new(),
                 tx_synths: HashMap::new(),
+                tx_rejections: HashMap::new(),
                 tx_playing: false,
                 tx_last_playhead: 0.0,
                 rx_queue: VecDeque::new(),
+                oneshots: VecDeque::new(),
                 core_utilization: 0.0,
                 last_utilization_publish: Instant::now(),
             };
@@ -1375,14 +1507,7 @@ pub(crate) fn spawn_runtime(
                 catch_unwind(AssertUnwindSafe(|| coordinator.run(command_receiver)))
             {
                 let message = panic_payload_message(payload);
-                if let Ok(mut slot) = panic_slot.lock() {
-                    *slot = Some(message.clone());
-                }
-                if let Ok(mut slot) = error_slot_thread.lock()
-                    && slot.is_none()
-                {
-                    *slot = Some(AnalysisError::WorkerPanicked { message });
-                }
+                panic_control.set_failure(AnalysisError::WorkerPanicked { message });
             }
         }) {
         Ok(handle) => handle,
@@ -1408,7 +1533,6 @@ pub(crate) fn spawn_runtime(
     let runtime = RuntimeThread {
         command_sender,
         handle: Some(handle),
-        panic_message,
     };
     Ok((runtime, init))
 }
@@ -1416,7 +1540,6 @@ pub(crate) fn spawn_runtime(
 pub(crate) struct RuntimeThread {
     pub command_sender: Sender<RuntimeCommand>,
     handle: Option<JoinHandle<()>>,
-    panic_message: Arc<Mutex<Option<String>>>,
 }
 
 impl RuntimeThread {
@@ -1425,10 +1548,6 @@ impl RuntimeThread {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-    }
-
-    pub(crate) fn panic_message(&self) -> Option<String> {
-        self.panic_message.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -1693,6 +1812,7 @@ mod tests {
             sample_rate: clip_sample_rate,
             start_time: 0.0,
             end_time: clip_end_time,
+            content_version: 0,
         };
         sync_tx_stream(
             &device,
@@ -1966,6 +2086,7 @@ mod tests {
                     sample_rate: clip_sample_rate,
                     start_time: 0.0,
                     end_time: clip_end_time,
+                    content_version: 0,
                 }],
             );
             let packets = packets.lock().unwrap().clone();

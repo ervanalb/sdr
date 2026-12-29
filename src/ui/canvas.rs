@@ -6,6 +6,7 @@ use crate::box_select::{
 use crate::channel_plan::{ChannelCandidate, ChannelPlanCatalog};
 use crate::clip_convert::{ClipEditKind, ConvertPrefill};
 use crate::core::DocumentView;
+use crate::core_state::SharedState;
 use crate::document::{ClipDescriptor, ClipDirection, ClipId, ProcessorId};
 use crate::document_graphics::DocumentGraphics;
 use crate::format::{
@@ -1918,6 +1919,7 @@ fn fit_viewport_frequency_range(
 }
 
 pub fn ui(
+    shared: &SharedState,
     ui: &mut egui::Ui,
     viewport: &mut Viewport,
     pending_frequency_viewport: Option<(f64, f64)>,
@@ -3104,7 +3106,7 @@ pub fn ui(
                     &mut focus_response,
                     Some(clip_name_bar_rect),
                     &document.document,
-                    &document.histories,
+                    shared,
                     document_id,
                     &mut region_menu,
                 )
@@ -3180,8 +3182,8 @@ pub fn ui(
                             .ctx()
                             .memory(|m| m.data.get_temp::<f64>(processor_menu_time_id));
                         processor_graphics.draw_region_export_menu_items(
+                            shared,
                             ui,
-                            &document.histories,
                             band_processor_id,
                             clip_id,
                             time,

@@ -88,20 +88,15 @@ pub use crate::core_state::{PlaybackAction, PlaybackState};
 /// One frame's snapshot of the shared document and derived resources.
 ///
 /// Frontends read this without holding the global state lock. It is refreshed
-/// under a brief lock at mutation and tick boundaries.
+/// under a brief lock at mutation and tick boundaries. Processor histories are
+/// not copied into the snapshot; UI drawing accesses them through
+/// [`SharedState::with_history`] under the shared-state lock.
 #[derive(Clone, Default)]
 pub struct DocumentView {
     pub document: Document,
     pub active_clips: BTreeSet<ClipId>,
     pub spectrogram_targets: SpectrogramTargets,
     pub meter_readings: BTreeMap<StreamId, crate::receive_meter::MeterReading>,
-    pub histories: BTreeMap<
-        ProcessorId,
-        (
-            usize,
-            Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
-        ),
-    >,
     /// Aircraft derived from ADS-B processor output at the latest refresh.
     pub aircraft: Arc<crate::aircraft::AircraftState>,
     pub document_id: DocumentId,
@@ -816,7 +811,6 @@ impl Core {
         });
         let viewport_frequency_locked = pending_viewport_frequency.is_some();
         let batch_target_ms = preferences.effective_processing_batch_target_ms();
-        crate::batch::set_processing_batch_target_ms(batch_target_ms);
         let max_storage_buffer_binding_size = match &analysis {
             Some(analysis) => analysis.max_storage_buffer_binding_size(),
             None => wgpu::Limits::default().max_storage_buffer_binding_size,
@@ -1042,7 +1036,9 @@ impl Core {
         self.shared.lock().spectrogram_targets
     }
 
-    /// Take UI spectrogram metadata and all un-uploaded system-memory batches.
+    /// Take UI spectrogram metadata and move all pending system-memory row
+    /// batches out of shared state. The caller uploads them to the UI GPU
+    /// after the state lock is released.
     pub fn take_spectrogram_updates(
         &self,
     ) -> (
@@ -1052,7 +1048,7 @@ impl Core {
         let mut state = self.shared.lock();
         (
             state.spectrogram_views.clone(),
-            state.spectrogram_batches.drain(..).collect(),
+            state.spectrogram_batches.take_all(),
         )
     }
 
@@ -1115,7 +1111,6 @@ impl Core {
         let (view, document_id, playhead, playback, history) = {
             let state = self.shared.lock();
             let active_clips = state.active_clips();
-            let histories = state.history_handles();
             let history = (state.history.revision() != self.history.revision())
                 .then(|| state.history.clone());
             (
@@ -1124,7 +1119,6 @@ impl Core {
                     active_clips,
                     spectrogram_targets: state.spectrogram_targets,
                     meter_readings: state.meter_readings.clone(),
-                    histories,
                     aircraft: Arc::clone(&state.aircraft),
                     document_id: state.document_id,
                     processing_busy: state.processing_busy,
@@ -1138,7 +1132,7 @@ impl Core {
             )
         };
         // Drop the previous frame snapshot outside the state lock so replaced
-        // GPU handles and history handles do not release under the mutex.
+        // derived handles do not release under the mutex.
         let old = std::mem::replace(&mut self.document, view);
         drop(old);
         self.document_id = document_id;
@@ -1160,7 +1154,6 @@ impl Core {
         drop(drops);
         if let Some(analysis) = &self.analysis {
             analysis.notify_document_changed();
-            analysis.wake_coordinator();
         } else {
         }
         self.refresh_view();
@@ -1198,6 +1191,23 @@ impl Core {
         self.playback_state
             .as_ref()
             .and_then(|state| state.action.recording_id())
+    }
+
+    /// Whether transport playback (plain play or play-and-record) is active.
+    pub fn is_playing_transport(&self) -> bool {
+        matches!(
+            self.playback_state.as_ref().map(|state| &state.action),
+            Some(PlaybackAction::Play | PlaybackAction::PlayAndRecord(_))
+        )
+    }
+
+    fn ensure_not_recording(&self, action: &str) -> Result<(), CoreError> {
+        if self.is_recording() {
+            return Err(CoreError::Busy {
+                message: format!("cannot {action} while recording"),
+            });
+        }
+        Ok(())
     }
 
     /// Mirror hardware settings to the coordinator and read its normalized
@@ -1403,12 +1413,16 @@ impl Core {
 
     /// Whether there is a document snapshot to undo right now.
     pub fn can_undo(&self) -> bool {
-        !self.is_recording() && self.history.can_undo()
+        !self.is_recording()
+            && self.history.can_undo()
+            && !(self.is_playing_transport() && self.shared.lock().undo_touches_transmit())
     }
 
     /// Whether there is an undone document snapshot to redo right now.
     pub fn can_redo(&self) -> bool {
-        !self.is_recording() && self.history.can_redo()
+        !self.is_recording()
+            && self.history.can_redo()
+            && !(self.is_playing_transport() && self.shared.lock().redo_touches_transmit())
     }
 
     /// Undo the most recent document edit.
@@ -1416,6 +1430,11 @@ impl Core {
         if self.is_recording() {
             return Err(CoreError::Busy {
                 message: "cannot undo while recording".to_string(),
+            });
+        }
+        if self.is_playing_transport() && self.shared.lock().undo_touches_transmit() {
+            return Err(CoreError::Busy {
+                message: "cannot undo transmit clip changes while playback is active".to_string(),
             });
         }
         let undone = self.shared.lock().undo();
@@ -1454,6 +1473,11 @@ impl Core {
                 message: "cannot redo while recording".to_string(),
             });
         }
+        if self.is_playing_transport() && self.shared.lock().redo_touches_transmit() {
+            return Err(CoreError::Busy {
+                message: "cannot redo transmit clip changes while playback is active".to_string(),
+            });
+        }
         let redone = self.shared.lock().redo();
         if redone {
             self.analysis_wait = None;
@@ -1476,8 +1500,21 @@ impl Core {
 
     /// Cut the selected inactive clips as one document revision.
     pub fn cut_selection(&mut self, selection: &mut BTreeSet<ClipId>) -> bool {
+        let playing = self.is_playing_transport();
         let changed = {
             let mut state = self.shared.lock();
+            if playing
+                && selection.iter().any(|id| {
+                    state
+                        .document
+                        .clips
+                        .get(id)
+                        .is_some_and(|clip| clip.descriptor.direction == ClipDirection::Transmit)
+                })
+            {
+                log::warn!("cannot cut transmit clips while playback is active");
+                return false;
+            }
             let active = state.active_clips();
             let has_cuttable = selection
                 .iter()
@@ -1500,7 +1537,12 @@ impl Core {
     }
 
     /// Paste the session clipboard as one document revision.
-    pub fn paste_at(&mut self, at_time: f64) -> Vec<ClipId> {
+    pub fn paste_at(&mut self, at_time: f64) -> Result<Vec<ClipId>, CoreError> {
+        if self.is_playing_transport() && self.clipboard.has_transmit_clips() {
+            return Err(CoreError::Busy {
+                message: "cannot paste transmit clips while playback is active".to_string(),
+            });
+        }
         let pasted = {
             let mut state = self.shared.lock();
             let before = state.document.clone();
@@ -1513,34 +1555,46 @@ impl Core {
         if !pasted.is_empty() {
             self.finish_state_change(true);
         }
-        pasted
+        Ok(pasted)
     }
 
     /// Delete the selected clips that are not actively recording as one
     /// document revision. Active clips stay selected and are kept.
     pub fn delete_selected_clips(&mut self, selection: &mut BTreeSet<ClipId>) -> bool {
-        let changed = {
-            let mut state = self.shared.lock();
-            let active = state.active_clips();
-            let ids: Vec<ClipId> = selection
-                .iter()
-                .copied()
-                .filter(|id| state.document.clips.contains_key(id) && !active.contains(id))
-                .collect();
-            selection.retain(|id| active.contains(id));
-            if ids.is_empty() {
-                false
-            } else {
-                let before = state.document.clone();
-                let (removed, _) = state.delete_clips(&ids);
-                if removed.is_empty() {
+        let playing = self.is_playing_transport();
+        let changed =
+            {
+                let mut state = self.shared.lock();
+                if playing
+                    && selection.iter().any(|id| {
+                        state.document.clips.get(id).is_some_and(|clip| {
+                            clip.descriptor.direction == ClipDirection::Transmit
+                        })
+                    })
+                {
+                    log::warn!("cannot delete transmit clips while playback is active");
+                    return false;
+                }
+                let active = state.active_clips();
+                let ids: Vec<ClipId> = selection
+                    .iter()
+                    .copied()
+                    .filter(|id| state.document.clips.contains_key(id) && !active.contains(id))
+                    .collect();
+                selection.retain(|id| active.contains(id));
+                if ids.is_empty() {
                     false
                 } else {
-                    state.history.record_before(before);
-                    true
+                    let before = state.document.clone();
+                    let (removed, _) = state.delete_clips(&ids);
+                    if removed.is_empty() {
+                        false
+                    } else {
+                        state.history.record_before(before);
+                        true
+                    }
                 }
-            }
-        };
+            };
         if changed {
             self.finish_state_change(true);
         }
@@ -1554,6 +1608,7 @@ impl Core {
         clip_id: ClipId,
         direction: ClipDirection,
     ) -> Result<bool, CoreError> {
+        let playing = self.is_playing_transport();
         let changed = {
             let mut state = self.shared.lock();
             if state.active_clips().contains(&clip_id) {
@@ -1564,6 +1619,15 @@ impl Core {
             let Some(clip) = state.document.clips.get(&clip_id) else {
                 return Err(CoreError::not_found("clip", clip_id));
             };
+            if playing
+                && (clip.descriptor.direction == ClipDirection::Transmit
+                    || direction == ClipDirection::Transmit)
+            {
+                return Err(CoreError::Busy {
+                    message: "cannot change transmit clip direction while playback is active"
+                        .to_string(),
+                });
+            }
             if clip.descriptor.direction == direction {
                 false
             } else {
@@ -1615,6 +1679,7 @@ impl Core {
         if ids.is_empty() {
             return Err(CoreError::invalid("no clip IDs were provided"));
         }
+        let playing = self.is_playing_transport();
         {
             let mut state = self.shared.lock();
             let active = state.active_clips();
@@ -1629,6 +1694,11 @@ impl Core {
                     return Err(CoreError::invalid(format!(
                         "clip {clip_id} is still recording"
                     )));
+                }
+                if playing && clip.descriptor.direction == ClipDirection::Transmit {
+                    return Err(CoreError::Busy {
+                        message: "cannot move transmit clips while playback is active".to_string(),
+                    });
                 }
                 let mut descriptor = clip.descriptor.clone();
                 descriptor.reference_time += time_delta;
@@ -1681,7 +1751,6 @@ impl Core {
         let processor_target_bin_width_hz =
             self.preferences.effective_processor_target_bin_width_hz();
         let transmit_buffer_size_ms = self.preferences.effective_transmit_buffer_size_ms();
-        crate::batch::set_processing_batch_target_ms(target_ms);
         {
             let mut state = self.shared.lock();
             state.spectrogram_targets = self.preferences.spectrogram_targets();
@@ -1852,6 +1921,7 @@ impl Core {
     }
 
     pub fn set_preferences(&mut self, mut preferences: Preferences) -> Result<Value, CoreError> {
+        self.ensure_not_recording("change preferences")?;
         preferences.spectrogram.validate().map_err(|error| {
             CoreError::invalid(format!("invalid spectrogram preference: {error}"))
         })?;
@@ -1940,6 +2010,15 @@ impl Core {
         self.finish_document_replacement();
     }
 
+    /// Lower the effective storage-buffer binding limit to the smaller of the
+    /// core and UI device limits. Two adapters may have different limits; clip
+    /// validation and UI waterfall buffers must both fit.
+    pub fn cap_storage_buffer_binding_size(&mut self, limit: u64) {
+        let limit = limit.min(self.max_storage_buffer_binding_size);
+        self.max_storage_buffer_binding_size = limit;
+        self.shared.lock().max_storage_buffer_binding_size = limit;
+    }
+
     pub fn new_document(&mut self) -> Result<(), CoreError> {
         self.finalize_recording_before_document_switch()?;
         self.replace_with_empty_document();
@@ -2002,14 +2081,33 @@ impl Core {
                 message: format!("failed to open {}: {error}", path.display()),
             })?;
         self.finalize_recording_before_document_switch()?;
-        let drops = {
-            let mut state = self.shared.lock();
-            let gpu = self
+        let has_chunks = stored.clips.values().any(|clip| !clip.chunks.is_empty());
+        let (stored, uploads) = if has_chunks {
+            let analysis = self
                 .analysis
                 .as_ref()
-                .map(|analysis| (analysis.device(), analysis.queue()));
+                .ok_or_else(|| CoreError::Unavailable {
+                    message: format!(
+                        "failed to open {}: {}",
+                        path.display(),
+                        crate::document::LoadError::GpuUnavailable
+                    ),
+                })?;
+            analysis
+                .run_oneshot(move |device, queue| {
+                    let uploads = CoreState::upload_stored_chunks(&stored, device, queue);
+                    (stored, uploads)
+                })
+                .map_err(|error| CoreError::Unavailable {
+                    message: format!("failed to open {}: {error}", path.display()),
+                })?
+        } else {
+            (stored, std::collections::HashMap::new())
+        };
+        let drops = {
+            let mut state = self.shared.lock();
             let mut effects = state
-                .load_from_stored(stored, gpu)
+                .load_from_stored(stored, Some(&uploads))
                 .map_err(|error| match error {
                     crate::document::LoadError::GpuUnavailable => CoreError::Unavailable {
                         message: format!("failed to open {}: {error}", path.display()),
@@ -2044,9 +2142,20 @@ impl Core {
         .map_err(|error| CoreError::Io {
             message: format!("failed to save {}: {error}", path.display()),
         })?;
-        let stored = snapshot.into_stored().map_err(|error| CoreError::Io {
-            message: format!("failed to save {}: {error}", path.display()),
-        })?;
+        let stored = if let Some(analysis) = &self.analysis {
+            analysis
+                .run_oneshot(move |_, _| snapshot.into_stored())
+                .map_err(|error| CoreError::Unavailable {
+                    message: format!("failed to save {}: {error}", path.display()),
+                })?
+                .map_err(|error| CoreError::Io {
+                    message: format!("failed to save {}: {error}", path.display()),
+                })?
+        } else {
+            snapshot.into_stored().map_err(|error| CoreError::Io {
+                message: format!("failed to save {}: {error}", path.display()),
+            })?
+        };
         crate::document::write_stored_document(&stored, path).map_err(|error| CoreError::Io {
             message: format!("failed to save {}: {error}", path.display()),
         })
@@ -2172,6 +2281,7 @@ impl Core {
             } => self.analysis_wait_begin(processor_id, target_revision),
             CoreCommand::AnalysisWaitCheck => self.analysis_wait_check(),
             CoreCommand::HardwareEnumerate => {
+                self.ensure_not_recording("enumerate hardware")?;
                 self.hardware_params.enumerate = true;
                 Ok(json!({ "enumerate_requested": true }))
             }
@@ -2313,6 +2423,7 @@ impl Core {
                 ))
             }
             CoreCommand::DocumentDeleteClips { clip_ids } => {
+                let playing = self.is_playing_transport();
                 let deleted = {
                     let mut state = self.shared.lock();
                     let active = state.active_clips();
@@ -2324,6 +2435,16 @@ impl Core {
                             return Err(CoreError::invalid(format!(
                                 "clip {clip_id} is still recording"
                             )));
+                        }
+                        if playing
+                            && state.document.clips.get(clip_id).is_some_and(|clip| {
+                                clip.descriptor.direction == ClipDirection::Transmit
+                            })
+                        {
+                            return Err(CoreError::Busy {
+                                message: "cannot delete transmit clips while playback is active"
+                                    .to_string(),
+                            });
                         }
                     }
                     if clip_ids.is_empty() {
@@ -2361,16 +2482,24 @@ impl Core {
                 }))
             }
             CoreCommand::DocumentCutClips { clip_ids } => {
+                let playing = self.is_playing_transport();
                 let active = self.shared.lock().active_clips();
                 let mut ids = Vec::with_capacity(clip_ids.len());
                 for clip_id in clip_ids {
-                    if !self.shared.lock().document.clips.contains_key(&clip_id) {
+                    let state = self.shared.lock();
+                    let Some(clip) = state.document.clips.get(&clip_id) else {
                         return Err(CoreError::not_found("clip", clip_id));
-                    }
+                    };
                     if active.contains(&clip_id) {
                         return Err(CoreError::invalid(format!(
                             "clip {clip_id} is still recording"
                         )));
+                    }
+                    if playing && clip.descriptor.direction == ClipDirection::Transmit {
+                        return Err(CoreError::Busy {
+                            message: "cannot cut transmit clips while playback is active"
+                                .to_string(),
+                        });
                     }
                     ids.push(clip_id);
                 }
@@ -2399,7 +2528,7 @@ impl Core {
                         "clips": [],
                     }));
                 }
-                let pasted = self.paste_at(at_time);
+                let pasted = self.paste_at(at_time)?;
                 let clips: Vec<Value> = {
                     let state = self.shared.lock();
                     pasted
@@ -2435,11 +2564,18 @@ impl Core {
                 }))
             }
             CoreCommand::DocumentSetClipName { clip_id, name } => {
+                let playing = self.is_playing_transport();
                 let changed = {
                     let mut state = self.shared.lock();
                     let Some(clip) = state.document.clips.get(&clip_id) else {
                         return Err(CoreError::not_found("clip", clip_id));
                     };
+                    if playing && clip.descriptor.direction == ClipDirection::Transmit {
+                        return Err(CoreError::Busy {
+                            message: "cannot rename a transmit clip while playback is active"
+                                .to_string(),
+                        });
+                    }
                     if clip.descriptor.name == name {
                         false
                     } else {
@@ -2502,6 +2638,7 @@ impl Core {
                 delta_t,
                 source_clip,
             } => {
+                let playing = self.is_playing_transport();
                 let clip = match source_clip {
                     Some(clip) => clip,
                     None => {
@@ -2511,6 +2648,12 @@ impl Core {
                             .ok_or_else(|| CoreError::not_found("clip", clip_id))?
                     }
                 };
+                if playing && clip.descriptor.direction == ClipDirection::Transmit {
+                    return Err(CoreError::Busy {
+                        message: "cannot convert a transmit clip while playback is active"
+                            .to_string(),
+                    });
+                }
                 if !keep_original {
                     let state = self.shared.lock();
                     if state.document.clips.contains_key(&clip_id)
@@ -2559,21 +2702,28 @@ impl Core {
                     delta_t: delta_t.unwrap_or(0.0),
                 };
                 let targets = self.shared.lock().spectrogram_targets;
-                let (mut converted, metadata) = crate::clip_convert::convert_clip(
-                    analysis.device(),
-                    analysis.queue(),
-                    &clip,
-                    String::new(),
-                    &request,
-                    targets,
-                    self.max_storage_buffer_binding_size,
-                )
-                .map_err(|error| match error {
-                    crate::clip_convert::ConvertError::Gpu(_) => {
-                        CoreError::invalid(error.to_string())
-                    }
-                    other => CoreError::invalid(other.to_string()),
-                })?;
+                let max_storage_buffer_binding_size = self.max_storage_buffer_binding_size;
+                let (mut converted, metadata) = analysis
+                    .run_oneshot(move |device, queue| {
+                        crate::clip_convert::convert_clip(
+                            device,
+                            queue,
+                            &clip,
+                            String::new(),
+                            &request,
+                            targets,
+                            max_storage_buffer_binding_size,
+                        )
+                    })
+                    .map_err(|error| CoreError::Unavailable {
+                        message: format!("clip conversion failed: {error}"),
+                    })?
+                    .map_err(|error| match error {
+                        crate::clip_convert::ConvertError::Gpu(_) => {
+                            CoreError::invalid(error.to_string())
+                        }
+                        other => CoreError::invalid(other.to_string()),
+                    })?;
                 let (new_clip_id, deleted_original, clip_value) = {
                     let mut state = self.shared.lock();
                     let name = state.allocate_clip_name().ok_or_else(|| {
@@ -2618,11 +2768,24 @@ impl Core {
                 stft_size,
                 seed,
             } => {
+                let playing = self.is_playing_transport();
                 let clip = {
                     let state = self.shared.lock();
-                    state
+                    let clip = state
                         .resolve_clip(clip_id)
-                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?
+                        .ok_or_else(|| CoreError::not_found("clip", clip_id))?;
+                    if state.active_clips().contains(&clip_id) {
+                        return Err(CoreError::invalid(format!(
+                            "clip {clip_id} is still recording"
+                        )));
+                    }
+                    if playing && clip.descriptor.direction == ClipDirection::Transmit {
+                        return Err(CoreError::Busy {
+                            message: "cannot edit a transmit clip while playback is active"
+                                .to_string(),
+                        });
+                    }
+                    clip
                 };
                 let request = ClipEditRequest {
                     time_start,
@@ -2644,15 +2807,16 @@ impl Core {
                             .ok_or_else(|| CoreError::Unavailable {
                                 message: "clip region editing requires a GPU device".to_string(),
                             })?;
-                    crate::clip_convert::edit_clip_region(
-                        analysis.device(),
-                        analysis.queue(),
-                        &clip,
-                        &request,
-                        kind,
-                        seed,
-                    )
-                    .map_err(|error| CoreError::invalid(error.to_string()))?
+                    analysis
+                        .run_oneshot(move |device, queue| {
+                            crate::clip_convert::edit_clip_region(
+                                device, queue, &clip, &request, kind, seed,
+                            )
+                        })
+                        .map_err(|error| CoreError::Unavailable {
+                            message: format!("clip region editing failed: {error}"),
+                        })?
+                        .map_err(|error| CoreError::invalid(error.to_string()))?
                 };
                 let clip_value = {
                     let mut state = self.shared.lock();
@@ -3276,17 +3440,16 @@ impl Core {
             viewport_width: width as f32,
             viewport_height: height as f32,
         };
-        let png = crate::map::render_map_png(
-            analysis.device(),
-            analysis.queue(),
-            &geometry,
-            view,
-            width,
-            height,
-        )
-        .map_err(|error| CoreError::Unavailable {
-            message: format!("map render failed: {error}"),
-        })?;
+        let png = analysis
+            .run_oneshot(move |device, queue| {
+                crate::map::render_map_png(device, queue, &geometry, view, width, height)
+            })
+            .map_err(|error| CoreError::Unavailable {
+                message: format!("map render failed: {error}"),
+            })?
+            .map_err(|error| CoreError::Unavailable {
+                message: format!("map render failed: {error}"),
+            })?;
         if let Some(path) = &output {
             std::fs::write(path, &png).map_err(|error| CoreError::Io {
                 message: format!("could not write {}: {error}", path.display()),
@@ -3552,13 +3715,14 @@ impl Core {
             height,
             db_range,
         };
-        let metadata = crate::spectrogram_render::render_clip_png(
-            analysis.device(),
-            analysis.queue(),
-            &clip,
-            &request,
-        )
-        .map_err(|error| CoreError::invalid(format!("spectrogram render failed: {error}")))?;
+        let metadata = analysis
+            .run_oneshot(move |device, queue| {
+                crate::spectrogram_render::render_clip_png(device, queue, &clip, &request)
+            })
+            .map_err(|error| CoreError::Unavailable {
+                message: format!("spectrogram render failed: {error}"),
+            })?
+            .map_err(|error| CoreError::invalid(format!("spectrogram render failed: {error}")))?;
         serde_json::to_value(&metadata).map_err(|error| CoreError::Unavailable {
             message: format!("could not serialize render metadata: {error}"),
         })
@@ -3654,6 +3818,7 @@ impl Core {
         stream_index: Option<usize>,
         patch: HardwareStreamPatch,
     ) -> CoreReply {
+        self.ensure_not_recording("change hardware configuration")?;
         let device_id = self.resolve_hardware_device(device_id.as_deref())?;
         if patch.is_empty() {
             return Err(CoreError::invalid(
@@ -3947,6 +4112,7 @@ impl Core {
         stream_index: Option<usize>,
         active: bool,
     ) -> CoreReply {
+        self.ensure_not_recording("change hardware stream state")?;
         let device_id = self.resolve_hardware_device(device_id.as_deref())?;
         if stream_index.is_none() && active {
             self.seed_hardware_params_from_state();
@@ -4040,6 +4206,7 @@ impl Core {
                 .set_hardware_active(direction, device_id, stream_index, active)
                 .map(|_| ()),
             HardwareEditIntent::Enumerate => {
+                self.ensure_not_recording("enumerate hardware")?;
                 self.hardware_params.enumerate = true;
                 Ok(())
             }
@@ -6798,5 +6965,118 @@ mod tests {
             core.document.document.processors[&processor_id].start_time,
             Some(35.0)
         );
+    }
+
+    #[test]
+    fn transmit_clips_are_locked_during_playback() {
+        let mut core = Core::without_gpu(None);
+        let tx = insert_test_clip(&mut core, "TX", 0.0);
+        let rx = insert_test_clip(&mut core, "RX", 0.0);
+        core.set_clip_direction(tx, crate::document::ClipDirection::Transmit)
+            .unwrap();
+        core.execute(CoreCommand::DocumentSetClipName {
+            clip_id: tx,
+            name: "TX renamed".into(),
+        })
+        .unwrap();
+        core.copy_selected_clips(&BTreeSet::from([tx]));
+        core.set_playback_state(Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Play,
+        }));
+        assert!(matches!(
+            core.set_clip_direction(tx, crate::document::ClipDirection::Receive),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(matches!(
+            core.move_clips_by(&[tx], Some(1.0), None),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(core.paste_at(0.0).is_err());
+        assert!(matches!(
+            core.execute(CoreCommand::DocumentDeleteClips { clip_ids: vec![tx] }),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(matches!(
+            core.execute(CoreCommand::DocumentSetClipName {
+                clip_id: tx,
+                name: "Nope".into(),
+            }),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(matches!(
+            core.execute(CoreCommand::DocumentUndo),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(core.move_clips_by(&[rx], Some(1.0), None).is_ok());
+        let mut selection = BTreeSet::from([tx]);
+        assert!(!core.delete_selected_clips(&mut selection));
+        assert!(!core.cut_selection(&mut selection));
+    }
+
+    #[test]
+    fn recording_refuses_preferences_hardware_and_active_clip_edits() {
+        let mut core = Core::without_gpu(None);
+        let clip = insert_test_clip(&mut core, "Recording", 0.0);
+        let recording_id = core.start_recording();
+        core.shared
+            .lock()
+            .recordings
+            .get_mut(&recording_id)
+            .unwrap()
+            .stream_to_clip
+            .insert(1, clip);
+        core.playback_state = Some(PlaybackState {
+            r#loop: false,
+            action: PlaybackAction::Record(recording_id),
+        });
+        core.refresh_view();
+        let preferences = core.preferences.clone();
+        assert!(matches!(
+            core.set_preferences(preferences),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(matches!(
+            core.execute(CoreCommand::HardwareEnumerate),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(matches!(
+            core.execute(CoreCommand::HardwareConfigure {
+                direction: StreamDirection::Rx,
+                device_id: None,
+                stream_index: None,
+                frequency: Some(100e6),
+                sample_rate: None,
+                bandwidth: None,
+                gains: None,
+                sample_format: None,
+                full_scale: None,
+                dc_block: None,
+                active: None,
+            }),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(matches!(
+            core.execute(CoreCommand::HardwareSetActive {
+                direction: StreamDirection::Rx,
+                device_id: None,
+                stream_index: None,
+                active: true,
+            }),
+            Err(CoreError::Busy { .. })
+        ));
+        assert!(matches!(
+            core.execute(CoreCommand::DocumentEditClipRegion {
+                clip_id: clip,
+                kind: ClipEditKind::Zero,
+                time_start: None,
+                time_end: None,
+                frequency_low: None,
+                frequency_high: None,
+                stft_size: None,
+                seed: None,
+            }),
+            Err(CoreError::InvalidArgument { .. })
+        ));
     }
 }

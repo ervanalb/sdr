@@ -269,8 +269,9 @@ impl DocumentGraphics {
     /// Apply core spectrogram metadata and upload any handed-off row batches
     /// into UI-owned rendering buffers.
     ///
-    /// Spectrogram compute happens on the core thread; this only consumes
-    /// system-memory batches and keeps the UI's GPU buffers current.
+    /// Spectrogram compute happens on the core thread; the caller takes the
+    /// pending system-memory rows out of shared state under its lock and this
+    /// method uploads them to the UI's own GPU device without holding it.
     pub fn process(
         &mut self,
         device: &Device,

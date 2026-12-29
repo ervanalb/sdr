@@ -56,7 +56,9 @@ pub(crate) fn initial_row(descriptor: &ClipDescriptor, start_index: isize) -> u6
 /// CPU-side view metadata published by the core spectrogram engine.
 ///
 /// GPU spectrogram rows are delivered separately as [`SpectrogramBatch`]
-/// values over system memory; the UI owns its own rendering buffers.
+/// values over system memory through [`crate::core_state::SpectrogramBatchStore`];
+/// the UI owns its own rendering buffers and uploads taken rows outside the
+/// state lock.
 #[derive(Clone, Debug)]
 pub struct SpectrogramViewMeta {
     pub descriptor: ClipDescriptor,

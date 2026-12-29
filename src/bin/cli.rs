@@ -1084,9 +1084,8 @@ mod tests {
         let stored = sdr::document::read_stored_document(&path).unwrap();
         let mut loaded =
             sdr::core_state::CoreState::new(device.limits().max_storage_buffer_binding_size);
-        loaded
-            .load_from_stored(stored, Some((&device, &queue)))
-            .unwrap();
+        let uploads = sdr::core_state::CoreState::upload_stored_chunks(&stored, &device, &queue);
+        loaded.load_from_stored(stored, Some(&uploads)).unwrap();
         assert_eq!(loaded.document.clips.len(), 1);
         let clip = loaded.document.clips.values().next().unwrap();
         let loaded_duration = clip.descriptor.time(clip.chunks.end_index() as f64)

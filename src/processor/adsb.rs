@@ -2231,10 +2231,11 @@ mod tests {
             .expect("ADSB output created the aircraft");
         assert_eq!(aircraft.flight_id_value(), Some("KLM1023"));
         assert!(
-            state.histories[&processor_id]
-                .history
-                .lock()
+            state
+                .histories
+                .get_mut(&processor_id)
                 .unwrap()
+                .history
                 .as_any_mut()
                 .downcast_mut::<AdsbHistory>()
                 .is_some()

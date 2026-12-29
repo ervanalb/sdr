@@ -86,8 +86,9 @@ fn load_sdr(gpu: &Gpu, path: &PathBuf) -> Result<Input, String> {
     let stored = sdr::document::read_stored_document(path)
         .map_err(|error| format!("load {path:?}: {error}"))?;
     let mut state = CoreState::new(gpu.device.limits().max_storage_buffer_binding_size);
+    let uploads = CoreState::upload_stored_chunks(&stored, &gpu.device, &gpu.queue);
     state
-        .load_from_stored(stored, Some((&gpu.device, &gpu.queue)))
+        .load_from_stored(stored, Some(&uploads))
         .map_err(|error| format!("load {path:?}: {error}"))?;
     let (&clip_id, clip) = state
         .document
@@ -421,7 +422,6 @@ fn apply_history_outputs(
 fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) -> String {
     fm_perf::set_enabled(config.perf);
     fm_perf::reset();
-    sdr::batch::set_processing_batch_target_ms(config.batch_target_ms);
 
     let descriptor = &input.descriptor;
     let chunk_seconds = descriptor.chunk_size as f64 / descriptor.sample_rate;

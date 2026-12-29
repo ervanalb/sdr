@@ -1,11 +1,15 @@
 //! Centralized application state behind one mutex.
 //!
 //! [`CoreState`] is the authoritative owner of the document, immutable chunk
-//! repository, undo/redo snapshots, playback and recording state, derived
-//! spectrogram and processor-work data, processor histories, derived ADS-B
-//! aircraft state, and meter readings. UI threads snapshot what a frame needs
-//! under a short lock; the core runtime mutates committed state through the
-//! same lock and does GPU work outside it.
+//! repository, undo/redo snapshots, playback and recording state, hardware
+//! status, derived spectrogram and processor-work data, processor histories,
+//! derived ADS-B aircraft state, and meter readings. Processor histories live
+//! directly in [`CoreState`] and are accessed through [`SharedState::with_history`];
+//! the UI takes the same state lock to draw them. UI threads snapshot what a
+//! frame needs under a brief lock, the core runtime mutates committed state
+//! through the same lock and does GPU work outside it, and the spectrogram
+//! handoff store holds only the latest rows per clip so stale generations and
+//! overlapping batches are discarded in place.
 //!
 
 use crate::{
@@ -18,7 +22,7 @@ use crate::{
         StoredDocument, validate_clip_descriptor, validate_stored_for_device,
         write_stored_document,
     },
-    hardware::{ReceiveStreamDescriptor, StreamId},
+    hardware::{HardwareStatus, ReceiveStreamDescriptor, StreamId},
     history::DocumentHistory,
     processor::{ProcessorEntry, ProcessorHistory, ProcessorParameters},
     receive_meter::MeterReading,
@@ -27,7 +31,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 use wgpu::{Device, Queue};
@@ -160,9 +164,10 @@ impl CoreIdAllocator {
     }
 }
 
-/// Per-processor history entry in central state.
+/// Per-processor history entry in central state, protected by the shared
+/// state lock alongside the document and derived work.
 pub struct ProcessorHistorySlot {
-    pub history: Arc<Mutex<Box<dyn ProcessorHistory>>>,
+    pub history: Box<dyn ProcessorHistory>,
     /// Bumped whenever the processor is removed/recreated so the UI can
     /// discard stale per-instance view state.
     pub instance_id: usize,
@@ -215,15 +220,97 @@ pub struct RecordedChunk {
 #[derive(Debug, Default)]
 pub struct StateEffects {
     pub deferred_drops: Vec<Chunk>,
-    pub processors_changed: bool,
-    pub spectrogram_changed: bool,
 }
 
 impl StateEffects {
     pub fn absorb(&mut self, mut other: StateEffects) {
         self.deferred_drops.append(&mut other.deferred_drops);
-        self.processors_changed |= other.processors_changed;
-        self.spectrogram_changed |= other.spectrogram_changed;
+    }
+}
+
+/// Latest spectrogram row batches waiting for the UI to upload them.
+///
+/// Batches are stored per clip keyed by their first display row. A new
+/// generation replaces the clip's older rows, and a batch covering rows that
+/// already exist removes the overlapping entries, so memory stays bounded by
+/// the clip's current spectrogram instead of growing while the UI is not
+/// polling. [`Self::take_all`] moves the pending rows out of shared state in
+/// one call; the UI uploads them to its own GPU outside the state lock.
+#[derive(Default)]
+pub struct SpectrogramBatchStore {
+    clips: HashMap<ClipId, SpectrogramClipBatches>,
+}
+
+#[derive(Default)]
+struct SpectrogramClipBatches {
+    generation: u64,
+    batches: BTreeMap<u64, SpectrogramBatch>,
+}
+
+impl SpectrogramBatchStore {
+    pub fn insert(&mut self, batch: SpectrogramBatch) {
+        let set = self
+            .clips
+            .entry(batch.clip_id)
+            .or_insert_with(|| SpectrogramClipBatches {
+                generation: batch.generation,
+                batches: BTreeMap::new(),
+            });
+        if set.generation != batch.generation {
+            set.generation = batch.generation;
+            set.batches.clear();
+        }
+        let start = batch.first_row;
+        let end = start.saturating_add(u64::from(batch.rows));
+        let overlapping: Vec<u64> = set
+            .batches
+            .iter()
+            .filter_map(|(&first_row, existing)| {
+                let existing_end = first_row.saturating_add(u64::from(existing.rows));
+                (first_row < end && start < existing_end).then_some(first_row)
+            })
+            .collect();
+        for first_row in overlapping {
+            set.batches.remove(&first_row);
+        }
+        set.batches.insert(start, batch);
+    }
+
+    pub fn remove_clip(&mut self, clip_id: ClipId) {
+        self.clips.remove(&clip_id);
+    }
+
+    pub fn retain_clips(&mut self, mut keep: impl FnMut(ClipId) -> bool) {
+        self.clips.retain(|clip_id, _| keep(*clip_id));
+    }
+
+    pub fn clear(&mut self) {
+        self.clips.clear();
+    }
+
+    /// Move every pending batch out, ordered by clip and first row.
+    pub fn take_all(&mut self) -> Vec<SpectrogramBatch> {
+        let clips = std::mem::take(&mut self.clips);
+        let mut ordered: Vec<(ClipId, BTreeMap<u64, SpectrogramBatch>)> = clips
+            .into_iter()
+            .map(|(clip_id, set)| (clip_id, set.batches))
+            .collect();
+        ordered.sort_by_key(|(clip_id, _)| *clip_id);
+        let mut batches = Vec::new();
+        for (_, set) in ordered {
+            batches.extend(set.into_values());
+        }
+        batches
+    }
+
+    pub fn has_rows_for(&self, clip_id: ClipId) -> bool {
+        self.clips
+            .get(&clip_id)
+            .is_some_and(|set| !set.batches.is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.values().all(|set| set.batches.is_empty())
     }
 }
 
@@ -243,6 +330,7 @@ pub struct CoreState {
     pub playhead: f64,
     pub transport: TransportSettings,
     pub recordings: HashMap<RecordingId, RecordingState>,
+    pub hardware_status: HardwareStatus,
     pub histories: HashMap<ProcessorId, ProcessorHistorySlot>,
     /// Aircraft derived from ADS-B processor output, shared with UI snapshots.
     pub aircraft: Arc<AircraftState>,
@@ -250,7 +338,7 @@ pub struct CoreState {
     pub processor_work: HashMap<ClipId, ProcessorClipWork>,
     pub spectrogram_work: HashMap<ClipId, SpectrogramClipWork>,
     pub spectrogram_views: HashMap<ClipId, Arc<SpectrogramViewMeta>>,
-    pub spectrogram_batches: VecDeque<SpectrogramBatch>,
+    pub spectrogram_batches: SpectrogramBatchStore,
     pub spectrogram_handoff: bool,
     pub meter_readings: BTreeMap<StreamId, MeterReading>,
     pub meter_enabled: bool,
@@ -286,13 +374,14 @@ impl CoreState {
             playhead: 0.0,
             transport: TransportSettings::default(),
             recordings: HashMap::new(),
+            hardware_status: HardwareStatus::default(),
             histories: HashMap::new(),
             aircraft: Arc::new(AircraftState::default()),
             next_history_instance: 1,
             processor_work: HashMap::new(),
             spectrogram_work: HashMap::new(),
             spectrogram_views: HashMap::new(),
-            spectrogram_batches: VecDeque::new(),
+            spectrogram_batches: SpectrogramBatchStore::default(),
             spectrogram_handoff: true,
             meter_readings: BTreeMap::new(),
             meter_enabled: false,
@@ -433,19 +522,45 @@ impl CoreState {
         Ok(SaveDocumentSnapshot { clips, processors })
     }
 
+    /// Synchronous test/helper save. Application saves go through
+    /// `Core::save_document`, which moves GPU readback to the core thread;
+    /// callers of this method must not hold the state lock.
     pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), SaveError> {
         let snapshot = self.snapshot_for_save()?;
         let stored = snapshot.into_stored()?;
         write_stored_document(&stored, path)
     }
 
+    /// Upload every unique chunk in `stored` to `device`/`queue`, returning a
+    /// map keyed by stored chunk allocation id. Runs on the core thread's GPU
+    /// outside the state lock.
+    pub fn upload_stored_chunks(
+        stored: &StoredDocument,
+        device: &Device,
+        queue: &Queue,
+    ) -> HashMap<usize, Chunk> {
+        let mut uploads = HashMap::new();
+        for clip in stored.clips.values() {
+            for stored_chunk in clip.chunks.iter() {
+                let key = stored_chunk.allocation_id();
+                if let std::collections::hash_map::Entry::Vacant(entry) = uploads.entry(key) {
+                    let samples = stored_chunk.samples_arc();
+                    entry.insert(Chunk::upload(device, queue, &samples));
+                }
+            }
+        }
+        uploads
+    }
+
     /// Replace the whole document with loaded contents. Allocated IDs and
     /// names are fresh; runtime versions return to zero and derived state is
-    /// rebuilt by engines after notification.
+    /// rebuilt by engines after notification. Chunk GPU handles are supplied
+    /// pre-uploaded by [`Self::upload_stored_chunks`] so no GPU work runs
+    /// under the state lock.
     pub fn load_from_stored(
         &mut self,
         stored: StoredDocument,
-        gpu: Option<(&Device, &Queue)>,
+        uploaded_chunks: Option<&HashMap<usize, Chunk>>,
     ) -> Result<StateEffects, LoadError> {
         let stored_clip_ids: std::collections::HashSet<ClipId> =
             stored.clips.keys().copied().collect();
@@ -453,7 +568,9 @@ impl CoreState {
             validate_clip_descriptor(*stored_clip_id, &clip.descriptor)?;
         }
         validate_stored_for_device(&stored, self.max_storage_buffer_binding_size)?;
-        if gpu.is_none() && stored.clips.values().any(|clip| !clip.chunks.is_empty()) {
+        if stored.clips.values().any(|clip| !clip.chunks.is_empty())
+            && uploaded_chunks.is_none_or(HashMap::is_empty)
+        {
             return Err(LoadError::GpuUnavailable);
         }
         for (processor_id, processor) in &stored.processors {
@@ -482,7 +599,7 @@ impl CoreState {
             }
         }
 
-        let mut effects = self.clear_document_for_replacement();
+        let effects = self.clear_document_for_replacement();
         let document_id = self.ids.new_document();
         self.document_id = document_id;
 
@@ -501,12 +618,10 @@ impl CoreState {
                     Some(id) => *id,
                     None => {
                         let id = self.ids.chunk();
-                        let chunk = match gpu {
-                            Some((device, queue)) => {
-                                Chunk::upload(device, queue, stored_chunk.samples())
-                            }
-                            None => unreachable!("checked no chunks without GPU"),
-                        };
+                        let chunk = uploaded_chunks
+                            .and_then(|uploads| uploads.get(&key))
+                            .cloned()
+                            .ok_or(LoadError::GpuUnavailable)?;
                         self.chunks.insert(document_id, id, chunk);
                         chunk_id_by_allocation.insert(key, id);
                         id
@@ -537,8 +652,6 @@ impl CoreState {
         }
         self.document = new_document;
         self.spectrogram_targets = SpectrogramTargets::default();
-        effects.spectrogram_changed = true;
-        effects.processors_changed = true;
         Ok(effects)
     }
 
@@ -565,8 +678,6 @@ impl CoreState {
         self.playback = None;
         self.playhead = 0.0;
         self.transport = TransportSettings::default();
-        effects.processors_changed = true;
-        effects.spectrogram_changed = true;
         effects
     }
 
@@ -574,9 +685,7 @@ impl CoreState {
         let instance_id = self.next_history_instance;
         self.next_history_instance += 1;
         ProcessorHistorySlot {
-            history: Arc::new(Mutex::new(
-                entry.parameters.specific_parameters.create_history(),
-            )),
+            history: entry.parameters.specific_parameters.create_history(),
             instance_id,
         }
     }
@@ -607,7 +716,7 @@ impl CoreState {
         }
         let processing_changed = entry.processing_version != old_version;
         let new_enabled = entry.enabled;
-        let mut effects = StateEffects::default();
+        let effects = StateEffects::default();
         if processing_changed {
             self.remove_aircraft_processor(processor_id);
             if new_enabled {
@@ -620,20 +729,18 @@ impl CoreState {
             for work in self.processor_work.values_mut() {
                 work.attachments.remove(&processor_id);
             }
-            effects.processors_changed = true;
         }
         Some(effects)
     }
 
     pub fn remove_processor(&mut self, processor_id: ProcessorId) -> StateEffects {
-        let mut effects = StateEffects::default();
+        let effects = StateEffects::default();
         if self.document.processors.remove(&processor_id).is_some() {
             self.remove_aircraft_processor(processor_id);
             self.histories.remove(&processor_id);
             for work in self.processor_work.values_mut() {
                 work.attachments.remove(&processor_id);
             }
-            effects.processors_changed = true;
         }
         effects
     }
@@ -641,6 +748,14 @@ impl CoreState {
     /// Snapshot a document for an edit precondition.
     pub fn record_undo_snapshot(&mut self) {
         self.history.record_before(self.document.clone());
+    }
+
+    pub fn undo_touches_transmit(&self) -> bool {
+        self.history.undo_has_transmit_clips(&self.document)
+    }
+
+    pub fn redo_touches_transmit(&self) -> bool {
+        self.history.redo_has_transmit_clips(&self.document)
     }
 
     pub fn undo(&mut self) -> bool {
@@ -737,17 +852,13 @@ impl CoreState {
             if missing || content_changed || spectrogram_changed {
                 self.spectrogram_work.remove(clip_id);
                 self.spectrogram_views.remove(clip_id);
-                self.spectrogram_batches
-                    .retain(|batch| batch.clip_id != *clip_id);
+                self.spectrogram_batches.remove_clip(*clip_id);
             }
         }
         for clip_id in clear_histories_for {
             self.remove_aircraft_clip(clip_id);
-            for slot in self.histories.values() {
-                slot.history
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear_clip(clip_id);
+            for slot in self.histories.values_mut() {
+                slot.history.clear_clip(clip_id);
             }
         }
         self.processor_work
@@ -757,7 +868,7 @@ impl CoreState {
         self.spectrogram_views
             .retain(|clip_id, _| self.document.clips.contains_key(clip_id));
         self.spectrogram_batches
-            .retain(|batch| self.document.clips.contains_key(&batch.clip_id));
+            .retain_clips(|clip_id| self.document.clips.contains_key(&clip_id));
     }
 
     /// Apply an authored clip metadata update (name/move); returns whether it
@@ -786,7 +897,7 @@ impl CoreState {
     /// Rebuild every processor and clear derived processor work because the
     /// shared front-end STFT geometry changed.
     pub fn invalidate_processor_processing(&mut self) -> StateEffects {
-        let mut effects = StateEffects::default();
+        let effects = StateEffects::default();
         if !self.aircraft.is_empty() {
             Arc::make_mut(&mut self.aircraft).clear();
         }
@@ -806,18 +917,14 @@ impl CoreState {
             self.histories.insert(processor_id, slot);
         }
         self.processor_work.clear();
-        effects.processors_changed = true;
         effects
     }
 
     pub fn invalidate_processor_clip(&mut self, clip_id: ClipId) {
         self.processor_work.remove(&clip_id);
         self.remove_aircraft_clip(clip_id);
-        for slot in self.histories.values() {
-            slot.history
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear_clip(clip_id);
+        for slot in self.histories.values_mut() {
+            slot.history.clear_clip(clip_id);
         }
     }
 
@@ -836,21 +943,18 @@ impl CoreState {
     pub fn invalidate_spectrogram_clip(&mut self, clip_id: ClipId) {
         self.spectrogram_work.remove(&clip_id);
         self.spectrogram_views.remove(&clip_id);
-        self.spectrogram_batches
-            .retain(|batch| batch.clip_id != clip_id);
+        self.spectrogram_batches.remove_clip(clip_id);
     }
 
     /// Delete clips, linked processors, and all localized derived state.
     pub fn delete_clips(&mut self, clip_ids: &[ClipId]) -> (Vec<ClipId>, StateEffects) {
-        let mut effects = StateEffects::default();
+        let effects = StateEffects::default();
         let mut removed = Vec::new();
         for clip_id in clip_ids {
             if self.document.clips.remove(clip_id).is_some() {
                 removed.push(*clip_id);
                 self.invalidate_processor_clip(*clip_id);
                 self.invalidate_spectrogram_clip(*clip_id);
-                effects.processors_changed = true;
-                effects.spectrogram_changed = true;
             }
         }
         let removed_processors = self.document.remove_processors_for_missing_clips();
@@ -905,8 +1009,6 @@ impl CoreState {
         self.invalidate_processor_clip(clip_id);
         self.invalidate_spectrogram_clip(clip_id);
         Some(StateEffects {
-            processors_changed: true,
-            spectrogram_changed: true,
             ..Default::default()
         })
     }
@@ -946,6 +1048,12 @@ impl CoreState {
         let Some(recording) = self.recordings.get(&recording_id).cloned() else {
             return Err(RecordingUpdateError::UnknownRecording(recording_id));
         };
+        // Chunks captured before the recording started may still be queued;
+        // they are not part of this recording.
+        let chunks: Vec<RecordedChunk> = chunks
+            .into_iter()
+            .filter(|item| item.time >= recording.wall_clock_start_time)
+            .collect();
         let mut recording = recording;
         recording.stream_to_clip.retain(|stream_id, _| {
             active_streams
@@ -953,7 +1061,7 @@ impl CoreState {
                 .any(|(active_stream_id, _)| active_stream_id == stream_id)
         });
 
-        let mut effects = StateEffects::default();
+        let effects = StateEffects::default();
         // Validate and build every new clip before mutating state so a failed
         // clip creation cannot leave a partial update behind.
         let mut new_clips: Vec<(StreamId, ClipDescriptor)> = Vec::new();
@@ -1010,8 +1118,6 @@ impl CoreState {
         for (stream_id, clip_id, descriptor) in allocated_clips {
             self.document.clips.insert(clip_id, Clip::new(descriptor));
             recording.stream_to_clip.insert(stream_id, clip_id);
-            effects.spectrogram_changed = true;
-            effects.processors_changed = true;
         }
 
         let mut changed_clips = Vec::new();
@@ -1059,8 +1165,6 @@ impl CoreState {
             work.clip_content_version = content_version;
         }
         Some(StateEffects {
-            processors_changed: true,
-            spectrogram_changed: true,
             ..Default::default()
         })
     }
@@ -1166,30 +1270,24 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Run `f` with mutable access to one processor's history under the
+    /// shared-state lock.
+    pub fn with_history<R>(
+        &self,
+        processor_id: ProcessorId,
+        f: impl FnOnce(usize, &mut Box<dyn ProcessorHistory>) -> R,
+    ) -> Option<R> {
+        let mut state = self.lock();
+        let slot = state.histories.get_mut(&processor_id)?;
+        Some(f(slot.instance_id, &mut slot.history))
+    }
 }
 
 impl CoreState {
     /// Allocate a fresh default clip name under the state lock.
     pub fn allocate_clip_name(&mut self) -> Option<String> {
         self.ids.clip_name()
-    }
-
-    pub fn history_handle(
-        &self,
-        processor_id: ProcessorId,
-    ) -> Option<(usize, Arc<Mutex<Box<dyn ProcessorHistory>>>)> {
-        self.histories
-            .get(&processor_id)
-            .map(|slot| (slot.instance_id, Arc::clone(&slot.history)))
-    }
-
-    pub fn history_handles(
-        &self,
-    ) -> BTreeMap<ProcessorId, (usize, Arc<Mutex<Box<dyn ProcessorHistory>>>)> {
-        self.histories
-            .iter()
-            .map(|(id, slot)| (*id, (slot.instance_id, Arc::clone(&slot.history))))
-            .collect()
     }
 
     /// Apply buffered processor outputs to the current history slot under the
@@ -1201,16 +1299,6 @@ impl CoreState {
         instance_id: usize,
         outputs: Vec<crate::processor::ProcessorOutput>,
     ) -> bool {
-        let Some((slot_instance, history_handle)) = self
-            .histories
-            .get(&processor_id)
-            .map(|slot| (slot.instance_id, Arc::clone(&slot.history)))
-        else {
-            return false;
-        };
-        if slot_instance != instance_id {
-            return false;
-        }
         let is_adsb = self
             .document
             .processors
@@ -1221,19 +1309,22 @@ impl CoreState {
                     crate::processor::SpecificProcessorParameters::Adsb(_)
                 )
             });
-        let mut history = history_handle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(slot) = self.histories.get_mut(&processor_id) else {
+            return false;
+        };
+        if slot.instance_id != instance_id {
+            return false;
+        }
         if is_adsb {
             let aircraft = Arc::make_mut(&mut self.aircraft);
             for output in outputs {
                 let output =
                     crate::processor::adsb::ingest_aircraft_output(aircraft, processor_id, output);
-                history.apply_output(output);
+                slot.history.apply_output(output);
             }
         } else {
             for output in outputs {
-                history.apply_output(output);
+                slot.history.apply_output(output);
             }
         }
         true
@@ -1303,10 +1394,9 @@ mod tests {
         // A display-only rename keeps the history instance, work, and version.
         let mut parameters = state.document.processors[&processor_id].parameters.clone();
         parameters.name = "Renamed".into();
-        let effects = state
+        state
             .set_processor_parameters(processor_id, parameters.clone())
             .unwrap();
-        assert!(!effects.processors_changed);
         assert_eq!(
             state.document.processors[&processor_id].processing_version,
             0
@@ -1321,10 +1411,9 @@ mod tests {
 
         // A processing change replaces the history and detaches work.
         parameters.enabled = false;
-        let effects = state
+        state
             .set_processor_parameters(processor_id, parameters)
             .unwrap();
-        assert!(effects.processors_changed);
         assert_eq!(
             state.document.processors[&processor_id].processing_version,
             1
@@ -1414,14 +1503,7 @@ mod tests {
         assert_eq!(clip.versions.spectrogram_descriptor, 0);
         assert!(!state.processor_work.contains_key(&clip_id));
         assert!(state.spectrogram_work.contains_key(&clip_id));
-        assert!(
-            state.histories[&processor_id]
-                .history
-                .lock()
-                .unwrap()
-                .name()
-                == "FM Demodulator"
-        );
+        assert!(state.histories[&processor_id].history.name() == "FM Demodulator");
 
         // FFT change: invalidates spectrogram; processor mapping stays valid.
         state.processor_work.insert(
@@ -1549,14 +1631,13 @@ mod tests {
                 error: None,
             }),
         );
-        let (removed, effects) = state.delete_clips(&[first]);
+        let (removed, _effects) = state.delete_clips(&[first]);
         assert_eq!(removed, vec![first]);
         assert!(!state.document.clips.contains_key(&first));
         assert!(!state.document.processors.contains_key(&linked));
         assert!(state.document.processors.contains_key(&all));
         assert!(state.document.clips.contains_key(&second));
         assert!(state.spectrogram_views.is_empty());
-        assert!(effects.processors_changed);
     }
 
     #[test]
@@ -1643,7 +1724,7 @@ mod tests {
             &queue,
             &RawIqSamples::CF32(vec![Complex::new(1.0, 0.0); 128].into_boxed_slice()),
         ));
-        let effects = state
+        state
             .replace_clip_data(
                 clip_id,
                 ClipData {
@@ -1652,8 +1733,6 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(effects.processors_changed);
-        assert!(effects.spectrogram_changed);
         assert!(!state.processor_work.contains_key(&clip_id));
         assert!(!state.spectrogram_work.contains_key(&clip_id));
         assert!(!state.spectrogram_views.contains_key(&clip_id));
@@ -1710,5 +1789,96 @@ mod tests {
         assert_eq!(stopped, vec![clip_id]);
         assert!(state.active_clips().is_empty());
         assert!(state.recording_clip_ids(recording_id).is_empty());
+    }
+
+    #[test]
+    fn recording_append_ignores_chunks_captured_before_start() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping pre-start recording test");
+            return;
+        };
+        let mut state = CoreState::new(device.limits().max_storage_buffer_binding_size);
+        let started_at = Utc::now();
+        let recording_id = state.start_recording(started_at, 0.0);
+        let descriptor = Arc::new(ReceiveStreamDescriptor {
+            device_id: "test".into(),
+            stream_index: 0,
+            frequency: 100e6,
+            sample_rate: 2.4e6,
+            start_time: started_at,
+            chunk_size: 4,
+        });
+        let samples = Arc::new(RawIqSamples::CF32(
+            vec![Complex::new(1.0, 0.0); 4].into_boxed_slice(),
+        ));
+        let stale = Chunk::upload(
+            &device,
+            &queue,
+            &RawIqSamples::CF32(vec![Complex::new(1.0, 0.0); 4].into_boxed_slice()),
+        );
+        let current = Chunk::upload(&device, &queue, &samples);
+        let (clips, _) = state
+            .append_recording_chunks(
+                recording_id,
+                &[(1, descriptor)],
+                vec![
+                    RecordedChunk {
+                        stream_id: 1,
+                        time: started_at - chrono::Duration::milliseconds(10),
+                        chunk: stale,
+                    },
+                    RecordedChunk {
+                        stream_id: 1,
+                        time: started_at,
+                        chunk: current,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(clips.len(), 1);
+        let clip = &state.document.clips[&clips[0]];
+        assert_eq!(clip.chunks.len(), 1);
+        assert!(clip.descriptor.reference_time >= 0.0);
+    }
+
+    #[test]
+    fn spectrogram_batch_store_discards_outdated_rows_and_generations() {
+        let batch = |clip_id: ClipId, generation: u64, first_row: u64, rows: u32| {
+            crate::spectrogram_pipeline::SpectrogramBatch {
+                clip_id,
+                generation,
+                first_row,
+                fft_size: 4,
+                rows,
+                powers: vec![0.0; rows as usize * 4],
+                levels: [0.0; 4],
+            }
+        };
+        let mut store = SpectrogramBatchStore::default();
+        store.insert(batch(1, 1, 0, 2));
+        store.insert(batch(1, 1, 2, 2));
+        assert!(store.has_rows_for(1));
+        let taken = store.take_all();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].first_row, 0);
+        assert_eq!(taken[1].first_row, 2);
+        assert!(store.is_empty());
+
+        // A new generation drops every older row, and an overlapping batch
+        // replaces the rows it covers instead of accumulating duplicates.
+        store.insert(batch(1, 1, 0, 4));
+        store.insert(batch(1, 2, 0, 2));
+        store.insert(batch(1, 2, 0, 1));
+        let taken = store.take_all();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].generation, 2);
+        assert_eq!(taken[0].rows, 1);
+
+        store.insert(batch(1, 2, 4, 1));
+        store.insert(batch(2, 2, 0, 1));
+        store.remove_clip(1);
+        let taken = store.take_all();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].clip_id, 2);
     }
 }

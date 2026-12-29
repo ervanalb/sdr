@@ -47,6 +47,16 @@ impl ClipClipboard {
         self.region.as_ref()
     }
 
+    /// Whether copied clips or the copied region come from transmit clips.
+    pub fn has_transmit_clips(&self) -> bool {
+        self.clips
+            .iter()
+            .any(|clip| clip.descriptor.direction == crate::document::ClipDirection::Transmit)
+            || self.region.as_ref().is_some_and(|region| {
+                region.clip.descriptor.direction == crate::document::ClipDirection::Transmit
+            })
+    }
+
     pub fn text(&self) -> Option<&str> {
         self.text.as_deref()
     }

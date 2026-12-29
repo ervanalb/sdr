@@ -1,6 +1,7 @@
 use crate::{
     clip_convert::ConvertPrefill,
     core::{DocumentEditIntent, DocumentView},
+    core_state::SharedState,
     document::{ClipId, Document, ProcessorId},
     format::format_freq_compact,
     processor::{ProcessorParameters, ProcessorUi, SpecificProcessorParameters},
@@ -249,6 +250,27 @@ struct ProcessorUiEntry {
     ui: Box<dyn ProcessorUi>,
 }
 
+/// Run a deferred processor file export after the shared-state lock is
+/// released.
+fn perform_processor_export(entry: &mut ProcessorUiEntry) {
+    let Some(request) = entry.ui.take_export_request() else {
+        return;
+    };
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(&request.file_name)
+        .add_filter(&request.filter_label, &[request.extension.as_str()])
+        .save_file()
+    else {
+        return;
+    };
+    if let Err(error) = std::fs::write(&path, &request.bytes) {
+        log::warn!(
+            "failed to write processor export {}: {error}",
+            path.display()
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingPacketSelection {
     processor_id: ProcessorId,
@@ -286,13 +308,7 @@ impl ProcessorGraphics {
     /// that processor next draws.
     pub fn select_packet(
         &mut self,
-        histories: &BTreeMap<
-            ProcessorId,
-            (
-                usize,
-                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
-            ),
-        >,
+        shared: &SharedState,
         processor_id: ProcessorId,
         clip_id: ClipId,
         packet_id: usize,
@@ -302,41 +318,26 @@ impl ProcessorGraphics {
             clip_id,
             packet_id,
         });
-        self.apply_pending_packet(histories)
+        self.apply_pending_packet(shared)
     }
 
-    fn apply_pending_packet(
-        &mut self,
-        histories: &BTreeMap<
-            ProcessorId,
-            (
-                usize,
-                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
-            ),
-        >,
-    ) -> bool {
+    fn apply_pending_packet(&mut self, shared: &SharedState) -> bool {
         let Some(pending) = self.pending_packet else {
-            return false;
-        };
-        let Some((instance_id, handle)) = histories.get(&pending.processor_id) else {
-            self.pending_packet = None;
             return false;
         };
         let Some(entry) = self.uis.get_mut(&pending.processor_id) else {
             return false;
         };
-        if entry.instance_id != *instance_id {
-            self.pending_packet = None;
-            return false;
-        }
-        let mut guard = handle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let selected = entry
-            .ui
-            .select_packet(&mut guard, pending.clip_id, pending.packet_id);
+        let selected = shared.with_history(pending.processor_id, |instance_id, history| {
+            if entry.instance_id != instance_id {
+                return false;
+            }
+            entry
+                .ui
+                .select_packet(history, pending.clip_id, pending.packet_id)
+        });
         self.pending_packet = None;
-        selected
+        selected.unwrap_or(false)
     }
 
     /// Clear the selected canvas band. Called when a click lands outside every
@@ -385,6 +386,7 @@ impl ProcessorGraphics {
     /// name edit or Setup toggle.
     pub fn ui(
         &mut self,
+        shared: &SharedState,
         ui: &mut egui::Ui,
         document: &DocumentView,
         dt: f64,
@@ -432,7 +434,6 @@ impl ProcessorGraphics {
         }
 
         let clips = &document.document.clips;
-        let histories = &document.histories;
 
         let mut active_processor_ids = BTreeSet::new();
         let mut remove_processor = None;
@@ -572,45 +573,50 @@ impl ProcessorGraphics {
                             }
 
                             // Draw history UI if processor is enabled and exists
-                            if parameters.enabled
-                                && let Some((instance_id, handle)) = histories.get(processor_id)
-                            {
-                                let mut guard = handle
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                let history = &mut *guard;
-                                if !self.uis.contains_key(processor_id) {
-                                    self.uis.insert(
-                                        *processor_id,
-                                        ProcessorUiEntry {
-                                            instance_id: *instance_id,
-                                            ui: history.new_ui(),
-                                        },
-                                    );
-                                }
-                                let entry =
-                                    self.uis.get_mut(processor_id).expect("UI inserted above");
-                                if entry.instance_id != *instance_id {
-                                    entry.instance_id = *instance_id;
-                                    entry.ui.on_processor_replaced();
-                                }
-                                if pending_packet
-                                    .as_ref()
-                                    .is_some_and(|pending| pending.processor_id == *processor_id)
-                                {
-                                    let pending = pending_packet.take();
-                                    if let Some(pending) = pending {
-                                        entry.ui.select_packet(
+                            if parameters.enabled {
+                                let uis = &mut self.uis;
+                                let drawn =
+                                    shared.with_history(*processor_id, |instance_id, history| {
+                                        if !uis.contains_key(processor_id) {
+                                            uis.insert(
+                                                *processor_id,
+                                                ProcessorUiEntry {
+                                                    instance_id,
+                                                    ui: history.new_ui(),
+                                                },
+                                            );
+                                        }
+                                        let entry =
+                                            uis.get_mut(processor_id).expect("UI inserted above");
+                                        if entry.instance_id != instance_id {
+                                            entry.instance_id = instance_id;
+                                            entry.ui.on_processor_replaced();
+                                        }
+                                        if pending_packet.as_ref().is_some_and(|pending| {
+                                            pending.processor_id == *processor_id
+                                        }) {
+                                            let pending = pending_packet.take();
+                                            if let Some(pending) = pending {
+                                                entry.ui.select_packet(
+                                                    history,
+                                                    pending.clip_id,
+                                                    pending.packet_id,
+                                                );
+                                            }
+                                        }
+                                        active_processor_ids.insert(*processor_id);
+                                        entry.ui.draw(
                                             history,
-                                            pending.clip_id,
-                                            pending.packet_id,
+                                            ui,
+                                            egui::Id::unique(processor_id),
+                                            dt,
                                         );
-                                    }
+                                    });
+                                if drawn.is_none() {
+                                    active_processor_ids.remove(processor_id);
+                                } else if let Some(entry) = self.uis.get_mut(processor_id) {
+                                    perform_processor_export(entry);
                                 }
-                                active_processor_ids.insert(*processor_id);
-                                entry
-                                    .ui
-                                    .draw(history, ui, egui::Id::unique(processor_id), dt);
                             }
                         });
                 });
@@ -666,13 +672,7 @@ impl ProcessorGraphics {
         clip_response: &mut egui::Response,
         clip_name_bar: Option<egui::Rect>,
         document: &Document,
-        histories: &BTreeMap<
-            ProcessorId,
-            (
-                usize,
-                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
-            ),
-        >,
+        shared: &SharedState,
         document_id: u64,
         region_menu: &mut dyn FnMut(
             &mut egui::Ui,
@@ -780,28 +780,27 @@ impl ProcessorGraphics {
                     });
                 }
 
-                if let Some((instance_id, handle)) = histories.get(processor_id)
-                    && let Some(entry) = uis.get_mut(processor_id)
-                    && entry.instance_id == *instance_id
-                {
-                    let mut guard = handle
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let history = &mut *guard;
+                if let Some(entry) = uis.get_mut(processor_id) {
                     let mut processor_region_menu = |ui: &mut egui::Ui, frequency: Option<f64>| {
                         region_menu(ui, clip_id, band_region, frequency, *processor_id);
                     };
-                    entry.ui.draw_clip(
-                        history,
-                        ui,
-                        figure_painter,
-                        figure_rect,
-                        viewport,
-                        dt,
-                        clip_id,
-                        clip_response,
-                        &mut processor_region_menu,
-                    );
+                    shared.with_history(*processor_id, |instance_id, history| {
+                        if entry.instance_id != instance_id {
+                            return;
+                        }
+                        entry.ui.draw_clip(
+                            history,
+                            ui,
+                            figure_painter,
+                            figure_rect,
+                            viewport,
+                            dt,
+                            clip_id,
+                            clip_response,
+                            &mut processor_region_menu,
+                        );
+                    });
+                    perform_processor_export(entry);
                 }
             });
         }
@@ -819,33 +818,22 @@ impl ProcessorGraphics {
     /// Add a processor's export actions to an open region context menu.
     pub fn draw_region_export_menu_items(
         &mut self,
+        shared: &SharedState,
         ui: &mut egui::Ui,
-        histories: &BTreeMap<
-            ProcessorId,
-            (
-                usize,
-                std::sync::Arc<std::sync::Mutex<Box<dyn crate::processor::ProcessorHistory>>>,
-            ),
-        >,
         processor_id: ProcessorId,
         clip_id: ClipId,
         time: Option<f64>,
     ) {
-        let Some((instance_id, handle)) = histories.get(&processor_id) else {
-            return;
-        };
         let Some(entry) = self.uis.get_mut(&processor_id) else {
             return;
         };
-        if entry.instance_id != *instance_id {
-            return;
-        }
-        let mut guard = handle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entry
-            .ui
-            .draw_export_menu_items(&mut guard, ui, clip_id, time);
+        shared.with_history(processor_id, |instance_id, history| {
+            if entry.instance_id != instance_id {
+                return;
+            }
+            entry.ui.draw_export_menu_items(history, ui, clip_id, time);
+        });
+        perform_processor_export(entry);
     }
 }
 
@@ -1295,8 +1283,10 @@ mod tests {
         let mut edits = Vec::new();
         let mut output = ctx.run_ui(input, |root_ui| {
             egui::CentralPanel::default().show(root_ui, |ui| {
-                let Core { document, .. } = &mut *core;
-                edits = graphics.ui(ui, document, 1.0 / 60.0, 0, None);
+                let Core {
+                    document, shared, ..
+                } = &*core;
+                edits = graphics.ui(shared, ui, document, 1.0 / 60.0, 0, None);
             });
         });
         let changed = !edits.is_empty();

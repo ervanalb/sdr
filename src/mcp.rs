@@ -3069,9 +3069,8 @@ mod tests {
         let stored = crate::document::read_stored_document(&path).unwrap();
         let mut loaded =
             crate::core_state::CoreState::new(device.limits().max_storage_buffer_binding_size);
-        loaded
-            .load_from_stored(stored, Some((&device, &queue)))
-            .unwrap();
+        let uploads = crate::core_state::CoreState::upload_stored_chunks(&stored, &device, &queue);
+        loaded.load_from_stored(stored, Some(&uploads)).unwrap();
         assert_eq!(loaded.document.clips.len(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();

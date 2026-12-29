@@ -115,6 +115,26 @@ impl DocumentHistory {
         Some(next)
     }
 
+    /// Whether the next undo target or the live document contains a transmit
+    /// clip (so undo would modify transmit state).
+    pub fn undo_has_transmit_clips(&self, current: &Document) -> bool {
+        current.has_transmit_clips()
+            || self
+                .undo
+                .back()
+                .is_some_and(|document| document.has_transmit_clips())
+    }
+
+    /// Whether the next redo target or the live document contains a transmit
+    /// clip.
+    pub fn redo_has_transmit_clips(&self, current: &Document) -> bool {
+        current.has_transmit_clips()
+            || self
+                .redo
+                .last()
+                .is_some_and(|document| document.has_transmit_clips())
+    }
+
     /// Chunk IDs referenced by any undo or redo snapshot.
     pub fn referenced_chunk_ids(&self) -> HashSet<ChunkId> {
         self.undo

@@ -5,22 +5,21 @@
 //! starts one `core` thread that creates its own WGPU instance, adapter,
 //! device, and queue and runs the coordinator, processor engine, and
 //! spectrogram engine over that queue; the core thread owns the attached
-//! `SignalSource` and its device lifecycle. Frontends never submit document
-//! snapshots: they mutate the shared document directly under short locks and
-//! notify the core thread.
+//! `SignalSource` and its device lifecycle. Frontends mutate the shared
+//! document directly under short locks and notify the core thread. One-shot
+//! GPU operations (document chunk upload/download, conversion, region edits,
+//! spectrogram/map PNG rendering) are submitted through the runtime command
+//! channel and run on the core thread at the lowest priority, so frontend
+//! threads never submit work on the core device/queue.
 
 use crate::{
     core_state::SharedState,
     document::{ClipId, ProcessorId, RecordingId},
     hardware::{HardwareParams, HardwareStatus, SignalSource},
-    processor::ProcessorHistory,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, mpsc},
     time::Duration,
 };
 use wgpu::{Device, Queue};
@@ -53,15 +52,6 @@ impl std::fmt::Display for AnalysisError {
 
 impl std::error::Error for AnalysisError {}
 
-fn empty_hardware_status() -> HardwareStatus {
-    HardwareStatus {
-        revision: 0,
-        params: HardwareParams::default(),
-        active_streams: Vec::new(),
-        last_error: None,
-    }
-}
-
 pub struct Analysis {
     device: Device,
     queue: Queue,
@@ -69,21 +59,16 @@ pub struct Analysis {
     runtime: RuntimeThread,
     control: Arc<CoordinatorControl>,
     source_attached: bool,
-    hardware_status: Arc<Mutex<HardwareStatus>>,
-    runtime_error: Arc<Mutex<Option<AnalysisError>>>,
-    batch_target_ms: Arc<AtomicU64>,
     shutdown: bool,
 }
 
 impl Analysis {
     pub fn new() -> Result<Analysis, AnalysisError> {
-        let hardware_status = Arc::new(Mutex::new(empty_hardware_status()));
-        let runtime_error = Arc::new(Mutex::new(None));
-        let batch_target_ms = Arc::new(AtomicU64::new(
-            crate::batch::processing_batch_target_ms().to_bits(),
+        let batch_target_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+            crate::preferences::DEFAULT_PROCESSING_BATCH_TARGET_MS.to_bits(),
         ));
-        let control = Arc::new(CoordinatorControl::new(Arc::clone(&batch_target_ms)));
-        let (runtime, init) = spawn_runtime(Arc::clone(&control), Arc::clone(&runtime_error))?;
+        let control = Arc::new(CoordinatorControl::new(batch_target_ms));
+        let (runtime, init) = spawn_runtime(Arc::clone(&control))?;
         Ok(Analysis {
             device: init.device,
             queue: init.queue,
@@ -91,9 +76,6 @@ impl Analysis {
             runtime,
             control,
             source_attached: false,
-            hardware_status,
-            runtime_error,
-            batch_target_ms,
             shutdown: false,
         })
     }
@@ -112,12 +94,7 @@ impl Analysis {
         if self.source_attached {
             return Ok(());
         }
-        let request_id = self.control.request_attach(
-            source,
-            params,
-            revision,
-            Arc::clone(&self.hardware_status),
-        );
+        let request_id = self.control.request_attach(source, params, revision);
         self.runtime
             .command_sender
             .send(RuntimeCommand::Wake)
@@ -141,16 +118,11 @@ impl Analysis {
     }
 
     pub(crate) fn hardware_status(&self) -> HardwareStatus {
-        self.hardware_status
-            .lock()
-            .map(|status| status.clone())
-            .unwrap_or_else(|_| empty_hardware_status())
+        self.shared.lock().hardware_status.clone()
     }
 
     pub(crate) fn set_batch_target_ms(&self, target_ms: f64) {
-        let target_ms = crate::preferences::normalize_processing_batch_target_ms(target_ms);
-        self.batch_target_ms
-            .store(target_ms.to_bits(), Ordering::Relaxed);
+        self.control.set_batch_target_ms(target_ms);
     }
 
     /// Enable the coordinator-owned receive meter.
@@ -180,6 +152,26 @@ impl Analysis {
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
     }
 
+    /// Run one-shot GPU work on the core thread's device/queue at the lowest
+    /// core priority and wait for its result. Frontends must not hold the
+    /// shared-state lock or block on another core-thread operation while
+    /// waiting.
+    pub(crate) fn run_oneshot<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Device, &Queue) -> T + Send + 'static,
+    ) -> Result<T, AnalysisError> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let job: crate::processing::OneShotJob = Box::new(move |device, queue| {
+            let value = job(device, queue);
+            let _ = sender.send(value);
+        });
+        self.runtime
+            .command_sender
+            .send(RuntimeCommand::OneShot(job))
+            .map_err(|_| self.runtime_failure())?;
+        receiver.recv().map_err(|_| self.runtime_failure())
+    }
+
     /// Notify the core runtime and frontends after a document mutation.
     pub(crate) fn notify_document_changed(&self) {
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
@@ -188,7 +180,9 @@ impl Analysis {
     pub(crate) fn reset(&mut self) {
         let request_id = self.control.request_reset();
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
-        let _ = self.control.wait_reset(request_id, Duration::from_secs(2));
+        if !self.control.wait_reset(request_id, Duration::from_secs(2)) {
+            log::warn!("core runtime did not acknowledge the reset request in time");
+        }
     }
 
     pub fn processed_through(
@@ -270,27 +264,11 @@ impl Analysis {
         if let Some(error) = self.runtime_error() {
             return error;
         }
-        if let Some(message) = self.runtime.panic_message() {
-            return AnalysisError::WorkerPanicked { message };
-        }
         AnalysisError::WorkerDisconnected
     }
 
     pub(crate) fn runtime_error(&self) -> Option<AnalysisError> {
-        self.runtime_error.lock().ok().and_then(|slot| slot.clone())
-    }
-
-    pub fn history_handle(
-        &self,
-        processor_id: ProcessorId,
-    ) -> Option<(usize, Arc<Mutex<Box<dyn ProcessorHistory>>>)> {
-        self.shared.lock().history_handle(processor_id)
-    }
-
-    pub fn history_handles(
-        &self,
-    ) -> BTreeMap<ProcessorId, (usize, Arc<Mutex<Box<dyn ProcessorHistory>>>)> {
-        self.shared.lock().history_handles()
+        self.control.failure()
     }
 
     pub fn enabled_processor_ids(&self) -> BTreeSet<ProcessorId> {

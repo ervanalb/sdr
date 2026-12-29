@@ -1188,6 +1188,8 @@ pub struct DemodUi {
     /// True after the processor instance was replaced. The next transmission
     /// from the new history is selected (and played when armed).
     awaiting_new_history: bool,
+    /// Deferred export produced while drawing under the state lock.
+    pending_export: Option<crate::processor::ProcessorExportRequest>,
 }
 
 #[cfg(feature = "ui")]
@@ -1199,6 +1201,7 @@ impl DemodUi {
             player: None,
             iq_extent_cache: None,
             awaiting_new_history: false,
+            pending_export: None,
         }
     }
 
@@ -1244,6 +1247,7 @@ impl DemodUi {
         ui: &mut egui::Ui,
         kind: DemodKind,
         transmission: Option<&DemodTransmission>,
+        pending_export: &mut Option<crate::processor::ProcessorExportRequest>,
     ) {
         if ui
             .add_enabled(transmission.is_some(), egui::Button::new("Export audio..."))
@@ -1254,13 +1258,16 @@ impl DemodUi {
             let default_name = format!("{}.wav", kind.file_prefix())
                 .replace(" ", "_")
                 .replace("/", "_");
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(&default_name)
-                .add_filter("WAV Audio", &["wav"])
-                .save_file()
-                && let Err(e) = transmission.export_audio_data(&path)
-            {
-                eprintln!("Failed to export audio data: {}", e);
+            match transmission.export_audio_bytes() {
+                Ok(bytes) => {
+                    *pending_export = Some(crate::processor::ProcessorExportRequest {
+                        file_name: default_name,
+                        filter_label: "WAV Audio".to_string(),
+                        extension: "wav".to_string(),
+                        bytes,
+                    });
+                }
+                Err(e) => eprintln!("Failed to export audio data: {}", e),
             }
         }
         if ui
@@ -1279,14 +1286,12 @@ impl DemodUi {
             )
             .replace(" ", "_")
             .replace("/", "_");
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(&default_name)
-                .add_filter("Raw (complex f32 samples)", &["raw"])
-                .save_file()
-                && let Err(e) = transmission.export_iq_data(&path)
-            {
-                eprintln!("Failed to export IQ data: {}", e);
-            }
+            *pending_export = Some(crate::processor::ProcessorExportRequest {
+                file_name: default_name,
+                filter_label: "Raw (complex f32 samples)".to_string(),
+                extension: "raw".to_string(),
+                bytes: transmission.export_iq_bytes(),
+            });
         }
     }
 }
@@ -1384,7 +1389,12 @@ impl ProcessorUi for DemodUi {
                         .show(|ui| {
                             region_menu(ui, menu_frequency);
                             ui.separator();
-                            Self::draw_export_items(ui, kind, Some(transmission));
+                            Self::draw_export_items(
+                                ui,
+                                kind,
+                                Some(transmission),
+                                &mut self.pending_export,
+                            );
                         });
                     //response.on_hover_text(descriptor.name.clone());
                 },
@@ -1405,13 +1415,17 @@ impl ProcessorUi for DemodUi {
             .downcast_mut::<DemodHistory>()
             .expect("DemodUi should only be used with DemodHistory");
         let transmission = fm_history.transmission_for_context_menu(clip_id, time);
-        Self::draw_export_items(ui, kind, transmission);
+        Self::draw_export_items(ui, kind, transmission, &mut self.pending_export);
     }
 
     fn on_processor_replaced(&mut self) {
         self.player = None;
         self.iq_extent_cache = None;
         self.awaiting_new_history = self.inspector_state.is_some();
+    }
+
+    fn take_export_request(&mut self) -> Option<crate::processor::ProcessorExportRequest> {
+        self.pending_export.take()
     }
 
     fn draw(
@@ -2166,23 +2180,19 @@ impl DemodTransmission {
         !self.chunks.is_empty()
     }
 
-    fn export_iq_data(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
-        use std::io::Write;
-
-        let mut file = std::fs::File::create(path)?;
-
+    fn export_iq_bytes(&self) -> Vec<u8> {
+        let sample_count: usize = self.chunks.iter().map(|chunk| chunk.iq_data.len()).sum();
+        let mut bytes = Vec::with_capacity(sample_count * 8);
         for chunk in self.chunks.iter() {
             for sample in &chunk.iq_data {
-                file.write_all(&sample.re.to_le_bytes())?;
-                file.write_all(&sample.im.to_le_bytes())?;
+                bytes.extend_from_slice(&sample.re.to_le_bytes());
+                bytes.extend_from_slice(&sample.im.to_le_bytes());
             }
         }
-
-        file.flush()?;
-        Ok(())
+        bytes
     }
 
-    fn export_audio_data(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
+    fn export_audio_bytes(&self) -> Result<Vec<u8>, std::io::Error> {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: audio::SAMPLE_RATE as u32,
@@ -2190,7 +2200,8 @@ impl DemodTransmission {
             sample_format: hound::SampleFormat::Int,
         };
 
-        let mut writer = hound::WavWriter::create(path, spec)
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
         for chunk in self.chunks.iter() {
@@ -2206,7 +2217,7 @@ impl DemodTransmission {
         writer
             .finalize()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        Ok(())
+        Ok(cursor.into_inner())
     }
 }
 

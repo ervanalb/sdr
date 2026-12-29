@@ -7,9 +7,10 @@ for how each GUI action is exposed to an agent. It accompanies tickets 0015
 
 `sdr-headless` (MCP over stdio on startup) and `sdr-gui --mcp stdio` serve the
 same tools over newline-delimited JSON-RPC 2.0 on stdio. Headless mode has no
-window and does no spectrogram work while idle; spectrograms are computed only
-for an explicit `spectrogram_render_png` call (or by the GUI while it is
-drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
+window and computes no spectrograms at all; headless and CLI spectrograms are
+computed only for an explicit `spectrogram_render_png` call (the GUI computes
+waterfall spectrograms for display). For one-shot commands without MCP, use
+[`sdr-cli`](cli.md).
 
 ## Conventions
 
@@ -22,8 +23,13 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
   completion by default and return a job result. `job_status` and `job_cancel`
   poll or abort them; `notifications/cancelled` is honored.
 - While a job runs, mutating tools are refused with `busy`; read-only tools
-  remain available. In GUI mode the same rule applies while a human
-  playback/recording action is active.
+  remain available. In every mode, preferences, hardware configuration,
+  stream activation, and hardware enumeration are refused while recording;
+  edits to active recording clips and region edits on them are refused; and
+  edits to transmit clips (rename, move, direction, delete, cut, paste,
+  convert, region edit, and undo/redo that touches them) are refused while
+  playback is active. In GUI mode all mutating tools are additionally refused
+  with `busy` while a human playback/recording action is active.
 - A transport job stops only the action it started. While it owns the
   transport, the GUI Record and Play controls are refused (they cannot join an
   agent action). The GUI Stop button is allowed: it takes ownership and ends
@@ -41,7 +47,7 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 |---|---|
 | `invalid_argument` | Missing, malformed, or out-of-range argument. |
 | `not_found` | Unknown clip, processor, device, stream, or job. |
-| `busy` | A transport action or another long-running job is active. |
+| `busy` | A transport action, a recording/playback-time restriction, or another long-running job is active. |
 | `unavailable` | The requested capability is absent (for example no GPU). |
 | `hardware` | The hardware source reported a failure. |
 | `io` | A document or PNG path could not be read or written. |
@@ -61,11 +67,11 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns `{ "enumerate_requested": true }`. |
+| `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns `{ "enumerate_requested": true }`. Refused with `busy` while recording. |
 | `hardware_list` | none | Hardware state (alias of `hardware_get_state`). |
 | `hardware_get_state` | none | Devices, RX and TX streams, active RX streams, and the last hardware error. Each device reports its `id`, a minimal unambiguous display `name`, identity fields (`device_type`, `product`, `serial`), a requested `active` flag, and a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Each RX stream reports requested parameters (including `active`, `frequency`, `sample_rate`, `bandwidth`, `gains`, `sample_format`, `full_scale`, and `dc_block`) plus a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Each TX stream reports the same requested parameters except `dc_block`, plus its runtime `state`; activating a TX stream tunes the device channel and starts its dedicated transmit worker thread, which opens the stream on the first queued packet, keeps it active while queued or buffered samples play at the stream sample rate, and deactivates it once they drain. The coordinator fills the transmit buffer ahead of the playhead from transmit-direction clips. Cached capabilities remain under `capabilities` (`sample_rate_min`/`max`, `frequency_min`/`max`, `bandwidth_min`/`max`, `native_sample_format`, `native_full_scale`, `available_sample_formats`, and gain ranges), and `reconfiguring` is true while a requested restart is being applied. |
-| `hardware_configure` | `device_id?`, `direction?` (`rx` default, `tx`), `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `dc_block?` (RX only), `active?` | Validated hardware state. All values are checked before any field changes. A stream is initializing when `active` is true and `state` is `"inactive"`; cached capabilities are available under `capabilities` once the device has been opened, and `reconfiguring` marks an in-progress stream restart. `dc_block` is rejected for TX streams. |
-| `hardware_set_active` | `device_id?`, `direction?` (`rx` default, `tx`), `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
+| `hardware_configure` | `device_id?`, `direction?` (`rx` default, `tx`), `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `dc_block?` (RX only), `active?` | Validated hardware state. All values are checked before any field changes. A stream is initializing when `active` is true and `state` is `"inactive"`; cached capabilities are available under `capabilities` once the device has been opened, and `reconfiguring` marks an in-progress stream restart. `dc_block` is rejected for TX streams. Refused with `busy` while recording. |
+| `hardware_set_active` | `device_id?`, `direction?` (`rx` default, `tx`), `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. Refused with `busy` while recording. |
 
 Hardware settings for known radios and the user's preferences are persisted in
 `state.json` beside `preferences.json` in the user config directory and
@@ -149,17 +155,17 @@ and `clip_region_get` are read-only and remain available.
 | `document_get_state` | none | `document_id`, clips, processors, spectrogram targets, playback, `can_undo`, `can_redo`, `clipboard_clip_count`. |
 | `document_list_clips` | none | `clips`, each with its `direction` (`receive`/`transmit`). |
 | `document_get_clip` | `clip_id` | One clip descriptor (including `direction`) and chunk/time range. |
-| `document_delete_clips` | `clip_ids` | `{ deleted }`. Active recording clips are refused. Transmit clips are ineligible for processor analysis. |
+| `document_delete_clips` | `clip_ids` | `{ deleted }`. Active recording clips are refused; transmit clips are refused while playback is active. Transmit clips are ineligible for processor analysis. |
 | `document_copy_clips` | `clip_ids` | `{ copied, clipboard_count }`. Copies into the session clipboard without changing the document. |
-| `document_cut_clips` | `clip_ids` | `{ cut, clipboard_count }`. Active recording clips are refused. |
-| `document_paste_clips` | `time?` | `{ pasted, clips }`. Pastes the clipboard with the earliest copied clip's retained start at `time` (default: playhead), preserving relative timing. |
-| `document_undo` | none | `{ undone, can_undo, can_redo }`. Reverts the previous whole-document snapshot. |
-| `document_redo` | none | `{ redone, can_undo, can_redo }`. |
-| `document_set_clip_name` | `clip_id`, `name` | `{ clip_id, name }`. |
-| `document_set_clip_direction` | `clip_id`, `direction` (`receive`/`transmit`) | `{ clip_id, direction }`. Changes the clip's receive/transmit role; active recording clips are refused. Recording clips are created with `receive`; converted clips inherit the source clip's direction. Receive clips are eligible for processor analysis; transmit clips are excluded and their derived processor work/history is invalidated. Switching back to receive re-runs analysis. |
-| `document_move_clips` | `clip_ids`, `time_delta?`, `frequency_delta?` | `{ moved, clips }`. Moves every named clip by the same delta; active recording clips are refused. |
-| `document_convert_clip` | `clip_id`, `time_range?` (`[start?, end?]`, each entry or the whole range may be `null`), `frequency_range?` (`[low?, high?]`, same nullable bounds), `stft_size?` (power of two, defaults to the clip FFT size), `datatype?` (`i8`/`i16`/`f32`, default `f32`), `full_scale?` (for `i16`, default 32768; 2048 for 12-bit, 512 for 10-bit), `keep_original?` (default true), `delta_t?` (time offset in seconds for the new clip's placement, default 0) | Creates a converted clip on top of the selected time/frequency range and returns `{ clip_id, clip, keep_original, deleted_original, conversion }`. Conversion runs an STFT, selects the requested bins and time frames, and inverse-STFTs the selected band; the new clip's center frequency is the selected bin center, its sample rate is the selected bandwidth, and its time bounds snap to the STFT hop, with `delta_t` shifting its placement. The new clip inherits the source clip's direction. Time/frequency bounds omitted or null extend to the clip edges; bounds may extend beyond the clip, and samples outside the retained time range or spectral bins outside the source band are zero-filled. `conversion` reports the STFT size, bin count/width, snapped ranges, output center frequency/sample rate, format, and full scale. |
-| `document_zero_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?` | Replaces the selected time/frequency region of the clip in place with zeros using a full-band STFT and returns `{ clip_id, clip, edit }`. The clip descriptor, duration, chunk layout, and sample format are unchanged; the edit metadata reports kind, STFT size, bin count/width, and snapped time/frequency ranges. Active recording clips are refused. |
+| `document_cut_clips` | `clip_ids` | `{ cut, clipboard_count }`. Active recording clips are refused; transmit clips are refused while playback is active. |
+| `document_paste_clips` | `time?` | `{ pasted, clips }`. Pastes the clipboard with the earliest copied clip's retained start at `time` (default: playhead), preserving relative timing. Pasting transmit clips is refused while playback is active. |
+| `document_undo` | none | `{ undone, can_undo, can_redo }`. Reverts the previous whole-document snapshot. Refused while recording or while playback is active and the undo would touch a transmit clip. |
+| `document_redo` | none | `{ redone, can_undo, can_redo }`. Refused while recording or while playback is active and the redo would touch a transmit clip. |
+| `document_set_clip_name` | `clip_id`, `name` | `{ clip_id, name }`. Renaming a transmit clip is refused while playback is active. |
+| `document_set_clip_direction` | `clip_id`, `direction` (`receive`/`transmit`) | `{ clip_id, direction }`. Changes the clip's receive/transmit role; active recording clips are refused, and changing a transmit clip (or to transmit) is refused while playback is active. Recording clips are created with `receive`; converted clips inherit the source clip's direction. Receive clips are eligible for processor analysis; transmit clips are excluded and their derived processor work/history is invalidated. Switching back to receive re-runs analysis. |
+| `document_move_clips` | `clip_ids`, `time_delta?`, `frequency_delta?` | `{ moved, clips }`. Moves every named clip by the same delta; active recording clips are refused, and transmit clips are refused while playback is active. |
+| `document_convert_clip` | `clip_id`, `time_range?` (`[start?, end?]`, each entry or the whole range may be `null`), `frequency_range?` (`[low?, high?]`, same nullable bounds), `stft_size?` (power of two, defaults to the clip FFT size), `datatype?` (`i8`/`i16`/`f32`, default `f32`), `full_scale?` (for `i16`, default 32768; 2048 for 12-bit, 512 for 10-bit), `keep_original?` (default true), `delta_t?` (time offset in seconds for the new clip's placement, default 0) | Creates a converted clip on top of the selected time/frequency range and returns `{ clip_id, clip, keep_original, deleted_original, conversion }`. Conversion runs an STFT, selects the requested bins and time frames, and inverse-STFTs the selected band; the new clip's center frequency is the selected bin center, its sample rate is the selected bandwidth, and its time bounds snap to the STFT hop, with `delta_t` shifting its placement. Converting a transmit clip is refused while playback is active; active recording clips are refused unless `keep_original` is true. The new clip inherits the source clip's direction. Time/frequency bounds omitted or null extend to the clip edges; bounds may extend beyond the clip, and samples outside the retained time range or spectral bins outside the source band are zero-filled. `conversion` reports the STFT size, bin count/width, snapped ranges, output center frequency/sample rate, format, and full scale. |
+| `document_zero_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?` | Replaces the selected time/frequency region of the clip in place with zeros using a full-band STFT and returns `{ clip_id, clip, edit }`. The clip descriptor, duration, chunk layout, and sample format are unchanged; the edit metadata reports kind, STFT size, bin count/width, and snapped time/frequency ranges. Active recording clips are refused; region edits to transmit clips are refused while playback is active. |
 | `document_noise_clip_region` | `clip_id`, `time_range?`, `frequency_range?` (same nullable bounds), `stft_size?` | Same as `document_zero_clip_region`, but fills the selected region with white noise. |
 | `document_get_processors` | none | `processors`. |
 | `document_set_processor` | `processor_id?`, `type?`, `name?`, `enabled?`, `associated_clip?` (null clears), `start_time?` (null clears), `end_time?` (null clears) | `{ processor_id, processor }`. Omit `processor_id` to add; `type` accepts FM Demodulator, AM Demodulator, or ADSB Receiver and defaults to FM Demodulator. New processors start without an explicit name; `name` in processor results is the display title, generated from the type and current center frequency (for example `FM - 100 MHz`) unless an explicit name is set. |
@@ -196,7 +202,7 @@ not implemented; the optional `mode` field from ticket 0017 is not accepted.
 | Tool | Arguments | Result |
 |---|---|---|
 | `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, the processor front-end STFT target bin width, the effective bounded processing cadence target shared by the independent processor and spectrogram streams, the continuous-mode recording window, and the transmit sample buffer size. |
-| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processor_target_bin_width_hz?`, `processing_batch_target_ms?`, `continuous_recording_duration_seconds?`, `transmit_buffer_size_ms?` | Updated preferences. `processor_target_bin_width_hz` and `continuous_recording_duration_seconds` must be finite and positive; changing the processor target bin width rebuilds existing processors. `processing_batch_target_ms` is clamped to 5-200 ms. `transmit_buffer_size_ms` is the transmit lookahead buffer (default 100 ms) and is clamped to 1-10000 ms. |
+| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processor_target_bin_width_hz?`, `processing_batch_target_ms?`, `continuous_recording_duration_seconds?`, `transmit_buffer_size_ms?` | Updated preferences. `processor_target_bin_width_hz` and `continuous_recording_duration_seconds` must be finite and positive; changing the processor target bin width rebuilds existing processors. `processing_batch_target_ms` is clamped to 5-200 ms. `transmit_buffer_size_ms` is the transmit lookahead buffer (default 100 ms) and is clamped to 1-10000 ms. Refused with `busy` while recording. |
 
 ## GUI-to-tool coverage matrix
 
