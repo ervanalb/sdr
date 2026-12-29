@@ -121,7 +121,8 @@ pub struct ClipVersions {
     /// Sample-content changes (append, trim, replacement).
     pub content: u64,
     /// Descriptor edits that change how retained samples map to processing
-    /// time: frequency, sample rate, reference time, chunk size.
+    /// time or whether the clip is analyzed: direction, frequency, sample
+    /// rate, reference time, chunk size.
     pub processing_descriptor: u64,
     /// Descriptor edits that change the spectrogram transform: sample rate,
     /// chunk size, FFT size, averaging count.
@@ -143,7 +144,8 @@ impl ClipVersions {
         {
             self.metadata = self.metadata.wrapping_add(1);
         }
-        if old.frequency != new.frequency
+        if old.direction != new.direction
+            || old.frequency != new.frequency
             || old.sample_rate != new.sample_rate
             || old.reference_time != new.reference_time
             || old.chunk_size != new.chunk_size

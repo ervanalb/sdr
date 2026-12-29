@@ -1446,6 +1446,17 @@ mod tests {
         assert_eq!(clip.versions.spectrogram_descriptor, 1);
         assert!(state.processor_work.contains_key(&clip_id));
         assert!(!state.spectrogram_work.contains_key(&clip_id));
+
+        // Direction change: invalidates processor analysis eligibility, not
+        // spectrogram computation.
+        let mut transmit = clip.descriptor.clone();
+        transmit.direction = crate::document::ClipDirection::Transmit;
+        state.update_clip_descriptor(clip_id, transmit).unwrap();
+        let clip = &state.document.clips[&clip_id];
+        assert_eq!(clip.versions.metadata, 4);
+        assert_eq!(clip.versions.processing_descriptor, 2);
+        assert_eq!(clip.versions.spectrogram_descriptor, 1);
+        assert!(!state.processor_work.contains_key(&clip_id));
     }
 
     #[test]

@@ -5,9 +5,9 @@
 use num_complex::Complex;
 use sdr::core_state::CoreState;
 use sdr::document::{
-    Chunk, ChunkId, Clip, ClipData, ClipDescriptor, ClipVersions, DocumentId, LoadError,
-    ProcessorId, SaveError, StoredDocument, read_stored_document, validate_stored_for_device,
-    write_stored_document,
+    Chunk, ChunkId, Clip, ClipData, ClipDescriptor, ClipDirection, ClipVersions, DocumentId,
+    LoadError, ProcessorId, SaveError, StoredDocument, read_stored_document,
+    validate_stored_for_device, write_stored_document,
 };
 use sdr::hardware::RawIqSamples;
 use sdr::processor::am::AmProcessorParameters;
@@ -590,6 +590,14 @@ fn descriptor_version_bumps_follow_field_semantics() {
     assert!(clip.update_descriptor(fft_changed));
     assert_eq!(clip.versions.metadata, 2);
     assert_eq!(clip.versions.processing_descriptor, 1);
+    assert_eq!(clip.versions.spectrogram_descriptor, 1);
+
+    // Direction changes processor eligibility but not the spectrogram.
+    let mut transmit = clip.descriptor.clone();
+    transmit.direction = ClipDirection::Transmit;
+    assert!(clip.update_descriptor(transmit));
+    assert_eq!(clip.versions.metadata, 3);
+    assert_eq!(clip.versions.processing_descriptor, 2);
     assert_eq!(clip.versions.spectrogram_descriptor, 1);
 
     let mut content = Clip::new(descriptor("Clip", 2.4e6, 128));

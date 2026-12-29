@@ -19,7 +19,7 @@ use crate::{
     core_state::{
         ClipWindow, CoreState, ProcessorAttachment, ProcessorClipWork, SpectrogramClipWork,
     },
-    document::{Chunk, ChunkId, ClipDescriptor, ClipId, ProcessorId},
+    document::{Chunk, ChunkId, ClipDescriptor, ClipDirection, ClipId, ProcessorId},
     processor::{BatchInput, Processor, ProcessorOutput, center_in_clip},
     spectrogram_pipeline::{PipelineCache, SpectrogramPipeline},
 };
@@ -309,8 +309,10 @@ struct WorkerProcessor {
 
 impl WorkerProcessor {
     fn processes(&self, clip_id: ClipId, descriptor: &ClipDescriptor) -> bool {
-        self.associated_clip
-            .is_none_or(|associated| associated == clip_id)
+        descriptor.direction == ClipDirection::Receive
+            && self
+                .associated_clip
+                .is_none_or(|associated| associated == clip_id)
             && center_in_clip(self.center_frequency, descriptor)
     }
 
@@ -2143,6 +2145,61 @@ mod tests {
         assert!(engine.sync_and_select(&mut state).is_none());
         assert!(state.processor_work.is_empty());
         assert!(state.spectrogram_work.is_empty());
+    }
+
+    #[test]
+    fn processor_engine_ignores_transmit_clips_and_restarts_receive_clips() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping processor direction test");
+            return;
+        };
+        let (mut state, clip_id) = state_with_clip(&device, &queue, descriptor("Clip", 256), 8);
+        let processor_id = state.add_processor(crate::processor::ProcessorParameters {
+            name: "FM".into(),
+            enabled: true,
+            specific_parameters: crate::processor::SpecificProcessorParameters::Fm(
+                FmProcessorParameters::default(),
+            ),
+            associated_clip: Some(clip_id),
+            start_time: None,
+            end_time: None,
+        });
+        let mut engine = ProcessorEngine::new(device, queue);
+        let run_to_completion = |engine: &mut ProcessorEngine, state: &mut CoreState| -> bool {
+            let mut ran = false;
+            for _ in 0..300 {
+                let Some(item) = engine.sync_and_select(state) else {
+                    break;
+                };
+                ran = true;
+                engine.flush_deferred();
+                let execution = engine.execute(&item);
+                assert!(engine.commit(state, item, execution));
+            }
+            ran
+        };
+        assert!(run_to_completion(&mut engine, &mut state));
+        assert!(state.processor_work[&clip_id].finished);
+
+        let mut transmit = state.document.clips[&clip_id].descriptor.clone();
+        transmit.direction = ClipDirection::Transmit;
+        state.update_clip_descriptor(clip_id, transmit).unwrap();
+        assert!(!state.processor_work.contains_key(&clip_id));
+        assert!(
+            engine.sync_and_select(&mut state).is_none(),
+            "Transmit clips are ineligible for processor analysis"
+        );
+        engine.flush_deferred();
+        assert!(state.processor_work.is_empty());
+
+        let mut receive = state.document.clips[&clip_id].descriptor.clone();
+        receive.direction = ClipDirection::Receive;
+        state.update_clip_descriptor(clip_id, receive).unwrap();
+        assert!(run_to_completion(&mut engine, &mut state));
+        let work = state.processor_work.get(&clip_id).expect("receive work");
+        assert!(work.finished);
+        assert!(work.attachments.contains_key(&processor_id));
+        assert!(!work.attachments[&processor_id].replay_pending);
     }
 
     #[test]
