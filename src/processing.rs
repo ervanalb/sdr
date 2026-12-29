@@ -902,7 +902,6 @@ fn sync_tx_stream(
     if synth.is_none() && new_clips.is_empty() {
         return;
     }
-    let mut created = false;
     if synth.is_none() {
         let first = &new_clips[0];
         let Some(plan) = plan_tx_conversion(
@@ -929,7 +928,6 @@ fn sync_tx_stream(
             clips: Vec::new(),
             istft,
         });
-        created = true;
     }
     let Some(mut synth) = synth.take() else {
         return;
@@ -979,7 +977,13 @@ fn sync_tx_stream(
             producer,
         });
     }
-    if created && synth.clips.is_empty() {
+    if synth.clips.is_empty() {
+        return;
+    }
+    // Keep the synth while all clips have finished so the same clip is not
+    // re-added and retransmitted on later ticks inside its time range.
+    if synth.clips.iter().all(|clip| clip.producer.finished()) {
+        synths.insert(map_key, synth);
         return;
     }
 
@@ -988,7 +992,6 @@ fn sync_tx_stream(
         .floor()
         .max(0.0)) as u64;
     let mut budget = MAX_TX_PAIRS_PER_CALL;
-    let mut remove_synth = false;
     while synth.next_pair < target_pairs && budget > 0 {
         let batch_start = synth.next_pair;
         let batch_pairs = ((target_pairs - batch_start) as usize).min(budget).min(64);
@@ -1046,10 +1049,11 @@ fn sync_tx_stream(
         }
         queue.submit([encoder.finish()]);
         let all_finished = synth.clips.iter().all(|clip| clip.producer.finished());
+        if !produced_any && all_finished {
+            break;
+        }
         let render_pairs = if produced_any {
             produced_pairs_end.max(1)
-        } else if all_finished {
-            1
         } else {
             batch_pairs
         };
@@ -1074,14 +1078,12 @@ fn sync_tx_stream(
         }
         synth.next_pair += render_pairs as u64;
         budget = budget.saturating_sub(render_pairs);
-        if !produced_any && all_finished {
-            remove_synth = true;
-            break;
-        }
     }
-    if !remove_synth {
-        synths.insert(map_key, synth);
+    if synth.clips.iter().all(|clip| clip.producer.finished()) {
+        // Skip any silent gap ahead of the next clip instead of rendering it.
+        synth.next_pair = synth.next_pair.max(target_pairs);
     }
+    synths.insert(map_key, synth);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1626,6 +1628,153 @@ mod tests {
         assert!(
             wanted > wrong * 4.0,
             "TX tone at wrong frequency: wanted {wanted}, wrong {wrong}"
+        );
+    }
+
+    #[test]
+    fn synthetic_sink_records_a_synthesized_transmit_packet() {
+        use crate::analysis::Analysis;
+        use crate::core::{AppMode, Core, CoreCommand};
+        use crate::hardware::{StreamDirection, SyntheticSink};
+
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping synthetic sink transmit test");
+            return;
+        };
+        let hardware_rate = 100_000.0;
+        let sink = SyntheticSink::with_sample_rate(hardware_rate);
+        let packets_handle = sink.tx_packets_handle();
+        let mut core = Core::new(
+            AppMode::Headless,
+            Some(Box::new(sink)),
+            Some(Analysis::new(device.clone(), queue.clone())),
+            None,
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            core.tick();
+            let ready = core
+                .hardware_params
+                .devices
+                .values()
+                .any(|device| !device.tx_streams.is_empty());
+            if ready || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        core.execute(CoreCommand::HardwareSetActive {
+            direction: StreamDirection::Tx,
+            device_id: None,
+            stream_index: Some(0),
+            active: true,
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            core.tick();
+            let state = core.hardware_state_json();
+            if state["devices"][0]["tx_streams"][0]["state"] == "active" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "synthetic sink TX stream never became active: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let clip_sample_rate = 48_000.0;
+        let sample_count = 24_000usize;
+        {
+            let mut state = core.shared.lock();
+            let samples: Box<[Complex<f32>]> = (0..sample_count)
+                .map(|i| {
+                    let phase = std::f64::consts::TAU * 5_000.0 * i as f64 / clip_sample_rate;
+                    Complex::new(0.4 * phase.cos() as f32, 0.4 * phase.sin() as f32)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let chunk = Chunk::upload(&device, &queue, &RawIqSamples::CF32(samples));
+            let descriptor = ClipDescriptor {
+                name: "Sink TX tone".to_string(),
+                direction: ClipDirection::Transmit,
+                frequency: 100_010_000.0,
+                sample_rate: clip_sample_rate,
+                reference_time: 0.0,
+                chunk_size: sample_count,
+                fft_size: 64,
+                averaging_count: 1,
+            };
+            let mut clip = Clip::new(descriptor);
+            let clip_id = state.ids.clip();
+            let chunk_id = state.ids.chunk();
+            let document_id = state.document_id;
+            state.chunks.insert(document_id, chunk_id, chunk);
+            clip.chunks.push_back(chunk_id);
+            state.document.clips.insert(clip_id, clip);
+        }
+        core.execute(CoreCommand::PlaybackStart {
+            start_time: Some(0.0),
+        })
+        .unwrap();
+        let expected = sample_count as f64 / clip_sample_rate * hardware_rate;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            core.tick();
+            let total: usize = packets_handle.lock().unwrap().iter().map(Vec::len).sum();
+            if total as f64 >= expected * 0.75 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "synthetic sink received {total} samples, expected about {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let settle = std::time::Instant::now() + Duration::from_millis(150);
+        while std::time::Instant::now() < settle {
+            core.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = core.execute(CoreCommand::PlaybackStop { token: None });
+        let packets = packets_handle.lock().unwrap().clone();
+        assert!(!packets.is_empty(), "synthetic sink recorded no packets");
+        let packet_len = packets[0].len();
+        assert!(
+            packet_len >= 4 && packet_len.is_power_of_two(),
+            "unexpected synthesized packet length {packet_len}"
+        );
+        assert!(
+            packets.iter().all(|packet| packet.len() == packet_len),
+            "synthesized packets do not share the ISTFT chunk size"
+        );
+        let flat: Vec<Complex<f32>> = packets.iter().flatten().copied().collect();
+        assert!(
+            (flat.len() as f64 - expected).abs() < expected * 0.25,
+            "synthesized packet total {} samples, expected about {expected}",
+            flat.len()
+        );
+        let tone = |frequency: f64| -> f32 {
+            let mid = &flat[flat.len() / 3..flat.len() * 2 / 3];
+            let sum: Complex<f64> = mid
+                .iter()
+                .enumerate()
+                .map(|(index, sample)| {
+                    let phase = -std::f64::consts::TAU * frequency * index as f64 / hardware_rate;
+                    Complex::new(f64::from(sample.re), f64::from(sample.im))
+                        * Complex::new(phase.cos(), phase.sin())
+                })
+                .sum();
+            (sum.norm() / mid.len() as f64) as f32
+        };
+        let wanted = tone(15_000.0);
+        let wrong = tone(5_000.0);
+        assert!(wanted > 0.15, "wanted sink TX tone missing: {wanted}");
+        assert!(
+            wanted > wrong * 4.0,
+            "sink TX tone at wrong frequency: wanted {wanted}, wrong {wrong}"
         );
     }
 }

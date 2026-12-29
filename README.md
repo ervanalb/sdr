@@ -86,6 +86,6 @@ cargo bench --bench stages -- stft
 
 The full binaries need SoapySDR, ALSA, and Wayland/X11 development headers at
 build time (see `.github/workflows/ci.yml`). A real radio is not needed; tests
-use `SyntheticSource`. GPU integration tests use any available wgpu adapter,
+use `SyntheticSource` for receive and `SyntheticSink` for transmit. GPU integration tests use any available wgpu adapter,
 including software rasterizers, and skip themselves when no adapter is
 available, so the suite stays runnable headless.

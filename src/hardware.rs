@@ -1496,6 +1496,49 @@ fn synthetic_worker_loop(
     }
 }
 
+/// Capabilities reported by the synthetic source and sink streams.
+fn synthetic_stream_capabilities() -> StreamCapabilities {
+    StreamCapabilities {
+        // Wide ranges so agents and tests can retune without a radio.
+        sample_rate_min: 1.0,
+        sample_rate_max: 100_000_000.0,
+        frequency_min: 0.0,
+        frequency_max: 6_000_000_000.0,
+        bandwidth_min: 1.0,
+        bandwidth_max: 100_000_000.0,
+        native_sample_format: Some(IqSampleFormat::F32),
+        native_full_scale: Some(1.0),
+        available_sample_formats: vec![
+            IqSampleFormat::I8,
+            IqSampleFormat::I16,
+            IqSampleFormat::F32,
+        ],
+        gains: BTreeMap::from([
+            (
+                "AMP".to_string(),
+                GainRange {
+                    min: 0.0,
+                    max: 40.0,
+                },
+            ),
+            (
+                "LNA".to_string(),
+                GainRange {
+                    min: 0.0,
+                    max: 40.0,
+                },
+            ),
+            (
+                "VGA".to_string(),
+                GainRange {
+                    min: 0.0,
+                    max: 40.0,
+                },
+            ),
+        ]),
+    }
+}
+
 impl SyntheticSource {
     pub const DEVICE_ID: &'static str = "synthetic-0";
     pub const SAMPLE_RATE: f64 = 2_400_000.0;
@@ -1623,45 +1666,7 @@ impl SyntheticSource {
     }
 
     fn active_info() -> StreamCapabilities {
-        StreamCapabilities {
-            // Wide ranges so agents and tests can retune without a radio.
-            sample_rate_min: 1.0,
-            sample_rate_max: 100_000_000.0,
-            frequency_min: 0.0,
-            frequency_max: 6_000_000_000.0,
-            bandwidth_min: 1.0,
-            bandwidth_max: 100_000_000.0,
-            native_sample_format: Some(IqSampleFormat::F32),
-            native_full_scale: Some(1.0),
-            available_sample_formats: vec![
-                IqSampleFormat::I8,
-                IqSampleFormat::I16,
-                IqSampleFormat::F32,
-            ],
-            gains: BTreeMap::from([
-                (
-                    "AMP".to_string(),
-                    GainRange {
-                        min: 0.0,
-                        max: 40.0,
-                    },
-                ),
-                (
-                    "LNA".to_string(),
-                    GainRange {
-                        min: 0.0,
-                        max: 40.0,
-                    },
-                ),
-                (
-                    "VGA".to_string(),
-                    GainRange {
-                        min: 0.0,
-                        max: 40.0,
-                    },
-                ),
-            ]),
-        }
+        synthetic_stream_capabilities()
     }
 
     /// Reflect configuration changes made through `HardwareParams` back into
@@ -1890,6 +1895,269 @@ impl SignalSource for SyntheticSource {
             return false;
         }
         self.tx_buffer.push(samples);
+        true
+    }
+
+    fn clear_tx_buffers(&mut self) {
+        self.tx_buffer.clear();
+    }
+}
+
+/// Deterministic, hardware-free transmit sink.
+///
+/// Presents one transmit stream with the same parameter normalization and
+/// sample-format conversion as a real radio, accepts packets pushed by the
+/// coordinator while the stream is active, and records them in arrival order.
+/// Tests use it to verify synthesized transmit output without hardware.
+pub struct SyntheticSink {
+    sample_rate: f64,
+    frequency: f64,
+    bandwidth: f64,
+    sample_format: IqSampleFormat,
+    full_scale: f64,
+    tx_active: bool,
+    tx_buffer: TxBuffer,
+    tx_packets: Arc<Mutex<Vec<Vec<Complex<f32>>>>>,
+    tx_worker: Option<SyntheticTxWorker>,
+}
+
+impl SyntheticSink {
+    pub const DEVICE_ID: &'static str = "synthetic-sink-0";
+    pub const SAMPLE_RATE: f64 = 2_400_000.0;
+    pub const FREQUENCY: f64 = 100_000_000.0;
+
+    pub fn new() -> Self {
+        Self::with_sample_rate(Self::SAMPLE_RATE)
+    }
+
+    pub fn with_sample_rate(sample_rate: f64) -> Self {
+        let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            Self::SAMPLE_RATE
+        };
+        SyntheticSink {
+            sample_rate,
+            frequency: Self::FREQUENCY,
+            bandwidth: sample_rate,
+            sample_format: IqSampleFormat::F32,
+            full_scale: 1.0,
+            tx_active: false,
+            tx_buffer: TxBuffer::new(),
+            tx_packets: Arc::new(Mutex::new(Vec::new())),
+            tx_worker: None,
+        }
+    }
+
+    fn ensure_params(&self, params: &mut HardwareParams) {
+        params.enumerate = false;
+        let device = params
+            .devices
+            .entry(Self::DEVICE_ID.to_string())
+            .or_default();
+        device.info = HardwareDeviceInfo::synthetic();
+        if device.tx_streams.is_empty() {
+            device.tx_streams.push(HardwareDeviceTxStreamParams {
+                sample_rate: Some(self.sample_rate),
+                frequency: Some(self.frequency),
+                bandwidth: Some(self.bandwidth),
+                sample_format: Some(self.sample_format),
+                full_scale: Some(self.full_scale),
+                gains: BTreeMap::from([("AMP".to_string(), 0.0), ("VGA".to_string(), 0.0)]),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn ensure_tx_worker(&mut self) {
+        if self.tx_worker.is_some() {
+            return;
+        }
+        let buffer = self.tx_buffer.clone();
+        let output = Arc::clone(&self.tx_packets);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let join = thread::Builder::new()
+            .name("sdr-synthetic-sink".to_string())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Relaxed) {
+                    if let Some(packet) = buffer.try_pop() {
+                        if let Ok(mut log) = output.lock() {
+                            log.push(packet);
+                        }
+                        continue;
+                    }
+                    buffer.wait(Duration::from_millis(10));
+                }
+            })
+            .ok();
+        self.tx_worker = Some(SyntheticTxWorker { stop, join });
+    }
+
+    fn sync_from_params(&mut self, params: &mut HardwareParams) {
+        let Some(device) = params.devices.get(Self::DEVICE_ID) else {
+            self.tx_active = false;
+            return;
+        };
+        let device_active = device.active;
+        let Some(stream) = device.tx_streams.first() else {
+            self.tx_active = false;
+            return;
+        };
+        let requested_frequency = stream.frequency;
+        let requested_sample_rate = stream.sample_rate;
+        let requested_bandwidth = stream.bandwidth;
+        let requested_format = stream.sample_format;
+        let requested_full_scale = stream.full_scale;
+        let requested_active = stream.active;
+        let mut requested_gains = stream.gains.clone();
+
+        let capabilities = synthetic_stream_capabilities();
+        let native_format = Some(IqSampleFormat::F32);
+        let native_full_scale = Some(1.0);
+        if let Some(frequency) = requested_frequency {
+            self.frequency = frequency;
+        }
+        if let Some(sample_rate) = requested_sample_rate {
+            self.sample_rate = sample_rate.max(1.0);
+        }
+        if let Some(bandwidth) = requested_bandwidth {
+            self.bandwidth = bandwidth.max(1.0);
+        }
+        let selected = requested_format
+            .filter(|format| capabilities.available_sample_formats.contains(format))
+            .or(native_format)
+            .unwrap_or(IqSampleFormat::F32);
+        self.sample_format = selected;
+        self.full_scale = effective_full_scale(
+            selected,
+            requested_full_scale,
+            native_format,
+            native_full_scale,
+        );
+        requested_gains.retain(|name, _| capabilities.gains.contains_key(name));
+        self.tx_active = device_active && requested_active;
+
+        if let Some(device) = params.devices.get_mut(Self::DEVICE_ID) {
+            device.state = if device_active {
+                HardwareDeviceState::Active
+            } else {
+                HardwareDeviceState::Inactive
+            };
+            if let Some(tx) = device.tx_streams.first_mut() {
+                tx.frequency = Some(self.frequency);
+                tx.sample_rate = Some(self.sample_rate);
+                tx.bandwidth = Some(self.bandwidth);
+                tx.sample_format = Some(self.sample_format);
+                tx.full_scale = Some(self.full_scale);
+                tx.gains = requested_gains;
+                tx.runtime.capabilities = Some(capabilities);
+                tx.runtime.state = if self.tx_active {
+                    HardwareStreamState::Active
+                } else {
+                    HardwareStreamState::Inactive
+                };
+                tx.runtime.reconfiguring = false;
+            }
+        }
+        if self.tx_active {
+            self.ensure_tx_worker();
+        }
+    }
+
+    /// Shared log of accepted transmit packets (normalized complex samples).
+    #[doc(hidden)]
+    pub fn tx_packets_handle(&self) -> Arc<Mutex<Vec<Vec<Complex<f32>>>>> {
+        Arc::clone(&self.tx_packets)
+    }
+
+    /// Snapshot of accepted transmit packets in arrival order.
+    pub fn tx_packets(&self) -> Vec<Vec<Complex<f32>>> {
+        self.tx_packets
+            .lock()
+            .map(|packets| packets.clone())
+            .unwrap_or_default()
+    }
+
+    /// Flattened snapshot of all accepted transmit samples.
+    pub fn tx_output(&self) -> Vec<Complex<f32>> {
+        self.tx_packets().into_iter().flatten().collect()
+    }
+
+    /// Discard recorded transmit packets.
+    pub fn clear_tx_output(&self) {
+        if let Ok(mut packets) = self.tx_packets.lock() {
+            packets.clear();
+        }
+    }
+}
+
+impl Default for SyntheticSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn quantize_tx_packet(
+    samples: &[Complex<f32>],
+    format: IqSampleFormat,
+    full_scale: f64,
+) -> Vec<Complex<f32>> {
+    let quantize = |value: f32, scale: f64, low: f64, high: f64| -> f32 {
+        ((f64::from(value) * scale).round().clamp(low, high) / scale) as f32
+    };
+    match format {
+        IqSampleFormat::I8 => samples
+            .iter()
+            .map(|sample| {
+                Complex::new(
+                    quantize(sample.re, 128.0, -128.0, 127.0),
+                    quantize(sample.im, 128.0, -128.0, 127.0),
+                )
+            })
+            .collect(),
+        IqSampleFormat::I16 => {
+            let scale = if full_scale.is_finite() && full_scale > 0.0 {
+                full_scale
+            } else {
+                32768.0
+            };
+            samples
+                .iter()
+                .map(|sample| {
+                    Complex::new(
+                        quantize(sample.re, scale, -32768.0, 32767.0),
+                        quantize(sample.im, scale, -32768.0, 32767.0),
+                    )
+                })
+                .collect()
+        }
+        IqSampleFormat::F32 => samples.to_vec(),
+    }
+}
+
+impl SignalSource for SyntheticSink {
+    fn update(&mut self, params: &mut HardwareParams) -> HardwareResult {
+        self.ensure_params(params);
+        self.sync_from_params(params);
+        HardwareResult {
+            active_streams: Vec::new(),
+        }
+    }
+
+    fn shutdown(self: Box<Self>) {}
+
+    fn push_tx_packet(
+        &mut self,
+        device_id: &HardwareDeviceId,
+        stream_index: usize,
+        samples: Vec<Complex<f32>>,
+    ) -> bool {
+        if device_id != Self::DEVICE_ID || stream_index != 0 || !self.tx_active {
+            return false;
+        }
+        let packet = quantize_tx_packet(&samples, self.sample_format, self.full_scale);
+        self.tx_buffer.push(packet);
         true
     }
 
@@ -3088,6 +3356,7 @@ enum HardwareDeviceTxStreamControlMessage {
     Restart {
         sample_format: IqSampleFormat,
         full_scale: f64,
+        sample_rate: f64,
     },
     Shutdown,
 }
@@ -3109,6 +3378,7 @@ impl TxWorker {
         device: soapysdr::Device,
         sample_format: IqSampleFormat,
         full_scale: f64,
+        sample_rate: f64,
         error_sink: ErrorSink,
     ) -> Self {
         let buffer = TxBuffer::new();
@@ -3126,6 +3396,7 @@ impl TxWorker {
                 worker_stop,
                 sample_format,
                 full_scale,
+                sample_rate,
                 error_sink,
             );
         });
@@ -3137,12 +3408,13 @@ impl TxWorker {
         }
     }
 
-    fn send_restart(&self, sample_format: IqSampleFormat, full_scale: f64) {
+    fn send_restart(&self, sample_format: IqSampleFormat, full_scale: f64, sample_rate: f64) {
         let _ = self
             .control_sender
             .try_send(HardwareDeviceTxStreamControlMessage::Restart {
                 sample_format,
                 full_scale,
+                sample_rate,
             });
     }
 
@@ -3181,6 +3453,7 @@ fn tx_worker_loop(
     stop: Arc<AtomicBool>,
     mut sample_format: IqSampleFormat,
     mut full_scale: f64,
+    mut sample_rate: f64,
     error_sink: ErrorSink,
 ) {
     let report = |message: String| report_error(&error_sink, message);
@@ -3188,6 +3461,12 @@ fn tx_worker_loop(
         |action: &str| format!("TX stream {stream_index} on device {device_id:?} {action} failed");
     let mut stream: Option<TxStream> = None;
     let mut active = false;
+    // Hardware write calls buffer samples in the driver, so an empty software
+    // queue does not mean the hardware has finished transmitting. Hold the
+    // stream active until the samples already written have had time to play at
+    // the configured rate; otherwise the relay chatters and queued audio is
+    // discarded on deactivation.
+    let mut playing_until: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -3204,9 +3483,11 @@ fn tx_worker_loop(
                 HardwareDeviceTxStreamControlMessage::Restart {
                     sample_format: format,
                     full_scale: scale,
+                    sample_rate: rate,
                 } => {
                     sample_format = format;
                     full_scale = scale;
+                    sample_rate = rate;
                     restart = true;
                 }
             }
@@ -3217,12 +3498,19 @@ fn tx_worker_loop(
             }
             active = false;
             stream = None;
+            playing_until = None;
         }
         match buffer.try_pop() {
             Some(packet) => {
                 if stream.is_none() {
                     match TxStream::open(&device, stream_index, sample_format) {
-                        Ok(opened) => stream = Some(opened),
+                        Ok(opened) => {
+                            info!(
+                                "Opened TX stream {stream_index} on device {device_id:?} (format={})",
+                                sample_format.as_str()
+                            );
+                            stream = Some(opened)
+                        }
                         Err(error) => {
                             report(format!("{}: {error}", describe("open stream")));
                             thread::sleep(Duration::from_millis(10));
@@ -3235,7 +3523,10 @@ fn tx_worker_loop(
                         continue;
                     };
                     match opened.activate(None) {
-                        Ok(()) => active = true,
+                        Ok(()) => {
+                            info!("Activated TX stream {stream_index} on device {device_id:?}");
+                            active = true
+                        }
                         Err(error) => {
                             report(format!("{}: {error}", describe("activate stream")));
                             active = false;
@@ -3245,22 +3536,43 @@ fn tx_worker_loop(
                     }
                 }
                 if let Some(opened) = stream.as_mut() {
+                    let duration = if sample_rate.is_finite() && sample_rate > 0.0 {
+                        Duration::from_secs_f64(packet.len() as f64 / sample_rate)
+                    } else {
+                        Duration::ZERO
+                    };
+                    let now = Instant::now();
+                    let start = playing_until.map_or(now, |until| until.max(now));
+                    playing_until = Some(start + duration);
                     match opened.write_packet(&packet, sample_format, full_scale) {
                         Ok(()) => {}
                         Err(error) => {
                             report(format!("{}: {error}", describe("write stream")));
                             active = false;
                             stream = None;
+                            playing_until = None;
                         }
                     }
                 }
             }
             None => {
                 if active {
+                    let now = Instant::now();
+                    if let Some(until) = playing_until
+                        && now < until
+                    {
+                        // Keep the stream keyed while buffered audio finishes;
+                        // wake early if another packet arrives.
+                        let remaining = until - now;
+                        buffer.wait(remaining.min(Duration::from_millis(10)));
+                        continue;
+                    }
                     if let Some(opened) = stream.as_mut() {
                         opened.deactivate(None).ok();
                     }
+                    info!("Deactivated idle TX stream {stream_index} on device {device_id:?}");
                     active = false;
+                    playing_until = None;
                 }
                 buffer.wait(Duration::from_millis(10));
             }
@@ -3605,7 +3917,11 @@ impl HardwareDeviceTxStream {
                         if (sample_rate_changed || format_changed)
                             && let Some(worker) = &self.worker
                         {
-                            worker.send_restart(self.sample_format, self.full_scale);
+                            worker.send_restart(
+                                self.sample_format,
+                                self.full_scale,
+                                self.sample_rate,
+                            );
                         }
                     } else {
                         self.worker = Some(TxWorker::spawn(
@@ -3614,6 +3930,7 @@ impl HardwareDeviceTxStream {
                             self.device.clone(),
                             self.sample_format,
                             self.full_scale,
+                            self.sample_rate,
                             self.error_sink.clone(),
                         ));
                     }
@@ -3961,5 +4278,68 @@ mod tests {
             "the failure should remain visible"
         );
         hardware.shutdown();
+    }
+
+    #[test]
+    fn synthetic_sink_records_quantized_packets_while_active() {
+        let mut sink = SyntheticSink::with_sample_rate(100_000.0);
+        let mut params = HardwareParams::default();
+        sink.update(&mut params);
+        let device = params.devices.get_mut(SyntheticSink::DEVICE_ID).unwrap();
+        let tx = &mut device.tx_streams[0];
+        assert!(!tx.active);
+        assert_eq!(tx.sample_rate, Some(100_000.0));
+        let inactive_packet = vec![Complex::new(0.5f32, 0.0)];
+        assert!(!sink.push_tx_packet(
+            &SyntheticSink::DEVICE_ID.to_string(),
+            0,
+            inactive_packet.clone()
+        ));
+
+        let tx = &mut params
+            .devices
+            .get_mut(SyntheticSink::DEVICE_ID)
+            .unwrap()
+            .tx_streams[0];
+        tx.active = true;
+        tx.sample_format = Some(IqSampleFormat::I8);
+        tx.full_scale = Some(128.0);
+        sink.update(&mut params);
+        let tx = &params.devices[SyntheticSink::DEVICE_ID].tx_streams[0];
+        assert_eq!(tx.runtime.state, HardwareStreamState::Active);
+        assert_eq!(tx.sample_format, Some(IqSampleFormat::I8));
+
+        let first = vec![Complex::new(0.4f32, -0.2), Complex::new(1.5, -1.5)];
+        let second = vec![Complex::new(0.0f32, 0.25)];
+        assert!(sink.push_tx_packet(&SyntheticSink::DEVICE_ID.to_string(), 0, first.clone()));
+        assert!(sink.push_tx_packet(&SyntheticSink::DEVICE_ID.to_string(), 0, second.clone()));
+        let handle = sink.tx_packets_handle();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while handle.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let packets = sink.tx_packets();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].len(), first.len());
+        assert_eq!(packets[1].len(), second.len());
+        let quantized = |value: f32| (value * 128.0).round().clamp(-128.0, 127.0) / 128.0;
+        assert_eq!(packets[0][0], Complex::new(quantized(0.4), quantized(-0.2)));
+        assert_eq!(packets[0][1], Complex::new(quantized(1.5), quantized(-1.5)));
+        assert_eq!(packets[1][0], Complex::new(quantized(0.0), quantized(0.25)));
+
+        let tx = &mut params
+            .devices
+            .get_mut(SyntheticSink::DEVICE_ID)
+            .unwrap()
+            .tx_streams[0];
+        tx.active = false;
+        sink.update(&mut params);
+        assert!(!sink.push_tx_packet(
+            &SyntheticSink::DEVICE_ID.to_string(),
+            0,
+            vec![Complex::new(0.1, 0.1)]
+        ));
+        sink.clear_tx_output();
+        assert!(sink.tx_packets().is_empty());
     }
 }
