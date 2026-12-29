@@ -576,7 +576,6 @@ impl SdrApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         sdr::document_graphics::static_init(cc);
-        let wgpu_render_state = cc.wgpu_render_state.as_ref().unwrap();
 
         // Load bands info from JSON file included at compile time
         const BANDS_JSON: &str = include_str!("../../bands.json");
@@ -584,13 +583,17 @@ impl SdrApp {
 
         // Preferences are system-level; the core loads them and applies the
         // targets to clips created from now on.
+        let analysis = match sdr::analysis::Analysis::new() {
+            Ok(analysis) => Some(analysis),
+            Err(error) => {
+                log::error!("{error}");
+                None
+            }
+        };
         let core = Core::new(
             AppMode::Gui,
             Some(Box::new(Hardware::new())),
-            Some(sdr::analysis::Analysis::new(
-                wgpu_render_state.device.clone(),
-                wgpu_render_state.queue.clone(),
-            )),
+            analysis,
             PreferencesStore::system(),
             StateStore::system(),
         );
@@ -2757,13 +2760,18 @@ impl eframe::App for SdrApp {
             }
         }
 
-        // Spectrogram tiles are computed by the background spectrogram engine;
-        // this only syncs the GUI view from the core snapshot. Menu undo/redo
-        // and clipboard actions have run by now, so graphics sees the document
-        // that this frame will draw.
-        let views = self.core.document.spectrogram_views.clone();
-        self.document_graphics
-            .process(&self.core.document.document, &views);
+        // Spectrogram rows are computed by the core thread and handed off over
+        // system memory; the UI uploads any pending batches into its own GPU
+        // buffers. Menu undo/redo and clipboard actions have run by now, so
+        // graphics sees the document that this frame will draw.
+        let (views, batches) = self.core.take_spectrogram_updates();
+        self.document_graphics.process(
+            &wgpu_render_state.device,
+            &wgpu_render_state.queue,
+            &self.core.document.document,
+            &views,
+            batches,
+        );
 
         self.preferences_window(&ctx);
 

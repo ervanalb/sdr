@@ -14,7 +14,6 @@ use sdr::core::{AppMode, Core, CoreHandle, drain_commands};
 use sdr::hardware::{Hardware, SignalSource, SyntheticSource};
 use sdr::preferences::PreferencesStore;
 use sdr::state::StateStore;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -100,42 +99,6 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Options, St
     Ok(options)
 }
 
-/// Run GPU initialization, treating a panic (for example from a broken EGL
-/// context) as a structured initialization failure instead of crashing.
-fn catch_init_panic<T>(init: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    match catch_unwind(AssertUnwindSafe(init)) {
-        Ok(result) => result,
-        Err(payload) => {
-            let message = if let Some(message) = payload.downcast_ref::<&str>() {
-                (*message).to_string()
-            } else if let Some(message) = payload.downcast_ref::<String>() {
-                message.clone()
-            } else {
-                "unknown panic payload".to_string()
-            };
-            Err(format!("GPU initialization panicked: {message}"))
-        }
-    }
-}
-
-/// Create the headless wgpu device and queue.
-fn init_gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
-    catch_init_panic(|| {
-        // An instance without a display handle, the default adapter, and the
-        // adapter's limits (matching the GUI device descriptor).
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .map_err(|error| format!("no GPU adapter available for headless mode: {error}"))?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("sdr headless wgpu device"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .map_err(|error| format!("could not create headless wgpu device: {error}"))
-    })
-}
-
 /// Install a handler for SIGINT and SIGTERM that requests a clean shutdown.
 fn install_signal_handler() -> Result<Arc<AtomicBool>, String> {
     let requested = Arc::new(AtomicBool::new(false));
@@ -152,9 +115,9 @@ fn run() -> Result<(), String> {
 
     let signal_shutdown = install_signal_handler()?;
 
-    let (analysis, analysis_error) = match init_gpu() {
-        Ok((device, queue)) => (Some(sdr::analysis::Analysis::new(device, queue)), None),
-        Err(error) => (None, Some(error)),
+    let (analysis, analysis_error) = match sdr::analysis::Analysis::new() {
+        Ok(analysis) => (Some(analysis), None),
+        Err(error) => (None, Some(error.to_string())),
     };
     if let Some(error) = &analysis_error {
         eprintln!("sdr-headless: GPU analysis unavailable: {error}");
@@ -216,24 +179,6 @@ fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn gpu_init_errors_are_preserved() {
-        let result = catch_init_panic(|| Err::<(), _>("no GPU adapter available".to_string()));
-        assert_eq!(result.unwrap_err(), "no GPU adapter available".to_string());
-    }
-
-    #[test]
-    fn gpu_init_panics_become_structured_errors() {
-        let result = catch_init_panic(|| -> Result<(), String> {
-            panic!("eglMakeCurrent failed");
-        });
-        let error = result.unwrap_err();
-        assert!(
-            error.contains("GPU initialization panicked") && error.contains("eglMakeCurrent"),
-            "unexpected error: {error}"
-        );
-    }
 
     fn parse(values: &[&str]) -> Result<Options, String> {
         parse_args_from(values.iter().map(|value| value.to_string()))

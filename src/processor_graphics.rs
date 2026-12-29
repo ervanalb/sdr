@@ -1231,20 +1231,6 @@ mod tests {
     use crate::analysis::Analysis;
     use crate::core::{AppMode, Core};
 
-    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("sdr processor graphics test"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .ok()?;
-        Some((device, queue))
-    }
-
     /// Center of the first drawn text containing `needle`. Driving the real
     /// widget needs an interaction position; egui exposes widget rects only
     /// through the shapes it produced.
@@ -1316,17 +1302,11 @@ mod tests {
 
     #[test]
     fn add_processor_through_ui_reports_a_document_change() {
-        let Some((device, queue)) = gpu() else {
+        let Ok(analysis) = Analysis::new() else {
             eprintln!("no GPU adapter, skipping processor add UI test");
             return;
         };
-        let mut core = Core::new(
-            AppMode::Gui,
-            None,
-            Some(Analysis::new(device, queue)),
-            None,
-            None,
-        );
+        let mut core = Core::new(AppMode::Gui, None, Some(analysis), None, None);
         let mut graphics = ProcessorGraphics::new();
         let ctx = egui::Context::default();
 
@@ -1351,17 +1331,11 @@ mod tests {
 
     #[test]
     fn processor_unchanged_rename_through_ui_emits_no_change() {
-        let Some((device, queue)) = gpu() else {
+        let Ok(analysis) = Analysis::new() else {
             eprintln!("no GPU adapter, skipping processor rename UI test");
             return;
         };
-        let mut core = Core::new(
-            AppMode::Gui,
-            None,
-            Some(Analysis::new(device, queue)),
-            None,
-            None,
-        );
+        let mut core = Core::new(AppMode::Gui, None, Some(analysis), None, None);
         let processor_id = core.add_processor(
             (SpecificProcessorParameters::available_types()[0].1)(),
             None,

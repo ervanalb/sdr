@@ -17,6 +17,7 @@ app = [
     "dep:log",
     "dep:lyon_tessellation",
     "dep:png",
+    "dep:pollster",
     "dep:postcard",
     "dep:serde",
     "dep:serde_json",
@@ -39,8 +40,8 @@ audio = ["app", "dep:cpal"]
 mcp = ["app"]
 # SoapySDR-backed radio hardware source.
 hardware = ["app", "dep:soapysdr"]
-# Native binary runtime support (logging, blocking GPU init, SIGINT/SIGTERM).
-cli = ["app", "dep:env_logger", "dep:pollster", "dep:ctrlc"]
+# Native binary runtime support (logging, SIGINT/SIGTERM).
+cli = ["app", "dep:env_logger", "dep:ctrlc"]
 
 [[bin]]
 name = "sdr-gui"
@@ -107,7 +108,7 @@ egui_plot = { version = "0.39.0", optional = true }
 hound = { version = "3.5", optional = true }
 cpal = { version = "0.17", optional = true }
 dirs = { version = "5.0", optional = true }
-# Synchronous block_on for GPU initialization in the native binaries.
+# Synchronous block_on for GPU initialization in the core runtime.
 pollster = { version = "1.0", optional = true }
 # SIGINT/SIGTERM handling for headless clean shutdown. The `termination`
 # feature extends the default SIGINT handler to SIGTERM (and SIGHUP).

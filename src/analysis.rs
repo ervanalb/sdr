@@ -2,11 +2,12 @@
 //!
 //! The core owns an [`Analysis`] holding the GPU device/queue, the shared
 //! centralized state handle, and the runtime command handle. [`Analysis::new`]
-//! starts one `core` thread that runs the coordinator, processor engine, and
-//! spectrogram engine over the shared GPU queue; the core thread owns the
-//! attached `SignalSource` and its device lifecycle. Frontends never submit
-//! document snapshots: they mutate the shared document directly under short
-//! locks and notify the core thread.
+//! starts one `core` thread that creates its own WGPU instance, adapter,
+//! device, and queue and runs the coordinator, processor engine, and
+//! spectrogram engine over that queue; the core thread owns the attached
+//! `SignalSource` and its device lifecycle. Frontends never submit document
+//! snapshots: they mutate the shared document directly under short locks and
+//! notify the core thread.
 
 use crate::{
     core_state::SharedState,
@@ -75,33 +76,18 @@ pub struct Analysis {
 }
 
 impl Analysis {
-    pub fn new(device: Device, queue: Queue) -> Analysis {
-        let shared = SharedState::new(device.limits().max_storage_buffer_binding_size);
+    pub fn new() -> Result<Analysis, AnalysisError> {
         let hardware_status = Arc::new(Mutex::new(empty_hardware_status()));
         let runtime_error = Arc::new(Mutex::new(None));
         let batch_target_ms = Arc::new(AtomicU64::new(
             crate::batch::processing_batch_target_ms().to_bits(),
         ));
         let control = Arc::new(CoordinatorControl::new(Arc::clone(&batch_target_ms)));
-        let runtime = match spawn_runtime(
-            device.clone(),
-            queue.clone(),
-            Arc::clone(&shared),
-            Arc::clone(&control),
-            Arc::clone(&runtime_error),
-        ) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                if let Ok(mut slot) = runtime_error.lock() {
-                    *slot = Some(error.clone());
-                }
-                RuntimeThread::disconnected(Arc::clone(&shared))
-            }
-        };
-        Analysis {
-            device,
-            queue,
-            shared,
+        let (runtime, init) = spawn_runtime(Arc::clone(&control), Arc::clone(&runtime_error))?;
+        Ok(Analysis {
+            device: init.device,
+            queue: init.queue,
+            shared: init.shared,
             runtime,
             control,
             source_attached: false,
@@ -109,7 +95,7 @@ impl Analysis {
             runtime_error,
             batch_target_ms,
             shutdown: false,
-        }
+        })
     }
 
     pub fn shared(&self) -> Arc<SharedState> {
@@ -171,7 +157,6 @@ impl Analysis {
     pub(crate) fn enable_receive_meter(&mut self) {
         self.shared.lock().meter_enabled = true;
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
-        self.shared.notify_ui();
     }
 
     /// Stop a recording by removing its state; the coordinator observes the
@@ -198,16 +183,12 @@ impl Analysis {
     /// Notify the core runtime and frontends after a document mutation.
     pub(crate) fn notify_document_changed(&self) {
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
-        self.shared.notify_processors();
-        self.shared.notify_spectrogram();
-        self.shared.notify_ui();
     }
 
     pub(crate) fn reset(&mut self) {
         let request_id = self.control.request_reset();
         let _ = self.runtime.command_sender.send(RuntimeCommand::Wake);
         let _ = self.control.wait_reset(request_id, Duration::from_secs(2));
-        self.shared.notify_all();
     }
 
     pub fn processed_through(

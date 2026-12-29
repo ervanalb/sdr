@@ -12,7 +12,6 @@ use sdr::spectrogram_render::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use sdr::state::StateStore;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -786,44 +785,10 @@ fn print_json(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Run GPU initialization, treating a panic (for example from a broken EGL
-/// context) as a structured initialization failure instead of crashing.
-fn catch_init_panic<T>(init: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    match catch_unwind(AssertUnwindSafe(init)) {
-        Ok(result) => result,
-        Err(payload) => {
-            let message = if let Some(message) = payload.downcast_ref::<&str>() {
-                (*message).to_string()
-            } else if let Some(message) = payload.downcast_ref::<String>() {
-                message.clone()
-            } else {
-                "unknown panic payload".to_string()
-            };
-            Err(format!("GPU initialization panicked: {message}"))
-        }
-    }
-}
-
-/// Create the CLI wgpu device and queue.
-fn init_gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
-    catch_init_panic(|| {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .map_err(|error| format!("no GPU adapter available for CLI mode: {error}"))?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("sdr CLI wgpu device"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .map_err(|error| format!("could not create CLI wgpu device: {error}"))
-    })
-}
-
 fn run(config: StartupConfig, commands: &[Command]) -> Result<(), String> {
-    let (analysis, analysis_error) = match init_gpu() {
-        Ok((device, queue)) => (Some(sdr::analysis::Analysis::new(device, queue)), None),
-        Err(error) => (None, Some(error)),
+    let (analysis, analysis_error) = match sdr::analysis::Analysis::new() {
+        Ok(analysis) => (Some(analysis), None),
+        Err(error) => (None, Some(error.to_string())),
     };
     if let Some(error) = &analysis_error {
         eprintln!("sdr-cli: GPU analysis unavailable: {error}");
@@ -1085,14 +1050,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("capture.sdr");
 
-        let Ok((device, queue)) = init_gpu() else {
+        let Ok(analysis) = sdr::analysis::Analysis::new() else {
             eprintln!("no GPU adapter, skipping record+reload test");
             return;
         };
+        let device = analysis.device().clone();
+        let queue = analysis.queue().clone();
         let mut core = Core::new(
             AppMode::Headless,
             Some(Box::new(SyntheticSource::realtime())),
-            Some(sdr::analysis::Analysis::new(device.clone(), queue.clone())),
+            Some(analysis),
             None,
             None,
         );
@@ -1131,7 +1098,7 @@ mod tests {
 
     #[test]
     fn record_then_render_writes_a_png() {
-        let Ok((device, queue)) = init_gpu() else {
+        let Ok(analysis) = sdr::analysis::Analysis::new() else {
             eprintln!("no GPU adapter, skipping record+render test");
             return;
         };
@@ -1150,7 +1117,7 @@ mod tests {
         let mut core = Core::new(
             AppMode::Headless,
             Some(Box::new(SyntheticSource::realtime())),
-            Some(sdr::analysis::Analysis::new(device, queue)),
+            Some(analysis),
             None,
             None,
         );

@@ -1479,6 +1479,7 @@ struct SpectrogramClipPipeline {
     spectrogram: Option<SpectrogramPipeline>,
     spectrogram_descriptor_version: u64,
     content_version: u64,
+    generation: u64,
 }
 
 fn shape_version_processing(state: &CoreState, clip_id: ClipId) -> u64 {
@@ -1519,7 +1520,8 @@ struct SpectrogramToken {
 
 /// Result of one spectrogram GPU batch, produced off-lock.
 pub(crate) struct SpectrogramExecution {
-    view: Option<crate::spectrogram_pipeline::ClipGraphics>,
+    view: Option<crate::spectrogram_pipeline::SpectrogramViewMeta>,
+    batch: Option<crate::spectrogram_pipeline::SpectrogramBatchData>,
     failed: bool,
 }
 
@@ -1532,8 +1534,8 @@ pub struct SpectrogramEngine {
     target_ms: f64,
     needs_reset: BTreeSet<ClipId>,
     retired_pipelines: Vec<SpectrogramClipPipeline>,
-    retired_segments: Vec<crate::spectrogram_pipeline::Segment>,
     finish_pending: BTreeSet<ClipId>,
+    next_generation: u64,
 }
 
 impl SpectrogramClipPipeline {
@@ -1546,6 +1548,7 @@ impl SpectrogramClipPipeline {
             spectrogram: None,
             spectrogram_descriptor_version: 0,
             content_version: 0,
+            generation: 0,
         }
     }
 
@@ -1558,15 +1561,11 @@ impl SpectrogramClipPipeline {
         }
     }
 
-    fn handle_expiry(
-        &mut self,
-        shape: &ClipShape,
-        retired_segments: &mut Vec<crate::spectrogram_pipeline::Segment>,
-    ) {
+    fn handle_expiry(&mut self, shape: &ClipShape) {
         let new_start = shape.start_index;
         self.stream.handle_expiry(shape, new_start);
         if let Some(spectrogram) = &mut self.spectrogram {
-            retired_segments.extend(spectrogram.expire_to(new_start));
+            spectrogram.expire_to(new_start);
         }
         self.shape.start_index = new_start;
         if self.shape.end_index != shape.end_index
@@ -1599,11 +1598,12 @@ impl SpectrogramClipPipeline {
         }
     }
 
-    fn build_view(&mut self) -> Option<crate::spectrogram_pipeline::ClipGraphics> {
+    fn build_view(&mut self) -> Option<crate::spectrogram_pipeline::SpectrogramViewMeta> {
+        let generation = self.generation;
         let spectrogram = self.spectrogram.as_mut()?;
         spectrogram.set_span(self.shape.start_index, self.shape.end_index);
         spectrogram.set_progress(None);
-        let mut view = spectrogram.view();
+        let mut view = spectrogram.view_meta(generation);
         if self.stream.error.is_some() {
             view.error = self.stream.error.clone();
         }
@@ -1631,8 +1631,8 @@ impl SpectrogramEngine {
             target_ms: crate::batch::processing_batch_target_ms(),
             needs_reset: BTreeSet::new(),
             retired_pipelines: Vec::new(),
-            retired_segments: Vec::new(),
             finish_pending: BTreeSet::new(),
+            next_generation: 1,
         }
     }
 
@@ -1644,7 +1644,6 @@ impl SpectrogramEngine {
                 pipeline.finish();
             }
         }
-        self.retired_segments.clear();
         self.retired_pipelines.clear();
     }
 
@@ -1735,6 +1734,8 @@ impl SpectrogramEngine {
                 let mut pipeline = SpectrogramClipPipeline::new(shape, self.target_ms);
                 pipeline.spectrogram_descriptor_version = descriptor_version;
                 pipeline.content_version = content_version;
+                pipeline.generation = self.next_generation;
+                self.next_generation = self.next_generation.wrapping_add(1).max(1);
                 self.clips.insert(clip_id, pipeline);
                 self.publish_work(state, clip_id);
                 self.publish_view(state, clip_id);
@@ -1752,7 +1753,7 @@ impl SpectrogramEngine {
             let old_start = pipeline.shape.start_index;
             let mut descriptor_changed = false;
             if shape.start_index > old_start {
-                pipeline.handle_expiry(&shape, &mut self.retired_segments);
+                pipeline.handle_expiry(&shape);
                 descriptor_changed = true;
             }
             if pipeline.shape.descriptor != shape.descriptor {
@@ -1862,6 +1863,7 @@ impl SpectrogramEngine {
         let Some(pipeline) = self.clips.get_mut(&item.clip_id) else {
             return SpectrogramExecution {
                 view: None,
+                batch: None,
                 failed: true,
             };
         };
@@ -1882,12 +1884,13 @@ impl SpectrogramEngine {
                 pipeline.finish();
                 return SpectrogramExecution {
                     view: None,
+                    batch: None,
                     failed: true,
                 };
             }
         };
         let chunks = item.plan.samples / pipeline.stream.quantum_samples as u64;
-        let submission = if chunks > 0 {
+        let batch = if chunks > 0 {
             let buffer = pipeline
                 .stream
                 .input_buffer
@@ -1901,17 +1904,10 @@ impl SpectrogramEngine {
         } else {
             None
         };
-        if let Some(submission) = submission
-            && let Err(error) = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-        {
-            log::debug!("spectrogram batch wait ended early: {error}");
-        }
         pipeline.stream.drain_batch(&item.plan);
         SpectrogramExecution {
             view: pipeline.build_view(),
+            batch,
             failed: false,
         }
     }
@@ -1934,6 +1930,25 @@ impl SpectrogramEngine {
                 return true;
             }
             self.publish_work(state, item.clip_id);
+            if let Some(batch) = execution.batch {
+                let generation = self
+                    .clips
+                    .get(&item.clip_id)
+                    .map_or(0, |pipeline| pipeline.generation);
+                if state.spectrogram_handoff {
+                    state.spectrogram_batches.push_back(
+                        crate::spectrogram_pipeline::SpectrogramBatch {
+                            clip_id: item.clip_id,
+                            generation,
+                            first_row: batch.first_row,
+                            fft_size: batch.fft_size,
+                            rows: batch.rows,
+                            powers: batch.powers,
+                            levels: batch.levels,
+                        },
+                    );
+                }
+            }
             if let Some(view) = execution.view {
                 state.spectrogram_views.insert(item.clip_id, Arc::new(view));
             }
@@ -2060,8 +2075,12 @@ mod tests {
         assert_eq!(work.clip_spectrogram_descriptor_version, 0);
         let view = state.spectrogram_views.get(&clip_id).unwrap();
         assert_eq!(view.descriptor.fft_size, 256);
-        assert!(view.allocated_segments() > 0);
-        assert!(view.retained_rows() > 0);
+        assert!(
+            state
+                .spectrogram_batches
+                .iter()
+                .any(|batch| batch.clip_id == clip_id && batch.rows > 0)
+        );
 
         // A spectrogram-relevant descriptor change invalidates the view and
         // completed work synchronously; the engine later rebuilds it.
@@ -2070,6 +2089,12 @@ mod tests {
         assert_eq!(state.update_clip_descriptor(clip_id, changed), Some(true));
         assert!(!state.spectrogram_views.contains_key(&clip_id));
         assert!(!state.spectrogram_work.contains_key(&clip_id));
+        assert!(
+            !state
+                .spectrogram_batches
+                .iter()
+                .any(|batch| batch.clip_id == clip_id)
+        );
 
         for _ in 0..100 {
             let Some(item) = engine.sync_and_select(&mut state) else {
@@ -2089,6 +2114,7 @@ mod tests {
         assert!(engine.sync_and_select(&mut state).is_none());
         assert!(state.spectrogram_views.is_empty());
         assert!(state.spectrogram_work.is_empty());
+        assert!(state.spectrogram_batches.is_empty());
     }
 
     #[test]

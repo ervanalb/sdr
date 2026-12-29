@@ -3009,7 +3009,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mcp-record.sdr");
 
-        let Some((device, queue)) = crate::test_gpu::gpu() else {
+        let Ok(analysis) = crate::analysis::Analysis::new() else {
             eprintln!("no GPU adapter, skipping MCP record test");
             return;
         };
@@ -3020,7 +3020,7 @@ mod tests {
             let mut core = crate::core::Core::new(
                 crate::core::AppMode::Headless,
                 Some(Box::new(SyntheticSource::realtime())),
-                Some(crate::analysis::Analysis::new(device, queue)),
+                Some(analysis),
                 None,
                 None,
             );
@@ -3098,14 +3098,14 @@ mod tests {
         use crate::core::{PlaybackAction, PlaybackState};
         use crate::hardware::SyntheticSource;
 
-        let Some((device, queue)) = crate::test_gpu::gpu() else {
+        let Ok(analysis) = crate::analysis::Analysis::new() else {
             eprintln!("no GPU adapter, skipping MCP recording test");
             return;
         };
         let mut core = crate::core::Core::new(
             crate::core::AppMode::Headless,
             Some(Box::new(SyntheticSource::new(256))),
-            Some(crate::analysis::Analysis::new(device, queue)),
+            Some(analysis),
             None,
             None,
         );
@@ -3154,14 +3154,11 @@ mod tests {
     fn spawn_synthetic_core() -> (CoreHandle, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         use crate::hardware::SyntheticSource;
 
-        let gpu = crate::test_gpu::gpu();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let (handle_sender, handle_receiver) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
-            let analysis = gpu.as_ref().map(|(device, queue)| {
-                crate::analysis::Analysis::new(device.clone(), queue.clone())
-            });
+            let analysis = crate::analysis::Analysis::new().ok();
             let mut core = crate::core::Core::new(
                 crate::core::AppMode::Headless,
                 Some(Box::new(SyntheticSource::new(256))),

@@ -31,8 +31,8 @@ Feature flags (default: `app`, `ui`, `mcp`, `hardware`, `cli`):
 - `audio` — `cpal` audio playback output; implies `app`.
 - `mcp` — MCP stdio server and tool surface; implies `app`.
 - `hardware` — SoapySDR-backed radio source; implies `app`.
-- `cli` — native binary runtime deps (logging, pollster, signal handling);
-  implies `app`.
+- `cli` — native binary runtime deps (logging, signal handling); implies
+  `app`.
 
 The GPU DSP stages and kernels are always compiled; `--no-default-features`
 builds the lightweight GPU DSP library (including wasm),
@@ -122,15 +122,14 @@ headless. `[profile.dev] opt-level = 3` makes debug builds comparatively heavy.
 
 ### Core drive model and centralized state
 
-`SharedState` (`src/core_state.rs`) owns `Mutex<CoreState>` plus independent
-`Condvar`s for the processor engine, spectrogram engine, and UI notifications.
-`CoreState` is authoritative for the document, immutable chunk repository,
-undo/redo snapshots, playback/playhead/recording state, spectrogram views and
-completed work, processor histories, meter readings, and monotonic ID
-allocators. `Core` (`src/core.rs`) holds an `Arc<SharedState>` and a
-`DocumentView` frame snapshot (document metadata, active clips, spectrogram
-views, history handles, document ID) refreshed under a brief lock at tick and
-mutation boundaries; frontends read that snapshot without locking.
+`SharedState` (`src/core_state.rs`) owns `Mutex<CoreState>`. `CoreState` is
+authoritative for the document, immutable chunk repository, undo/redo
+snapshots, playback/playhead/recording state, spectrogram metadata and pending
+system-memory row batches, processed work, processor histories, meter
+readings, and monotonic ID allocators. `Core` (`src/core.rs`) holds an
+`Arc<SharedState>` and a `DocumentView` frame snapshot (document metadata,
+active clips, history handles, document ID) refreshed under a brief lock at
+tick and mutation boundaries; frontends read that snapshot without locking.
 
 A core tick mirrors direct UI/test control writes into shared state, forwards
 hardware parameter/status updates to the coordinator through shared control
@@ -161,23 +160,30 @@ error.
   `src/ui/canvas.rs` and `src/processor_graphics.rs`; `src/bin/main.rs`
   applies them through `Core::apply_document_edit` /
   `Core::apply_hardware_edit`. Core records undo snapshots, validates edits,
-  performs localized invalidation, and notifies engines/UI.
+  performs localized invalidation, and wakes the core runtime.
 
 `Analysis` (`src/analysis.rs`) is the core-side handle to the background
-runtime in `src/processing.rs`. It owns the GPU device/queue, a clone of the
-shared-state handle, hardware status, and runtime error slot. The runtime
-threads are:
+runtime in `src/processing.rs`. It holds clones of the GPU device/queue created
+by the core thread's own WGPU instance (separate from the UI's eframe
+instance), the shared-state handle, hardware status, and runtime error slot.
+The runtime threads are:
 
 - **hardware RX workers**: one thread per active SoapySDR receive stream. Each
   worker reads raw samples, consolidates them into approximately
   `processing_batch_target_ms` chunks (nearest power of two), and delivers each
-  chunk directly to the coordinator as a single `StreamChunkEvent` through the
+  chunk directly to the core thread as a single `StreamChunkEvent` through the
   source's chunk sink. Workers track normalized active streams through the
   source and always emit chunks while active; there is no capture-demand flag.
   Partial tails are not flushed on stop. `SyntheticSource` uses a single source
   worker with the same rechunking and direct delivery path.
-- **coordinator** (`sdr-processing`): owns the `SignalSource`, applies hardware
-  parameter updates, enumerates/activates devices, and publishes normalized
+- **core** (`core`): one thread owns the coordinator, `ProcessorEngine`, and
+  `SpectrogramEngine` over the core GPU queue. Each loop iteration selects one
+  work item from the first non-empty source in strict priority order: TX
+  synthesis, queued RX chunks, spectrogram work, then processor work. Control
+  `Wake` messages preserve FIFO order behind already-delivered RX chunks.
+  Housekeeping and source polling run on their timers before the selection.
+  The coordinator role owns the `SignalSource`, applies hardware parameter
+  updates, enumerates/activates devices, and publishes normalized
   `HardwareStatus` on its source-poll cadence. Hardware devices and RX streams
   carry a requested `active` flag plus a runtime `state` enum of
   `inactive`/`active`/`error`. RX streams keep requested tuning fields separate
@@ -185,45 +191,40 @@ threads are:
   `reconfiguring`); the UI renders controls from requested parameters and cached
   capabilities, while the canvas draws bars only for reported-active streams.
   Activating a device reports `active` only after the device open, parameter
-  normalization, and every
-  requested-active stream worker activation complete. The runtime message enum has
-  three variants: `CapturedWork` (one consolidated chunk), `Wake` (reconcile
-  shared-state control requests), and `Shutdown`. Source attachment, hardware
-  parameter revisions, reset requests, and recording stops are written to
-  `CoordinatorControl` by `Analysis` and reconciled on `Wake`; recording start
-  and stop are inferred from `SharedState` recording state, with synchronous
-  stop results returned through the control condvar. The coordinator processes
-  one runtime command (one chunk) per loop iteration, uploads and DC-blocks
-  that chunk outside the state lock, and mutates the authoritative document
-  directly under short locks (creating recording clips/chunks/trims). It
-  submits `ReceiveMeter` GPU work and blocks for each readback, advancing the
-  filter by captured signal duration (sample count over stream sample rate)
-  rather than wall-clock gaps between chunks, writes filtered readings and
-  deferred GPU drops outside the lock, keeps the playhead at the
-  maximum active recording clip extent while hardware streams are active
-  (holding the recording start position before the first chunk), falls back to
-  wall-clock advancement while recording only when no hardware stream is
-  active, advances plain playback with wall-clock time, and on a housekeeping
-  timer performs continuous-mode expiry. `Analysis::reset` requests coordinator tracking/meter/DC reset
-  through control state after a document replacement;
-- **processor** (`sdr-processor`) and **spectrogram** (`sdr-spectrogram`):
-  independent change-driven engines (`ProcessorEngine`, `SpectrogramEngine` in
-  `src/clip_pipeline.rs`). Each waits on its own `Condvar` while holding the
-  state lock to compare document metadata and committed work records, copies
-  one work item's inputs (descriptor/shape plus only the immutable chunk handles
-  intersecting the item), unlocks, executes on the GPU, then re-locks to
-  validate document ID, versions, consumed chunk IDs, work record, and
-  processor/history instances before publishing. Invalidated results are
-  discarded and localized derived work is deleted so processing resumes from an
-  earlier valid point. GPU-heavy hot setup is deferred outside the lock:
-  spectrogram pipelines initialize lazily on first execution and processor
-  `start_clip`/reset/drop work is queued and flushed without the lock.
-  Separate engine threads and queues let spectrogram generation outpace a slow
-  processor catch-up. Engine waits are the idle windows for later
-  fraction-of-realtime profiling.
+  normalization, and every requested-active stream worker activation complete.
+  The runtime message enum has three variants: `CapturedWork` (one consolidated
+  chunk), `Wake` (reconcile shared-state control requests), and `Shutdown`.
+  Source attachment, hardware parameter revisions, reset requests, and
+  recording stops are written to `CoordinatorControl` by `Analysis` and
+  reconciled on `Wake`; recording start and stop are inferred from
+  `SharedState` recording state, with synchronous stop results returned through
+  the control condvar. Handled RX chunks upload and DC-block outside the state
+  lock and mutate the authoritative document directly under short locks
+  (creating recording clips/chunks/trims). The coordinator submits
+  `ReceiveMeter` GPU work and blocks for each readback, advancing the filter by
+  captured signal duration (sample count over stream sample rate) rather than
+  wall-clock gaps between chunks, keeps the playhead at the maximum active
+  recording clip extent while hardware streams are active (holding the
+  recording start position before the first chunk), falls back to wall-clock
+  advancement while recording only when no hardware stream is active, advances
+  plain playback with wall-clock time, and on a housekeeping timer performs
+  continuous-mode expiry. `Analysis::reset` requests core tracking/meter/DC
+  reset through control state after a document replacement;
+- **processor and spectrogram work**: `ProcessorEngine` and
+  `SpectrogramEngine` (`src/clip_pipeline.rs`) are driven from the core loop
+  with work inferred from the document. Each step locks state to compare
+  document metadata and committed work records, copies one work item's inputs
+  (descriptor/shape plus only the immutable chunk handles intersecting the
+  item), unlocks, executes on the GPU, then re-locks to validate document ID,
+  versions, consumed chunk IDs, work record, and processor/history instances
+  before publishing. Invalidated results are discarded and localized derived
+  work is deleted so processing resumes from an earlier valid point. GPU-heavy
+  hot setup is deferred outside the lock: spectrogram pipelines initialize
+  lazily on first execution and processor `start_clip`/reset/drop work is
+  queued and flushed without the lock.
 
 Localized invalidation is synchronous under the state lock: descriptor/content
-edits clear only affected spectrogram views/work and processor work/history for
+edits clear only affected spectrogram metadata/batches/work and processor work/history for
 that clip; processor parameter processing changes replace that processor's
 history and detach its work; deletes remove linked processors and all derived
 state; undo/redo restore metadata IDs/versions and clear incompatible derived
@@ -265,7 +266,7 @@ never stored in `.sdr`.
 `ProcessorHistory` slots live in `CoreState` as `Arc<Mutex<Box<dyn
 ProcessorHistory>>>`; creation is synchronous when a processor is added or its
 processing version changes, and UI snapshots clone handles for drawing.
-`SpecificProcessorParameters::create_processor` runs on the engine thread
+`SpecificProcessorParameters::create_processor` runs on the core thread
 (engine-owned hot processors), while `create_history` runs in state. Processor
 outputs are buffered during a work item and published through
 `ProcessorHistory::apply_output` only after validity checks under the state
@@ -303,19 +304,19 @@ replay the retained span rather than re-running the whole clip.
 source of truth for time/frequency geometry (X = time, Y = negated frequency);
 all canvas, overlay, and tile geometry is in figure-local pixels.
 
-- Spectrogram views (`ClipGraphics` in `src/spectrogram_pipeline.rs`) live in
-  `CoreState::spectrogram_views`; `DocumentGraphics::process` takes the frame
-  snapshot's view map and performs no GPU compute. Spectrogram compute runs on
-  the independent spectrogram engine; pipelines initialize lazily outside the
-  state lock, rebuild across batches, and publish validated views under the
-  lock. Old tiles are released before replacements are allocated so memory
-  accounting sees one tile set.
+- The core and UI have separate WGPU instances and share no GPU buffers.
+  `CoreState::spectrogram_views` holds CPU-only `SpectrogramViewMeta` records;
+  the core spectrogram pipeline computes one ~15 ms batch and reads back
+  averaged power rows plus adaptive levels into `CoreState::spectrogram_batches`
+  over system memory for GUI mode. `DocumentGraphics::process` takes those
+  un-uploaded batches each frame and appends them to UI-owned GPU buffers.
 - Live clip pipeline (`src/spectrogram_pipeline.rs`, driven by
   `SpectrogramEngine` in `src/clip_pipeline.rs`): `Spectrogram` (from `src/stages`) →
-  `SpectrumAverager` → `RowQuantiles` → `SpectrogramLevels`, then
-  averaged rows are copied into per-clip tile segment buffers. Tiles hold 256
-  rows and must fit `max_storage_buffer_binding_size`; a new tile's first row
-  duplicates the previous tile's last row so segments stay continuous.
+  `SpectrumAverager` → `RowQuantiles` → `SpectrogramLevels`, then averaged
+  rows and levels are read back for handoff. The UI `ClipGraphics`
+  (`src/document_graphics.rs`) owns per-clip tile segment buffers (256 rows;
+  a new tile's first row duplicates the previous tile's last row) and the
+  levels buffer used by the waterfall shader.
 - Drawing uses an `egui_wgpu` paint callback into `WaterfallRenderer`
   (`src/waterfall_renderer/`), whose shader converts f32 power to dB with
   per-clip adaptive levels and applies the jet colormap. Per-device pipelines

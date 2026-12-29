@@ -4,12 +4,9 @@
 //! repository, undo/redo snapshots, playback and recording state, derived
 //! spectrogram and processor-work data, processor histories, derived ADS-B
 //! aircraft state, and meter readings. UI threads snapshot what a frame needs
-//! under a short lock; the coordinator and engine threads mutate committed
-//! state through the same lock and do GPU work outside it.
+//! under a short lock; the core runtime mutates committed state through the
+//! same lock and does GPU work outside it.
 //!
-//! [`SharedState`] pairs the mutex with separate condition variables for the
-//! processor engine, spectrogram engine, and UI notification, so a wakeup
-//! always rechecks a predicate under the same mutex that guards it.
 
 use crate::{
     aircraft::AircraftState,
@@ -26,12 +23,12 @@ use crate::{
     processor::{ProcessorEntry, ProcessorHistory, ProcessorParameters},
     receive_meter::MeterReading,
     spectrogram_config::{SpectrogramTargets, resolve_for_device},
-    spectrogram_pipeline::ClipGraphics,
+    spectrogram_pipeline::{SpectrogramBatch, SpectrogramViewMeta},
 };
 use chrono::{DateTime, Utc};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use wgpu::{Device, Queue};
 
@@ -252,7 +249,9 @@ pub struct CoreState {
     pub next_history_instance: usize,
     pub processor_work: HashMap<ClipId, ProcessorClipWork>,
     pub spectrogram_work: HashMap<ClipId, SpectrogramClipWork>,
-    pub spectrogram_views: HashMap<ClipId, Arc<ClipGraphics>>,
+    pub spectrogram_views: HashMap<ClipId, Arc<SpectrogramViewMeta>>,
+    pub spectrogram_batches: VecDeque<SpectrogramBatch>,
+    pub spectrogram_handoff: bool,
     pub meter_readings: BTreeMap<StreamId, MeterReading>,
     pub meter_enabled: bool,
     pub deferred_drops: Vec<Chunk>,
@@ -284,6 +283,8 @@ impl CoreState {
             processor_work: HashMap::new(),
             spectrogram_work: HashMap::new(),
             spectrogram_views: HashMap::new(),
+            spectrogram_batches: VecDeque::new(),
+            spectrogram_handoff: true,
             meter_readings: BTreeMap::new(),
             meter_enabled: false,
             deferred_drops: Vec::new(),
@@ -545,6 +546,7 @@ impl CoreState {
         self.processor_work.clear();
         self.spectrogram_work.clear();
         self.spectrogram_views.clear();
+        self.spectrogram_batches.clear();
         self.meter_readings.clear();
         self.playback = None;
         self.playhead = 0.0;
@@ -721,6 +723,8 @@ impl CoreState {
             if missing || content_changed || spectrogram_changed {
                 self.spectrogram_work.remove(clip_id);
                 self.spectrogram_views.remove(clip_id);
+                self.spectrogram_batches
+                    .retain(|batch| batch.clip_id != *clip_id);
             }
         }
         for clip_id in clear_histories_for {
@@ -738,6 +742,8 @@ impl CoreState {
             .retain(|clip_id, _| self.document.clips.contains_key(clip_id));
         self.spectrogram_views
             .retain(|clip_id, _| self.document.clips.contains_key(clip_id));
+        self.spectrogram_batches
+            .retain(|batch| self.document.clips.contains_key(&batch.clip_id));
     }
 
     /// Apply an authored clip metadata update (name/move); returns whether it
@@ -816,6 +822,8 @@ impl CoreState {
     pub fn invalidate_spectrogram_clip(&mut self, clip_id: ClipId) {
         self.spectrogram_work.remove(&clip_id);
         self.spectrogram_views.remove(&clip_id);
+        self.spectrogram_batches
+            .retain(|batch| batch.clip_id != clip_id);
     }
 
     /// Delete clips, linked processors, and all localized derived state.
@@ -1127,21 +1135,15 @@ impl SaveDocumentSnapshot {
     }
 }
 
-/// Shared mutex state plus independent engine/UI wakeup condition variables.
+/// Shared mutex state.
 pub struct SharedState {
     pub state: Mutex<CoreState>,
-    pub processor_cv: Condvar,
-    pub spectrogram_cv: Condvar,
-    pub ui_cv: Condvar,
 }
 
 impl SharedState {
     pub fn new(max_storage_buffer_binding_size: u64) -> Arc<Self> {
         Arc::new(SharedState {
             state: Mutex::new(CoreState::new(max_storage_buffer_binding_size)),
-            processor_cv: Condvar::new(),
-            spectrogram_cv: Condvar::new(),
-            ui_cv: Condvar::new(),
         })
     }
 
@@ -1149,24 +1151,6 @@ impl SharedState {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub fn notify_processors(&self) {
-        self.processor_cv.notify_all();
-    }
-
-    pub fn notify_spectrogram(&self) {
-        self.spectrogram_cv.notify_all();
-    }
-
-    pub fn notify_ui(&self) {
-        self.ui_cv.notify_all();
-    }
-
-    pub fn notify_all(&self) {
-        self.processor_cv.notify_all();
-        self.spectrogram_cv.notify_all();
-        self.ui_cv.notify_all();
     }
 }
 
@@ -1539,9 +1523,17 @@ mod tests {
         });
         state.spectrogram_views.insert(
             first,
-            Arc::new(crate::spectrogram_pipeline::ClipGraphics::test_stub(
-                descriptor("First"),
-            )),
+            Arc::new(crate::spectrogram_pipeline::SpectrogramViewMeta {
+                descriptor: descriptor("First"),
+                start_index: 0,
+                end_index: 1,
+                fft_size: 4,
+                row_period: 0.1,
+                generation: 1,
+                processor_internal_bytes: 0,
+                rebuild_progress: None,
+                error: None,
+            }),
         );
         let (removed, effects) = state.delete_clips(&[first]);
         assert_eq!(removed, vec![first]);
@@ -1618,9 +1610,17 @@ mod tests {
         );
         state.spectrogram_views.insert(
             clip_id,
-            Arc::new(crate::spectrogram_pipeline::ClipGraphics::test_stub(
-                descriptor("Clip"),
-            )),
+            Arc::new(crate::spectrogram_pipeline::SpectrogramViewMeta {
+                descriptor: descriptor("Clip"),
+                start_index: 0,
+                end_index: 1,
+                fft_size: 4,
+                row_period: 0.1,
+                generation: 1,
+                processor_internal_bytes: 0,
+                rebuild_progress: None,
+                error: None,
+            }),
         );
 
         let mut chunks = ChunkedDeque::new();

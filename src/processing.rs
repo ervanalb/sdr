@@ -371,27 +371,42 @@ struct Coordinator {
 impl Coordinator {
     fn run(mut self, receiver: Receiver<RuntimeCommand>) {
         let mut last_housekeeping = Instant::now();
+        let mut pending_wake = false;
         loop {
             let mut handled_control = false;
+            if pending_wake && self.rx_queue.is_empty() {
+                self.reconcile_control();
+                pending_wake = false;
+                handled_control = true;
+            }
             // Drain control messages and enqueue received chunks. Chunk work is
-            // scheduled by priority below rather than executed inline.
-            loop {
-                match receiver.try_recv() {
-                    Ok(RuntimeCommand::CapturedWork(event)) => {
-                        self.rx_queue.push_back(event);
-                    }
-                    Ok(RuntimeCommand::Wake) => {
-                        self.reconcile_control();
-                        handled_control = true;
-                    }
-                    Ok(RuntimeCommand::Shutdown) => {
-                        self.shutdown_source();
-                        return;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.shutdown_source();
-                        return;
+            // scheduled by priority below rather than executed inline. A Wake
+            // that follows queued chunks stays pending until those chunks are
+            // processed so control changes (recording stop) preserve FIFO order.
+            if !pending_wake {
+                loop {
+                    match receiver.try_recv() {
+                        Ok(RuntimeCommand::CapturedWork(event)) => {
+                            self.rx_queue.push_back(event);
+                        }
+                        Ok(RuntimeCommand::Wake) => {
+                            if self.rx_queue.is_empty() {
+                                self.reconcile_control();
+                                handled_control = true;
+                            } else {
+                                pending_wake = true;
+                                break;
+                            }
+                        }
+                        Ok(RuntimeCommand::Shutdown) => {
+                            self.shutdown_source();
+                            return;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.shutdown_source();
+                            return;
+                        }
                     }
                 }
             }
@@ -431,7 +446,7 @@ impl Coordinator {
             match receiver.recv_timeout(timeout) {
                 Ok(RuntimeCommand::CapturedWork(event)) => self.rx_queue.push_back(event),
                 Ok(RuntimeCommand::Wake) => {
-                    self.reconcile_control();
+                    pending_wake = true;
                 }
                 Ok(RuntimeCommand::Shutdown) => {
                     self.shutdown_source();
@@ -460,7 +475,6 @@ impl Coordinator {
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
-            shared.notify_ui();
             if !committed {
                 log::debug!("processor engine discarded invalidated work");
             }
@@ -488,7 +502,6 @@ impl Coordinator {
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
-            shared.notify_ui();
             if !committed {
                 log::debug!("spectrogram engine discarded invalidated work");
             }
@@ -534,7 +547,6 @@ impl Coordinator {
         }
         if let Some((stop_id, recording_id)) = pending.stop {
             let clip_ids = self.shared.lock().stop_recording(recording_id);
-            self.shared.notify_all();
             self.control.complete_stop(stop_id, clip_ids);
         }
     }
@@ -657,7 +669,6 @@ impl Coordinator {
         *last = now;
 
         let mut drops = Vec::new();
-        let mut trimmed = false;
         {
             let mut state = self.shared.lock();
             advance_playhead(&mut state, dt, !self.active_stream_ids.is_empty());
@@ -698,17 +709,11 @@ impl Coordinator {
                     }
                     state.history.clear();
                     state.cleanup_unreferenced_chunks();
-                    trimmed = true;
                 }
             }
             drops.append(&mut state.take_deferred_drops());
         }
         drop(drops);
-        if trimmed {
-            self.shared.notify_processors();
-            self.shared.notify_spectrogram();
-            self.shared.notify_ui();
-        }
         self.poll_meter();
     }
 
@@ -750,7 +755,6 @@ impl Coordinator {
         if state.meter_readings != readings {
             state.meter_readings = readings;
             drop(state);
-            self.shared.notify_ui();
         }
     }
 
@@ -923,12 +927,10 @@ impl Coordinator {
             })
             .collect();
         let mut drops = Vec::new();
-        let mut changed = false;
         {
             let mut state = self.shared.lock();
             match state.append_recording_chunks(recording_id, &self.active_streams, recorded) {
-                Ok((clips, _effects)) => {
-                    changed |= !clips.is_empty();
+                Ok((_clips, _effects)) => {
                     if let Some(extent) = state.active_clip_extent() {
                         state.playhead = extent;
                     }
@@ -942,11 +944,6 @@ impl Coordinator {
             drops.append(&mut state.take_deferred_drops());
         }
         drop(drops);
-        if changed {
-            self.shared.notify_processors();
-            self.shared.notify_spectrogram();
-            self.shared.notify_ui();
-        }
     }
 }
 
@@ -1229,65 +1226,111 @@ fn sync_tx_stream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct RuntimeInit {
+    pub device: Device,
+    pub queue: Queue,
+    pub shared: Arc<SharedState>,
+}
+
+fn create_core_gpu() -> Result<(Device, Queue), AnalysisError> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .or_else(|_| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    })
+    .map_err(|error| AnalysisError::Unavailable {
+        message: format!("no GPU adapter available for the core runtime: {error}"),
+    })?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("sdr core wgpu device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .map_err(|error| AnalysisError::Unavailable {
+        message: format!("could not create core wgpu device: {error}"),
+    })?;
+    Ok((device, queue))
+}
+
 pub(crate) fn spawn_runtime(
-    device: Device,
-    queue: Queue,
-    shared: Arc<SharedState>,
     control: Arc<CoordinatorControl>,
     error_slot: Arc<Mutex<Option<AnalysisError>>>,
-) -> Result<RuntimeThread, AnalysisError> {
+) -> Result<(RuntimeThread, RuntimeInit), AnalysisError> {
     let (command_sender, command_receiver) = mpsc::channel();
+    let (init_sender, init_receiver) = mpsc::channel::<Result<RuntimeInit, AnalysisError>>();
     let panic_message = Arc::new(Mutex::new(None));
     let panic_slot = Arc::clone(&panic_message);
     let error_slot_thread = Arc::clone(&error_slot);
-    let coordinator_shared = Arc::clone(&shared);
-    let coordinator_device = device.clone();
-    let coordinator_queue = queue.clone();
-    let coordinator_processor_device = device.clone();
-    let coordinator_processor_queue = queue.clone();
-    let coordinator_spectrogram_device = device.clone();
-    let coordinator_spectrogram_queue = queue.clone();
     let coordinator_command_sender = command_sender.clone();
     let coordinator_control = Arc::clone(&control);
     let coordinator_batch_target_ms = control.batch_target_ms();
     let handle = match thread::Builder::new()
         .name("core".to_string())
         .spawn(move || {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                let processor =
-                    ProcessorEngine::new(coordinator_processor_device, coordinator_processor_queue);
-                let spectrogram = SpectrogramEngine::new(
-                    coordinator_spectrogram_device,
-                    coordinator_spectrogram_queue,
-                );
-                let coordinator = Coordinator {
-                    device: coordinator_device,
-                    queue: coordinator_queue,
-                    processor,
-                    spectrogram,
-                    shared: coordinator_shared,
-                    command_sender: coordinator_command_sender,
-                    control: coordinator_control,
-                    source: None,
-                    hardware_params: HardwareParams::default(),
-                    hardware_revision: 0,
-                    hardware_status: None,
-                    batch_target_ms: coordinator_batch_target_ms,
-                    source_poll_interval: IDLE_CAPTURE_POLL,
-                    next_source_poll: Instant::now(),
-                    dc_block: ReceiveDcBlocker::new(),
-                    meter: None,
-                    meter_failed: false,
-                    active_streams: Vec::new(),
-                    active_stream_ids: BTreeSet::new(),
-                    tx_synths: HashMap::new(),
-                    tx_playing: false,
-                    tx_last_playhead: 0.0,
-                    rx_queue: VecDeque::new(),
-                };
-                coordinator.run(command_receiver);
-            })) {
+            let pair = match catch_unwind(AssertUnwindSafe(create_core_gpu)) {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    let _ = init_sender.send(Err(error));
+                    return;
+                }
+                Err(payload) => {
+                    let message = panic_payload_message(payload);
+                    if let Ok(mut slot) = panic_slot.lock() {
+                        *slot = Some(message.clone());
+                    }
+                    let error = AnalysisError::WorkerPanicked { message };
+                    if let Ok(mut slot) = error_slot_thread.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(error.clone());
+                    }
+                    let _ = init_sender.send(Err(error));
+                    return;
+                }
+            };
+            let (device, queue) = pair;
+            let shared = SharedState::new(device.limits().max_storage_buffer_binding_size);
+            let init = RuntimeInit {
+                device: device.clone(),
+                queue: queue.clone(),
+                shared: Arc::clone(&shared),
+            };
+            let processor = ProcessorEngine::new(device.clone(), queue.clone());
+            let spectrogram = SpectrogramEngine::new(device.clone(), queue.clone());
+            let coordinator = Coordinator {
+                device: device.clone(),
+                queue,
+                processor,
+                spectrogram,
+                shared,
+                command_sender: coordinator_command_sender,
+                control: coordinator_control,
+                source: None,
+                hardware_params: HardwareParams::default(),
+                hardware_revision: 0,
+                hardware_status: None,
+                batch_target_ms: coordinator_batch_target_ms,
+                source_poll_interval: IDLE_CAPTURE_POLL,
+                next_source_poll: Instant::now(),
+                dc_block: ReceiveDcBlocker::new(),
+                meter: None,
+                meter_failed: false,
+                active_streams: Vec::new(),
+                active_stream_ids: BTreeSet::new(),
+                tx_synths: HashMap::new(),
+                tx_playing: false,
+                tx_last_playhead: 0.0,
+                rx_queue: VecDeque::new(),
+            };
+            if init_sender.send(Ok(init)).is_err() {
+                return;
+            }
+            if let Err(payload) =
+                catch_unwind(AssertUnwindSafe(|| coordinator.run(command_receiver)))
+            {
                 let message = panic_payload_message(payload);
                 if let Ok(mut slot) = panic_slot.lock() {
                     *slot = Some(message.clone());
@@ -1306,39 +1349,39 @@ pub(crate) fn spawn_runtime(
             });
         }
     };
-    Ok(RuntimeThread {
+    let init = match init_receiver.recv() {
+        Ok(Ok(init)) => init,
+        Ok(Err(error)) => {
+            let _ = handle.join();
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = handle.join();
+            return Err(AnalysisError::Unavailable {
+                message: "core thread stopped during initialization".to_string(),
+            });
+        }
+    };
+    let runtime = RuntimeThread {
         command_sender,
         handle: Some(handle),
-        shared,
         panic_message,
-    })
+    };
+    Ok((runtime, init))
 }
 
 pub(crate) struct RuntimeThread {
     pub command_sender: Sender<RuntimeCommand>,
     handle: Option<JoinHandle<()>>,
-    shared: Arc<SharedState>,
     panic_message: Arc<Mutex<Option<String>>>,
 }
 
 impl RuntimeThread {
-    pub(crate) fn disconnected(shared: Arc<SharedState>) -> RuntimeThread {
-        let (command_sender, command_receiver) = mpsc::channel();
-        drop(command_receiver);
-        RuntimeThread {
-            command_sender,
-            handle: None,
-            shared,
-            panic_message: Arc::new(Mutex::new(None)),
-        }
-    }
-
     pub(crate) fn shutdown(&mut self) {
         let _ = self.command_sender.send(RuntimeCommand::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        self.shared.notify_all();
     }
 
     pub(crate) fn panic_message(&self) -> Option<String> {
@@ -1440,16 +1483,18 @@ mod tests {
         use crate::hardware::StreamDirection;
         use crate::hardware::SyntheticSource;
 
-        let Some((device, queue)) = crate::test_gpu::gpu() else {
+        let Ok(analysis) = Analysis::new() else {
             eprintln!("no GPU adapter, skipping playback transmit test");
             return;
         };
+        let device = analysis.device().clone();
+        let queue = analysis.queue().clone();
         let source = SyntheticSource::new(256);
         let tx_output = source.tx_output_handle();
         let mut core = Core::new(
             AppMode::Headless,
             Some(Box::new(source)),
-            Some(Analysis::new(device.clone(), queue.clone())),
+            Some(analysis),
             None,
             None,
         );
@@ -1663,17 +1708,19 @@ mod tests {
         use crate::core::{AppMode, Core, CoreCommand};
         use crate::hardware::{StreamDirection, SyntheticSink};
 
-        let Some((device, queue)) = crate::test_gpu::gpu() else {
+        let Ok(analysis) = Analysis::new() else {
             eprintln!("no GPU adapter, skipping synthetic sink transmit test");
             return;
         };
+        let device = analysis.device().clone();
+        let queue = analysis.queue().clone();
         let hardware_rate = 100_000.0;
         let sink = SyntheticSink::with_sample_rate(hardware_rate);
         let packets_handle = sink.tx_packets_handle();
         let mut core = Core::new(
             AppMode::Headless,
             Some(Box::new(sink)),
-            Some(Analysis::new(device.clone(), queue.clone())),
+            Some(analysis),
             None,
             None,
         );

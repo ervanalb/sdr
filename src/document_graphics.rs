@@ -1,14 +1,207 @@
 use crate::{
-    document::{ClipDirection, ClipId, Document},
-    spectrogram_config::ClipMemory,
-    spectrogram_pipeline::ClipGraphics,
+    document::{ClipDescriptor, ClipDirection, ClipId, Document},
+    spectrogram_config::{
+        ClipMemory, LEVEL_BUFFER_BYTES, SEGMENT_HEIGHT, TILE_POWER_BYTES, steady_bytes_per_second,
+        tile_bytes,
+    },
+    spectrogram_pipeline::{SpectrogramBatch, SpectrogramViewMeta, initial_row},
+    stages::spectrogram_levels::INITIAL_LEVELS,
     ui::{CLIP_NAME_BAR_HEIGHT, Viewport},
     waterfall_renderer::{WaterfallDrawInfo, WaterfallRenderer},
 };
 use egui::Rect;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use wgpu::{Buffer, BufferUsages, Device, Queue};
+
+/// A UI-owned waterfall tile of averaged powers.
+#[derive(Clone)]
+pub(crate) struct Segment {
+    pub(crate) buffer: Buffer,
+    pub(crate) first_row: u64,
+    pub(crate) valid_rows: u32,
+}
+
+impl Segment {
+    fn new(device: &Device, first_row: u64, fft_size: usize) -> Segment {
+        Segment {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Waterfall Segment Buffer"),
+                size: tile_bytes(fft_size),
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            first_row,
+            valid_rows: 0,
+        }
+    }
+}
+
+/// UI-owned rendering data for one clip's spectrogram.
+pub struct ClipGraphics {
+    pub descriptor: ClipDescriptor,
+    pub start_index: isize,
+    pub end_index: isize,
+    pub(crate) generation: u64,
+    pub(crate) fft_size: usize,
+    pub(crate) row_period: f64,
+    pub(crate) segments: VecDeque<Segment>,
+    pub(crate) levels_buffer: Buffer,
+    pub(crate) processor_internal_bytes: u64,
+    pub(crate) next_row: u64,
+    pub(crate) rebuild_progress: Option<(u64, u64)>,
+    pub(crate) error: Option<String>,
+}
+
+impl ClipGraphics {
+    fn new(device: &Device, queue: &Queue, meta: &SpectrogramViewMeta) -> ClipGraphics {
+        let levels_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Waterfall Levels Buffer"),
+            size: LEVEL_BUFFER_BYTES,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&levels_buffer, 0, bytemuck::cast_slice(&INITIAL_LEVELS));
+        ClipGraphics {
+            descriptor: meta.descriptor.clone(),
+            start_index: meta.start_index,
+            end_index: meta.end_index,
+            generation: meta.generation,
+            fft_size: meta.fft_size,
+            row_period: meta.row_period,
+            segments: VecDeque::new(),
+            levels_buffer,
+            processor_internal_bytes: meta.processor_internal_bytes,
+            next_row: initial_row(&meta.descriptor, meta.start_index),
+            rebuild_progress: meta.rebuild_progress,
+            error: meta.error.clone(),
+        }
+    }
+
+    fn update_meta(&mut self, meta: &SpectrogramViewMeta) {
+        self.descriptor = meta.descriptor.clone();
+        self.row_period = meta.row_period;
+        self.processor_internal_bytes = meta.processor_internal_bytes;
+        self.rebuild_progress = meta.rebuild_progress;
+        self.error = meta.error.clone();
+        if meta.start_index > self.start_index {
+            self.expire_to(meta.start_index);
+        } else {
+            self.start_index = meta.start_index;
+        }
+        self.end_index = meta.end_index.max(self.start_index);
+    }
+
+    fn expire_to(&mut self, new_start_index: isize) {
+        let new_start_time = self.descriptor.time(new_start_index as f64);
+        while let Some(segment) = self.segments.front() {
+            let end_time = self.row_time(segment.first_row + segment.valid_rows as u64);
+            if end_time <= new_start_time {
+                self.segments.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.start_index = new_start_index;
+        self.end_index = self.end_index.max(new_start_index);
+    }
+
+    fn ensure_segment(&mut self, device: &Device, queue: &Queue) {
+        if self.segments.is_empty() {
+            self.segments
+                .push_back(Segment::new(device, self.next_row, self.fft_size));
+            return;
+        }
+        let (prev_first, prev_valid, prev_buffer) = {
+            let last = self.segments.back().unwrap();
+            (last.first_row, last.valid_rows as u64, last.buffer.clone())
+        };
+        if prev_valid < SEGMENT_HEIGHT as u64 {
+            return;
+        }
+        let first_row = prev_first + prev_valid - 1;
+        let mut segment = Segment::new(device, first_row, self.fft_size);
+        let row_bytes = self.fft_size as u64 * TILE_POWER_BYTES;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            &prev_buffer,
+            (prev_valid - 1) * row_bytes,
+            &segment.buffer,
+            0,
+            row_bytes,
+        );
+        queue.submit([encoder.finish()]);
+        segment.valid_rows = 1;
+        self.segments.push_back(segment);
+    }
+
+    fn append_batch(&mut self, device: &Device, queue: &Queue, batch: &SpectrogramBatch) {
+        if batch.generation != self.generation
+            || batch.fft_size as usize != self.fft_size
+            || batch.rows == 0
+        {
+            return;
+        }
+        if self.segments.is_empty() && self.next_row != batch.first_row {
+            self.next_row = batch.first_row;
+        }
+        if batch.first_row != self.next_row {
+            log::warn!(
+                "discarding out-of-order spectrogram batch for clip {}: first row {}, expected {}",
+                batch.clip_id,
+                batch.first_row,
+                self.next_row
+            );
+            return;
+        }
+        queue.write_buffer(&self.levels_buffer, 0, bytemuck::cast_slice(&batch.levels));
+        let width = batch.fft_size as usize;
+        let row_bytes = width as u64 * TILE_POWER_BYTES;
+        for row in 0..batch.rows as usize {
+            self.ensure_segment(device, queue);
+            let segment = self.segments.back_mut().unwrap();
+            let local_row = segment.valid_rows as u64;
+            debug_assert!(local_row < SEGMENT_HEIGHT as u64);
+            let start = row * width;
+            queue.write_buffer(
+                &segment.buffer,
+                local_row * row_bytes,
+                bytemuck::cast_slice(&batch.powers[start..start + width]),
+            );
+            segment.valid_rows += 1;
+            self.next_row += 1;
+        }
+    }
+
+    pub(crate) fn row_time(&self, row: u64) -> f64 {
+        self.descriptor.reference_time + row as f64 * self.row_period
+    }
+
+    /// Number of waterfall tile buffers currently allocated.
+    pub fn allocated_segments(&self) -> u64 {
+        self.segments.len() as u64
+    }
+
+    /// Unique display rows covered by the allocated tile segments.
+    pub fn retained_rows(&self) -> u64 {
+        let (Some(first), Some(last)) = (self.segments.front(), self.segments.back()) else {
+            return 0;
+        };
+        (last.first_row + last.valid_rows as u64).saturating_sub(first.first_row)
+    }
+
+    pub(crate) fn memory_usage(&self) -> ClipMemory {
+        ClipMemory {
+            tile_bytes: self.segments.len() as u64 * tile_bytes(self.fft_size),
+            processor_internal_bytes: self.processor_internal_bytes,
+        }
+    }
+
+    pub(crate) fn steady_bytes_per_second(&self) -> u64 {
+        steady_bytes_per_second(self.descriptor.sample_rate, self.descriptor.averaging_count)
+    }
+}
 
 /// Per-clip rebuild progress (retained source chunks encoded versus total).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +246,7 @@ impl RebuildSummary {
 /// GUI-side view of the worker-published spectrogram tiles and clip
 /// interaction state.
 pub struct DocumentGraphics {
-    pub clips: BTreeMap<ClipId, Arc<ClipGraphics>>,
+    pub clips: BTreeMap<ClipId, ClipGraphics>,
     pub selected: BTreeSet<ClipId>,
     pub hovered: BTreeSet<ClipId>,
     pub draw_order: Vec<ClipId>,
@@ -73,20 +266,45 @@ impl DocumentGraphics {
         }
     }
 
-    /// Sync the render view from the worker's published snapshots.
+    /// Apply core spectrogram metadata and upload any handed-off row batches
+    /// into UI-owned rendering buffers.
     ///
-    /// Spectrogram compute happens on the analysis worker on its own batch
-    /// cadence; this only reads shared views.
+    /// Spectrogram compute happens on the core thread; this only consumes
+    /// system-memory batches and keeps the UI's GPU buffers current.
     pub fn process(
         &mut self,
+        device: &Device,
+        queue: &Queue,
         document: &Document,
-        views: &HashMap<ClipId, std::sync::Arc<ClipGraphics>>,
+        views: &HashMap<ClipId, Arc<SpectrogramViewMeta>>,
+        batches: Vec<SpectrogramBatch>,
     ) {
         crate::SPECTROGRAM_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
-        self.clips = views
-            .iter()
-            .map(|(clip_id, view)| (*clip_id, Arc::clone(view)))
-            .collect();
+        self.clips.retain(|clip_id, _| {
+            document.clips.contains_key(clip_id) && views.contains_key(clip_id)
+        });
+        for (clip_id, meta) in views {
+            if !document.clips.contains_key(clip_id) {
+                continue;
+            }
+            let needs_reset = self.clips.get(clip_id).is_none_or(|clip| {
+                clip.generation != meta.generation
+                    || clip.fft_size != meta.fft_size
+                    || clip.row_period != meta.row_period
+                    || clip.descriptor.reference_time != meta.descriptor.reference_time
+            });
+            if needs_reset {
+                self.clips
+                    .insert(*clip_id, ClipGraphics::new(device, queue, meta));
+            } else if let Some(clip) = self.clips.get_mut(clip_id) {
+                clip.update_meta(meta);
+            }
+        }
+        for batch in batches {
+            if let Some(clip) = self.clips.get_mut(&batch.clip_id) {
+                clip.append_batch(device, queue, &batch);
+            }
+        }
         self.last_error = self
             .clips
             .values()

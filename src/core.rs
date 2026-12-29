@@ -94,8 +94,6 @@ pub struct DocumentView {
     pub document: Document,
     pub active_clips: BTreeSet<ClipId>,
     pub spectrogram_targets: SpectrogramTargets,
-    pub spectrogram_views:
-        std::collections::HashMap<ClipId, Arc<crate::spectrogram_pipeline::ClipGraphics>>,
     pub meter_readings: BTreeMap<StreamId, crate::receive_meter::MeterReading>,
     pub histories: BTreeMap<
         ProcessorId,
@@ -824,6 +822,7 @@ impl Core {
             let mut core_state = shared.lock();
             core_state.spectrogram_targets = preferences.spectrogram_targets();
             core_state.max_storage_buffer_binding_size = max_storage_buffer_binding_size;
+            core_state.spectrogram_handoff = matches!(mode, AppMode::Gui);
             core_state.batch_target_ms = batch_target_ms;
             core_state.processor_target_bin_width_hz =
                 preferences.effective_processor_target_bin_width_hz();
@@ -1036,6 +1035,20 @@ impl Core {
         self.shared.lock().spectrogram_targets
     }
 
+    /// Take UI spectrogram metadata and all un-uploaded system-memory batches.
+    pub fn take_spectrogram_updates(
+        &self,
+    ) -> (
+        std::collections::HashMap<ClipId, Arc<crate::spectrogram_pipeline::SpectrogramViewMeta>>,
+        Vec<crate::spectrogram_pipeline::SpectrogramBatch>,
+    ) {
+        let mut state = self.shared.lock();
+        (
+            state.spectrogram_views.clone(),
+            state.spectrogram_batches.drain(..).collect(),
+        )
+    }
+
     /// Replace the playback state and wake the coordinator.
     pub fn set_playback_state(&mut self, playback: Option<PlaybackState>) {
         {
@@ -1103,7 +1116,6 @@ impl Core {
                     document: state.document.clone(),
                     active_clips,
                     spectrogram_targets: state.spectrogram_targets,
-                    spectrogram_views: state.spectrogram_views.clone(),
                     meter_readings: state.meter_readings.clone(),
                     histories,
                     aircraft: Arc::clone(&state.aircraft),
@@ -1140,7 +1152,6 @@ impl Core {
             analysis.notify_document_changed();
             analysis.wake_coordinator();
         } else {
-            self.shared.notify_all();
         }
         self.refresh_view();
     }
@@ -1158,7 +1169,6 @@ impl Core {
             if let Some(analysis) = &self.analysis {
                 analysis.notify_document_changed();
             } else {
-                self.shared.notify_all();
             }
         }
         self.refresh_view();
@@ -1926,7 +1936,6 @@ impl Core {
         if let Some(analysis) = &self.analysis {
             analysis.notify_document_changed();
         } else {
-            self.shared.notify_all();
         }
         Ok(())
     }
@@ -1966,7 +1975,6 @@ impl Core {
         if let Some(analysis) = &self.analysis {
             analysis.notify_document_changed();
         } else {
-            self.shared.notify_all();
         }
     }
 
@@ -2014,7 +2022,6 @@ impl Core {
         if let Some(analysis) = &self.analysis {
             analysis.notify_document_changed();
         } else {
-            self.shared.notify_all();
         }
         Ok(())
     }
@@ -4673,11 +4680,11 @@ mod tests {
     }
 
     fn gpu_core(source: Option<Box<dyn SignalSource>>) -> Option<Core> {
-        let (device, queue) = crate::test_gpu::gpu()?;
+        let analysis = Analysis::new().ok()?;
         Some(Core::new(
             AppMode::Headless,
             source,
-            Some(Analysis::new(device, queue)),
+            Some(analysis),
             None,
             None,
         ))
@@ -6259,20 +6266,6 @@ mod tests {
         assert!(core.clip_regions.is_empty());
     }
 
-    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("sdr core analysis wait test"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .ok()?;
-        Some((device, queue))
-    }
-
     #[test]
     fn analysis_wait_ignores_a_clip_deleted_after_begin() {
         use crate::chunked_deque::ChunkedDeque;
@@ -6280,18 +6273,14 @@ mod tests {
         use crate::hardware::RawIqSamples;
         use num_complex::Complex;
 
-        let Some((device, queue)) = gpu() else {
+        let Ok(analysis) = Analysis::new() else {
             eprintln!("no GPU adapter, skipping analysis wait deletion test");
             return;
         };
+        let device = analysis.device().clone();
+        let queue = analysis.queue().clone();
 
-        let mut core = Core::new(
-            AppMode::Headless,
-            None,
-            Some(Analysis::new(device.clone(), queue.clone())),
-            None,
-            None,
-        );
+        let mut core = Core::new(AppMode::Headless, None, Some(analysis), None, None);
         let mut clip_ids = Vec::new();
         for reference_time in [0.0, 10.0] {
             let descriptor = ClipDescriptor {

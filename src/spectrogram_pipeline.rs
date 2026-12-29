@@ -24,18 +24,17 @@ use crate::{
 };
 use crate::{
     batch::IqFormat,
-    document::ClipDescriptor,
+    document::{ClipDescriptor, ClipId},
     spectrogram_config::{
         ADAPTIVE_DB_CEILING, ADAPTIVE_DB_FLOOR, ADAPTIVE_HIGH_QUANTILE,
-        ADAPTIVE_LEVEL_SMOOTHING_TIME_CONSTANT_SECONDS, ADAPTIVE_LOW_QUANTILE, ClipMemory,
-        F32_BYTES, QUANTILE_VALUES_PER_GROUP, SEGMENT_HEIGHT, TILE_POWER_BYTES,
-        steady_bytes_per_second, tile_bytes,
+        ADAPTIVE_LEVEL_SMOOTHING_TIME_CONSTANT_SECONDS, ADAPTIVE_LOW_QUANTILE, F32_BYTES,
+        QUANTILE_VALUES_PER_GROUP, TILE_POWER_BYTES, tile_bytes,
     },
 };
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::{Buffer, BufferUsages, Device, Queue};
 
@@ -54,95 +53,45 @@ pub(crate) fn initial_row(descriptor: &ClipDescriptor, start_index: isize) -> u6
     (elapsed / row_period).floor().max(0.0) as u64
 }
 
-/// A tile segment shared with the GUI renderer.
-#[derive(Clone)]
-pub(crate) struct Segment {
-    pub(crate) buffer: Buffer,
-    pub(crate) first_row: u64,
-    pub(crate) valid_rows: u32,
-}
-
-impl Segment {
-    fn new(device: &Device, first_row: u64, fft_size: usize) -> Segment {
-        Segment {
-            buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Waterfall Segment Buffer"),
-                size: tile_bytes(fft_size),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            first_row,
-            valid_rows: 0,
-        }
-    }
-}
-
-/// GUI-side read-only view of one clip's spectrogram.
-#[derive(Clone)]
-pub struct ClipGraphics {
+/// CPU-side view metadata published by the core spectrogram engine.
+///
+/// GPU spectrogram rows are delivered separately as [`SpectrogramBatch`]
+/// values over system memory; the UI owns its own rendering buffers.
+#[derive(Clone, Debug)]
+pub struct SpectrogramViewMeta {
     pub descriptor: ClipDescriptor,
     pub start_index: isize,
     pub end_index: isize,
-    pub(crate) fft_size: usize,
-    pub(crate) row_period: f64,
-    pub(crate) segments: VecDeque<Segment>,
-    pub(crate) levels_buffer: Buffer,
-    pub(crate) memory: ClipMemory,
+    pub fft_size: usize,
+    pub row_period: f64,
+    pub generation: u64,
+    pub processor_internal_bytes: u64,
     /// `(processed, total)` source chunks while a settings rebuild is active.
-    pub(crate) rebuild_progress: Option<(u64, u64)>,
-    pub(crate) error: Option<String>,
+    pub rebuild_progress: Option<(u64, u64)>,
+    pub error: Option<String>,
 }
 
-#[cfg(test)]
-impl ClipGraphics {
-    pub(crate) fn test_stub(descriptor: ClipDescriptor) -> Self {
-        let (device, _queue) = crate::test_gpu::gpu().expect("GPU required for test stub");
-        ClipGraphics {
-            descriptor,
-            start_index: 0,
-            end_index: 1,
-            fft_size: 4,
-            row_period: 0.1,
-            segments: VecDeque::new(),
-            levels_buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Test clip levels"),
-                size: 16,
-                usage: BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
-            memory: ClipMemory::default(),
-            rebuild_progress: None,
-            error: None,
-        }
-    }
+/// One core-produced spectrogram batch handed to the UI over system memory.
+#[derive(Clone, Debug)]
+pub struct SpectrogramBatch {
+    pub clip_id: ClipId,
+    pub generation: u64,
+    pub first_row: u64,
+    pub fft_size: u32,
+    pub rows: u32,
+    /// Row-major `f32` power values, `rows * fft_size` entries.
+    pub powers: Vec<f32>,
+    /// Adaptive display levels: `[state_min, state_max, min_db, max_db]`.
+    pub levels: [f32; 4],
 }
 
-impl ClipGraphics {
-    pub(crate) fn row_time(&self, row: u64) -> f64 {
-        self.descriptor.reference_time + row as f64 * self.row_period
-    }
-
-    /// Number of waterfall tile buffers currently allocated.
-    pub fn allocated_segments(&self) -> u64 {
-        self.segments.len() as u64
-    }
-
-    /// Unique display rows covered by the allocated tile segments.
-    pub fn retained_rows(&self) -> u64 {
-        let (Some(first), Some(last)) = (self.segments.front(), self.segments.back()) else {
-            return 0;
-        };
-        (last.first_row + last.valid_rows as u64).saturating_sub(first.first_row)
-    }
-
-    /// Counted GPU memory for this clip.
-    pub(crate) fn memory_usage(&self) -> ClipMemory {
-        self.memory
-    }
-
-    pub(crate) fn steady_bytes_per_second(&self) -> u64 {
-        steady_bytes_per_second(self.descriptor.sample_rate, self.descriptor.averaging_count)
-    }
+/// Core pipeline output before it is tagged with a clip ID and generation.
+pub(crate) struct SpectrogramBatchData {
+    pub first_row: u64,
+    pub fft_size: u32,
+    pub rows: u32,
+    pub powers: Vec<f32>,
+    pub levels: [f32; 4],
 }
 
 /// Device pipelines shared by every clip rendered with the same parameters.
@@ -408,7 +357,6 @@ pub(crate) struct SpectrogramPipeline {
     levels: SpectrogramLevels,
     levels_buffer: Buffer,
     carry_rows: u32,
-    segments: VecDeque<Segment>,
     next_row: u64,
     start_index: isize,
     end_index: isize,
@@ -522,7 +470,6 @@ impl SpectrogramPipeline {
             levels,
             levels_buffer,
             carry_rows: 0,
-            segments: VecDeque::new(),
             next_row,
             start_index,
             end_index: start_index,
@@ -684,28 +631,9 @@ impl SpectrogramPipeline {
         &mut self.descriptor
     }
 
-    pub(crate) fn expire_to(&mut self, new_start_index: isize) -> Vec<Segment> {
-        let new_start_time = self.descriptor.time(new_start_index as f64);
-        let mut retired = Vec::new();
-        while let Some(segment) = self.segments.front() {
-            let end_time = self.row_time(segment.first_row + segment.valid_rows as u64);
-            if end_time <= new_start_time {
-                let removed = self.segments.pop_front().unwrap();
-                self.next_row = self
-                    .next_row
-                    .max(removed.first_row + removed.valid_rows as u64);
-                retired.push(removed);
-            } else {
-                break;
-            }
-        }
+    pub(crate) fn expire_to(&mut self, new_start_index: isize) {
         self.start_index = new_start_index;
         self.end_index = self.end_index.max(new_start_index);
-        retired
-    }
-
-    fn row_time(&self, row: u64) -> f64 {
-        self.descriptor.reference_time + row as f64 * self.row_period
     }
 
     fn internal_processor_bytes(&self) -> u64 {
@@ -714,34 +642,28 @@ impl SpectrogramPipeline {
             .map_or(0, SpectrogramKind::internal_buffer_bytes)
     }
 
-    pub(crate) fn view(&self) -> ClipGraphics {
-        let tile = tile_bytes(self.fft_size);
-        let tile_bytes_total = self.segments.len() as u64 * tile;
-        ClipGraphics {
+    pub(crate) fn view_meta(&self, generation: u64) -> SpectrogramViewMeta {
+        SpectrogramViewMeta {
             descriptor: self.descriptor.clone(),
             start_index: self.start_index,
             end_index: self.end_index,
             fft_size: self.fft_size,
             row_period: self.row_period,
-            segments: self.segments.clone(),
-            levels_buffer: self.levels_buffer.clone(),
-            memory: ClipMemory {
-                tile_bytes: tile_bytes_total,
-                processor_internal_bytes: self.internal_processor_bytes(),
-            },
+            generation,
+            processor_internal_bytes: self.internal_processor_bytes(),
             rebuild_progress: self.rebuild_progress,
             error: self.error.clone(),
         }
     }
 
     /// Process `chunks` whole spectrogram FFT chunks from the shared uploaded
-    /// input buffer. Returns the submission index when GPU work was queued.
+    /// input buffer and return the completed display rows over system memory.
     pub(crate) fn process_batch(
         &mut self,
         input: &Buffer,
         format: IqFormat,
         chunks: usize,
-    ) -> Option<wgpu::SubmissionIndex> {
+    ) -> Option<SpectrogramBatchData> {
         if chunks == 0 {
             return None;
         }
@@ -855,6 +777,8 @@ impl SpectrogramPipeline {
             carry_from_combined = true;
         }
 
+        let first_row = self.next_row;
+        let mut staging = None;
         if groups > 0 {
             let averaged_bytes = groups as u64 * row_bytes;
             if let Err(error) = self.averager.encode(
@@ -899,26 +823,6 @@ impl SpectrogramPipeline {
                 self.error.get_or_insert(message);
                 return None;
             }
-
-            let averaged = self.averaged.clone();
-            for group in 0..groups {
-                self.ensure_segment(&mut encoder);
-                let (first_row, local_row) = {
-                    let segment = self.segments.back_mut().unwrap();
-                    let local_row = segment.valid_rows;
-                    debug_assert!(local_row < SEGMENT_HEIGHT);
-                    encoder.copy_buffer_to_buffer(
-                        &averaged,
-                        group as u64 * row_bytes,
-                        &segment.buffer,
-                        local_row as u64 * row_bytes,
-                        row_bytes,
-                    );
-                    segment.valid_rows += 1;
-                    (segment.first_row, local_row)
-                };
-                self.next_row = first_row + local_row as u64 + 1;
-            }
             if let Err(error) = self.levels.encode(
                 &self.device,
                 TypedBufferSlice::new(
@@ -935,6 +839,23 @@ impl SpectrogramPipeline {
                 self.error.get_or_insert(message);
                 return None;
             }
+            let levels_bytes = crate::spectrogram_config::LEVEL_BUFFER_BYTES;
+            let staging_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Waterfall Handoff Staging Buffer"),
+                size: averaged_bytes + levels_bytes,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(&self.averaged, 0, &staging_buffer, 0, averaged_bytes);
+            encoder.copy_buffer_to_buffer(
+                &self.levels_buffer,
+                0,
+                &staging_buffer,
+                averaged_bytes,
+                levels_bytes,
+            );
+            staging = Some((staging_buffer, averaged_bytes, levels_bytes));
+            self.next_row += groups as u64;
         }
 
         if new_carry_rows > 0 {
@@ -954,33 +875,60 @@ impl SpectrogramPipeline {
         }
 
         self.carry_rows = new_carry_rows;
-        Some(self.queue.submit([encoder.finish()]))
-    }
-
-    fn ensure_segment(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if self.segments.is_empty() {
-            self.segments
-                .push_back(Segment::new(&self.device, self.next_row, self.fft_size));
-            return;
-        }
-        let (prev_first, prev_valid, prev_buffer) = {
-            let last = self.segments.back().unwrap();
-            (last.first_row, last.valid_rows as u64, last.buffer.clone())
+        let submission = self.queue.submit([encoder.finish()]);
+        let Some((staging_buffer, averaged_bytes, levels_bytes)) = staging else {
+            if let Err(error) = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            }) {
+                log::debug!("spectrogram batch wait ended early: {error}");
+            }
+            return None;
         };
-        if prev_valid < SEGMENT_HEIGHT as u64 {
-            return;
+        let total_bytes = averaged_bytes + levels_bytes;
+        let slice = staging_buffer.slice(0..total_bytes);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            log::error!("waterfall handoff readback poll failed: {error}");
+            return None;
         }
-        let first_row = prev_first + prev_valid - 1;
-        let mut segment = Segment::new(&self.device, first_row, self.fft_size);
-        segment.valid_rows = 1;
-        encoder.copy_buffer_to_buffer(
-            &prev_buffer,
-            (prev_valid - 1) * self.fft_size as u64 * TILE_POWER_BYTES,
-            &segment.buffer,
-            0,
-            self.fft_size as u64 * TILE_POWER_BYTES,
-        );
-        self.segments.push_back(segment);
+        match receiver.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                log::error!("waterfall handoff map failed: {error}");
+                return None;
+            }
+            Err(error) => {
+                log::error!("waterfall handoff callback dropped: {error}");
+                return None;
+            }
+        }
+        let data = match slice.get_mapped_range() {
+            Ok(data) => data,
+            Err(error) => {
+                log::error!("waterfall handoff mapped range unavailable: {error}");
+                return None;
+            }
+        };
+        let powers = bytemuck::cast_slice::<u8, f32>(&data[..averaged_bytes as usize]).to_vec();
+        let levels_data = &data[averaged_bytes as usize..total_bytes as usize];
+        let levels_slice = bytemuck::cast_slice::<u8, f32>(levels_data);
+        let mut levels = [0.0f32; 4];
+        if levels_slice.len() >= 4 {
+            levels.copy_from_slice(&levels_slice[..4]);
+        }
+        drop(data);
+        staging_buffer.unmap();
+        Some(SpectrogramBatchData {
+            first_row,
+            fft_size: width as u32,
+            rows: groups as u32,
+            powers,
+            levels,
+        })
     }
 }
 
@@ -1021,9 +969,9 @@ mod tests {
             5 * 65_536,
         );
         assert_eq!(pipeline.max_spec_chunks, 40);
-        let view = pipeline.view();
-        assert_eq!(view.fft_size, 8192);
-        assert_eq!(view.allocated_segments(), 0);
+        let meta = pipeline.view_meta(7);
+        assert_eq!(meta.fft_size, 8192);
+        assert_eq!(meta.generation, 7);
         assert!(pipeline.buffers_allocated);
         let mut pipeline = pipeline;
         pipeline.release_working_buffers();
@@ -1051,25 +999,13 @@ mod tests {
         });
         // One FFT chunk produces two spectra; averaging count 3 carries two
         // spectra into the next batch, where one more completes a row.
-        let first = pipeline.process_batch(&input, IqFormat::F32, 1).unwrap();
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(first),
-                timeout: None,
-            })
-            .unwrap();
+        assert!(pipeline.process_batch(&input, IqFormat::F32, 1).is_none());
         assert_eq!(pipeline.carry_rows, 2);
-        assert_eq!(pipeline.segments.len(), 0);
         let second = pipeline.process_batch(&input, IqFormat::F32, 1).unwrap();
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(second),
-                timeout: None,
-            })
-            .unwrap();
         assert_eq!(pipeline.carry_rows, 1);
-        assert_eq!(pipeline.segments.len(), 1);
-        assert_eq!(pipeline.segments[0].valid_rows, 1);
+        assert_eq!(second.rows, 1);
+        assert_eq!(second.first_row, 0);
+        assert_eq!(second.powers.len(), 128);
     }
 
     fn gpu() -> Option<(Device, Queue)> {
