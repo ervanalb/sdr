@@ -110,6 +110,8 @@ pub struct DocumentView {
     pub processing_busy: bool,
     /// Enabled processors with pending results or an unfinished input clip.
     pub busy_processors: BTreeSet<ProcessorId>,
+    /// Smoothed core-thread utilization in `0.0..=1.0`.
+    pub core_utilization: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1127,6 +1129,7 @@ impl Core {
                     document_id: state.document_id,
                     processing_busy: state.processing_busy,
                     busy_processors: state.busy_processors.clone(),
+                    core_utilization: state.core_utilization,
                 },
                 state.document_id,
                 state.playhead,

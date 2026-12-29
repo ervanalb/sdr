@@ -59,6 +59,10 @@ const ACTIVE_CAPTURE_POLL: Duration = Duration::from_millis(5);
 const IDLE_CAPTURE_POLL: Duration = Duration::from_millis(20);
 /// Housekeeping wake-up for playhead advancement, expiry, and meter polling.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(10);
+/// Time constant of the exponential smoothing applied to core utilization.
+const CORE_UTILIZATION_TIME_CONSTANT: f64 = 0.25;
+/// How often the smoothed core utilization is published to shared state.
+const CORE_UTILIZATION_PUBLISH_INTERVAL: Duration = Duration::from_millis(20);
 
 fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
@@ -366,6 +370,8 @@ struct Coordinator {
     tx_playing: bool,
     tx_last_playhead: f64,
     rx_queue: VecDeque<StreamChunkEvent>,
+    core_utilization: f64,
+    last_utilization_publish: Instant,
 }
 
 impl Coordinator {
@@ -373,6 +379,7 @@ impl Coordinator {
         let mut last_housekeeping = Instant::now();
         let mut pending_wake = false;
         loop {
+            let compute_start = Instant::now();
             let mut handled_control = false;
             if pending_wake && self.rx_queue.is_empty() {
                 self.reconcile_control();
@@ -421,10 +428,8 @@ impl Coordinator {
 
             // Strict priority: one work item from the first non-empty source.
             let did_work = if self.service_tx_work() {
-                self.shared.lock().processing_busy = true;
                 true
             } else if let Some(event) = self.rx_queue.pop_front() {
-                self.shared.lock().processing_busy = true;
                 self.handle_chunk(event);
                 true
             } else if self.run_spectrogram_work() {
@@ -435,6 +440,7 @@ impl Coordinator {
                 false
             };
             if did_work || handled_control {
+                self.record_core_timing(compute_start.elapsed(), Duration::ZERO);
                 continue;
             }
             let now = Instant::now();
@@ -445,7 +451,12 @@ impl Coordinator {
                 next_housekeeping
             };
             let timeout = deadline.saturating_duration_since(now);
-            match receiver.recv_timeout(timeout) {
+            let wait_start = Instant::now();
+            let compute = wait_start.saturating_duration_since(compute_start);
+            let received = receiver.recv_timeout(timeout);
+            let waiting = wait_start.elapsed();
+            self.record_core_timing(compute, waiting);
+            match received {
                 Ok(RuntimeCommand::CapturedWork(event)) => self.rx_queue.push_back(event),
                 Ok(RuntimeCommand::Wake) => {
                     pending_wake = true;
@@ -460,6 +471,22 @@ impl Coordinator {
                     return;
                 }
             }
+        }
+    }
+
+    /// Update the smoothed core-thread utilization from one compute/wait
+    /// interval and publish it to shared state periodically.
+    fn record_core_timing(&mut self, compute: Duration, waiting: Duration) {
+        for (duration, target) in [(compute, 1.0), (waiting, 0.0)] {
+            let seconds = duration.as_secs_f64();
+            if seconds > 0.0 {
+                let alpha = 1.0 - (-seconds / CORE_UTILIZATION_TIME_CONSTANT).exp();
+                self.core_utilization += alpha * (target - self.core_utilization);
+            }
+        }
+        if self.last_utilization_publish.elapsed() >= CORE_UTILIZATION_PUBLISH_INTERVAL {
+            self.shared.lock().core_utilization = self.core_utilization.clamp(0.0, 1.0);
+            self.last_utilization_publish = Instant::now();
         }
     }
 
@@ -478,6 +505,8 @@ impl Coordinator {
             state = shared.lock();
             let committed = self.processor.commit(&mut state, item, execution);
             state.busy_processors = self.processor.busy_processors();
+            state.processing_busy =
+                !state.busy_processors.is_empty() || self.spectrogram.has_pending_work();
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
@@ -508,6 +537,9 @@ impl Coordinator {
             let execution = self.spectrogram.execute(&item);
             state = shared.lock();
             let committed = self.spectrogram.commit(&mut state, item, execution);
+            state.busy_processors = self.processor.busy_processors();
+            state.processing_busy =
+                !state.busy_processors.is_empty() || self.spectrogram.has_pending_work();
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
@@ -1333,6 +1365,8 @@ pub(crate) fn spawn_runtime(
                 tx_playing: false,
                 tx_last_playhead: 0.0,
                 rx_queue: VecDeque::new(),
+                core_utilization: 0.0,
+                last_utilization_publish: Instant::now(),
             };
             if init_sender.send(Ok(init)).is_err() {
                 return;

@@ -261,6 +261,9 @@ pub struct CoreState {
     pub processing_busy: bool,
     /// Enabled processors with pending results or an unfinished input clip.
     pub busy_processors: BTreeSet<ProcessorId>,
+    /// Smoothed fraction of recent core-thread time spent computing rather
+    /// than waiting for the incoming command queue.
+    pub core_utilization: f64,
 }
 
 impl CoreState {
@@ -296,6 +299,7 @@ impl CoreState {
             deferred_drops: Vec::new(),
             processing_busy: false,
             busy_processors: BTreeSet::new(),
+            core_utilization: 0.0,
         }
     }
 

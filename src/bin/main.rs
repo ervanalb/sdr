@@ -1072,6 +1072,11 @@ impl SdrApp {
             ));
             ui.separator();
             ui.label(format!(
+                "Core utilization: {:.0}%",
+                self.core.document.core_utilization.clamp(0.0, 1.0) * 100.0
+            ));
+            ui.separator();
+            ui.label(format!(
                 "Clips: {clip_count} ({})",
                 format_megabytes(clip_bytes),
             ));
