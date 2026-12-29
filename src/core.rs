@@ -392,6 +392,7 @@ pub enum CoreCommand {
         processor_target_bin_width_hz: Option<f64>,
         processing_batch_target_ms: Option<f64>,
         continuous_recording_duration_seconds: Option<f64>,
+        transmit_buffer_size_ms: Option<f64>,
     },
     /// Render a clip's classic spectrogram to a PNG on the headless GPU.
     SpectrogramRenderPng {
@@ -826,6 +827,7 @@ impl Core {
             core_state.batch_target_ms = batch_target_ms;
             core_state.processor_target_bin_width_hz =
                 preferences.effective_processor_target_bin_width_hz();
+            core_state.transmit_buffer_size_ms = preferences.effective_transmit_buffer_size_ms();
             core_state.transport.retain_seconds =
                 preferences.effective_continuous_recording_duration_seconds();
         }
@@ -1658,12 +1660,14 @@ impl Core {
         let target_ms = self.preferences.effective_processing_batch_target_ms();
         let processor_target_bin_width_hz =
             self.preferences.effective_processor_target_bin_width_hz();
+        let transmit_buffer_size_ms = self.preferences.effective_transmit_buffer_size_ms();
         crate::batch::set_processing_batch_target_ms(target_ms);
         {
             let mut state = self.shared.lock();
             state.spectrogram_targets = self.preferences.spectrogram_targets();
             state.batch_target_ms = target_ms;
             state.processor_target_bin_width_hz = processor_target_bin_width_hz;
+            state.transmit_buffer_size_ms = transmit_buffer_size_ms;
             if processor_stft_changed {
                 state.invalidate_processor_processing();
             }
@@ -1840,6 +1844,16 @@ impl Core {
             crate::preferences::normalize_processing_batch_target_ms(
                 preferences.processing_batch_target_ms,
             );
+        if !preferences.transmit_buffer_size_ms.is_finite()
+            || preferences.transmit_buffer_size_ms <= 0.0
+        {
+            return Err(CoreError::invalid(
+                "transmit_buffer_size_ms must be a finite positive number",
+            ));
+        }
+        preferences.transmit_buffer_size_ms = crate::preferences::normalize_transmit_buffer_size_ms(
+            preferences.transmit_buffer_size_ms,
+        );
         preferences
             .validate()
             .map_err(|error| CoreError::invalid(format!("invalid preference: {error}")))?;
@@ -2658,6 +2672,7 @@ impl Core {
                 processor_target_bin_width_hz,
                 processing_batch_target_ms,
                 continuous_recording_duration_seconds,
+                transmit_buffer_size_ms,
             } => {
                 let mut preferences = self.preferences.clone();
                 if let Some(value) = target_bin_width_hz {
@@ -2674,6 +2689,9 @@ impl Core {
                 }
                 if let Some(value) = continuous_recording_duration_seconds {
                     preferences.continuous_recording_duration_seconds = value;
+                }
+                if let Some(value) = transmit_buffer_size_ms {
+                    preferences.transmit_buffer_size_ms = value;
                 }
                 self.set_preferences(preferences)
             }
@@ -4600,6 +4618,11 @@ pub fn preferences_json(preferences: &Preferences) -> Value {
             "min": crate::preferences::MIN_PROCESSING_BATCH_TARGET_MS,
             "max": crate::preferences::MAX_PROCESSING_BATCH_TARGET_MS,
         },
+        "transmit_buffer_size_ms": preferences.effective_transmit_buffer_size_ms(),
+        "transmit_buffer_size_bounds_ms": {
+            "min": crate::preferences::MIN_TRANSMIT_BUFFER_SIZE_MS,
+            "max": crate::preferences::MAX_TRANSMIT_BUFFER_SIZE_MS,
+        },
     })
 }
 
@@ -5444,6 +5467,7 @@ mod tests {
             processor_target_bin_width_hz: Some(1250.0),
             processing_batch_target_ms: Some(30.0),
             continuous_recording_duration_seconds: None,
+            transmit_buffer_size_ms: None,
         })
         .unwrap();
 
@@ -5602,12 +5626,15 @@ mod tests {
             processor_target_bin_width_hz: Some(1250.0),
             processing_batch_target_ms: Some(30.0),
             continuous_recording_duration_seconds: None,
+            transmit_buffer_size_ms: Some(120.0),
         });
         assert!(reply.is_ok());
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
         assert_eq!(core.document.spectrogram_targets.averaging_count, 4);
         assert_eq!(core.preferences.processor_target_bin_width_hz, 1250.0);
         assert_eq!(core.preferences.processing_batch_target_ms, 30.0);
+        assert_eq!(core.preferences.transmit_buffer_size_ms, 120.0);
+        assert_eq!(core.shared.lock().transmit_buffer_size_ms, 120.0);
 
         // The batch target is not document state: changing it adds no undo
         // entry.
@@ -5619,6 +5646,7 @@ mod tests {
                 processor_target_bin_width_hz: None,
                 processing_batch_target_ms: Some(5.0),
                 continuous_recording_duration_seconds: None,
+                transmit_buffer_size_ms: None,
             })
             .is_ok()
         );
@@ -5631,6 +5659,7 @@ mod tests {
             processor_target_bin_width_hz: None,
             processing_batch_target_ms: None,
             continuous_recording_duration_seconds: None,
+            transmit_buffer_size_ms: None,
         });
         assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
@@ -5641,6 +5670,7 @@ mod tests {
             processor_target_bin_width_hz: Some(0.0),
             processing_batch_target_ms: None,
             continuous_recording_duration_seconds: None,
+            transmit_buffer_size_ms: None,
         });
         assert!(matches!(bad_bin, Err(CoreError::InvalidArgument { .. })));
         assert_eq!(core.preferences.processor_target_bin_width_hz, 1250.0);
@@ -6184,6 +6214,7 @@ mod tests {
                 processor_target_bin_width_hz: None,
                 processing_batch_target_ms: None,
                 continuous_recording_duration_seconds: None,
+                transmit_buffer_size_ms: None,
             })
             .is_ok()
         );

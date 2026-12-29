@@ -17,7 +17,7 @@ use crate::spectrogram_config::{
 };
 
 /// Version of the on-disk preferences schema written by this build.
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 /// Directory under the user config directory.
 pub const CONFIG_DIR_NAME: &str = "sdr";
 /// Preferences file name, shared by all preference-owning tickets.
@@ -35,6 +35,22 @@ pub const MAX_CONTINUOUS_RECORDING_DURATION_SECONDS: f64 = 1_000_000_000.0;
 /// Each clip's processor STFT FFT size is the smallest power of two at or
 /// above `sample_rate / processor_target_bin_width_hz`, with a minimum of 4.
 pub const DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ: f64 = 2_500.0;
+
+/// Default lookahead size of the transmit sample buffer, in milliseconds.
+pub const DEFAULT_TRANSMIT_BUFFER_SIZE_MS: f64 = 100.0;
+/// Lower bound for the transmit buffer size preference.
+pub const MIN_TRANSMIT_BUFFER_SIZE_MS: f64 = 1.0;
+/// Upper bound for the transmit buffer size preference.
+pub const MAX_TRANSMIT_BUFFER_SIZE_MS: f64 = 10_000.0;
+
+fn default_transmit_buffer_size_ms() -> f64 {
+    DEFAULT_TRANSMIT_BUFFER_SIZE_MS
+}
+
+/// Clamp a transmit buffer size into the supported range.
+pub fn normalize_transmit_buffer_size_ms(value: f64) -> f64 {
+    value.clamp(MIN_TRANSMIT_BUFFER_SIZE_MS, MAX_TRANSMIT_BUFFER_SIZE_MS)
+}
 
 /// Default maximum span of IQ grouped into one GPU submission.
 ///
@@ -203,6 +219,8 @@ pub enum PreferenceValidationError {
     ProcessingBatchTargetNotPositive,
     ProcessorTargetBinWidthNotFinite,
     ProcessorTargetBinWidthNotPositive,
+    TransmitBufferSizeNotFinite,
+    TransmitBufferSizeNotPositive,
     ContinuousRecordingDurationNotFinite,
     ContinuousRecordingDurationNotPositive,
 }
@@ -230,6 +248,12 @@ impl fmt::Display for PreferenceValidationError {
             }
             PreferenceValidationError::ProcessorTargetBinWidthNotPositive => {
                 write!(f, "processor target bin width must be greater than zero")
+            }
+            PreferenceValidationError::TransmitBufferSizeNotFinite => {
+                write!(f, "transmit buffer size must be a finite number")
+            }
+            PreferenceValidationError::TransmitBufferSizeNotPositive => {
+                write!(f, "transmit buffer size must be greater than zero")
             }
             PreferenceValidationError::ContinuousRecordingDurationNotFinite => {
                 write!(f, "continuous recording duration must be a finite number")
@@ -267,6 +291,8 @@ pub struct Preferences {
     pub processing_batch_target_ms: f64,
     /// Retained time window for continuous mode, in seconds.
     pub continuous_recording_duration_seconds: f64,
+    /// Lookahead size of the transmit sample buffer, in milliseconds.
+    pub transmit_buffer_size_ms: f64,
 }
 
 impl Default for Preferences {
@@ -277,6 +303,7 @@ impl Default for Preferences {
             processor_target_bin_width_hz: default_processor_target_bin_width_hz(),
             processing_batch_target_ms: default_processing_batch_target_ms(),
             continuous_recording_duration_seconds: default_continuous_recording_duration_seconds(),
+            transmit_buffer_size_ms: default_transmit_buffer_size_ms(),
         }
     }
 }
@@ -301,6 +328,12 @@ impl Preferences {
         }
         if self.continuous_recording_duration_seconds <= 0.0 {
             return Err(PreferenceValidationError::ContinuousRecordingDurationNotPositive);
+        }
+        if !self.transmit_buffer_size_ms.is_finite() {
+            return Err(PreferenceValidationError::TransmitBufferSizeNotFinite);
+        }
+        if self.transmit_buffer_size_ms <= 0.0 {
+            return Err(PreferenceValidationError::TransmitBufferSizeNotPositive);
         }
         Ok(())
     }
@@ -331,6 +364,16 @@ impl Preferences {
             self.continuous_recording_duration_seconds
         } else {
             DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS
+        }
+    }
+
+    /// The effective transmit buffer size in milliseconds, clamped to the
+    /// supported range and falling back to the default if malformed.
+    pub fn effective_transmit_buffer_size_ms(&self) -> f64 {
+        if self.transmit_buffer_size_ms.is_finite() && self.transmit_buffer_size_ms > 0.0 {
+            normalize_transmit_buffer_size_ms(self.transmit_buffer_size_ms)
+        } else {
+            DEFAULT_TRANSMIT_BUFFER_SIZE_MS
         }
     }
 
@@ -377,6 +420,26 @@ impl Preferences {
             );
             self.continuous_recording_duration_seconds =
                 DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS;
+        }
+        if !self.transmit_buffer_size_ms.is_finite() || self.transmit_buffer_size_ms <= 0.0 {
+            log::warn!(
+                "invalid transmit_buffer_size_ms {} in preferences; using default {}",
+                self.transmit_buffer_size_ms,
+                DEFAULT_TRANSMIT_BUFFER_SIZE_MS
+            );
+            self.transmit_buffer_size_ms = DEFAULT_TRANSMIT_BUFFER_SIZE_MS;
+        } else {
+            let clamped = normalize_transmit_buffer_size_ms(self.transmit_buffer_size_ms);
+            if clamped != self.transmit_buffer_size_ms {
+                log::warn!(
+                    "transmit_buffer_size_ms {} is outside {}..={}; clamping to {}",
+                    self.transmit_buffer_size_ms,
+                    MIN_TRANSMIT_BUFFER_SIZE_MS,
+                    MAX_TRANSMIT_BUFFER_SIZE_MS,
+                    clamped
+                );
+                self.transmit_buffer_size_ms = clamped;
+            }
         }
     }
 
@@ -718,6 +781,34 @@ mod tests {
     }
 
     #[test]
+    fn transmit_buffer_size_defaults_validates_and_clamps() {
+        assert_eq!(Preferences::default().transmit_buffer_size_ms, 100.0);
+        for invalid in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let preferences = Preferences {
+                transmit_buffer_size_ms: invalid,
+                ..Preferences::default()
+            };
+            assert!(
+                preferences.validate().is_err(),
+                "invalid transmit buffer accepted: {invalid}"
+            );
+        }
+        let dir = temp_dir("tx-buffer");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+        fs::write(&path, br#"{"transmit_buffer_size_ms":-1.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.transmit_buffer_size_ms,
+            100.0
+        );
+        fs::write(&path, br#"{"transmit_buffer_size_ms":0.01}"#).unwrap();
+        assert_eq!(
+            store_in(&dir).load().preferences.transmit_buffer_size_ms,
+            MIN_TRANSMIT_BUFFER_SIZE_MS
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn corrupt_file_keeps_default_processing_target() {
         let dir = temp_dir("corrupt-batch");
         let path = dir.join(PREFERENCES_FILE_NAME);
@@ -977,7 +1068,7 @@ mod tests {
         let dir = temp_dir("newer-version");
         let path = dir.join(PREFERENCES_FILE_NAME);
         let newer =
-            br#"{"version":4,"spectrogram":{"target_bin_width_hz":250.0,"averaging_count":4}}"#;
+            br#"{"version":5,"spectrogram":{"target_bin_width_hz":250.0,"averaging_count":4}}"#;
         fs::write(&path, newer).unwrap();
 
         let store = store_in(&dir);
@@ -985,7 +1076,7 @@ mod tests {
         assert_eq!(loaded.preferences, Preferences::default());
         assert_eq!(
             loaded.status,
-            PreferencesLoadStatus::UnsupportedVersion { found: 4 }
+            PreferencesLoadStatus::UnsupportedVersion { found: 5 }
         );
 
         // A save (for example the shutdown save) must leave the newer file

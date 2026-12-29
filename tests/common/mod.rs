@@ -178,7 +178,7 @@ pub fn reference_stft(stream: &[(f64, f64)], chunk: usize) -> Vec<(f64, f64)> {
                 if chunk_index == 0 {
                     (0.0, 0.0)
                 } else {
-                    stream[(chunk_index - 1) * chunk + half + i]
+                    stream[chunk_index * chunk - half + i]
                 }
             } else {
                 stream[chunk_index * chunk + i - half]
@@ -234,7 +234,7 @@ pub fn reference_reassigned(stream: &[(f64, f64)], chunk: usize) -> Vec<[f64; 3]
                 if chunk_index == 0 {
                     (0.0, 0.0)
                 } else {
-                    stream[(chunk_index - 1) * chunk + half + i]
+                    stream[chunk_index * chunk - half + i]
                 }
             } else {
                 stream[chunk_index * chunk + i - half]

@@ -599,3 +599,68 @@ fn stft_rejects_too_many_frames() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn stft_arbitrary_lengths_match_the_host_reference() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    for chunk in [3usize, 5, 6, 10, 12, 17, 31, 100, 127, 150] {
+        for chunks in [1usize, 3] {
+            let samples = f32_samples(chunks * chunk * 2);
+            let stream = stream_f32(&samples);
+            let mut stft = Stft::<f32>::new(&device, chunk).expect("Stft::new arbitrary");
+            let input = storage_buffer(
+                &device,
+                bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
+                "arbitrary input",
+            );
+            queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+            let output =
+                storage_buffer(&device, stft.output_size(chunks as u64), "arbitrary output");
+            let scratch = storage_buffer(
+                &device,
+                stft.scratch_size(chunks as u64).max(4),
+                "arbitrary scratch",
+            );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("stft arbitrary"),
+            });
+            stft.encode(
+                &device,
+                TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
+                TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
+                    .unwrap(),
+                scratch.slice(..),
+                &mut encoder,
+            )
+            .expect("encode arbitrary stft");
+            submit(&device, &queue, encoder);
+            let actual: Vec<f32> = bytemuck::cast_slice(&read(&device, &queue, &output)).to_vec();
+            let reference = reference_stft(&stream, chunk);
+            assert_eq!(actual.len(), reference.len() * 2);
+            let worst = actual
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(&reference)
+                .map(|(a, r)| (a[0] as f64 - r.0).abs().max((a[1] as f64 - r.1).abs()))
+                .fold(0.0f64, f64::max);
+            assert!(
+                worst < 2e-4,
+                "chunk {chunk}, chunks {chunks}: max error {worst:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stft_arbitrary_lengths_convert_i8_and_i16_inputs() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    for chunk in [5usize, 12, 50, 100] {
+        i8_case(&device, &queue, chunk, 2);
+        i16_case(&device, &queue, chunk, 2, 2048.0);
+    }
+}

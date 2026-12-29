@@ -41,6 +41,7 @@ Commands:
       [--processor-target-bin-width-hz HZ]
       [--processing-batch-target-ms MS]
       [--continuous-recording-duration-seconds S]
+      [--transmit-buffer-size-ms MS]
   document-new
   document-open --path FILE
   document-save --path FILE
@@ -124,6 +125,7 @@ enum Command {
         processor_target_bin_width_hz: Option<f64>,
         processing_batch_target_ms: Option<f64>,
         continuous_recording_duration_seconds: Option<f64>,
+        transmit_buffer_size_ms: Option<f64>,
     },
     DocumentNew,
     DocumentOpen {
@@ -470,6 +472,8 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
                 options.optional_parsed("--processing-batch-target-ms", parse_f64)?;
             let continuous_recording_duration_seconds =
                 options.optional_parsed("--continuous-recording-duration-seconds", parse_f64)?;
+            let transmit_buffer_size_ms =
+                options.optional_parsed("--transmit-buffer-size-ms", parse_f64)?;
             options.finish()?;
             Command::PreferencesSet {
                 target_bin_width_hz,
@@ -477,6 +481,7 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
                 processor_target_bin_width_hz,
                 processing_batch_target_ms,
                 continuous_recording_duration_seconds,
+                transmit_buffer_size_ms,
             }
         }
         "document-new" => {
@@ -716,6 +721,7 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
             processor_target_bin_width_hz,
             processing_batch_target_ms,
             continuous_recording_duration_seconds,
+            transmit_buffer_size_ms,
         } => core_reply(
             core.execute(CoreCommand::PreferencesSet {
                 target_bin_width_hz: *target_bin_width_hz,
@@ -723,6 +729,7 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
                 processor_target_bin_width_hz: *processor_target_bin_width_hz,
                 processing_batch_target_ms: *processing_batch_target_ms,
                 continuous_recording_duration_seconds: *continuous_recording_duration_seconds,
+                transmit_buffer_size_ms: *transmit_buffer_size_ms,
             }),
             "preferences-set",
         ),
@@ -1007,16 +1014,20 @@ mod tests {
             "1250",
             "--processing-batch-target-ms",
             "30",
+            "--transmit-buffer-size-ms",
+            "75",
         ])
         .unwrap();
         match &commands[0] {
             Command::PreferencesSet {
                 processor_target_bin_width_hz,
                 processing_batch_target_ms,
+                transmit_buffer_size_ms,
                 ..
             } => {
                 assert_eq!(*processor_target_bin_width_hz, Some(1250.0));
                 assert_eq!(*processing_batch_target_ms, Some(30.0));
+                assert_eq!(*transmit_buffer_size_ms, Some(75.0));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1024,6 +1035,7 @@ mod tests {
         let reply = execute_command(&mut core, &commands[0]).unwrap();
         assert_eq!(reply["processor_target_bin_width_hz"], 1250.0);
         assert_eq!(reply["processing_batch_target_ms"], 30.0);
+        assert_eq!(reply["transmit_buffer_size_ms"], 75.0);
     }
 
     #[test]

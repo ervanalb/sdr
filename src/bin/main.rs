@@ -772,6 +772,8 @@ impl SdrApp {
         let mut processor_changed = false;
         let mut latency_changed = false;
         let mut continuous_recording_changed = false;
+        let mut transmit_buffer_changed = false;
+        let mut transmit_buffer_seconds = current.effective_transmit_buffer_size_ms() * 1e-3;
         let mut open = self.preferences_window_open;
         let map_state = &mut self.core.map;
         egui::Window::new("Preferences")
@@ -863,6 +865,33 @@ impl SdrApp {
                 });
 
                 ui.separator();
+                ui.heading("Transmit");
+                ui.label(
+                    "Lookahead size of the transmit sample buffer. The coordinator fills \
+                     this many milliseconds of transmit audio ahead of the playhead.",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Buffer size:");
+                    let response = ui.add(sdr::ui::duration_drag_value(
+                        &mut transmit_buffer_seconds,
+                        sdr::preferences::MIN_TRANSMIT_BUFFER_SIZE_MS * 1e-3
+                            ..=sdr::preferences::MAX_TRANSMIT_BUFFER_SIZE_MS * 1e-3,
+                        Some(3),
+                    ));
+                    transmit_buffer_changed |= response.changed();
+                    let default_seconds = sdr::preferences::DEFAULT_TRANSMIT_BUFFER_SIZE_MS * 1e-3;
+                    if (transmit_buffer_seconds - default_seconds).abs() > 1e-12
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset to default")
+                            .clicked()
+                    {
+                        transmit_buffer_seconds = default_seconds;
+                        transmit_buffer_changed = true;
+                    }
+                });
+
+                ui.separator();
                 ui.heading("Latency");
                 ui.label(
                     "Approximate IQ span per batch for the independent processor and \
@@ -931,6 +960,7 @@ impl SdrApp {
             && !processor_changed
             && !latency_changed
             && !continuous_recording_changed
+            && !transmit_buffer_changed
         {
             return;
         }
@@ -948,6 +978,9 @@ impl SdrApp {
         if continuous_recording_changed {
             updated.continuous_recording_duration_seconds =
                 (continuous_recording_seconds * 1e3).round() / 1e3;
+        }
+        if transmit_buffer_changed {
+            updated.transmit_buffer_size_ms = (transmit_buffer_seconds * 1e3).round();
         }
         if let Err(error) = self.core.set_preferences(updated) {
             log::warn!("failed to apply preferences: {error:?}");

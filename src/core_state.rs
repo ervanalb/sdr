@@ -241,6 +241,7 @@ pub struct CoreState {
     pub max_storage_buffer_binding_size: u64,
     pub batch_target_ms: f64,
     pub processor_target_bin_width_hz: f64,
+    pub transmit_buffer_size_ms: f64,
     pub playback: Option<PlaybackState>,
     pub playhead: f64,
     pub transport: TransportSettings,
@@ -272,6 +273,7 @@ impl CoreState {
             batch_target_ms: crate::preferences::DEFAULT_PROCESSING_BATCH_TARGET_MS,
             processor_target_bin_width_hz:
                 crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+            transmit_buffer_size_ms: crate::preferences::DEFAULT_TRANSMIT_BUFFER_SIZE_MS,
             playback: None,
             playhead: 0.0,
             transport: TransportSettings::default(),

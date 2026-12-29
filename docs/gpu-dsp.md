@@ -18,13 +18,14 @@ cargo build --lib --no-default-features
 
 | Stage | Turns | Into |
 |-----------|-------|------|
-| `Stft<T>` | complex `i8`, `i16`, or `f32` samples | overlapping, windowed, DC-centered spectra |
+| `Stft<T>` | complex `i8`, `i16`, or `f32` samples | overlapping, windowed, DC-centered spectra (arbitrary lengths via Bluestein) |
 | `Spectrogram<T>` | complex `i8`, `i16`, or `f32` samples | windowed power spectra |
 | `ReassignedSpectrogram<T>` | complex `i8`, `i16`, or `f32` samples | reassigned `[x, y, power, confidence]` points |
 | `Istft` | DC-centered spectra | complex time samples at a new rate |
 | `RealStft` | real `f32` samples | one-sided complex spectra |
 | `RealIstft` | one-sided spectra | real `f32` samples |
 | `Resampler` / `RealResampler` | complex or real `f32` | the same stream at a new sample rate |
+| `FrequencyShift` | complex `f32` samples | samples multiplied by a streaming complex exponential |
 | `RowPowerSum` | a block of complex `f32` | one real power value per row |
 | `SpectrumAverager` | real `f32` rows | group-averaged real `f32` rows |
 | `RowQuantiles` | real `f32` power rows | low/high dB levels per row |
@@ -40,6 +41,7 @@ cargo build --lib --no-default-features
 | `ByteCopy` | byte-typed slices at arbitrary offsets | the same bytes at a destination offset |
 | `IqConvert<T>` | complex `f32` samples | complex `i8`, `i16`, or `f32` storage samples |
 | `SpectrumRegionEdit` | complex `f32` spectra | spectra with a row/bin region zeroed or noised |
+| `SpectrumPaste` | complex `f32` spectrum rows | a narrow slice pasted/accumulated into a wider spectrum |
 | `DcBlocker<T>` | complex `i8`, `i16`, or `f32` samples | complex samples with tracked DC offset removed |
 
 Complex input stages take `f32`, `i8` (two bytes per sample, divided by

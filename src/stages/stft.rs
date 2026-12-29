@@ -95,6 +95,11 @@
 //! next part of the stream continues the overlap rather than restarting from
 //! silence. Call [`Stft::reset_state`] to begin a new stream.
 //!
+//! Power-of-two chunk sizes run the Stockham FFT directly. Arbitrary chunk
+//! sizes (at least 2) use Bluestein's algorithm with the same framing, window,
+//! DC-centered bin layout, and output scaling; because `N` is not a power of
+//! two the bin shift uses a modulo rather than a bit mask.
+//!
 //! A stage instance tracks exactly one stream. Interleaving calls for
 //! independent streams on one instance would mix their overlap state, so use
 //! one instance per stream.
@@ -138,6 +143,8 @@ use std::marker::PhantomData;
 use num_complex::Complex;
 
 use crate::error::{Error, Result};
+use crate::fft::{BluesteinPlan, FftDirection};
+use crate::kernels::CMUL_WGSL;
 use crate::slice::{TypedBufferSlice, TypedElement};
 
 use super::shared::{self, COMPLEX_F32_BYTES, InputKind, SHIFTED_STORE_DEFINITION, WORKGROUP_SIZE};
@@ -167,7 +174,29 @@ pub struct Stft<T> {
     /// Validation limits for caller buffer slices.
     bind: shared::BindLimits,
     max_frames: u32,
+    /// Arbitrary-length (non-power-of-two) Bluestein pipeline.
+    bluestein: Option<BluesteinStft>,
     _input: PhantomData<T>,
+}
+
+#[derive(Debug)]
+struct BluesteinStft {
+    padded: u32,
+    pre_chirp: wgpu::Buffer,
+    post_chirp: wgpu::Buffer,
+    kernel_fft: wgpu::Buffer,
+    twiddles: wgpu::Buffer,
+    prepare_layout: wgpu::BindGroupLayout,
+    prepare_pipeline: wgpu::ComputePipeline,
+    prepare_workgroups: u32,
+    fft_layout: wgpu::BindGroupLayout,
+    fft_stages: Vec<shared::StagePipeline>,
+    multiply_layout: wgpu::BindGroupLayout,
+    multiply_pipeline: wgpu::ComputePipeline,
+    multiply_workgroups: u32,
+    postprocess_layout: wgpu::BindGroupLayout,
+    postprocess_pipeline: wgpu::ComputePipeline,
+    postprocess_workgroups: u32,
 }
 
 #[derive(Debug)]
@@ -179,23 +208,24 @@ struct StftStage {
 
 impl<T> Stft<T> {
     fn build(device: &wgpu::Device, chunk_size: usize, input: InputKind) -> Result<Self> {
-        let (chunk_size, plan) = shared::plan(chunk_size)?;
-        let limits = shared::device_limits(device, &plan, chunk_size)?;
+        let chunk_size = u32::try_from(chunk_size).map_err(|_| Error::InvalidChunkSize {
+            chunk_size: chunk_size,
+            minimum: 2,
+        })?;
+        if chunk_size < 2 {
+            return Err(Error::InvalidChunkSize {
+                chunk_size: chunk_size as usize,
+                minimum: 2,
+            });
+        }
 
         // A periodic Hann window is the natural choice for overlapping STFT
         // frames: w[n] = 0.5 - 0.5*cos(2*pi*n/N).
         let window = shared::hann_window(chunk_size);
-
         let window_buffer = shared::storage_buffer(
             device,
             "stft window",
             bytemuck::cast_slice(&window),
-            wgpu::BufferUsages::STORAGE,
-        );
-        let twiddle_buffer = shared::storage_buffer(
-            device,
-            "stft twiddles",
-            bytemuck::cast_slice(plan.twiddles()),
             wgpu::BufferUsages::STORAGE,
         );
         let state_buffer = shared::storage_buffer(
@@ -204,7 +234,6 @@ impl<T> Stft<T> {
             &vec![0u8; chunk_size as usize * 4],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
-
         let bind_group_layout = shared::create_bind_group_layout(
             device,
             "stft bind group layout",
@@ -218,49 +247,236 @@ impl<T> Stft<T> {
         );
         let pipeline_layout =
             shared::create_pipeline_layout(device, "stft pipeline layout", &bind_group_layout);
-
-        let stage_count = plan.stages().len();
-        let built = shared::build_stage_pipelines(
-            device,
-            &pipeline_layout,
-            &plan,
-            chunk_size,
-            input,
-            SHIFTED_STORE_DEFINITION,
-            "store_shifted",
-            "stft",
-        );
-        let stages = built
-            .into_iter()
-            .enumerate()
-            .map(|(index, stage)| {
-                // Alternate destinations so that the last stage always lands
-                // in the caller's output buffer. The output buffer doubles as
-                // inter-stage storage when there is an odd number of stages.
-                StftStage {
-                    pipeline: stage.pipeline,
-                    workgroups: stage.workgroups,
-                    dest_is_output: (stage_count - 1 - index) % 2 == 0,
-                }
-            })
-            .collect();
-
         let state_source = shared::state_shader(chunk_size, WORKGROUP_SIZE, input);
         let state_pipeline =
             shared::create_pipeline(device, &pipeline_layout, &state_source, "stft state update");
+        let state_workgroups = (chunk_size / 2).div_ceil(WORKGROUP_SIZE);
+
+        if chunk_size.is_power_of_two() {
+            let plan = crate::fft::FftPlan::new(chunk_size)?;
+            let limits = shared::device_limits(device, &plan, chunk_size)?;
+            let twiddle_buffer = shared::storage_buffer(
+                device,
+                "stft twiddles",
+                bytemuck::cast_slice(plan.twiddles()),
+                wgpu::BufferUsages::STORAGE,
+            );
+            let stage_count = plan.stages().len();
+            let built = shared::build_stage_pipelines(
+                device,
+                &pipeline_layout,
+                &plan,
+                chunk_size,
+                input,
+                SHIFTED_STORE_DEFINITION,
+                "store_shifted",
+                "stft",
+            );
+            let stages = built
+                .into_iter()
+                .enumerate()
+                .map(|(index, stage)| {
+                    // Alternate destinations so that the last stage always lands
+                    // in the caller's output buffer. The output buffer doubles as
+                    // inter-stage storage when there is an odd number of stages.
+                    StftStage {
+                        pipeline: stage.pipeline,
+                        workgroups: stage.workgroups,
+                        dest_is_output: (stage_count - 1 - index) % 2 == 0,
+                    }
+                })
+                .collect();
+
+            return Ok(Self {
+                chunk_size,
+                chunk_bytes: u64::from(chunk_size) * input.sample_bytes,
+                window: window_buffer,
+                twiddles: twiddle_buffer,
+                state: state_buffer,
+                bind_group_layout,
+                stages,
+                state_pipeline,
+                state_workgroups: limits.state_workgroups,
+                bind: limits.bind,
+                max_frames: limits.max_frames,
+                bluestein: None,
+                _input: PhantomData,
+            });
+        }
+
+        let limits = shared::kernel_limits(device)?;
+        let state_workgroups = state_workgroups.max(1);
+        if state_workgroups > limits.max_workgroups {
+            return Err(Error::ChunkTooLarge {
+                chunk_size,
+                workgroups: state_workgroups,
+                workgroup_size: WORKGROUP_SIZE,
+                maximum: limits.max_workgroups,
+            });
+        }
+        let plan = BluesteinPlan::new(chunk_size as usize, FftDirection::Forward)?;
+        let padded = plan.m();
+        let prepare_workgroups = padded.div_ceil(WORKGROUP_SIZE);
+        let multiply_workgroups = padded.div_ceil(WORKGROUP_SIZE);
+        let postprocess_workgroups = chunk_size.div_ceil(WORKGROUP_SIZE);
+        let fft_workgroups = plan
+            .fft_plan()
+            .stages()
+            .iter()
+            .map(|stage| (stage.groups(padded)).div_ceil(WORKGROUP_SIZE))
+            .max()
+            .unwrap_or(0);
+        for workgroups in [
+            prepare_workgroups,
+            multiply_workgroups,
+            postprocess_workgroups,
+            fft_workgroups,
+        ] {
+            if workgroups > limits.max_workgroups {
+                return Err(Error::ChunkTooLarge {
+                    chunk_size,
+                    workgroups,
+                    workgroup_size: WORKGROUP_SIZE,
+                    maximum: limits.max_workgroups,
+                });
+            }
+        }
+        let pre_chirp = shared::storage_buffer(
+            device,
+            "stft bluestein pre-chirp",
+            bytemuck::cast_slice(plan.pre_chirp()),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let post_chirp = shared::storage_buffer(
+            device,
+            "stft bluestein post-chirp",
+            bytemuck::cast_slice(plan.post_chirp()),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let kernel_fft = shared::storage_buffer(
+            device,
+            "stft bluestein kernel fft",
+            bytemuck::cast_slice(plan.kernel_fft()),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let twiddles = shared::storage_buffer(
+            device,
+            "stft bluestein twiddles",
+            bytemuck::cast_slice(plan.fft_plan().twiddles()),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let read = wgpu::BufferBindingType::Storage { read_only: true };
+        let write = wgpu::BufferBindingType::Storage { read_only: false };
+
+        let prepare_layout = shared::create_bind_group_layout(
+            device,
+            "stft bluestein prepare layout",
+            &[read, read, read, read, write],
+        );
+        let prepare_pipeline_layout = shared::create_pipeline_layout(
+            device,
+            "stft bluestein prepare pipeline layout",
+            &prepare_layout,
+        );
+        let prepare_source = bluestein_prepare_shader(chunk_size, padded, input);
+        let prepare_pipeline = shared::create_pipeline(
+            device,
+            &prepare_pipeline_layout,
+            &prepare_source,
+            "stft bluestein prepare",
+        );
+
+        let fft_layout = shared::create_bind_group_layout(
+            device,
+            "stft bluestein fft layout",
+            &[read, write, read],
+        );
+        let fft_pipeline_layout = shared::create_pipeline_layout(
+            device,
+            "stft bluestein fft pipeline layout",
+            &fft_layout,
+        );
+        let fft_stages = shared::build_plain_stage_pipelines(
+            device,
+            &fft_pipeline_layout,
+            plan.fft_plan(),
+            padded,
+            "stft bluestein fft",
+        );
+
+        let multiply_layout = shared::create_bind_group_layout(
+            device,
+            "stft bluestein multiply layout",
+            &[read, read, write],
+        );
+        let multiply_pipeline_layout = shared::create_pipeline_layout(
+            device,
+            "stft bluestein multiply pipeline layout",
+            &multiply_layout,
+        );
+        let multiply_pipeline = shared::create_pipeline(
+            device,
+            &multiply_pipeline_layout,
+            &shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE),
+            "stft bluestein multiply",
+        );
+
+        let postprocess_layout = shared::create_bind_group_layout(
+            device,
+            "stft bluestein postprocess layout",
+            &[read, read, write],
+        );
+        let postprocess_pipeline_layout = shared::create_pipeline_layout(
+            device,
+            "stft bluestein postprocess pipeline layout",
+            &postprocess_layout,
+        );
+        let postprocess_pipeline = shared::create_pipeline(
+            device,
+            &postprocess_pipeline_layout,
+            &bluestein_postprocess_shader(chunk_size, padded),
+            "stft bluestein postprocess",
+        );
+
+        // The common twiddle buffer is only used by the state-update bind
+        // group layout; provide a minimal allocation for that binding.
+        let dummy_twiddles = shared::storage_buffer(
+            device,
+            "stft unused twiddles",
+            &[0u8; 8],
+            wgpu::BufferUsages::STORAGE,
+        );
 
         Ok(Self {
             chunk_size,
             chunk_bytes: u64::from(chunk_size) * input.sample_bytes,
             window: window_buffer,
-            twiddles: twiddle_buffer,
+            twiddles: dummy_twiddles,
             state: state_buffer,
             bind_group_layout,
-            stages,
+            stages: Vec::new(),
             state_pipeline,
-            state_workgroups: limits.state_workgroups,
+            state_workgroups,
             bind: limits.bind,
-            max_frames: limits.max_frames,
+            max_frames: limits.max_workgroups,
+            bluestein: Some(BluesteinStft {
+                padded,
+                pre_chirp,
+                post_chirp,
+                kernel_fft,
+                twiddles,
+                prepare_layout,
+                prepare_pipeline,
+                prepare_workgroups,
+                fft_layout,
+                fft_stages,
+                multiply_layout,
+                multiply_pipeline,
+                multiply_workgroups,
+                postprocess_layout,
+                postprocess_pipeline,
+                postprocess_workgroups,
+            }),
             _input: PhantomData,
         })
     }
@@ -280,11 +496,18 @@ impl<T> Stft<T> {
 
     /// Scratch bytes required to process `input_chunks` chunks of input.
     ///
-    /// A single-stage plan (chunk sizes 2 and 4) needs no scratch and returns
-    /// zero. Scratch is used only as inter-stage storage and never holds
-    /// meaningful data after a run, so it may be shared with other stages.
+    /// A single-stage power-of-two plan (chunk sizes 2 and 4) needs no scratch
+    /// and returns zero. Arbitrary-length Bluestein plans return the workspace
+    /// size `2 * chunks * padded_fft_length * 8`; scratch is never read before
+    /// being written and is dead after a run, so it may be shared with other
+    /// stages.
     pub fn scratch_size(&self, input_chunks: u64) -> u64 {
-        if self.stages.len() <= 1 {
+        if let Some(bluestein) = &self.bluestein {
+            input_chunks
+                .saturating_mul(2)
+                .saturating_mul(u64::from(bluestein.padded))
+                .saturating_mul(COMPLEX_F32_BYTES)
+        } else if self.stages.len() <= 1 {
             0
         } else {
             self.output_size(input_chunks)
@@ -384,6 +607,19 @@ impl<T> Stft<T> {
             .ok_or(Error::AddressOverflow {
                 what: "output byte length",
             })?;
+        if self.bluestein.is_some() {
+            return self.encode_bluestein(
+                device,
+                &input,
+                &output,
+                scratch,
+                encoder,
+                chunks,
+                frames,
+                input_bytes,
+                required_output,
+            );
+        }
         let use_scratch = self.stages.len() > 1;
         let required_scratch = self.scratch_size(chunks);
 
@@ -443,6 +679,147 @@ impl<T> Stft<T> {
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_bluestein(
+        &self,
+        device: &wgpu::Device,
+        input: &TypedBufferSlice<'_, Complex<T>>,
+        output: &TypedBufferSlice<'_, Complex<f32>>,
+        scratch: wgpu::BufferSlice<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        chunks: u64,
+        frames: u64,
+        input_bytes: u64,
+        output_bytes: u64,
+    ) -> Result<()> {
+        let bluestein = self.bluestein.as_ref().expect("bluestein plan");
+        let rows = frames;
+        let rows_u32 = u32::try_from(rows).map_err(|_| Error::AddressOverflow {
+            what: "frame count",
+        })?;
+        let required_scratch = self.scratch_size(chunks);
+        self.bind.check("scratch", &scratch, required_scratch)?;
+        if scratch.size() < required_scratch {
+            return Err(Error::BufferSliceTooSmall {
+                name: "scratch",
+                required: required_scratch,
+                actual: scratch.size(),
+            });
+        }
+        let max_index = rows
+            .checked_mul(u64::from(bluestein.padded))
+            .and_then(|count| count.checked_mul(2))
+            .ok_or(Error::AddressOverflow {
+                what: "sample index",
+            })?;
+        if max_index > u64::from(u32::MAX) {
+            return Err(Error::AddressOverflow {
+                what: "sample index",
+            });
+        }
+
+        let internal = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stft bluestein workspace"),
+            size: required_scratch,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let input_binding = shared::bind_slice(input, input_bytes);
+        let output_binding = shared::bind_slice(output, output_bytes);
+        let scratch_binding = shared::bind_slice(&scratch, required_scratch);
+        let internal_slice = internal.slice(..);
+        let internal_binding = shared::bind_slice(&internal_slice, required_scratch);
+
+        let prepare = shared::create_bind_group(
+            device,
+            &bluestein.prepare_layout,
+            "stft bluestein prepare",
+            &[
+                wgpu::BindingResource::Buffer(input_binding.clone()),
+                self.state.as_entire_binding(),
+                self.window.as_entire_binding(),
+                bluestein.pre_chirp.as_entire_binding(),
+                wgpu::BindingResource::Buffer(scratch_binding.clone()),
+            ],
+        );
+        let buffers = [scratch_binding, internal_binding];
+        let first_result = bluestein.fft_stages.len() % 2;
+        let multiplied = 1 - first_result;
+        let multiply = shared::create_bind_group(
+            device,
+            &bluestein.multiply_layout,
+            "stft bluestein multiply",
+            &[
+                wgpu::BindingResource::Buffer(buffers[first_result].clone()),
+                bluestein.kernel_fft.as_entire_binding(),
+                wgpu::BindingResource::Buffer(buffers[multiplied].clone()),
+            ],
+        );
+        let postprocess = shared::create_bind_group(
+            device,
+            &bluestein.postprocess_layout,
+            "stft bluestein postprocess",
+            &[
+                wgpu::BindingResource::Buffer(buffers[1].clone()),
+                bluestein.post_chirp.as_entire_binding(),
+                wgpu::BindingResource::Buffer(output_binding.clone()),
+            ],
+        );
+        let state_bind_group =
+            self.create_bind_group_from_bindings(device, input_binding, output_binding);
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("stft bluestein"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&bluestein.prepare_pipeline);
+            pass.set_bind_group(0, &prepare, &[]);
+            pass.dispatch_workgroups(bluestein.prepare_workgroups, rows_u32, 1);
+
+            shared::dispatch_fft_chain(
+                &mut pass,
+                device,
+                &bluestein.fft_layout,
+                &bluestein.twiddles,
+                &bluestein.fft_stages,
+                &buffers,
+                0,
+                rows_u32,
+            );
+            pass.set_pipeline(&bluestein.multiply_pipeline);
+            pass.set_bind_group(0, &multiply, &[]);
+            pass.dispatch_workgroups(bluestein.multiply_workgroups, rows_u32, 1);
+            shared::dispatch_fft_chain(
+                &mut pass,
+                device,
+                &bluestein.fft_layout,
+                &bluestein.twiddles,
+                &bluestein.fft_stages,
+                &buffers,
+                multiplied,
+                rows_u32,
+            );
+            pass.set_pipeline(&bluestein.postprocess_pipeline);
+            pass.set_bind_group(0, &postprocess, &[]);
+            pass.dispatch_workgroups(bluestein.postprocess_workgroups, rows_u32, 1);
+
+            pass.set_pipeline(&self.state_pipeline);
+            pass.set_bind_group(0, &state_bind_group, &[]);
+            pass.dispatch_workgroups(self.state_workgroups, 1, 1);
+        }
+        Ok(())
+    }
+
+    fn create_bind_group_from_bindings(
+        &self,
+        device: &wgpu::Device,
+        source: wgpu::BufferBinding<'_>,
+        destination: wgpu::BufferBinding<'_>,
+    ) -> wgpu::BindGroup {
+        self.create_bind_group(device, source, destination)
     }
 
     fn build_bind_groups(
@@ -518,10 +895,82 @@ impl<T> Stft<T> {
     }
 }
 
+fn bluestein_prepare_shader(chunk_size: u32, padded: u32, input: InputKind) -> String {
+    let reader = input.reader_wgsl();
+    format!(
+        r#"
+@group(0) @binding(0) var<storage, read> src: {src_type};
+@group(0) @binding(1) var<storage, read> state: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> window: array<f32>;
+@group(0) @binding(3) var<storage, read> pre_chirp: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> work: array<vec2<f32>>;
+
+const N: u32 = {chunk_size}u;
+const M: u32 = {padded}u;
+
+{cmul}
+{reader}
+{frame_load}
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let index = gid.x;
+    let row = gid.y;
+    if (index >= M) {{ return; }}
+    let base = row * M;
+    if (index < N) {{
+        work[base + index] = cmul(load_frame(row, index), pre_chirp[index]);
+    }} else {{
+        work[base + index] = vec2<f32>(0.0, 0.0);
+    }}
+}}
+"#,
+        src_type = input.src_wgsl_type,
+        chunk_size = chunk_size,
+        padded = padded,
+        cmul = CMUL_WGSL,
+        reader = reader,
+        frame_load = shared::FRAME_LOAD_DEFINITION,
+        workgroup_size = WORKGROUP_SIZE,
+    )
+}
+
+fn bluestein_postprocess_shader(chunk_size: u32, padded: u32) -> String {
+    format!(
+        r#"
+@group(0) @binding(0) var<storage, read> result: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read> post_chirp: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> output_spectrum: array<vec2<f32>>;
+
+const N: u32 = {chunk_size}u;
+const M: u32 = {padded}u;
+
+{cmul}
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let index = gid.x;
+    let row = gid.y;
+    if (index >= N) {{ return; }}
+    let value = result[row * M + index];
+    let sample = cmul(vec2<f32>(value.x, -value.y), post_chirp[index]) / f32(N);
+    let shifted = (index + (N >> 1u)) % N;
+    let base = row * N + shifted;
+    output_spectrum[base] = sample;
+}}
+"#,
+        chunk_size = chunk_size,
+        padded = padded,
+        cmul = CMUL_WGSL,
+        workgroup_size = WORKGROUP_SIZE,
+    )
+}
+
 impl Stft<f32> {
     /// Build an STFT stage for complex `f32` input.
     ///
-    /// `chunk_size` must be a power of two and at least 2.
+    /// `chunk_size` must be at least 2. Power-of-two lengths use the direct
+    /// Stockham path; other lengths use Bluestein's algorithm.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
         Self::build(device, chunk_size, shared::F32_INPUT)
     }
@@ -530,7 +979,8 @@ impl Stft<f32> {
 impl Stft<i8> {
     /// Build an STFT stage for complex `i8` input.
     ///
-    /// `chunk_size` must be a power of two and at least 2.
+    /// `chunk_size` must be at least 2; arbitrary lengths use Bluestein's
+    /// algorithm.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
         Self::build(device, chunk_size, shared::I8_INPUT)
     }
@@ -541,7 +991,7 @@ impl Stft<i16> {
     ///
     /// Each sample component is converted to `f32` and divided by `full_scale`.
     /// `full_scale` must be finite and greater than zero. `chunk_size` must be
-    /// a power of two and at least 2.
+    /// at least 2; arbitrary lengths use Bluestein's algorithm.
     pub fn new(device: &wgpu::Device, chunk_size: usize, full_scale: f32) -> Result<Self> {
         Self::build(device, chunk_size, shared::i16_input(full_scale)?)
     }

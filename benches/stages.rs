@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 
 use sdr::{
     AmDemodulator, ByteCopy, Complex, ComplexPower, CrossCorrelator, DcBlocker, FmDemodulator,
-    IqConvert, IqPowerPeak, Istft, PeakDetector, RealGain, RealIstft, RealResampler, RealStft,
-    ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Slicer, Spectrogram,
-    SpectrogramLevels, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit,
-    Stft, TypedBufferSlice, normalized_signal,
+    FrequencyShift, IqConvert, IqPowerPeak, Istft, PeakDetector, RealGain, RealIstft,
+    RealResampler, RealStft, ReassignedSpectrogram, Resampler, RowPowerSum, RowQuantiles, Slicer,
+    Spectrogram, SpectrogramLevels, SpectrumAverager, SpectrumEditConfig, SpectrumEditKind,
+    SpectrumPaste, SpectrumRegionEdit, Stft, TypedBufferSlice, normalized_signal,
 };
 
 /// HackRF nominal radio sample rate assumed by the benchmarks.
@@ -110,12 +110,14 @@ fn main() {
     run!("AmDemodulator", bench_am_demodulator);
     run!("RealGain", bench_real_gain);
     run!("ComplexPower", bench_complex_power);
+    run!("FrequencyShift", bench_frequency_shift);
     run!("CrossCorrelator", bench_cross_correlator);
     run!("PeakDetector", bench_peak_detector);
     run!("Slicer", bench_slicer);
     run!("ByteCopy", bench_byte_copy);
     run!("IqConvert<i16>", bench_iq_convert);
     run!("SpectrumRegionEdit", bench_spectrum_edit);
+    run!("SpectrumPaste", bench_spectrum_paste);
     run!("DcBlocker<f32>", bench_dc_blocker);
 }
 
@@ -137,12 +139,14 @@ const BENCHMARK_NAMES: &[&str] = &[
     "AmDemodulator",
     "RealGain",
     "ComplexPower",
+    "FrequencyShift",
     "CrossCorrelator",
     "PeakDetector",
     "Slicer",
     "ByteCopy",
     "IqConvert<i16>",
     "SpectrumRegionEdit",
+    "SpectrumPaste",
     "DcBlocker<f32>",
 ];
 
@@ -978,6 +982,35 @@ fn bench_complex_power(device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
+/// Use case: 20 MSPS complex baseband frequency conversion; 300,000 samples
+fn bench_frequency_shift(device: &wgpu::Device, queue: &wgpu::Queue) {
+    const SAMPLES: u64 = 300_000;
+    let nominal = SAMPLES as f64 / RADIO_RATE_HZ;
+    let mut stage = FrequencyShift::new(device, 0.037).expect("FrequencyShift::new");
+    let input = buffer(device, SAMPLES * 8);
+    upload(queue, &input, &complex_data(SAMPLES as usize, 19));
+    let output = buffer(device, SAMPLES * 8);
+    measure(
+        device,
+        queue,
+        "FrequencyShift 20MSPS 300k",
+        nominal,
+        SAMPLES,
+        "samples",
+        SAMPLES * 16,
+        |encoder| {
+            stage
+                .encode(
+                    device,
+                    TypedBufferSlice::new(input.slice(..), [SAMPLES, 1, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [SAMPLES, 1, 1]).unwrap(),
+                    encoder,
+                )
+                .unwrap();
+        },
+    );
+}
+
 /// Use case: 20 MSPS clip IQ converted from f32 to complex i16 (full scale
 /// 32768); 300,000 complex samples
 fn bench_iq_convert(device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -1035,6 +1068,51 @@ fn bench_dc_blocker(device: &wgpu::Device, queue: &wgpu::Queue) {
                     device,
                     TypedBufferSlice::new(input.slice(..), [SAMPLES, 1, 1]).unwrap(),
                     TypedBufferSlice::new(output.slice(..), [SAMPLES, 1, 1]).unwrap(),
+                    encoder,
+                )
+                .unwrap();
+        },
+    );
+}
+
+/// Use case: pasting/accumulating a 1024-bin, 256-row narrow spectrum into an
+/// 8192-bin wide spectrum (transmit clip synthesis)
+fn bench_spectrum_paste(device: &wgpu::Device, queue: &wgpu::Queue) {
+    const ROWS: u64 = 256;
+    const INPUT_WIDTH: u64 = 1024;
+    const OUTPUT_WIDTH: u64 = 8192;
+    const DEST: usize = 2048;
+    let nominal = (ROWS * INPUT_WIDTH) as f64 / RADIO_RATE_HZ;
+    let mut stage = SpectrumPaste::new(
+        device,
+        INPUT_WIDTH as usize,
+        OUTPUT_WIDTH as usize,
+        DEST,
+        true,
+    )
+    .expect("SpectrumPaste::new");
+    let input = buffer(device, ROWS * INPUT_WIDTH * 8);
+    upload(
+        queue,
+        &input,
+        &complex_data((ROWS * INPUT_WIDTH) as usize, 20),
+    );
+    let output = buffer(device, ROWS * OUTPUT_WIDTH * 8);
+    measure(
+        device,
+        queue,
+        "SpectrumPaste 256x1024->8192",
+        nominal,
+        ROWS * OUTPUT_WIDTH,
+        "cells",
+        ROWS * (INPUT_WIDTH + OUTPUT_WIDTH) * 8,
+        |encoder| {
+            stage
+                .encode(
+                    device,
+                    TypedBufferSlice::new(input.slice(..), [ROWS, INPUT_WIDTH, 1]).unwrap(),
+                    TypedBufferSlice::new(output.slice(..), [ROWS, OUTPUT_WIDTH, 1]).unwrap(),
+                    0,
                     encoder,
                 )
                 .unwrap();

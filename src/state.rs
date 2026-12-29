@@ -21,7 +21,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Version of the on-disk state schema written by this build.
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 /// State file name, shared with preferences and channel plans under `sdr/`.
 pub const STATE_FILE_NAME: &str = "state.json";
 
@@ -650,6 +650,7 @@ mod tests {
                 processor_target_bin_width_hz: 1250.0,
                 processing_batch_target_ms: 30.0,
                 continuous_recording_duration_seconds: 45.0,
+                transmit_buffer_size_ms: 150.0,
             }),
         }
     }

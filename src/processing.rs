@@ -34,15 +34,16 @@ use wgpu::{Device, Queue};
 use crate::{
     analysis::AnalysisError,
     clip_pipeline::{ProcessorEngine, SpectrogramEngine},
-    core_state::{CoreState, RecordedChunk, SharedState},
-    document::{ClipId, GpuReceiveChunk, RecordingId, RecordingUpdateError},
+    core_state::{CoreState, PlaybackAction, RecordedChunk, SharedState},
+    document::{ClipDirection, ClipId, GpuReceiveChunk, RecordingId, RecordingUpdateError},
     hardware::{
-        HardwareParams, HardwareStatus, ReceiveStreamDescriptor, SignalSource, StreamChunkEvent,
-        StreamId,
+        HardwareDeviceId, HardwareDeviceState, HardwareParams, HardwareStatus, HardwareStreamState,
+        ReceiveStreamDescriptor, SignalSource, StreamChunkEvent, StreamId,
     },
     receive_dc_block::{DcBlockStreamConfig, ReceiveDcBlocker},
     receive_meter::ReceiveMeter,
     stream_chunk::consolidated_descriptor,
+    transmit::{TxClipProducer, TxIstftStage, plan_tx_conversion},
 };
 
 /// Poll cadence while at least one receive stream is active.
@@ -291,6 +292,49 @@ pub(crate) enum RuntimeCommand {
     Shutdown,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TxStreamKey {
+    frequency_bits: u64,
+    sample_rate_bits: u64,
+    target_bin_width_bits: u64,
+}
+
+struct TxStreamSpec {
+    device_id: HardwareDeviceId,
+    stream_index: usize,
+    frequency: f64,
+    sample_rate: f64,
+}
+
+#[derive(Clone)]
+struct TxClipMeta {
+    clip_id: ClipId,
+    frequency: f64,
+    sample_rate: f64,
+    start_time: f64,
+    end_time: f64,
+}
+
+struct CoordTxClip {
+    clip_id: ClipId,
+    next_global_pair: i64,
+    producer: TxClipProducer,
+}
+
+struct TxStreamSynth {
+    config_key: TxStreamKey,
+    bin_width_hz: f64,
+    anchor_time: f64,
+    next_pair: u64,
+    clips: Vec<CoordTxClip>,
+    istft: TxIstftStage,
+}
+
+/// Maximum number of ISTFT chunks generated for one stream per housekeeping
+/// wakeup. The coordinator catches up over subsequent wakes if a larger
+/// buffer preference is configured.
+const MAX_TX_PAIRS_PER_CALL: usize = 256;
+
 struct Coordinator {
     device: Device,
     queue: Queue,
@@ -309,6 +353,9 @@ struct Coordinator {
     meter_failed: bool,
     active_streams: Vec<(StreamId, Arc<ReceiveStreamDescriptor>)>,
     active_stream_ids: BTreeSet<StreamId>,
+    tx_synths: HashMap<(HardwareDeviceId, usize), TxStreamSynth>,
+    tx_playing: bool,
+    tx_last_playhead: f64,
 }
 
 impl Coordinator {
@@ -386,6 +433,11 @@ impl Coordinator {
             if let Some(meter) = &mut self.meter {
                 meter.retain_streams(&BTreeSet::new());
             }
+            self.tx_synths.clear();
+            if let Some(source) = self.source.as_mut() {
+                source.clear_tx_buffers();
+            }
+            self.tx_playing = false;
             self.control.complete_reset(reset_id);
         }
         if let Some((stop_id, recording_id)) = pending.stop {
@@ -565,6 +617,7 @@ impl Coordinator {
             self.shared.notify_spectrogram();
             self.shared.notify_ui();
         }
+        self.service_transmit();
         self.poll_meter();
     }
 
@@ -607,6 +660,128 @@ impl Coordinator {
             state.meter_readings = readings;
             drop(state);
             self.shared.notify_ui();
+        }
+    }
+
+    fn reset_tx(&mut self) {
+        self.tx_synths.clear();
+        if let Some(source) = self.source.as_mut() {
+            source.clear_tx_buffers();
+        }
+        self.tx_playing = false;
+    }
+
+    fn active_tx_specs(&self) -> Vec<TxStreamSpec> {
+        let mut specs = Vec::new();
+        for (device_id, device) in &self.hardware_params.devices {
+            if !device.active || !matches!(device.state, HardwareDeviceState::Active) {
+                continue;
+            }
+            for (stream_index, stream) in device.tx_streams.iter().enumerate() {
+                if !stream.active || !matches!(stream.runtime.state, HardwareStreamState::Active) {
+                    continue;
+                }
+                let (Some(frequency), Some(sample_rate)) = (stream.frequency, stream.sample_rate)
+                else {
+                    continue;
+                };
+                if !frequency.is_finite() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+                    continue;
+                }
+                specs.push(TxStreamSpec {
+                    device_id: device_id.clone(),
+                    stream_index,
+                    frequency,
+                    sample_rate,
+                });
+            }
+        }
+        specs.sort_by(|a, b| {
+            a.device_id
+                .cmp(&b.device_id)
+                .then(a.stream_index.cmp(&b.stream_index))
+        });
+        specs
+    }
+
+    fn service_transmit(&mut self) {
+        let (playing, playhead, buffer_ms, bin_width, clips) = {
+            let state = self.shared.lock();
+            let playing = state.playback.as_ref().is_some_and(|playback| {
+                matches!(
+                    playback.action,
+                    PlaybackAction::Play | PlaybackAction::PlayAndRecord(_)
+                )
+            });
+            let playhead = state.playhead;
+            let buffer_ms = state.transmit_buffer_size_ms;
+            let bin_width = state.processor_target_bin_width_hz;
+            let clips: Vec<TxClipMeta> = state
+                .document
+                .clips
+                .iter()
+                .filter(|(_, clip)| clip.descriptor.direction == ClipDirection::Transmit)
+                .map(|(clip_id, clip)| TxClipMeta {
+                    clip_id: *clip_id,
+                    frequency: clip.descriptor.frequency,
+                    sample_rate: clip.descriptor.sample_rate,
+                    start_time: clip.descriptor.time(clip.chunks.start_index() as f64),
+                    end_time: clip.descriptor.time(clip.chunks.end_index() as f64),
+                })
+                .collect();
+            (playing, playhead, buffer_ms, bin_width, clips)
+        };
+        if !playing {
+            if self.tx_playing || !self.tx_synths.is_empty() {
+                self.reset_tx();
+            }
+            return;
+        }
+        if !self.tx_playing || playhead + 0.05 < self.tx_last_playhead {
+            self.reset_tx();
+        }
+        self.tx_playing = true;
+        self.tx_last_playhead = playhead;
+
+        let specs = self.active_tx_specs();
+        // Any hardware TX configuration change invalidates active plans.
+        let mut clear_buffers = false;
+        for (key, synth) in &self.tx_synths {
+            let current = specs
+                .iter()
+                .find(|spec| spec.device_id == key.0 && spec.stream_index == key.1);
+            let matches = current.is_some_and(|spec| {
+                TxStreamKey {
+                    frequency_bits: spec.frequency.to_bits(),
+                    sample_rate_bits: spec.sample_rate.to_bits(),
+                    target_bin_width_bits: bin_width.to_bits(),
+                } == synth.config_key
+            });
+            if !matches {
+                clear_buffers = true;
+                break;
+            }
+        }
+        if clear_buffers {
+            self.tx_synths.clear();
+            if let Some(source) = self.source.as_mut() {
+                source.clear_tx_buffers();
+            }
+        }
+
+        for spec in specs {
+            sync_tx_stream(
+                &self.device,
+                &self.queue,
+                &self.shared,
+                &mut self.source,
+                &mut self.tx_synths,
+                spec,
+                playhead,
+                buffer_ms,
+                bin_width,
+                &clips,
+            );
         }
     }
 
@@ -676,6 +851,236 @@ impl Coordinator {
             self.shared.notify_spectrogram();
             self.shared.notify_ui();
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_tx_stream(
+    device: &Device,
+    queue: &Queue,
+    shared: &Arc<SharedState>,
+    source: &mut Option<Box<dyn SignalSource>>,
+    synths: &mut HashMap<(HardwareDeviceId, usize), TxStreamSynth>,
+    spec: TxStreamSpec,
+    playhead: f64,
+    buffer_ms: f64,
+    target_bin_width_hz: f64,
+    clips: &[TxClipMeta],
+) {
+    let map_key = (spec.device_id.clone(), spec.stream_index);
+    let config_key = TxStreamKey {
+        frequency_bits: spec.frequency.to_bits(),
+        sample_rate_bits: spec.sample_rate.to_bits(),
+        target_bin_width_bits: target_bin_width_hz.to_bits(),
+    };
+    let mut synth = synths.remove(&map_key);
+    if synth
+        .as_ref()
+        .is_some_and(|existing| existing.config_key != config_key)
+    {
+        synth = None;
+    }
+    let half_rate = spec.sample_rate * 0.5;
+    let channel_matches = |meta: &TxClipMeta| {
+        meta.frequency.is_finite() && (meta.frequency - spec.frequency).abs() <= half_rate
+    };
+    let new_clips: Vec<TxClipMeta> = clips
+        .iter()
+        .filter(|meta| {
+            channel_matches(meta)
+                && playhead >= meta.start_time
+                && playhead <= meta.end_time
+                && synth.as_ref().is_none_or(|existing| {
+                    !existing
+                        .clips
+                        .iter()
+                        .any(|clip| clip.clip_id == meta.clip_id)
+                })
+        })
+        .cloned()
+        .collect();
+    if synth.is_none() && new_clips.is_empty() {
+        return;
+    }
+    let mut created = false;
+    if synth.is_none() {
+        let first = &new_clips[0];
+        let Some(plan) = plan_tx_conversion(
+            first.frequency,
+            first.sample_rate,
+            spec.frequency,
+            spec.sample_rate,
+            target_bin_width_hz,
+        ) else {
+            return;
+        };
+        let istft = match TxIstftStage::new(device, plan.istft_size) {
+            Ok(istft) => istft,
+            Err(error) => {
+                log::warn!("transmit ISTFT unavailable: {error}");
+                return;
+            }
+        };
+        synth = Some(TxStreamSynth {
+            config_key: config_key.clone(),
+            bin_width_hz: plan.bin_width_hz,
+            anchor_time: first.start_time,
+            next_pair: 0,
+            clips: Vec::new(),
+            istft,
+        });
+        created = true;
+    }
+    let Some(mut synth) = synth.take() else {
+        return;
+    };
+    synth
+        .clips
+        .retain(|clip| clips.iter().any(|meta| meta.clip_id == clip.clip_id));
+    for meta in new_clips {
+        let clip = {
+            let state = shared.lock();
+            state.resolve_clip(meta.clip_id)
+        };
+        let Some(clip) = clip else {
+            continue;
+        };
+        let Some(plan) = plan_tx_conversion(
+            meta.frequency,
+            meta.sample_rate,
+            spec.frequency,
+            spec.sample_rate,
+            target_bin_width_hz,
+        ) else {
+            continue;
+        };
+        if plan.istft_size != synth.istft.size {
+            log::warn!(
+                "transmit clip {} plan ISTFT size {} does not match stream size {}",
+                meta.clip_id,
+                plan.istft_size,
+                synth.istft.size
+            );
+            continue;
+        }
+        let producer = match TxClipProducer::new(device, &clip, plan) {
+            Ok(producer) => producer,
+            Err(error) => {
+                log::warn!("transmit clip {} pipeline failed: {error}", meta.clip_id);
+                continue;
+            }
+        };
+        let start_pair =
+            ((meta.start_time - synth.anchor_time) * synth.bin_width_hz).round() as i64;
+        let next_global_pair = start_pair.max(synth.next_pair as i64);
+        synth.clips.push(CoordTxClip {
+            clip_id: meta.clip_id,
+            next_global_pair,
+            producer,
+        });
+    }
+    if created && synth.clips.is_empty() {
+        return;
+    }
+
+    let target_time = playhead + buffer_ms / 1_000.0;
+    let target_pairs = (((target_time - synth.anchor_time) * synth.bin_width_hz)
+        .floor()
+        .max(0.0)) as u64;
+    let mut budget = MAX_TX_PAIRS_PER_CALL;
+    let mut remove_synth = false;
+    while synth.next_pair < target_pairs && budget > 0 {
+        let batch_start = synth.next_pair;
+        let batch_pairs = ((target_pairs - batch_start) as usize).min(budget).min(64);
+        if batch_pairs == 0 {
+            break;
+        }
+        let batch_end = batch_start + batch_pairs as u64;
+        let spectrum_size = (2 * batch_pairs as u64) * synth.istft.size as u64 * 8;
+        let spectrum = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tx large spectrum"),
+            size: spectrum_size.max(8),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&spectrum, 0, None);
+        let mut produced_any = false;
+        let mut produced_pairs_end = 0usize;
+        for clip in &mut synth.clips {
+            if clip.producer.finished() {
+                continue;
+            }
+            if clip.next_global_pair < batch_start as i64 {
+                clip.next_global_pair = batch_start as i64;
+            }
+            let next = clip.next_global_pair;
+            if next >= batch_end as i64 {
+                continue;
+            }
+            let wanted = (batch_end as i64 - next) as usize;
+            match clip.producer.produce_pairs(device, queue, wanted) {
+                Ok(Some((small, pairs))) => {
+                    let offset_pairs = (next - batch_start as i64) as usize;
+                    if let Err(error) = clip.producer.paste_into(
+                        device,
+                        &small,
+                        pairs,
+                        &spectrum,
+                        2 * batch_pairs,
+                        offset_pairs * 2,
+                        &mut encoder,
+                    ) {
+                        log::warn!("transmit spectrum paste failed: {error}");
+                        continue;
+                    }
+                    clip.next_global_pair += pairs as i64;
+                    produced_any = true;
+                    produced_pairs_end = produced_pairs_end.max(offset_pairs + pairs);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("transmit clip synthesis failed: {error}");
+                }
+            }
+        }
+        queue.submit([encoder.finish()]);
+        let all_finished = synth.clips.iter().all(|clip| clip.producer.finished());
+        let render_pairs = if produced_any {
+            produced_pairs_end.max(1)
+        } else if all_finished {
+            1
+        } else {
+            batch_pairs
+        };
+        let output = match synth
+            .istft
+            .synthesize(device, queue, &spectrum, render_pairs)
+        {
+            Ok(output) => output,
+            Err(error) => {
+                log::warn!("transmit ISTFT failed: {error}");
+                break;
+            }
+        };
+        let chunk_size = synth.istft.size;
+        if let Some(source) = source.as_mut() {
+            for chunk in output.chunks(chunk_size) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let _ = source.push_tx_packet(&spec.device_id, spec.stream_index, chunk.to_vec());
+            }
+        }
+        synth.next_pair += render_pairs as u64;
+        budget = budget.saturating_sub(render_pairs);
+        if !produced_any && all_finished {
+            remove_synth = true;
+            break;
+        }
+    }
+    if !remove_synth {
+        synths.insert(map_key, synth);
     }
 }
 
@@ -835,6 +1240,9 @@ pub(crate) fn spawn_runtime(
                     meter_failed: false,
                     active_streams: Vec::new(),
                     active_stream_ids: BTreeSet::new(),
+                    tx_synths: HashMap::new(),
+                    tx_playing: false,
+                    tx_last_playhead: 0.0,
                 };
                 coordinator.run(command_receiver);
             })) {
@@ -918,8 +1326,40 @@ impl Drop for RuntimeThread {
 
 #[cfg(test)]
 mod tests {
-    use super::advance_playhead;
+    use super::*;
     use crate::core_state::{CoreState, PlaybackAction, PlaybackState};
+    use crate::document::{Chunk, Clip, ClipDescriptor};
+    use crate::hardware::RawIqSamples;
+    use num_complex::Complex;
+    use std::sync::Mutex;
+
+    struct CaptureSource {
+        packets: Arc<Mutex<Vec<Vec<Complex<f32>>>>>,
+    }
+
+    impl SignalSource for CaptureSource {
+        fn update(&mut self, _params: &mut HardwareParams) -> crate::hardware::HardwareResult {
+            crate::hardware::HardwareResult {
+                active_streams: Vec::new(),
+            }
+        }
+
+        fn shutdown(self: Box<Self>) {}
+
+        fn push_tx_packet(
+            &mut self,
+            _device_id: &HardwareDeviceId,
+            _stream_index: usize,
+            samples: Vec<Complex<f32>>,
+        ) -> bool {
+            self.packets.lock().unwrap().push(samples);
+            true
+        }
+
+        fn clear_tx_buffers(&mut self) {
+            self.packets.lock().unwrap().clear();
+        }
+    }
 
     fn recording_state(start: f64) -> CoreState {
         let mut state = CoreState::new(0);
@@ -963,5 +1403,229 @@ mod tests {
         });
         advance_playhead(&mut state, 0.25, true);
         assert!((state.playhead - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn playback_transmits_a_transmit_clip_through_the_synthetic_tx_stream() {
+        use crate::analysis::Analysis;
+        use crate::core::{AppMode, Core, CoreCommand};
+        use crate::hardware::StreamDirection;
+        use crate::hardware::SyntheticSource;
+
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping playback transmit test");
+            return;
+        };
+        let source = SyntheticSource::new(256);
+        let tx_output = source.tx_output_handle();
+        let mut core = Core::new(
+            AppMode::Headless,
+            Some(Box::new(source)),
+            Some(Analysis::new(device.clone(), queue.clone())),
+            None,
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            core.tick();
+            let ready = core
+                .hardware_params
+                .devices
+                .values()
+                .any(|device| !device.tx_streams.is_empty());
+            if ready || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        core.execute(CoreCommand::HardwareSetActive {
+            direction: StreamDirection::Tx,
+            device_id: None,
+            stream_index: Some(0),
+            active: true,
+        })
+        .unwrap();
+        // Wait for the synthetic source to report the active TX stream.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            core.tick();
+            let state = core.hardware_state_json();
+            if state["devices"][0]["tx_streams"][0]["state"] == "active" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "synthetic TX stream never became active: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        {
+            let mut state = core.shared.lock();
+            let clip_sample_rate = 48_000.0;
+            let sample_count = 2048usize;
+            let samples: Box<[Complex<f32>]> = (0..sample_count)
+                .map(|i| {
+                    let phase = std::f64::consts::TAU * 5_000.0 * i as f64 / clip_sample_rate;
+                    Complex::new(0.4 * phase.cos() as f32, 0.4 * phase.sin() as f32)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let chunk = Chunk::upload(&device, &queue, &RawIqSamples::CF32(samples));
+            let descriptor = ClipDescriptor {
+                name: "TX tone".to_string(),
+                direction: ClipDirection::Transmit,
+                frequency: 100_010_000.0,
+                sample_rate: clip_sample_rate,
+                reference_time: 0.0,
+                chunk_size: sample_count,
+                fft_size: 64,
+                averaging_count: 1,
+            };
+            let mut clip = Clip::new(descriptor);
+            let clip_id = state.ids.clip();
+            let chunk_id = state.ids.chunk();
+            let document_id = state.document_id;
+            state.chunks.insert(document_id, chunk_id, chunk);
+            clip.chunks.push_back(chunk_id);
+            state.document.clips.insert(clip_id, clip);
+        }
+        core.execute(CoreCommand::PlaybackStart {
+            start_time: Some(0.0),
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            core.tick();
+            let length = tx_output.lock().unwrap().len();
+            if length > 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = core.execute(CoreCommand::PlaybackStop { token: None });
+        let output = tx_output.lock().unwrap().clone();
+        assert!(
+            !output.is_empty(),
+            "synthetic TX worker did not receive any transmitted samples"
+        );
+        let peak = output
+            .iter()
+            .map(|sample| sample.norm())
+            .fold(0.0f32, f32::max);
+        assert!(peak > 0.05, "transmitted output was silent (peak {peak})");
+    }
+
+    #[test]
+    fn transmit_pipeline_converts_a_transmit_clip_into_hardware_rate_packets() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping transmit pipeline test");
+            return;
+        };
+        let shared = SharedState::new(device.limits().max_storage_buffer_binding_size);
+        let clip_sample_rate = 48_000.0;
+        let clip_frequency = 100_010_000.0;
+        let hardware_rate = 100_000.0;
+        let hardware_frequency = 100_000_000.0;
+        let sample_count = 2048usize;
+        let clip_id;
+        let clip_end_time;
+        {
+            let mut state = shared.lock();
+            let samples: Box<[Complex<f32>]> = (0..sample_count)
+                .map(|i| {
+                    let phase = std::f64::consts::TAU * 5_000.0 * i as f64 / clip_sample_rate;
+                    Complex::new(0.4 * phase.cos() as f32, 0.4 * phase.sin() as f32)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let chunk = Chunk::upload(&device, &queue, &RawIqSamples::CF32(samples));
+            let descriptor = ClipDescriptor {
+                name: "TX tone".to_string(),
+                direction: ClipDirection::Transmit,
+                frequency: clip_frequency,
+                sample_rate: clip_sample_rate,
+                reference_time: 0.0,
+                chunk_size: sample_count,
+                fft_size: 64,
+                averaging_count: 1,
+            };
+            clip_end_time = descriptor.time(1.0);
+            let mut clip = Clip::new(descriptor);
+            let clip_id_alloc = state.ids.clip();
+            let chunk_id = state.ids.chunk();
+            let document_id = state.document_id;
+            state.chunks.insert(document_id, chunk_id, chunk);
+            clip.chunks.push_back(chunk_id);
+            state.document.clips.insert(clip_id_alloc, clip);
+            clip_id = clip_id_alloc;
+        }
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut source: Option<Box<dyn SignalSource>> = Some(Box::new(CaptureSource {
+            packets: Arc::clone(&packets),
+        }));
+        let mut synths = HashMap::new();
+        let spec = TxStreamSpec {
+            device_id: "test".to_string(),
+            stream_index: 0,
+            frequency: hardware_frequency,
+            sample_rate: hardware_rate,
+        };
+        let meta = TxClipMeta {
+            clip_id,
+            frequency: clip_frequency,
+            sample_rate: clip_sample_rate,
+            start_time: 0.0,
+            end_time: clip_end_time,
+        };
+        sync_tx_stream(
+            &device,
+            &queue,
+            &shared,
+            &mut source,
+            &mut synths,
+            spec,
+            0.0,
+            100.0,
+            2500.0,
+            &[meta],
+        );
+        let packets = packets.lock().unwrap().clone();
+        assert!(!packets.is_empty(), "no TX packets were produced");
+        let total: usize = packets.iter().map(Vec::len).sum();
+        let peak = packets
+            .iter()
+            .flatten()
+            .map(|sample| sample.norm())
+            .fold(0.0f32, f32::max);
+        let expected = sample_count as f64 / clip_sample_rate * hardware_rate;
+        assert!(
+            (total as f64 - expected).abs() < expected * 0.25,
+            "produced {total} samples, expected about {expected}"
+        );
+        assert!(peak > 0.05, "transmit output was silent (peak {peak})");
+        // The clip's 5 kHz offset around a 100.010 MHz center lands at
+        // 100.015 MHz, i.e. +15 kHz at the 100 kHz hardware baseband rate.
+        let flat: Vec<Complex<f32>> = packets.iter().flatten().copied().collect();
+        let tone = |frequency: f64| -> f32 {
+            let mid = &flat[flat.len() / 3..flat.len() * 2 / 3];
+            let sum: Complex<f64> = mid
+                .iter()
+                .enumerate()
+                .map(|(index, sample)| {
+                    let phase = -std::f64::consts::TAU * frequency * index as f64 / hardware_rate;
+                    Complex::new(f64::from(sample.re), f64::from(sample.im))
+                        * Complex::new(phase.cos(), phase.sin())
+                })
+                .sum();
+            (sum.norm() / mid.len() as f64) as f32
+        };
+        let wanted = tone(15_000.0);
+        let wrong = tone(5_000.0);
+        assert!(wanted > 0.15, "wanted TX tone missing: {wanted}");
+        assert!(
+            wanted > wrong * 4.0,
+            "TX tone at wrong frequency: wanted {wanted}, wrong {wrong}"
+        );
     }
 }

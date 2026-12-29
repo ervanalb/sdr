@@ -18,7 +18,7 @@
 //!
 //! | stage                    | input                          | output                            |
 //! |--------------------------|--------------------------------|-----------------------------------|
-//! | [`Stft`]                 | complex `i8`, `i16`, or `f32`  | DC-centered complex spectra       |
+//! | [`Stft`]                 | complex `i8`, `i16`, or `f32`  | DC-centered complex spectra (arbitrary length) |
 //! | [`Spectrogram`]          | complex `i8`, `i16`, or `f32`  | real power per cell (`f32`)       |
 //! | [`ReassignedSpectrogram`]| complex `i8`, `i16`, or `f32`  | `[x, y, power, confidence]` points |
 //! | [`Istft`]                | DC-centered complex spectra    | complex time samples              |
@@ -35,6 +35,7 @@
 //! | [`AmDemodulator`]        | complex `f32` baseband         | real magnitude                    |
 //! | [`RealGain`]             | real `f32`                     | real `f32` with AGC and DC removal |
 //! | [`ComplexPower`]         | complex `f32`                  | real squared magnitude per sample |
+//! | [`FrequencyShift`]       | complex `f32`                  | complex `f32` multiplied by a streaming exponential |
 //! | [`CrossCorrelator`]      | real `f32`                     | correlation against a fixed test signal |
 //! | [`PeakDetector`]         | real `f32`                     | indices of threshold-triggered window maxima |
 //! | [`Slicer`]               | real `f32` + `i32` offsets     | fixed-length slices at those offsets |
@@ -108,6 +109,7 @@ pub mod cross_correlation;
 pub mod dc_block;
 mod ema;
 pub mod fm;
+pub mod frequency_shift;
 pub mod gain;
 pub mod iq_convert;
 pub mod iq_power_peak;
@@ -125,6 +127,7 @@ pub mod spectrogram;
 pub mod spectrogram_levels;
 pub mod spectrum_average;
 pub mod spectrum_edit;
+pub mod spectrum_paste;
 pub mod stft;
 
 pub use am::AmDemodulator;
@@ -133,6 +136,7 @@ pub use complex_power::ComplexPower;
 pub use cross_correlation::{CrossCorrelator, normalize_signal_in_place, normalized_signal};
 pub use dc_block::DcBlocker;
 pub use fm::FmDemodulator;
+pub use frequency_shift::FrequencyShift;
 pub use gain::RealGain;
 pub use iq_convert::IqConvert;
 pub use iq_power_peak::IqPowerPeak;
@@ -149,4 +153,5 @@ pub use spectrogram::{Spectrogram, SpectrogramPipelines};
 pub use spectrogram_levels::{SpectrogramLevels, SpectrogramLevelsPipelines};
 pub use spectrum_average::SpectrumAverager;
 pub use spectrum_edit::{SpectrumEditConfig, SpectrumEditKind, SpectrumRegionEdit};
+pub use spectrum_paste::SpectrumPaste;
 pub use stft::Stft;

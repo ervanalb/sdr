@@ -1519,6 +1519,7 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
                 arguments,
                 "continuous_recording_duration_seconds",
             )?,
+            transmit_buffer_size_ms: optional_f64(arguments, "transmit_buffer_size_ms")?,
         },
         "spectrogram_render_png" => CoreCommand::SpectrogramRenderPng {
             clip_id: required_usize(arguments, "clip_id")?,
@@ -2477,6 +2478,7 @@ pub fn tools() -> Value {
                     "target_bin_width_hz": { "type": "number", "description": "Target spectrogram bin width in Hz." },
                     "averaging_count": { "type": "integer", "minimum": 1, "description": "Number of STFT frames averaged into each display row." },
                     "processor_target_bin_width_hz": { "type": "number", "exclusiveMinimum": 0, "description": "Target bin width in Hz for the shared processor front-end STFT. Changing it rebuilds existing processors." },
+                    "transmit_buffer_size_ms": { "type": "number", "exclusiveMinimum": 0, "description": "Lookahead size of the transmit sample buffer in milliseconds (default 100)." },
                     "processing_batch_target_ms": { "type": "number", "description": "Approximate IQ span per batch for the independent processor and spectrogram streams, in milliseconds (clamped to 5-200), quantized to each stream's FFT. Scheduling only; never changes DSP output." },
                     "continuous_recording_duration_seconds": { "type": "number", "exclusiveMinimum": 0, "description": "Retained time window for continuous mode, in seconds." },
                 }),
@@ -2743,6 +2745,7 @@ mod tests {
                 "averaging_count": 4,
                 "processor_target_bin_width_hz": 1250.0,
                 "processing_batch_target_ms": 30.0,
+                "transmit_buffer_size_ms": 150.0,
             }),
         )
         .unwrap();
@@ -2751,6 +2754,7 @@ mod tests {
         assert_eq!(prefs["spectrogram"]["retained_row_mb_per_s_per_msps"], 2.0);
         assert_eq!(prefs["processor_target_bin_width_hz"], 1250.0);
         assert_eq!(prefs["processing_batch_target_ms"], 30.0);
+        assert_eq!(prefs["transmit_buffer_size_ms"], 150.0);
 
         // Out-of-range values clamp to the documented bounds.
         let prefs = execute_tool(
