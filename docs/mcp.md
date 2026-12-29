@@ -303,7 +303,6 @@ picker).
 | Clear association (missing clip) | processor header | `document_set_processor.associated_clip: null` | Covered |
 | Setup toggle and FM/AM frequency field | FM/AM setup | `document_set_processor` has no type-specific fields | Gap: frequency is not exposed. |
 | FM/AM bandwidth field | FM/AM setup | none | Gap: processor parameters not exposed. |
-| FM squelch and hysteresis fields | FM setup | none | Gap: processor parameters not exposed. |
 | AM gain up/down and DC time constants, target max amplitude | AM setup | none | Gap: processor parameters not exposed. |
 | Delete processor | processor header, canvas processor region context menu, or Delete/Backspace with region selected | none | Gap: no `processor_remove` tool. |
 | Filter > enabled checkbox | processor panel | none | Intentional gap: view filter only. |

@@ -5,14 +5,17 @@ use serde::{Deserialize, Serialize};
 use crate::processor::{
     Processor, ProcessorHistory, ProcessorKind as DemodKind,
     demod::{
-        DEFAULT_SQUELCH_DB, DEFAULT_SQUELCH_HYSTERESIS_DB, DemodChannelParameters, DemodHistory,
-        DemodProcessor, DemodulatorSpec,
+        DEFAULT_SQUELCH_HYSTERESIS_DB, DemodChannelParameters, DemodHistory, DemodProcessor,
+        DemodulatorSpec,
     },
 };
 #[cfg(feature = "ui")]
 use crate::ui::frequency_drag_value;
 
 pub use super::demod::DemodMessage as FmMessage;
+
+/// Default FM energy squelch threshold, in dB.
+pub const FM_DEFAULT_SQUELCH_DB: f64 = -60.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FmProcessorParameters {
@@ -27,7 +30,7 @@ impl Default for FmProcessorParameters {
         Self {
             frequency: 100.0e6,
             bandwidth: 200e3,
-            squelch_db: DEFAULT_SQUELCH_DB,
+            squelch_db: FM_DEFAULT_SQUELCH_DB,
             squelch_hysteresis_db: DEFAULT_SQUELCH_HYSTERESIS_DB,
         }
     }
@@ -78,16 +81,6 @@ impl FmProcessorParameters {
                 0.0..=f64::MAX,
                 None,
             ))
-            .changed();
-
-        ui.label("Squelch (dB):");
-        changed |= ui
-            .add(egui::DragValue::new(&mut self.squelch_db).suffix(" dB"))
-            .changed();
-
-        ui.label("Squelch Hysteresis (dB):");
-        changed |= ui
-            .add(egui::DragValue::new(&mut self.squelch_hysteresis_db).suffix(" dB"))
             .changed();
 
         changed

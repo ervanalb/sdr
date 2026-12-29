@@ -690,7 +690,7 @@ mod tests {
             crate::processor::SpecificProcessorParameters::Fm(fm) => {
                 assert_eq!(fm.frequency, 100e6);
                 assert_eq!(fm.bandwidth, 200e3);
-                assert_eq!(fm.squelch_db, -40.0);
+                assert_eq!(fm.squelch_db, -60.0);
                 assert_eq!(fm.squelch_hysteresis_db, 3.0);
             }
             crate::processor::SpecificProcessorParameters::Am(_)
