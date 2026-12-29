@@ -356,12 +356,20 @@ impl WorkerProcessor {
     }
 }
 
+/// Cursor for a processor catching up over the shared front end's already
+/// processed span.
+struct ReplayProgress {
+    next_sample: i128,
+    started: bool,
+    cadence: BatchCadence,
+}
+
 struct ProcessorClipPipeline {
     clip_id: ClipId,
     shape: ClipShape,
     stream: BatchStream,
     processors: BTreeSet<ProcessorId>,
-    replay_pending: BTreeSet<ProcessorId>,
+    replay_pending: BTreeMap<ProcessorId, ReplayProgress>,
     ended_processors: BTreeSet<ProcessorId>,
     start_pending: BTreeSet<ProcessorId>,
     processing_descriptor_version: u64,
@@ -400,12 +408,28 @@ impl ProcessorClipPipeline {
             shape,
             stream,
             processors: BTreeSet::new(),
-            replay_pending: BTreeSet::new(),
+            replay_pending: BTreeMap::new(),
             ended_processors: BTreeSet::new(),
             start_pending: BTreeSet::new(),
             processing_descriptor_version: clip.map_or(0, |c| c.versions.processing_descriptor),
             content_version: clip.map_or(0, |c| c.versions.content),
         })
+    }
+
+    fn begin_replay(&mut self, processor_id: ProcessorId, start_sample: i128, shape: &ClipShape) {
+        let cadence = BatchCadence::new(
+            self.stream.cadence.target_ms(),
+            shape.descriptor.sample_rate,
+            self.stream.quantum_samples,
+        );
+        self.replay_pending.insert(
+            processor_id,
+            ReplayProgress {
+                next_sample: start_sample,
+                started: false,
+                cadence,
+            },
+        );
     }
 
     fn update_stream_end(&mut self, processors: &BTreeMap<ProcessorId, WorkerProcessor>) {
@@ -452,6 +476,7 @@ pub(crate) struct ProcessorWorkItem {
     pub window: ClipWindow,
     token: ProcessorToken,
     replay: bool,
+    replay_end: i128,
     start_processors: Vec<ProcessorId>,
 }
 
@@ -714,7 +739,7 @@ impl ProcessorEngine {
                     pipeline.processors.insert(processor_id);
                     pipeline.start_pending.insert(processor_id);
                     if pipeline.stream.processed_samples > 0 && start < processed_end {
-                        pipeline.replay_pending.insert(processor_id);
+                        pipeline.begin_replay(processor_id, start, &shape);
                     } else if pipeline.stream.finished && end.is_some_and(|e| processed_end >= e) {
                         pipeline.ended_processors.insert(processor_id);
                     }
@@ -744,6 +769,9 @@ impl ProcessorEngine {
                 }
             }
             pipeline.stream.set_target_ms(self.target_ms, &self.device);
+            for progress in pipeline.replay_pending.values_mut() {
+                progress.cadence.set_target_ms(self.target_ms);
+            }
             pipeline.processing_descriptor_version = shape_version_processing(state, clip_id);
             pipeline.content_version = shape_version_content(state, clip_id);
 
@@ -769,7 +797,7 @@ impl ProcessorEngine {
                 pipeline.ended_processors.remove(&processor_id);
                 pipeline.update_stream_end(&self.processors);
                 if pipeline.stream.processed_samples > 0 && start < processed_end {
-                    pipeline.replay_pending.insert(processor_id);
+                    pipeline.begin_replay(processor_id, start, &shape);
                 } else if pipeline.stream.finished {
                     pipeline.start_pending.remove(&processor_id);
                     pipeline.ended_processors.insert(processor_id);
@@ -792,7 +820,7 @@ impl ProcessorEngine {
             }
             pipeline
                 .replay_pending
-                .retain(|id| pipeline.processors.contains(id));
+                .retain(|id, _| pipeline.processors.contains(id));
             pipeline
                 .ended_processors
                 .retain(|id| pipeline.processors.contains(id));
@@ -815,7 +843,7 @@ impl ProcessorEngine {
                 *processor_id,
                 ProcessorAttachment {
                     processing_version: worker.processing_version,
-                    replay_pending: pipeline.replay_pending.contains(processor_id),
+                    replay_pending: pipeline.replay_pending.contains_key(processor_id),
                     ended: pipeline.ended_processors.contains(processor_id),
                 },
             );
@@ -856,7 +884,7 @@ impl ProcessorEngine {
                 .copied()
                 .filter(|pid| {
                     !pipeline.ended_processors.contains(pid)
-                        && !pipeline.replay_pending.contains(pid)
+                        && !pipeline.replay_pending.contains_key(pid)
                         && self.processors.get(pid).is_some_and(|w| {
                             w.end_sample(&shape)
                                 .is_some_and(|end| pipeline.stream.next_sample >= end)
@@ -885,7 +913,7 @@ impl ProcessorEngine {
             {
                 pipeline.stream.finished = true;
                 for pid in pipeline.processors.iter().copied() {
-                    if pipeline.replay_pending.contains(&pid) {
+                    if pipeline.replay_pending.contains_key(&pid) {
                         continue;
                     }
                     if pipeline.start_pending.remove(&pid) {
@@ -911,14 +939,16 @@ impl ProcessorEngine {
             self.publish_work(state, clip_id);
         }
 
-        // Replay work first, in clip-id order.
+        // Replay work first, in clip-id order. Each work item processes one
+        // cadence batch so received chunks and spectrogram work keep their
+        // priority between replay batches.
         let replay_candidates: Vec<(ClipId, ProcessorId)> = self
             .clips
             .iter()
             .filter_map(|(clip_id, pipeline)| {
                 pipeline
                     .replay_pending
-                    .iter()
+                    .keys()
                     .next()
                     .map(|processor_id| (*clip_id, *processor_id))
             })
@@ -927,20 +957,43 @@ impl ProcessorEngine {
             let Some(shape) = ClipShape::from_state(state, clip_id) else {
                 continue;
             };
-            let Some(pipeline) = self.clips.get(&clip_id) else {
-                continue;
+            let (range_start, end_sample, processed_end) = {
+                let Some(pipeline) = self.clips.get(&clip_id) else {
+                    continue;
+                };
+                let Some(worker) = self.processors.get(&processor_id) else {
+                    if let Some(pipeline) = self.clips.get_mut(&clip_id) {
+                        pipeline.replay_pending.remove(&processor_id);
+                    }
+                    continue;
+                };
+                (
+                    worker.start_sample(&shape),
+                    worker.end_sample(&shape),
+                    pipeline.stream.absolute_processed_end(),
+                )
             };
-            let Some(worker) = self.processors.get(&processor_id) else {
-                if let Some(pipeline) = self.clips.get_mut(&clip_id) {
-                    pipeline.replay_pending.remove(&processor_id);
-                }
-                continue;
-            };
-            let range_start = worker.start_sample(&shape);
-            let end_sample = worker.end_sample(&shape);
-            let processed_end = pipeline.stream.absolute_processed_end();
             let range_end = end_sample.map_or(processed_end, |end| processed_end.min(end));
-            if range_start >= range_end {
+            let next_batch = {
+                let Some(pipeline) = self.clips.get_mut(&clip_id) else {
+                    continue;
+                };
+                let Some(progress) = pipeline.replay_pending.get_mut(&processor_id) else {
+                    continue;
+                };
+                if progress.next_sample < range_start {
+                    progress.next_sample = range_start;
+                }
+                if progress.next_sample >= range_end {
+                    None
+                } else {
+                    let required = progress.cadence.required_samples();
+                    let remaining = (range_end - progress.next_sample) as u64;
+                    let samples = remaining.min(required);
+                    Some((progress.next_sample, samples, samples < required))
+                }
+            };
+            let Some((start_sample, samples, is_tail)) = next_batch else {
                 let pipeline = self.clips.get_mut(&clip_id).unwrap();
                 pipeline.replay_pending.remove(&processor_id);
                 let end_reached = pipeline.stream.finished
@@ -960,10 +1013,10 @@ impl ProcessorEngine {
                 }
                 self.publish_work(state, clip_id);
                 continue;
-            }
+            };
             let chunk_size = shape.descriptor.chunk_size.max(1) as i128;
-            let first = range_start.div_euclid(chunk_size) as isize;
-            let last = (range_end - 1).div_euclid(chunk_size) as isize;
+            let first = start_sample.div_euclid(chunk_size) as isize;
+            let last = (start_sample + samples as i128 - 1).div_euclid(chunk_size) as isize;
             let window = match state.clip_window(clip_id, first, last + 1) {
                 Some(window) => window,
                 None => {
@@ -986,15 +1039,16 @@ impl ProcessorEngine {
                 clip_id,
                 processor_id: Some(processor_id),
                 plan: BatchPlan {
-                    samples: (range_end - range_start) as u64,
-                    is_tail: true,
-                    start_sample: range_start,
+                    samples,
+                    is_tail,
+                    start_sample,
                     start_time: shape.descriptor.reference_time
-                        + range_start as f64 / shape.descriptor.sample_rate,
+                        + start_sample as f64 / shape.descriptor.sample_rate,
                 },
                 window,
                 token,
                 replay: true,
+                replay_end: range_end,
                 start_processors,
             });
         }
@@ -1051,6 +1105,7 @@ impl ProcessorEngine {
             window,
             token,
             replay: false,
+            replay_end: 0,
             start_processors,
         })
     }
@@ -1143,82 +1198,78 @@ impl ProcessorEngine {
             None => return true,
         };
         let instance_id = worker_entry.history_instance;
-        let range_start = item.plan.start_sample;
+        let start_sample = item.plan.start_sample;
+        let samples = item.plan.samples;
         let Some(pipeline) = self.clips.get_mut(&item.clip_id) else {
             return true;
         };
-        let quantum = pipeline.stream.quantum_samples;
-        let sample_rate = pipeline.shape.descriptor.sample_rate;
-        let reference_time = pipeline.shape.descriptor.reference_time;
-        let target_ms = pipeline.stream.cadence.target_ms();
-        let mut cadence = BatchCadence::new(target_ms, sample_rate, quantum);
-        let mut offset = 0u64;
-        let mut first = true;
-        let mut produced = Vec::new();
-        while offset < item.plan.samples {
-            let remaining = item.plan.samples - offset;
-            let required = cadence.required_samples();
-            let samples = remaining.min(required);
-            let start_sample = range_start + offset as i128;
-            let start_time = reference_time + start_sample as f64 / sample_rate;
-            pipeline.stream.ensure_input_capacity(&self.device, samples);
-            let buffer = pipeline
-                .stream
-                .input_buffer
-                .as_ref()
-                .expect("input buffer allocated");
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Clip replay batch"),
-                });
-            if let Err(error) = crate::clip_gpu::copy_clip_samples(
-                &mut self.copy,
-                &self.device,
-                &mut encoder,
-                &item.window,
-                format,
-                start_sample,
-                samples,
-                buffer,
-            ) {
-                log::error!("clip {}: replay assembly failed: {error}", item.clip_id);
-                return true;
-            }
-            self.queue.submit([encoder.finish()]);
-            let batch = BatchInput {
-                buffer,
-                format,
-                samples,
-                start_time,
-                reset_front_end: first,
-            };
-            if let Some(worker) = self.processors.get_mut(&processor_id) {
-                worker.processor.begin_batch(item.clip_id, &batch);
-                worker.processor.flush_clip(item.clip_id);
-                produced.append(&mut worker.processor.take_outputs());
-            }
-            offset += samples;
-            first = false;
-            if samples == required {
-                cadence.commit_batch();
-            } else {
-                break;
-            }
+        let reset_front_end = pipeline
+            .replay_pending
+            .get(&processor_id)
+            .is_none_or(|progress| !progress.started);
+        pipeline.stream.ensure_input_capacity(&self.device, samples);
+        let buffer = pipeline
+            .stream
+            .input_buffer
+            .as_ref()
+            .expect("input buffer allocated");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Clip replay batch"),
+            });
+        if let Err(error) = crate::clip_gpu::copy_clip_samples(
+            &mut self.copy,
+            &self.device,
+            &mut encoder,
+            &item.window,
+            format,
+            start_sample,
+            samples,
+            buffer,
+        ) {
+            log::error!("clip {}: replay assembly failed: {error}", item.clip_id);
+            return true;
         }
+        self.queue.submit([encoder.finish()]);
+        let batch = BatchInput {
+            buffer,
+            format,
+            samples,
+            start_time: item.plan.start_time,
+            reset_front_end,
+        };
+        let mut produced = Vec::new();
+        if let Some(worker) = self.processors.get_mut(&processor_id) {
+            worker.processor.begin_batch(item.clip_id, &batch);
+            worker.processor.flush_clip(item.clip_id);
+            produced.append(&mut worker.processor.take_outputs());
+        }
+        let mut finished_replay = false;
         if let Some(pipeline) = self.clips.get_mut(&item.clip_id) {
-            pipeline.replay_pending.remove(&processor_id);
-            let in_list = pipeline.processors.contains(&processor_id);
-            let end_reached = pipeline.stream.finished
-                || self
-                    .processors
-                    .get(&processor_id)
-                    .and_then(|w| w.end_sample(&pipeline.shape))
-                    .is_some_and(|end| pipeline.stream.absolute_processed_end() >= end);
-            if in_list && end_reached && pipeline.ended_processors.insert(processor_id) {
-                if let Some(worker) = self.processors.get_mut(&processor_id) {
-                    worker.processor.end_clip(item.clip_id);
-                    produced.append(&mut worker.processor.take_outputs());
+            if let Some(progress) = pipeline.replay_pending.get_mut(&processor_id) {
+                let required = progress.cadence.required_samples();
+                progress.next_sample = start_sample + samples as i128;
+                progress.started = true;
+                if samples == required {
+                    progress.cadence.commit_batch();
+                }
+                finished_replay = samples < required || progress.next_sample >= item.replay_end;
+            }
+            if finished_replay {
+                pipeline.replay_pending.remove(&processor_id);
+                let in_list = pipeline.processors.contains(&processor_id);
+                let end_reached = pipeline.stream.finished
+                    || self
+                        .processors
+                        .get(&processor_id)
+                        .and_then(|w| w.end_sample(&pipeline.shape))
+                        .is_some_and(|end| pipeline.stream.absolute_processed_end() >= end);
+                if in_list && end_reached && pipeline.ended_processors.insert(processor_id) {
+                    if let Some(worker) = self.processors.get_mut(&processor_id) {
+                        worker.processor.end_clip(item.clip_id);
+                        produced.append(&mut worker.processor.take_outputs());
+                    }
                 }
             }
         }
@@ -2255,5 +2306,71 @@ mod tests {
         let execution = engine.execute(&item);
         assert!(engine.commit(&mut state, item, execution));
         assert!(state.processor_work.contains_key(&clip_id));
+    }
+
+    #[test]
+    fn processor_replay_work_is_split_into_cadence_batches() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping replay batching test");
+            return;
+        };
+        let (mut state, clip_id) = state_with_clip(&device, &queue, descriptor("Clip", 256), 256);
+        let processor_id = state.add_processor(crate::processor::ProcessorParameters {
+            name: "FM".into(),
+            enabled: true,
+            specific_parameters: crate::processor::SpecificProcessorParameters::Fm(
+                FmProcessorParameters::default(),
+            ),
+            associated_clip: Some(clip_id),
+            start_time: None,
+            end_time: None,
+        });
+        let mut engine = ProcessorEngine::new(device, queue);
+        let run_to_completion =
+            |engine: &mut ProcessorEngine, state: &mut CoreState| -> Vec<(bool, u64)> {
+                let mut items = Vec::new();
+                for _ in 0..300 {
+                    let Some(item) = engine.sync_and_select(state) else {
+                        break;
+                    };
+                    items.push((item.replay, item.plan.samples));
+                    engine.flush_deferred();
+                    let execution = engine.execute(&item);
+                    assert!(engine.commit(state, item, execution));
+                }
+                items
+            };
+        let initial = run_to_completion(&mut engine, &mut state);
+        assert!(!initial.is_empty());
+        assert!(state.processor_work[&clip_id].finished);
+
+        // Changing a processor parameter replays the processed span one
+        // cadence batch per work item rather than all at once.
+        let mut parameters = state.document.processors[&processor_id].parameters.clone();
+        match &mut parameters.specific_parameters {
+            crate::processor::SpecificProcessorParameters::Fm(fm) => {
+                fm.frequency += 10_000.0;
+            }
+            _ => unreachable!("expected FM processor"),
+        }
+        state
+            .set_processor_parameters(processor_id, parameters)
+            .expect("processor exists");
+        let replay = run_to_completion(&mut engine, &mut state);
+        let replay_batches: Vec<u64> = replay
+            .iter()
+            .filter_map(|(replay, samples)| replay.then_some(*samples))
+            .collect();
+        assert!(
+            replay_batches.len() > 1,
+            "replay should span multiple work items: {replay_batches:?}"
+        );
+        assert!(
+            replay_batches.iter().all(|samples| *samples < 256 * 256),
+            "a replay work item processed the whole clip: {replay_batches:?}"
+        );
+        let work = state.processor_work.get(&clip_id).expect("clip work");
+        assert!(work.finished);
+        assert!(!work.attachments[&processor_id].replay_pending);
     }
 }
