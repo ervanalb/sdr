@@ -39,7 +39,7 @@ Command and flag names accept both kebab-case (`hardware-configure`,
 | `hardware-configure` | `--device-id ID`, `--direction rx\|tx`, `--stream-index N`, `--frequency HZ`, `--sample-rate HZ`, `--bandwidth HZ`, `--gain NAME=DB` (repeatable), `--sample-format i8\|i16\|f32`, `--full-scale N`, `--dc-block true\|false`, `--active true\|false`; all optional (`--direction` defaults to `rx`, and `--dc-block` is receive-only) | Waits up to two seconds for the requested device/stream when a field changes, applies the same validation as MCP `hardware_configure`, and returns the hardware state. |
 | `hardware-set-active` | `--active true\|false` (required), `--device-id ID`, `--direction rx\|tx`, `--stream-index N` | Waits for the target and activates or deactivates the device or the selected receive/transmit stream. |
 | `preferences-get` | none | Current preferences. |
-| `preferences-set` | `--target-bin-width-hz HZ`, `--averaging-count N`, `--processing-batch-target-ms MS`, `--continuous-recording-duration-seconds S`; all optional | Validated, persisted preferences. |
+| `preferences-set` | `--target-bin-width-hz HZ`, `--averaging-count N`, `--processor-target-bin-width-hz HZ`, `--processing-batch-target-ms MS`, `--continuous-recording-duration-seconds S`; all optional | Validated, persisted preferences. Changing the processor target bin width rebuilds existing processors. |
 
 ### Documents
 

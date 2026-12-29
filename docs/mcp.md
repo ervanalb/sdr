@@ -194,8 +194,8 @@ not implemented; the optional `mode` field from ticket 0017 is not accepted.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, the effective bounded processing cadence target shared by the independent processor and spectrogram streams, and the continuous-mode recording window. |
-| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processing_batch_target_ms?`, `continuous_recording_duration_seconds?` | Updated preferences. `processing_batch_target_ms` is clamped to 5-200 ms. `continuous_recording_duration_seconds` must be finite and positive. |
+| `preferences_get` | none | Preferences, including the averaging count, its retained-row data rate, the processor front-end STFT target bin width, the effective bounded processing cadence target shared by the independent processor and spectrogram streams, and the continuous-mode recording window. |
+| `preferences_set` | `target_bin_width_hz?`, `averaging_count?`, `processor_target_bin_width_hz?`, `processing_batch_target_ms?`, `continuous_recording_duration_seconds?` | Updated preferences. `processor_target_bin_width_hz` and `continuous_recording_duration_seconds` must be finite and positive; changing the processor target bin width rebuilds existing processors. `processing_batch_target_ms` is clamped to 5-200 ms. |
 
 ## GUI-to-tool coverage matrix
 
@@ -219,6 +219,7 @@ picker).
 | Edit > Preferences... | `src/bin/main.rs` preferences window | `preferences_get`, `preferences_set` | Covered |
 | Target bin width input | preferences window | `preferences_set.target_bin_width_hz` | Covered |
 | Averaging window selector | preferences window | `preferences_set.averaging_count` | Covered |
+| Processor target bin width input | preferences window | `preferences_set.processor_target_bin_width_hz` | Covered |
 | Latency input | preferences window | `preferences_set.processing_batch_target_ms` | Covered |
 | Continuous recording duration input | preferences window | `preferences_set.continuous_recording_duration_seconds` | Covered |
 | Map data download / re-download button and progress bar | preferences window | `map_download`, `map_get_state` | Covered; both the panel and preferences share the same download progress and progress-bar widget. |

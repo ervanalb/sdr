@@ -1498,6 +1498,10 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         "preferences_set" => CoreCommand::PreferencesSet {
             target_bin_width_hz: optional_f64(arguments, "target_bin_width_hz")?,
             averaging_count: optional_usize(arguments, "averaging_count")?,
+            processor_target_bin_width_hz: optional_f64(
+                arguments,
+                "processor_target_bin_width_hz",
+            )?,
             processing_batch_target_ms: optional_f64(arguments, "processing_batch_target_ms")?,
             continuous_recording_duration_seconds: optional_f64(
                 arguments,
@@ -2445,6 +2449,7 @@ pub fn tools() -> Value {
                 json!({
                     "target_bin_width_hz": { "type": "number", "description": "Target spectrogram bin width in Hz." },
                     "averaging_count": { "type": "integer", "minimum": 1, "description": "Number of STFT frames averaged into each display row." },
+                    "processor_target_bin_width_hz": { "type": "number", "exclusiveMinimum": 0, "description": "Target bin width in Hz for the shared processor front-end STFT. Changing it rebuilds existing processors." },
                     "processing_batch_target_ms": { "type": "number", "description": "Approximate IQ span per batch for the independent processor and spectrogram streams, in milliseconds (clamped to 5-200), quantized to each stream's FFT. Scheduling only; never changes DSP output." },
                     "continuous_recording_duration_seconds": { "type": "number", "exclusiveMinimum": 0, "description": "Retained time window for continuous mode, in seconds." },
                 }),
@@ -2708,6 +2713,7 @@ mod tests {
             &json!({
                 "target_bin_width_hz": 250.0,
                 "averaging_count": 4,
+                "processor_target_bin_width_hz": 1250.0,
                 "processing_batch_target_ms": 30.0,
             }),
         )
@@ -2715,6 +2721,7 @@ mod tests {
         assert_eq!(prefs["spectrogram"]["target_bin_width_hz"], 250.0);
         assert_eq!(prefs["spectrogram"]["averaging_count"], 4);
         assert_eq!(prefs["spectrogram"]["retained_row_mb_per_s_per_msps"], 2.0);
+        assert_eq!(prefs["processor_target_bin_width_hz"], 1250.0);
         assert_eq!(prefs["processing_batch_target_ms"], 30.0);
 
         // Out-of-range values clamp to the documented bounds.

@@ -39,9 +39,11 @@ impl FmProcessorParameters {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: crate::processor::ProcessorGroup,
+        target_bin_width_hz: f64,
     ) -> Box<dyn Processor> {
         Box::new(DemodProcessor::new(
             &self.channel_parameters(),
+            target_bin_width_hz,
             device,
             queue,
             group,

@@ -382,6 +382,7 @@ pub enum CoreCommand {
     PreferencesSet {
         target_bin_width_hz: Option<f64>,
         averaging_count: Option<usize>,
+        processor_target_bin_width_hz: Option<f64>,
         processing_batch_target_ms: Option<f64>,
         continuous_recording_duration_seconds: Option<f64>,
     },
@@ -812,6 +813,8 @@ impl Core {
             core_state.spectrogram_targets = preferences.spectrogram_targets();
             core_state.max_storage_buffer_binding_size = max_storage_buffer_binding_size;
             core_state.batch_target_ms = batch_target_ms;
+            core_state.processor_target_bin_width_hz =
+                preferences.effective_processor_target_bin_width_hz();
             core_state.transport.retain_seconds =
                 preferences.effective_continuous_recording_duration_seconds();
         }
@@ -1597,19 +1600,29 @@ impl Core {
     /// Apply the system preferences to clips created from now on. Existing
     /// clips keep the settings baked at creation.
     pub fn apply_preferences_to_document(&mut self) {
+        self.apply_preferences_to_document_inner(false);
+    }
+
+    fn apply_preferences_to_document_inner(&mut self, processor_stft_changed: bool) {
         let target_ms = self.preferences.effective_processing_batch_target_ms();
+        let processor_target_bin_width_hz =
+            self.preferences.effective_processor_target_bin_width_hz();
+        crate::batch::set_processing_batch_target_ms(target_ms);
         {
             let mut state = self.shared.lock();
             state.spectrogram_targets = self.preferences.spectrogram_targets();
             state.batch_target_ms = target_ms;
+            state.processor_target_bin_width_hz = processor_target_bin_width_hz;
+            if processor_stft_changed {
+                state.invalidate_processor_processing();
+            }
+            state.transport.retain_seconds = self
+                .preferences
+                .effective_continuous_recording_duration_seconds();
         }
         if let Some(analysis) = &self.analysis {
             analysis.set_batch_target_ms(target_ms);
         }
-        crate::batch::set_processing_batch_target_ms(target_ms);
-        self.shared.lock().transport.retain_seconds = self
-            .preferences
-            .effective_continuous_recording_duration_seconds();
         self.finish_state_change(true);
     }
 
@@ -1779,8 +1792,10 @@ impl Core {
         preferences
             .validate()
             .map_err(|error| CoreError::invalid(format!("invalid preference: {error}")))?;
+        let processor_stft_changed = self.preferences.effective_processor_target_bin_width_hz()
+            != preferences.effective_processor_target_bin_width_hz();
         self.preferences = preferences;
-        self.apply_preferences_to_document();
+        self.apply_preferences_to_document_inner(processor_stft_changed);
         self.persist_preferences();
         self.persist_state();
         Ok(preferences_json(&self.preferences))
@@ -2582,6 +2597,7 @@ impl Core {
             CoreCommand::PreferencesSet {
                 target_bin_width_hz,
                 averaging_count,
+                processor_target_bin_width_hz,
                 processing_batch_target_ms,
                 continuous_recording_duration_seconds,
             } => {
@@ -2591,6 +2607,9 @@ impl Core {
                 }
                 if let Some(value) = averaging_count {
                     preferences.spectrogram.averaging_count = value;
+                }
+                if let Some(value) = processor_target_bin_width_hz {
+                    preferences.processor_target_bin_width_hz = value;
                 }
                 if let Some(value) = processing_batch_target_ms {
                     preferences.processing_batch_target_ms = value;
@@ -4509,6 +4528,7 @@ pub fn preferences_json(preferences: &Preferences) -> Value {
             "retained_row_mb_per_s_per_msps":
                 retained_row_mb_per_s_per_msps(preferences.spectrogram.averaging_count),
         },
+        "processor_target_bin_width_hz": preferences.effective_processor_target_bin_width_hz(),
         "processing_batch_target_ms": preferences.effective_processing_batch_target_ms(),
         "continuous_recording_duration_seconds":
             preferences.effective_continuous_recording_duration_seconds(),
@@ -5360,6 +5380,7 @@ mod tests {
         core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(250.0),
             averaging_count: Some(4),
+            processor_target_bin_width_hz: Some(1250.0),
             processing_batch_target_ms: Some(30.0),
             continuous_recording_duration_seconds: None,
         })
@@ -5372,6 +5393,7 @@ mod tests {
             .expect("preferences are mirrored into state");
         assert_eq!(persisted.spectrogram.target_bin_width_hz, 250.0);
         assert_eq!(persisted.spectrogram.averaging_count, 4);
+        assert_eq!(persisted.processor_target_bin_width_hz, 1250.0);
         assert_eq!(persisted.processing_batch_target_ms, 30.0);
         assert!(preferences_path.exists());
 
@@ -5409,7 +5431,9 @@ mod tests {
         );
         assert_eq!(restored.preferences.spectrogram.target_bin_width_hz, 250.0);
         assert_eq!(restored.preferences.spectrogram.averaging_count, 4);
+        assert_eq!(restored.preferences.processor_target_bin_width_hz, 1250.0);
         assert_eq!(restored.preferences.processing_batch_target_ms, 30.0);
+        assert_eq!(restored.shared.lock().processor_target_bin_width_hz, 1250.0);
         assert_eq!(
             restored.document.spectrogram_targets.target_bin_width,
             250.0
@@ -5514,12 +5538,14 @@ mod tests {
         let reply = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(250.0),
             averaging_count: Some(4),
+            processor_target_bin_width_hz: Some(1250.0),
             processing_batch_target_ms: Some(30.0),
             continuous_recording_duration_seconds: None,
         });
         assert!(reply.is_ok());
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
         assert_eq!(core.document.spectrogram_targets.averaging_count, 4);
+        assert_eq!(core.preferences.processor_target_bin_width_hz, 1250.0);
         assert_eq!(core.preferences.processing_batch_target_ms, 30.0);
 
         // The batch target is not document state: changing it adds no undo
@@ -5529,6 +5555,7 @@ mod tests {
             core.execute(CoreCommand::PreferencesSet {
                 target_bin_width_hz: None,
                 averaging_count: None,
+                processor_target_bin_width_hz: None,
                 processing_batch_target_ms: Some(5.0),
                 continuous_recording_duration_seconds: None,
             })
@@ -5540,11 +5567,22 @@ mod tests {
         let bad = core.execute(CoreCommand::PreferencesSet {
             target_bin_width_hz: Some(0.0),
             averaging_count: None,
+            processor_target_bin_width_hz: None,
             processing_batch_target_ms: None,
             continuous_recording_duration_seconds: None,
         });
         assert!(matches!(bad, Err(CoreError::InvalidArgument { .. })));
         assert_eq!(core.document.spectrogram_targets.target_bin_width, 250.0);
+
+        let bad_bin = core.execute(CoreCommand::PreferencesSet {
+            target_bin_width_hz: None,
+            averaging_count: None,
+            processor_target_bin_width_hz: Some(0.0),
+            processing_batch_target_ms: None,
+            continuous_recording_duration_seconds: None,
+        });
+        assert!(matches!(bad_bin, Err(CoreError::InvalidArgument { .. })));
+        assert_eq!(core.preferences.processor_target_bin_width_hz, 1250.0);
     }
 
     #[test]
@@ -6081,6 +6119,7 @@ mod tests {
             core.execute(CoreCommand::PreferencesSet {
                 target_bin_width_hz: Some(250.0),
                 averaging_count: None,
+                processor_target_bin_width_hz: None,
                 processing_batch_target_ms: None,
                 continuous_recording_duration_seconds: None,
             })

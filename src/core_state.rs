@@ -240,6 +240,7 @@ pub struct CoreState {
     pub spectrogram_targets: SpectrogramTargets,
     pub max_storage_buffer_binding_size: u64,
     pub batch_target_ms: f64,
+    pub processor_target_bin_width_hz: f64,
     pub playback: Option<PlaybackState>,
     pub playhead: f64,
     pub transport: TransportSettings,
@@ -269,6 +270,8 @@ impl CoreState {
             spectrogram_targets: SpectrogramTargets::default(),
             max_storage_buffer_binding_size,
             batch_target_ms: crate::preferences::DEFAULT_PROCESSING_BATCH_TARGET_MS,
+            processor_target_bin_width_hz:
+                crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
             playback: None,
             playhead: 0.0,
             transport: TransportSettings::default(),
@@ -756,6 +759,33 @@ impl CoreState {
             self.invalidate_spectrogram_clip(clip_id);
         }
         Some(changed)
+    }
+
+    /// Rebuild every processor and clear derived processor work because the
+    /// shared front-end STFT geometry changed.
+    pub fn invalidate_processor_processing(&mut self) -> StateEffects {
+        let mut effects = StateEffects::default();
+        if !self.aircraft.is_empty() {
+            Arc::make_mut(&mut self.aircraft).clear();
+        }
+        for entry in self.document.processors.values_mut() {
+            entry.bump_processing_version();
+        }
+        let enabled: Vec<(ProcessorId, ProcessorEntry)> = self
+            .document
+            .processors
+            .iter()
+            .filter(|(_, entry)| entry.enabled)
+            .map(|(processor_id, entry)| (*processor_id, entry.clone()))
+            .collect();
+        self.histories.clear();
+        for (processor_id, entry) in enabled {
+            let slot = self.make_history_slot(&entry);
+            self.histories.insert(processor_id, slot);
+        }
+        self.processor_work.clear();
+        effects.processors_changed = true;
+        effects
     }
 
     pub fn invalidate_processor_clip(&mut self, clip_id: ClipId) {

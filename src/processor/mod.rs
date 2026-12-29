@@ -149,11 +149,18 @@ impl SpecificProcessorParameters {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: ProcessorGroup,
+        target_bin_width_hz: f64,
     ) -> Box<dyn Processor> {
         match self {
-            SpecificProcessorParameters::Fm(p) => p.create_processor(device, queue, group),
-            SpecificProcessorParameters::Am(p) => p.create_processor(device, queue, group),
-            SpecificProcessorParameters::Adsb(p) => p.create_processor(device, queue, group),
+            SpecificProcessorParameters::Fm(p) => {
+                p.create_processor(device, queue, group, target_bin_width_hz)
+            }
+            SpecificProcessorParameters::Am(p) => {
+                p.create_processor(device, queue, group, target_bin_width_hz)
+            }
+            SpecificProcessorParameters::Adsb(p) => {
+                p.create_processor(device, queue, group, target_bin_width_hz)
+            }
         }
     }
 
@@ -275,6 +282,13 @@ impl ProcessorEntry {
             processing_version: 0,
             display_version: 0,
         }
+    }
+
+    /// Bump the processing version so engines rebuild the processor instance
+    /// and invalidate accumulated state even though the parameters are
+    /// unchanged.
+    pub fn bump_processing_version(&mut self) {
+        self.processing_version = self.processing_version.wrapping_add(1);
     }
 
     /// Replace parameters, bumping processing or display versions as needed.

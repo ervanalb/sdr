@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::batch::fm_stft_fft_size;
+use crate::batch::processor_stft_fft_size;
 use crate::document::{ClipDescriptor, ClipId, ProcessorId};
 use crate::id_factory::IdFactory;
 use crate::processor::adsb_decode::{self, CrcStatus, DecodedPacket, MessageKind};
@@ -109,8 +109,15 @@ impl AdsbProcessorParameters {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: crate::processor::ProcessorGroup,
+        target_bin_width_hz: f64,
     ) -> Box<dyn Processor> {
-        Box::new(AdsbProcessor::new(self.clone(), device, queue, group))
+        Box::new(AdsbProcessor::new(
+            self.clone(),
+            target_bin_width_hz,
+            device,
+            queue,
+            group,
+        ))
     }
 
     pub fn create_history(&self) -> Box<dyn ProcessorHistory> {
@@ -411,14 +418,13 @@ impl AdsbChannelState {
         device: &wgpu::Device,
         descriptor: &ClipDescriptor,
         parameters: &AdsbProcessorParameters,
+        fft_size: usize,
     ) -> Option<Self> {
         let geometry = AdsbGeometry::new(parameters)?;
         let upsampling = geometry.upsampling_factor as usize;
         if !descriptor.sample_rate.is_finite() || descriptor.sample_rate <= 0.0 {
             return None;
         }
-        let fft_size = fm_stft_fft_size(descriptor.sample_rate);
-
         let signal_bin_count_f = fft_size as f64 * ADSB_BANDWIDTH_HZ / descriptor.sample_rate;
         if !signal_bin_count_f.is_finite() {
             return None;
@@ -999,6 +1005,7 @@ pub(crate) struct RawPacket {
 
 pub struct AdsbProcessor {
     parameters: AdsbProcessorParameters,
+    target_bin_width_hz: f64,
     clips: BTreeMap<ClipId, AdsbClipProcessor>,
     sender: Sender<AdsbMessage>,
     receiver: Receiver<AdsbMessage>,
@@ -1025,6 +1032,7 @@ impl Drop for AdsbClipProcessor {
 impl AdsbProcessor {
     fn new(
         parameters: AdsbProcessorParameters,
+        target_bin_width_hz: f64,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: ProcessorGroup,
@@ -1032,6 +1040,7 @@ impl AdsbProcessor {
         let (sender, receiver) = channel();
         Self {
             parameters,
+            target_bin_width_hz,
             clips: BTreeMap::new(),
             sender,
             receiver,
@@ -1057,9 +1066,10 @@ impl Processor for AdsbProcessor {
     fn start_clip(&mut self, clip_id: ClipId, descriptor: &ClipDescriptor) {
         match self.clips.entry(clip_id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let fft_size = fm_stft_fft_size(descriptor.sample_rate);
+                let fft_size =
+                    processor_stft_fft_size(descriptor.sample_rate, self.target_bin_width_hz);
                 let Some(channel) =
-                    AdsbChannelState::new(&self.device, descriptor, &self.parameters)
+                    AdsbChannelState::new(&self.device, descriptor, &self.parameters, fft_size)
                 else {
                     log::error!(
                         "failed to create GPU state for the ADSB processor on clip {clip_id}"
@@ -2322,6 +2332,7 @@ mod tests {
         let parameters = AdsbProcessorParameters::default();
         let mut processor = AdsbProcessor::new(
             parameters,
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
             &device,
             &queue,
             crate::processor::new_processor_group(),
@@ -2451,8 +2462,13 @@ mod tests {
         }
 
         let group = new_processor_group();
-        let mut adsb =
-            AdsbProcessor::new(AdsbProcessorParameters::default(), &device, &queue, group);
+        let mut adsb = AdsbProcessor::new(
+            AdsbProcessorParameters::default(),
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+            &device,
+            &queue,
+            group,
+        );
         let mut fm = DemodProcessor::new(
             &DemodChannelParameters {
                 frequency: ADSB_DEFAULT_FREQUENCY_HZ,
@@ -2464,6 +2480,7 @@ mod tests {
                 },
                 gain: None,
             },
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
             &device,
             &queue,
             group,

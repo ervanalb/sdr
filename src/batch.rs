@@ -2,9 +2,9 @@
 //!
 //! Processor streams and spectrogram streams each advance on their own cadence
 //! targeting `processing_batch_target_ms` (15 ms by default). The processor
-//! cadence is quantized to the FM shared STFT FFT; the spectrogram cadence is
-//! quantized to the clip's spectrogram FFT. Each stream accumulates and uploads
-//! its own batches independently.
+//! cadence is quantized to the shared processor front-end STFT FFT; the
+//! spectrogram cadence is quantized to the clip's spectrogram FFT. Each stream
+//! accumulates and uploads its own batches independently.
 //!
 //! The cadence uses an error-diffusing accumulator: incoming samples are
 //! accumulated until enough whole FFT quanta are available for the next batch.
@@ -16,13 +16,12 @@
 use crate::{
     document::ClipDescriptor,
     hardware::RawIqSamples,
-    preferences::{DEFAULT_PROCESSING_BATCH_TARGET_MS, normalize_processing_batch_target_ms},
+    preferences::{
+        DEFAULT_PROCESSING_BATCH_TARGET_MS, DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+        normalize_processing_batch_target_ms,
+    },
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Demodulator processing uses a fixed target FFT bin width independent of the
-/// spectrogram settings.
-pub const FM_TARGET_BIN_SIZE: f64 = 2.5e3;
 
 /// Process-wide batch target, stored as `f64` bits so analysis workers can read
 /// it without locking.
@@ -104,12 +103,18 @@ impl IqFormat {
     }
 }
 
-/// FFT size of the shared demodulator front-end STFT for a clip sample rate.
-pub fn fm_stft_fft_size(sample_rate: f64) -> usize {
+/// FFT size of the shared processor front-end STFT for a clip sample rate and
+/// target bin width.
+pub fn processor_stft_fft_size(sample_rate: f64, target_bin_width_hz: f64) -> usize {
     if !sample_rate.is_finite() || sample_rate <= 0.0 {
         return 4;
     }
-    let min_fft = (sample_rate / FM_TARGET_BIN_SIZE).ceil();
+    let target_bin_width_hz = if target_bin_width_hz.is_finite() && target_bin_width_hz > 0.0 {
+        target_bin_width_hz
+    } else {
+        DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ
+    };
+    let min_fft = (sample_rate / target_bin_width_hz).ceil();
     if !min_fft.is_finite() {
         return 1usize << (usize::BITS - 1);
     }
@@ -117,9 +122,9 @@ pub fn fm_stft_fft_size(sample_rate: f64) -> usize {
 }
 
 /// Input quantum in samples for a clip's processor cadence: whole shared
-/// demodulator STFT chunks.
-pub fn processor_quantum_samples(descriptor: &ClipDescriptor) -> usize {
-    fm_stft_fft_size(descriptor.sample_rate).max(1)
+/// processor front-end STFT chunks.
+pub fn processor_quantum_samples(descriptor: &ClipDescriptor, target_bin_width_hz: f64) -> usize {
+    processor_stft_fft_size(descriptor.sample_rate, target_bin_width_hz).max(1)
 }
 
 /// Input quantum in samples for a clip's spectrogram cadence: whole
@@ -244,12 +249,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fm_fft_size_is_a_power_of_two_at_least_four() {
-        assert_eq!(fm_stft_fft_size(2_400_000.0), 1024);
-        assert_eq!(fm_stft_fft_size(20_000_000.0), 8192);
-        assert_eq!(fm_stft_fft_size(48_000.0), 32);
-        assert_eq!(fm_stft_fft_size(0.0), 4);
-        assert_eq!(fm_stft_fft_size(f64::NAN), 4);
+    fn processor_fft_size_is_a_power_of_two_at_least_four() {
+        let default_bin = DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ;
+        assert_eq!(processor_stft_fft_size(2_400_000.0, default_bin), 1024);
+        assert_eq!(processor_stft_fft_size(20_000_000.0, default_bin), 8192);
+        assert_eq!(processor_stft_fft_size(48_000.0, default_bin), 32);
+        assert_eq!(processor_stft_fft_size(0.0, default_bin), 4);
+        assert_eq!(processor_stft_fft_size(f64::NAN, default_bin), 4);
+        assert_eq!(processor_stft_fft_size(20_000_000.0, 5_000.0), 4096);
+        assert_eq!(processor_stft_fft_size(20_000_000.0, 1_250.0), 16384);
         for rate in [
             1.0,
             2_000.0,
@@ -258,7 +266,7 @@ mod tests {
             20_000_000.0,
             100_000_000.0,
         ] {
-            let fft = fm_stft_fft_size(rate);
+            let fft = processor_stft_fft_size(rate, default_bin);
             assert!(fft.is_power_of_two());
             assert!(fft >= 4);
         }
@@ -275,10 +283,11 @@ mod tests {
             fft_size: 8192,
             averaging_count: 8,
         };
-        assert_eq!(processor_quantum_samples(&descriptor), 1024);
+        let default_bin = DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ;
+        assert_eq!(processor_quantum_samples(&descriptor, default_bin), 1024);
         assert_eq!(spectrogram_quantum_samples(&descriptor), 8192);
         descriptor.fft_size = 128;
-        assert_eq!(processor_quantum_samples(&descriptor), 1024);
+        assert_eq!(processor_quantum_samples(&descriptor, default_bin), 1024);
         assert_eq!(spectrogram_quantum_samples(&descriptor), 128);
 
         let fm_descriptor = ClipDescriptor {
@@ -286,8 +295,9 @@ mod tests {
             fft_size: 65_536,
             ..descriptor
         };
-        assert_eq!(processor_quantum_samples(&fm_descriptor), 8192);
+        assert_eq!(processor_quantum_samples(&fm_descriptor, default_bin), 8192);
         assert_eq!(spectrogram_quantum_samples(&fm_descriptor), 65_536);
+        assert_eq!(processor_quantum_samples(&fm_descriptor, 5_000.0), 4096);
     }
 
     #[test]

@@ -373,6 +373,7 @@ impl ProcessorClipPipeline {
         shape: ClipShape,
         processors: &BTreeMap<ProcessorId, WorkerProcessor>,
         target_ms: f64,
+        target_bin_width_hz: f64,
     ) -> Option<ProcessorClipPipeline> {
         let descriptor = &shape.descriptor;
         let matching: Vec<ProcessorId> = processors
@@ -389,7 +390,7 @@ impl ProcessorClipPipeline {
             .min()
             .unwrap_or_else(|| shape.sample_bounds().0);
         let end_sample = stream_end_sample(processors, &shape, clip_id);
-        let quantum = processor_quantum_samples(descriptor);
+        let quantum = processor_quantum_samples(descriptor, target_bin_width_hz);
         let stream = BatchStream::new(&shape, quantum, target_ms, start_sample, end_sample);
         let clip = state.document.clips.get(&clip_id);
         Some(ProcessorClipPipeline {
@@ -480,6 +481,7 @@ pub struct ProcessorEngine {
     processors: BTreeMap<ProcessorId, WorkerProcessor>,
     clips: BTreeMap<ClipId, ProcessorClipPipeline>,
     target_ms: f64,
+    target_bin_width_hz: f64,
     needs_reset: BTreeSet<ClipId>,
     deferred_resets: Vec<(ProcessorId, ClipId)>,
     deferred_drops: Vec<Box<dyn Processor>>,
@@ -497,6 +499,7 @@ impl ProcessorEngine {
             processors: BTreeMap::new(),
             clips: BTreeMap::new(),
             target_ms: crate::batch::processing_batch_target_ms(),
+            target_bin_width_hz: crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
             needs_reset: BTreeSet::new(),
             deferred_resets: Vec::new(),
             deferred_drops: Vec::new(),
@@ -535,6 +538,7 @@ impl ProcessorEngine {
     /// when every clip is caught up.
     pub(crate) fn sync_and_select(&mut self, state: &mut CoreState) -> Option<ProcessorWorkItem> {
         self.target_ms = state.batch_target_ms;
+        self.target_bin_width_hz = state.processor_target_bin_width_hz;
         if !self.needs_reset.is_empty() {
             let pending: Vec<ClipId> = self.needs_reset.iter().copied().collect();
             self.needs_reset.clear();
@@ -611,6 +615,7 @@ impl ProcessorEngine {
                 &self.device,
                 &self.queue,
                 self.group,
+                self.target_bin_width_hz,
             );
             self.processors.insert(
                 *processor_id,
@@ -693,6 +698,7 @@ impl ProcessorEngine {
                     shape.clone(),
                     &self.processors,
                     self.target_ms,
+                    self.target_bin_width_hz,
                 ) else {
                     continue;
                 };

@@ -764,10 +764,12 @@ impl SdrApp {
         let defaults = sdr::preferences::Preferences::default();
         let mut target_bin_width_hz = current.spectrogram.target_bin_width_hz;
         let mut averaging_count = current.spectrogram.averaging_count;
+        let mut processor_target_bin_width_hz = current.effective_processor_target_bin_width_hz();
         let mut latency_seconds = current.processing_batch_target_ms * 1e-3;
         let mut continuous_recording_seconds =
             current.effective_continuous_recording_duration_seconds();
         let mut spectrogram_changed = false;
+        let mut processor_changed = false;
         let mut latency_changed = false;
         let mut continuous_recording_changed = false;
         let mut open = self.preferences_window_open;
@@ -827,6 +829,36 @@ impl SdrApp {
                     {
                         averaging_count = defaults.spectrogram.averaging_count;
                         spectrogram_changed = true;
+                    }
+                });
+
+                ui.separator();
+                ui.heading("Processors");
+                ui.label(
+                    "Target bin width for the shared processor front-end STFT. \
+                     Each clip's processor FFT size is the smallest power of two at or \
+                     above sample rate divided by this value. Changing it rebuilds \
+                     existing processors.",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Target bin width:");
+                    processor_changed |= ui
+                        .add(sdr::ui::frequency_drag_value(
+                            &mut processor_target_bin_width_hz,
+                            f64::MIN_POSITIVE..=f64::MAX,
+                            Some(1),
+                        ))
+                        .changed();
+                    if (processor_target_bin_width_hz - defaults.processor_target_bin_width_hz)
+                        .abs()
+                        > f64::EPSILON
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset to default")
+                            .clicked()
+                    {
+                        processor_target_bin_width_hz = defaults.processor_target_bin_width_hz;
+                        processor_changed = true;
                     }
                 });
 
@@ -895,13 +927,20 @@ impl SdrApp {
             });
         self.preferences_window_open = open;
 
-        if !spectrogram_changed && !latency_changed && !continuous_recording_changed {
+        if !spectrogram_changed
+            && !processor_changed
+            && !latency_changed
+            && !continuous_recording_changed
+        {
             return;
         }
         let mut updated = current;
         if spectrogram_changed {
             updated.spectrogram.target_bin_width_hz = target_bin_width_hz;
             updated.spectrogram.averaging_count = averaging_count;
+        }
+        if processor_changed {
+            updated.processor_target_bin_width_hz = processor_target_bin_width_hz;
         }
         if latency_changed {
             updated.processing_batch_target_ms = (latency_seconds * 1e6).round() / 1e3;

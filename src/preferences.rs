@@ -17,7 +17,7 @@ use crate::spectrogram_config::{
 };
 
 /// Version of the on-disk preferences schema written by this build.
-pub const CURRENT_VERSION: u32 = 2;
+pub const CURRENT_VERSION: u32 = 3;
 /// Directory under the user config directory.
 pub const CONFIG_DIR_NAME: &str = "sdr";
 /// Preferences file name, shared by all preference-owning tickets.
@@ -29,6 +29,12 @@ pub const DEFAULT_CONTINUOUS_RECORDING_DURATION_SECONDS: f64 = 120.0;
 pub const MIN_CONTINUOUS_RECORDING_DURATION_SECONDS: f64 = 0.001;
 /// Maximum continuous recording window shown in preferences controls.
 pub const MAX_CONTINUOUS_RECORDING_DURATION_SECONDS: f64 = 1_000_000_000.0;
+
+/// Default target bin width in Hz for the shared processor front-end STFT.
+///
+/// Each clip's processor STFT FFT size is the smallest power of two at or
+/// above `sample_rate / processor_target_bin_width_hz`, with a minimum of 4.
+pub const DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ: f64 = 2_500.0;
 
 /// Default maximum span of IQ grouped into one GPU submission.
 ///
@@ -51,6 +57,10 @@ fn default_averaging_count() -> usize {
 
 fn default_processing_batch_target_ms() -> f64 {
     DEFAULT_PROCESSING_BATCH_TARGET_MS
+}
+
+fn default_processor_target_bin_width_hz() -> f64 {
+    DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ
 }
 
 fn default_continuous_recording_duration_seconds() -> f64 {
@@ -191,6 +201,8 @@ pub enum PreferenceValidationError {
     AveragingCountTooSmall,
     ProcessingBatchTargetNotFinite,
     ProcessingBatchTargetNotPositive,
+    ProcessorTargetBinWidthNotFinite,
+    ProcessorTargetBinWidthNotPositive,
     ContinuousRecordingDurationNotFinite,
     ContinuousRecordingDurationNotPositive,
 }
@@ -212,6 +224,12 @@ impl fmt::Display for PreferenceValidationError {
             }
             PreferenceValidationError::ProcessingBatchTargetNotPositive => {
                 write!(f, "processing batch target must be greater than zero")
+            }
+            PreferenceValidationError::ProcessorTargetBinWidthNotFinite => {
+                write!(f, "processor target bin width must be a finite number")
+            }
+            PreferenceValidationError::ProcessorTargetBinWidthNotPositive => {
+                write!(f, "processor target bin width must be greater than zero")
             }
             PreferenceValidationError::ContinuousRecordingDurationNotFinite => {
                 write!(f, "continuous recording duration must be a finite number")
@@ -237,6 +255,11 @@ pub struct Preferences {
     pub version: u32,
     /// Default spectrogram settings for newly created clips.
     pub spectrogram: SpectrogramPreferences,
+    /// Target bin width for the shared processor front-end STFT, in Hz.
+    ///
+    /// Changing it rebuilds existing processors because their STFT geometry
+    /// changes. It is never serialized into a document.
+    pub processor_target_bin_width_hz: f64,
     /// Maximum span of IQ grouped into one GPU submission, in milliseconds.
     ///
     /// This is a system-level scheduling preference; it is never serialized
@@ -251,6 +274,7 @@ impl Default for Preferences {
         Preferences {
             version: CURRENT_VERSION,
             spectrogram: SpectrogramPreferences::default(),
+            processor_target_bin_width_hz: default_processor_target_bin_width_hz(),
             processing_batch_target_ms: default_processing_batch_target_ms(),
             continuous_recording_duration_seconds: default_continuous_recording_duration_seconds(),
         }
@@ -266,6 +290,12 @@ impl Preferences {
         if self.processing_batch_target_ms <= 0.0 {
             return Err(PreferenceValidationError::ProcessingBatchTargetNotPositive);
         }
+        if !self.processor_target_bin_width_hz.is_finite() {
+            return Err(PreferenceValidationError::ProcessorTargetBinWidthNotFinite);
+        }
+        if self.processor_target_bin_width_hz <= 0.0 {
+            return Err(PreferenceValidationError::ProcessorTargetBinWidthNotPositive);
+        }
         if !self.continuous_recording_duration_seconds.is_finite() {
             return Err(PreferenceValidationError::ContinuousRecordingDurationNotFinite);
         }
@@ -278,6 +308,18 @@ impl Preferences {
     /// The effective batch target: finite and clamped to the supported range.
     pub fn effective_processing_batch_target_ms(&self) -> f64 {
         normalize_processing_batch_target_ms(self.processing_batch_target_ms)
+    }
+
+    /// The effective processor front-end STFT target bin width, falling back
+    /// to the default if a malformed value reaches the runtime.
+    pub fn effective_processor_target_bin_width_hz(&self) -> f64 {
+        if self.processor_target_bin_width_hz.is_finite()
+            && self.processor_target_bin_width_hz > 0.0
+        {
+            self.processor_target_bin_width_hz
+        } else {
+            DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ
+        }
     }
 
     /// The effective continuous recording window, falling back to the default
@@ -314,6 +356,16 @@ impl Preferences {
                 );
                 self.processing_batch_target_ms = clamped;
             }
+        }
+        if !self.processor_target_bin_width_hz.is_finite()
+            || self.processor_target_bin_width_hz <= 0.0
+        {
+            log::warn!(
+                "invalid processor_target_bin_width_hz {} in preferences; using default {}",
+                self.processor_target_bin_width_hz,
+                DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ
+            );
+            self.processor_target_bin_width_hz = DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ;
         }
         if !self.continuous_recording_duration_seconds.is_finite()
             || self.continuous_recording_duration_seconds <= 0.0
@@ -566,6 +618,7 @@ mod tests {
         assert_eq!(preferences, Preferences::default());
         assert_eq!(preferences.spectrogram.target_bin_width_hz, 1500.0);
         assert_eq!(preferences.spectrogram.averaging_count, 8);
+        assert_eq!(preferences.processor_target_bin_width_hz, 2_500.0);
         assert_eq!(preferences.processing_batch_target_ms, 15.0);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -611,6 +664,55 @@ mod tests {
         assert_eq!(
             store_in(&dir).load().preferences.processing_batch_target_ms,
             30.0
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn processor_target_bin_width_validates_falls_back_and_round_trips() {
+        let dir = temp_dir("processor-bin-width");
+        let path = dir.join(PREFERENCES_FILE_NAME);
+
+        // Partial files get the default.
+        fs::write(&path, br#"{"spectrogram":{"target_bin_width_hz":250.0}}"#).unwrap();
+        assert_eq!(
+            store_in(&dir)
+                .load()
+                .preferences
+                .processor_target_bin_width_hz,
+            2_500.0
+        );
+
+        // Invalid values fall back to the default.
+        fs::write(&path, br#"{"processor_target_bin_width_hz":0.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir)
+                .load()
+                .preferences
+                .processor_target_bin_width_hz,
+            2_500.0
+        );
+        fs::write(&path, br#"{"processor_target_bin_width_hz":-50.0}"#).unwrap();
+        assert_eq!(
+            store_in(&dir)
+                .load()
+                .preferences
+                .processor_target_bin_width_hz,
+            2_500.0
+        );
+
+        // A valid value round-trips.
+        fs::write(&path, br#"{"processor_target_bin_width_hz":1000.0}"#).unwrap();
+        let loaded = store_in(&dir).load().preferences;
+        assert_eq!(loaded.processor_target_bin_width_hz, 1_000.0);
+
+        let invalid = Preferences {
+            processor_target_bin_width_hz: 0.0,
+            ..Preferences::default()
+        };
+        assert_eq!(
+            invalid.validate(),
+            Err(PreferenceValidationError::ProcessorTargetBinWidthNotPositive)
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -875,7 +977,7 @@ mod tests {
         let dir = temp_dir("newer-version");
         let path = dir.join(PREFERENCES_FILE_NAME);
         let newer =
-            br#"{"version":3,"spectrogram":{"target_bin_width_hz":250.0,"averaging_count":4}}"#;
+            br#"{"version":4,"spectrogram":{"target_bin_width_hz":250.0,"averaging_count":4}}"#;
         fs::write(&path, newer).unwrap();
 
         let store = store_in(&dir);
@@ -883,7 +985,7 @@ mod tests {
         assert_eq!(loaded.preferences, Preferences::default());
         assert_eq!(
             loaded.status,
-            PreferencesLoadStatus::UnsupportedVersion { found: 3 }
+            PreferencesLoadStatus::UnsupportedVersion { found: 4 }
         );
 
         // A save (for example the shutdown save) must leave the newer file

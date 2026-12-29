@@ -298,7 +298,10 @@ fn gpu() -> Result<Gpu, String> {
 // ---------------------------------------------------------------------------
 
 fn fft_size_for(sample_rate: f64) -> usize {
-    sdr::batch::fm_stft_fft_size(sample_rate)
+    sdr::batch::processor_stft_fft_size(
+        sample_rate,
+        sdr::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+    )
 }
 
 fn upload_input(queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: &[u8]) {
@@ -436,7 +439,12 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
             squelch_db: config.squelch_db,
             squelch_hysteresis_db: 0.0,
         };
-        let processor = parameters.create_processor(&gpu.device, &gpu.queue, gpu.group);
+        let processor = parameters.create_processor(
+            &gpu.device,
+            &gpu.queue,
+            gpu.group,
+            sdr::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+        );
         let history = parameters.create_history();
         processors.push(processor);
         histories.push(history);
@@ -448,7 +456,10 @@ fn run_config(input: &Input, gpu: &Gpu, config: RunConfig, max_chunks: usize) ->
 
     let format = IqFormat::of(input.chunk(0));
     let bytes_per_sample = format.bytes_per_sample();
-    let quantum = processor_quantum_samples(descriptor);
+    let quantum = processor_quantum_samples(
+        descriptor,
+        sdr::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+    );
     let mut cadence = BatchCadence::new(config.batch_target_ms, descriptor.sample_rate, quantum);
     let input_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("fm_bench shared input batch"),

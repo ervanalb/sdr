@@ -38,7 +38,9 @@ Commands:
       [--direction rx|tx] [--stream-index N]
   preferences-get
   preferences-set [--target-bin-width-hz HZ] [--averaging-count N]
+      [--processor-target-bin-width-hz HZ]
       [--processing-batch-target-ms MS]
+      [--continuous-recording-duration-seconds S]
   document-new
   document-open --path FILE
   document-save --path FILE
@@ -119,6 +121,7 @@ enum Command {
     PreferencesSet {
         target_bin_width_hz: Option<f64>,
         averaging_count: Option<usize>,
+        processor_target_bin_width_hz: Option<f64>,
         processing_batch_target_ms: Option<f64>,
         continuous_recording_duration_seconds: Option<f64>,
     },
@@ -461,6 +464,8 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
             let target_bin_width_hz =
                 options.optional_parsed("--target-bin-width-hz", parse_f64)?;
             let averaging_count = options.optional_parsed("--averaging-count", parse_usize)?;
+            let processor_target_bin_width_hz =
+                options.optional_parsed("--processor-target-bin-width-hz", parse_f64)?;
             let processing_batch_target_ms =
                 options.optional_parsed("--processing-batch-target-ms", parse_f64)?;
             let continuous_recording_duration_seconds =
@@ -469,6 +474,7 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
             Command::PreferencesSet {
                 target_bin_width_hz,
                 averaging_count,
+                processor_target_bin_width_hz,
                 processing_batch_target_ms,
                 continuous_recording_duration_seconds,
             }
@@ -707,12 +713,14 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
         Command::PreferencesSet {
             target_bin_width_hz,
             averaging_count,
+            processor_target_bin_width_hz,
             processing_batch_target_ms,
             continuous_recording_duration_seconds,
         } => core_reply(
             core.execute(CoreCommand::PreferencesSet {
                 target_bin_width_hz: *target_bin_width_hz,
                 averaging_count: *averaging_count,
+                processor_target_bin_width_hz: *processor_target_bin_width_hz,
                 processing_batch_target_ms: *processing_batch_target_ms,
                 continuous_recording_duration_seconds: *continuous_recording_duration_seconds,
             }),
@@ -989,6 +997,33 @@ mod tests {
         let stream = &third["devices"][0]["rx_streams"][0];
         assert_eq!(stream["frequency"], 110_000_000.0);
         assert_eq!(stream["sample_rate"], 20_000_000.0);
+    }
+
+    #[test]
+    fn preferences_set_accepts_processor_target_bin_width() {
+        let (_, commands) = parse(&[
+            "preferences-set",
+            "--processor-target-bin-width-hz",
+            "1250",
+            "--processing-batch-target-ms",
+            "30",
+        ])
+        .unwrap();
+        match &commands[0] {
+            Command::PreferencesSet {
+                processor_target_bin_width_hz,
+                processing_batch_target_ms,
+                ..
+            } => {
+                assert_eq!(*processor_target_bin_width_hz, Some(1250.0));
+                assert_eq!(*processing_batch_target_ms, Some(30.0));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let mut core = Core::without_gpu(None);
+        let reply = execute_command(&mut core, &commands[0]).unwrap();
+        assert_eq!(reply["processor_target_bin_width_hz"], 1250.0);
+        assert_eq!(reply["processing_batch_target_ms"], 30.0);
     }
 
     #[test]

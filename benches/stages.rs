@@ -306,7 +306,7 @@ fn format_rate(rate: f64, unit: &str) -> String {
 
 // --- FFT stages -----------------------------------------------------------
 
-/// `fm_stft_fft_size(20e6)` front-end STFT chunk size.
+/// `processor_stft_fft_size(20e6)` front-end STFT chunk size.
 const FRONT_END_FFT: usize = 8192;
 /// `resolve_fft_size(20e6, 1500.0)` waterfall FFT size.
 const WATERFALL_FFT: usize = 16_384;
@@ -314,7 +314,7 @@ const WATERFALL_FFT: usize = 16_384;
 const WATERFALL_AVERAGING: usize = 8;
 
 /// Use case: HackRF 20 MSPS complex f32 IQ; FM/demod front-end 8192-point STFT
-/// (fm_stft_fft_size); 37 chunks = 303,104 samples
+/// (processor_stft_fft_size); 37 chunks = 303,104 samples
 fn bench_stft(device: &wgpu::Device, queue: &wgpu::Queue) {
     const CHUNKS: u64 = 37;
     let chunk = FRONT_END_FFT as u64;

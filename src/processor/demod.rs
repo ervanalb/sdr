@@ -16,7 +16,7 @@ use num_complex::Complex;
 
 use crate::{
     audio,
-    batch::fm_stft_fft_size,
+    batch::processor_stft_fft_size,
     chunked_deque::ChunkedDeque,
     document::{ClipDescriptor, ClipId},
     fm_perf::{self, Counter, Field},
@@ -91,6 +91,7 @@ pub struct DemodChannelParameters {
 
 pub struct DemodProcessor {
     parameters: DemodChannelParameters,
+    target_bin_width_hz: f64,
     clips: BTreeMap<ClipId, ClipProcessor>,
     sender: Sender<DemodMessage>,
     receiver: Receiver<DemodMessage>,
@@ -103,6 +104,7 @@ pub struct DemodProcessor {
 impl DemodProcessor {
     pub fn new(
         parameters: &DemodChannelParameters,
+        target_bin_width_hz: f64,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         group: crate::processor::ProcessorGroup,
@@ -111,6 +113,7 @@ impl DemodProcessor {
         DemodProcessor {
             clips: BTreeMap::new(),
             parameters: parameters.clone(),
+            target_bin_width_hz,
             sender,
             receiver,
             transmission_id_factory: IdFactory::default(),
@@ -143,6 +146,7 @@ impl Processor for DemodProcessor {
                     clip_id,
                     descriptor,
                     &self.parameters,
+                    self.target_bin_width_hz,
                 );
                 fm_perf::add(Field::ProcessorNew, created);
                 if let Some(processor) = processor {
@@ -988,8 +992,9 @@ impl ClipProcessor {
         clip_id: ClipId,
         descriptor: &ClipDescriptor,
         parameters: &DemodChannelParameters,
+        target_bin_width_hz: f64,
     ) -> Option<ClipProcessor> {
-        let fft_size = fm_stft_fft_size(descriptor.sample_rate);
+        let fft_size = processor_stft_fft_size(descriptor.sample_rate, target_bin_width_hz);
         let channel = ChannelState::new(device, descriptor, parameters, fft_size, 1)?;
         let output_sample_rate = channel.output_sample_rate;
         let chain = clip_chain::clip_chain(device, queue, group, clip_id, fft_size)?;
@@ -2535,13 +2540,22 @@ mod tests {
         let group = crate::processor::new_processor_group();
         let mut processors = Vec::new();
         for parameters in parameter_sets {
-            let mut processor = DemodProcessor::new(parameters, device, queue, group);
+            let mut processor = DemodProcessor::new(
+                parameters,
+                crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+                device,
+                queue,
+                group,
+            );
             processor.start_clip(1, descriptor);
             processors.push(processor);
         }
 
         let bytes_per_sample = format.bytes_per_sample();
-        let quantum = fm_stft_fft_size(descriptor.sample_rate);
+        let quantum = processor_stft_fft_size(
+            descriptor.sample_rate,
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+        );
         let mut cadence = BatchCadence::new(target_ms, descriptor.sample_rate, quantum);
         let max_bytes = cadence.max_batch_samples() as usize * bytes_per_sample;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2551,7 +2565,10 @@ mod tests {
             mapped_at_creation: false,
         });
 
-        let fm_fft = fm_stft_fft_size(descriptor.sample_rate);
+        let fm_fft = processor_stft_fft_size(
+            descriptor.sample_rate,
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+        );
         let mut batch_sizes = Vec::new();
         let mut offset_bytes = 0usize;
         let mut offset_samples = 0u64;
@@ -2665,7 +2682,10 @@ mod tests {
                 .iter()
                 .all(|sample| sample.re.is_finite() && sample.im.is_finite())
         );
-        let fm_fft = fm_stft_fft_size(descriptor.sample_rate);
+        let fm_fft = processor_stft_fft_size(
+            descriptor.sample_rate,
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+        );
         let submitted = result
             .batch_sizes
             .iter()
@@ -2710,7 +2730,10 @@ mod tests {
             output.iq.iter().any(|sample| sample.im.abs() > 1e-3),
             "AM constellation should show the complex baseband"
         );
-        let am_fft = fm_stft_fft_size(descriptor.sample_rate);
+        let am_fft = processor_stft_fft_size(
+            descriptor.sample_rate,
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+        );
         let submitted = result
             .batch_sizes
             .iter()
@@ -2807,7 +2830,10 @@ mod tests {
             fifteen.batch_sizes.len() > thirty.batch_sizes.len(),
             "15ms target should submit more batches than 30ms"
         );
-        let quantum = fm_stft_fft_size(descriptor.sample_rate) as u64;
+        let quantum = processor_stft_fft_size(
+            descriptor.sample_rate,
+            crate::preferences::DEFAULT_PROCESSOR_TARGET_BIN_WIDTH_HZ,
+        ) as u64;
         let regular = |sizes: &[u64]| {
             sizes[..sizes.len().saturating_sub(1)]
                 .iter()
