@@ -25,7 +25,7 @@ pub const ADSB_BANDWIDTH_HZ: f64 = 2_000_000.0;
 /// Default ADS-B receiver center frequency, in Hz.
 pub const ADSB_DEFAULT_FREQUENCY_HZ: f64 = 1_090_000_000.0;
 /// Default frequency-domain upsampling factor.
-pub const ADSB_DEFAULT_UPSAMPLING_FACTOR: u32 = 8;
+pub const ADSB_DEFAULT_UPSAMPLING_FACTOR: u32 = 4;
 /// Default preamble correlation threshold, in decibels.
 pub const ADSB_DEFAULT_THRESHOLD_DB: f32 = -8.0;
 
@@ -45,8 +45,8 @@ const ADSB_FULL_SCALE_POWER: f32 = 2.0;
 /// Lowest squelch setting, in dBFS (`10^(-120/10)` linear power fraction).
 pub const ADSB_MIN_SQUELCH_DB: f32 = -120.0;
 const ADSB_MIN_SQUELCH_FRACTION: f32 = 1e-12;
-/// Default squelch linear power fraction, corresponding to -40 dBFS.
-const ADSB_DEFAULT_SQUELCH_FRACTION: f32 = 1e-4;
+/// Default squelch linear power fraction, corresponding to -30 dBFS.
+const ADSB_DEFAULT_SQUELCH_FRACTION: f32 = 1e-3;
 
 fn default_squelch() -> f32 {
     ADSB_DEFAULT_SQUELCH_FRACTION
@@ -2012,10 +2012,10 @@ mod tests {
         let parameters = AdsbProcessorParameters::default();
         assert_eq!(parameters.frequency, 1_090_000_000.0);
         assert_eq!(parameters.bandwidth(), 2_000_000.0);
-        assert_eq!(parameters.upsampling_factor, 8);
+        assert_eq!(parameters.upsampling_factor, 4);
         assert_eq!(parameters.threshold_db, ADSB_DEFAULT_THRESHOLD_DB);
         assert_eq!(parameters.squelch, ADSB_DEFAULT_SQUELCH_FRACTION);
-        assert!((10.0 * parameters.squelch.log10() - (-40.0)).abs() < 1e-4);
+        assert!((10.0 * parameters.squelch.log10() - (-30.0)).abs() < 1e-4);
         assert!(parameters.min_window_energy() > 0.0);
 
         let mut preset = AdsbProcessorParameters::default();
@@ -2108,7 +2108,7 @@ mod tests {
             packet_id: 0,
             clip_id: 0,
             clip_name: "test".into(),
-            upsampling_factor: 8,
+            upsampling_factor: ADSB_DEFAULT_UPSAMPLING_FACTOR,
             time: 0.0,
             strength: 0.0,
             window_energy: 0.0,
@@ -2126,13 +2126,13 @@ mod tests {
     #[test]
     fn geometry_matches_adsb_symbol_lengths() {
         let geometry = AdsbGeometry::new(&AdsbProcessorParameters::default()).unwrap();
-        assert_eq!(geometry.upsampling_factor, 8);
-        assert_eq!(geometry.preamble_len, 128);
-        assert_eq!(geometry.bit_len, 16);
-        assert_eq!(geometry.packet_len, 1920);
+        assert_eq!(geometry.upsampling_factor, 4);
+        assert_eq!(geometry.preamble_len, 64);
+        assert_eq!(geometry.bit_len, 8);
+        assert_eq!(geometry.packet_len, 960);
         assert_eq!(geometry.decoded_per_packet, 120);
-        assert_eq!(geometry.preamble_signal.len(), 128);
-        assert_eq!(geometry.decoder_signal.len(), 16);
+        assert_eq!(geometry.preamble_signal.len(), 64);
+        assert_eq!(geometry.decoder_signal.len(), 8);
     }
 
     #[test]
@@ -2141,7 +2141,7 @@ mod tests {
             packet_id: 0,
             clip_id: 0,
             clip_name: "test".into(),
-            upsampling_factor: 8,
+            upsampling_factor: ADSB_DEFAULT_UPSAMPLING_FACTOR,
             time: 0.0,
             strength: 0.0,
             window_energy: 0.0,
@@ -2163,7 +2163,10 @@ mod tests {
             bits: (0..ADSB_DATA_BITS).map(|i| u8::from(i % 2 == 0)).collect(),
         };
         let reference = packet.reference_signal();
-        assert_eq!(reference.len(), 240 * 8);
+        assert_eq!(
+            reference.len(),
+            240 * ADSB_DEFAULT_UPSAMPLING_FACTOR as usize
+        );
         assert_eq!(packet.bits.len(), 112);
         assert_eq!(packet.bit_string().len(), 112);
         assert_eq!(packet.hex_string().len(), 28);
@@ -2387,7 +2390,7 @@ mod tests {
         let matches = packets
             .iter()
             .any(|(samples, decoded, time, strength, window_energy)| {
-                if samples.len() != 240 * 8
+                if samples.len() != 240 * ADSB_DEFAULT_UPSAMPLING_FACTOR as usize
                     || decoded.as_ref() != bits.as_slice()
                     || (time - packet_offset as f64 / clip_rate).abs() >= 1e-4
                 {
@@ -2537,7 +2540,8 @@ mod tests {
                 ..
             } = message
             {
-                decoded_match |= samples.len() == 240 * 8 && decoded.as_ref() == bits.as_slice();
+                decoded_match |= samples.len() == 240 * ADSB_DEFAULT_UPSAMPLING_FACTOR as usize
+                    && decoded.as_ref() == bits.as_slice();
             }
         }
         assert!(decoded_match, "ADSB packet should still decode");
