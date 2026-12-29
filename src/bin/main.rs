@@ -1063,6 +1063,15 @@ impl SdrApp {
         let undo_bytes = self.core.history_memory_bytes();
         ui.horizontal(|ui| {
             ui.label(format!(
+                "Core: {}",
+                if self.core.document.processing_busy {
+                    "busy"
+                } else {
+                    "idle"
+                }
+            ));
+            ui.separator();
+            ui.label(format!(
                 "Clips: {clip_count} ({})",
                 format_megabytes(clip_bytes),
             ));

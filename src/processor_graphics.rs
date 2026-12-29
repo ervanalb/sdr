@@ -464,6 +464,15 @@ impl ProcessorGraphics {
                                         processor_changed = true;
                                     }
 
+                                    let busy = parameters.enabled
+                                        && document.busy_processors.contains(processor_id);
+                                    if busy {
+                                        ui.add(egui::Spinner::new().size(14.0))
+                                            .on_hover_text("Processing");
+                                    } else {
+                                        ui.add_space(14.0);
+                                    }
+
                                     let name_edit_id = id.with("processor_name_editing");
                                     let editing_name = ui.data(|d| {
                                         d.get_temp::<Option<String>>(name_edit_id).flatten()

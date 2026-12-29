@@ -255,6 +255,12 @@ pub struct CoreState {
     pub meter_readings: BTreeMap<StreamId, MeterReading>,
     pub meter_enabled: bool,
     pub deferred_drops: Vec<Chunk>,
+    /// Whether the core runtime has processor/spectrogram results left to
+    /// calculate or feeds processors from a clip that may still receive
+    /// samples.
+    pub processing_busy: bool,
+    /// Enabled processors with pending results or an unfinished input clip.
+    pub busy_processors: BTreeSet<ProcessorId>,
 }
 
 impl CoreState {
@@ -288,6 +294,8 @@ impl CoreState {
             meter_readings: BTreeMap::new(),
             meter_enabled: false,
             deferred_drops: Vec::new(),
+            processing_busy: false,
+            busy_processors: BTreeSet::new(),
         }
     }
 
@@ -548,6 +556,8 @@ impl CoreState {
         self.spectrogram_views.clear();
         self.spectrogram_batches.clear();
         self.meter_readings.clear();
+        self.processing_busy = false;
+        self.busy_processors.clear();
         self.playback = None;
         self.playhead = 0.0;
         self.transport = TransportSettings::default();

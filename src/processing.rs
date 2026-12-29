@@ -421,8 +421,10 @@ impl Coordinator {
 
             // Strict priority: one work item from the first non-empty source.
             let did_work = if self.service_tx_work() {
+                self.shared.lock().processing_busy = true;
                 true
             } else if let Some(event) = self.rx_queue.pop_front() {
+                self.shared.lock().processing_busy = true;
                 self.handle_chunk(event);
                 true
             } else if self.run_spectrogram_work() {
@@ -464,7 +466,10 @@ impl Coordinator {
     fn run_processor_work(&mut self) -> bool {
         let shared = Arc::clone(&self.shared);
         let mut state = shared.lock();
-        if let Some(item) = self.processor.sync_and_select(&mut state) {
+        let selected = self.processor.sync_and_select(&mut state);
+        state.busy_processors = self.processor.busy_processors();
+        if let Some(item) = selected {
+            state.processing_busy = true;
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
@@ -472,6 +477,7 @@ impl Coordinator {
             let execution = self.processor.execute(&item);
             state = shared.lock();
             let committed = self.processor.commit(&mut state, item, execution);
+            state.busy_processors = self.processor.busy_processors();
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
@@ -480,6 +486,8 @@ impl Coordinator {
             }
             true
         } else {
+            state.processing_busy =
+                !state.busy_processors.is_empty() || self.spectrogram.has_pending_work();
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);
@@ -492,6 +500,7 @@ impl Coordinator {
         let shared = Arc::clone(&self.shared);
         let mut state = shared.lock();
         if let Some(item) = self.spectrogram.sync_and_select(&mut state) {
+            state.processing_busy = true;
             let drops = state.take_deferred_drops();
             drop(state);
             drop(drops);

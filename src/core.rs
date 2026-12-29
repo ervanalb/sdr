@@ -105,6 +105,11 @@ pub struct DocumentView {
     /// Aircraft derived from ADS-B processor output at the latest refresh.
     pub aircraft: Arc<crate::aircraft::AircraftState>,
     pub document_id: DocumentId,
+    /// Whether the core runtime has processing results still to calculate or
+    /// feeds processors from clips that may still receive samples.
+    pub processing_busy: bool,
+    /// Enabled processors with pending results or an unfinished input clip.
+    pub busy_processors: BTreeSet<ProcessorId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1120,6 +1125,8 @@ impl Core {
                     histories,
                     aircraft: Arc::clone(&state.aircraft),
                     document_id: state.document_id,
+                    processing_busy: state.processing_busy,
+                    busy_processors: state.busy_processors.clone(),
                 },
                 state.document_id,
                 state.playhead,

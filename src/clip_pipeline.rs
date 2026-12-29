@@ -534,6 +534,28 @@ impl ProcessorEngine {
         }
     }
 
+    /// Processors with results still to calculate, or attached to an
+    /// unfinished clip that may gain samples.
+    pub(crate) fn busy_processors(&self) -> BTreeSet<ProcessorId> {
+        let mut busy = BTreeSet::new();
+        for pipeline in self.clips.values() {
+            for processor_id in &pipeline.processors {
+                if !self.processors.contains_key(processor_id) {
+                    continue;
+                }
+                let replay_pending = pipeline.replay_pending.contains_key(processor_id);
+                let finished = pipeline.stream.finished && !replay_pending;
+                let ended = pipeline.ended_processors.contains(processor_id)
+                    && !pipeline.start_pending.contains(processor_id)
+                    && !replay_pending;
+                if !finished && !ended {
+                    busy.insert(*processor_id);
+                }
+            }
+        }
+        busy
+    }
+
     /// Perform deferred GPU reset/drop work after releasing the state lock.
     pub fn flush_deferred(&mut self) {
         for (processor_id, clip_id) in std::mem::take(&mut self.deferred_resets) {
@@ -1685,6 +1707,13 @@ impl SpectrogramEngine {
             finish_pending: BTreeSet::new(),
             next_generation: 1,
         }
+    }
+
+    /// Whether any clip has spectrogram rows still to calculate.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.clips
+            .values()
+            .any(|pipeline| !pipeline.stream.finished)
     }
 
     /// Complete expensive buffer release and pipeline destruction after the
