@@ -1509,12 +1509,12 @@ fn clip_context_menu(
     let (next_direction, next_label, next_icon) = match clip_direction {
         ClipDirection::Receive => (
             ClipDirection::Transmit,
-            "Convert to Transmit",
+            "Change direction to transmit",
             ui_glyphs::OUTBOX,
         ),
         ClipDirection::Transmit => (
             ClipDirection::Receive,
-            "Convert to Receive",
+            "Change direction to receive",
             ui_glyphs::INBOX,
         ),
     };

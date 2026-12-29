@@ -2332,7 +2332,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "document_convert_clip",
-            "description": "Convert a clip using an STFT and selected time/frequency bounds, creating a new clip placed over the selected time and frequency range. Omit a bound or pass null for an unbounded side; bounds may extend beyond the clip and are zero-filled. Optionally deletes the original clip.",
+            "description": "Convert a clip using an STFT and selected time/frequency bounds, creating a new clip placed over the selected time and frequency range. The new clip inherits the source clip's direction. Omit a bound or pass null for an unbounded side; bounds may extend beyond the clip and are zero-filled. Optionally deletes the original clip.",
             "inputSchema": schema_object(
                 json!({
                     "clip_id": u64_property("Document-scoped clip ID to convert."),
