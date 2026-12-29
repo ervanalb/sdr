@@ -1777,4 +1777,103 @@ mod tests {
             "sink TX tone at wrong frequency: wanted {wanted}, wrong {wrong}"
         );
     }
+
+    #[test]
+    fn transmit_pipeline_output_has_a_constant_envelope() {
+        let Some((device, queue)) = crate::test_gpu::gpu() else {
+            eprintln!("no GPU adapter, skipping transmit envelope test");
+            return;
+        };
+        let hardware_rate = 100_000.0;
+        let hardware_frequency = 100_000_000.0;
+        let clip_sample_rate = 48_000.0;
+        let sample_count = 4096usize;
+        // Offsets whose nearest bin center is odd unless the plan enforces an
+        // even slice-center parity.
+        for offset in [1_562.5, 5_000.0, -1_562.5] {
+            let clip_frequency = hardware_frequency + offset;
+            let shared = SharedState::new(device.limits().max_storage_buffer_binding_size);
+            let clip_id;
+            let clip_end_time;
+            {
+                let mut state = shared.lock();
+                let samples: Box<[Complex<f32>]> = (0..sample_count)
+                    .map(|i| {
+                        let phase = std::f64::consts::TAU * 5_000.0 * i as f64 / clip_sample_rate;
+                        Complex::new(0.4 * phase.cos() as f32, 0.4 * phase.sin() as f32)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let chunk = Chunk::upload(&device, &queue, &RawIqSamples::CF32(samples));
+                let descriptor = ClipDescriptor {
+                    name: "TX tone".to_string(),
+                    direction: ClipDirection::Transmit,
+                    frequency: clip_frequency,
+                    sample_rate: clip_sample_rate,
+                    reference_time: 0.0,
+                    chunk_size: sample_count,
+                    fft_size: 64,
+                    averaging_count: 1,
+                };
+                clip_end_time = descriptor.time(1.0);
+                let mut clip = Clip::new(descriptor);
+                clip_id = state.ids.clip();
+                let chunk_id = state.ids.chunk();
+                let document_id = state.document_id;
+                state.chunks.insert(document_id, chunk_id, chunk);
+                clip.chunks.push_back(chunk_id);
+                state.document.clips.insert(clip_id, clip);
+            }
+            let packets = Arc::new(Mutex::new(Vec::new()));
+            let mut source: Option<Box<dyn SignalSource>> = Some(Box::new(CaptureSource {
+                packets: Arc::clone(&packets),
+            }));
+            let mut synths = HashMap::new();
+            sync_tx_stream(
+                &device,
+                &queue,
+                &shared,
+                &mut source,
+                &mut synths,
+                TxStreamSpec {
+                    device_id: "test".to_string(),
+                    stream_index: 0,
+                    frequency: hardware_frequency,
+                    sample_rate: hardware_rate,
+                },
+                0.0,
+                500.0,
+                2_500.0,
+                &[TxClipMeta {
+                    clip_id,
+                    frequency: clip_frequency,
+                    sample_rate: clip_sample_rate,
+                    start_time: 0.0,
+                    end_time: clip_end_time,
+                }],
+            );
+            let packets = packets.lock().unwrap().clone();
+            let flat: Vec<Complex<f32>> = packets.iter().flatten().copied().collect();
+            assert!(
+                flat.len() > sample_count,
+                "offset {offset}: no synthesized samples ({})",
+                flat.len()
+            );
+            let margin = flat.len() / 5;
+            let mid = &flat[margin..flat.len() - margin];
+            let envelope: Vec<f32> = mid.iter().map(|sample| sample.norm()).collect();
+            let mean = envelope.iter().sum::<f32>() / envelope.len() as f32;
+            let variance = envelope
+                .iter()
+                .map(|value| (value - mean) * (value - mean))
+                .sum::<f32>()
+                / envelope.len() as f32;
+            let min = envelope.iter().cloned().fold(f32::MAX, f32::min);
+            assert!(
+                variance.sqrt() / mean < 0.05 && min > mean * 0.75,
+                "offset {offset}: amplitude-modulated output (mean {mean}, rms {:.4}, min {min})",
+                variance.sqrt()
+            );
+        }
+    }
 }

@@ -90,27 +90,57 @@ pub(crate) fn plan_tx_conversion(
         return None;
     }
 
-    // Conservative slice: cover the clip band plus two guard bins, rounded up
-    // to an even width so DC sits on an exact bin.
+    // Conservative slice: cover the clip band plus four guard bins so the
+    // residual mix shift below still fits inside the transform, rounded up to
+    // an even width so DC sits on an exact bin.
     let exact_bins = clip_sample_rate / bin_width_hz;
     if !exact_bins.is_finite() || exact_bins < 0.0 {
         return None;
     }
-    let conservative = (exact_bins.ceil() as usize).saturating_add(2).max(2);
+    let conservative = (exact_bins.ceil() as usize).saturating_add(4).max(4);
     let stft_size = (conservative + 1) & !1;
     let stft_size = stft_size.clamp(2, istft_size);
 
     // Place the slice center at the clip's baseband offset relative to the
-    // hardware channel center, clamped inside the large spectrum.
+    // hardware channel center, clamped inside the large spectrum. The pasted
+    // slice center must lie an even number of bins from the large ISTFT's DC
+    // bin: an odd offset advances consecutive frame phases by an extra half
+    // cycle, so adjacent rows cancel during overlap-add. The residual
+    // frequency error is mixed into the clip before its STFT.
     let desired_center_baseband = clip_frequency - hardware_frequency;
-    let desired_center = (istft_size as f64 / 2.0 + desired_center_baseband / bin_width_hz).round();
-    if !desired_center.is_finite() || desired_center.abs() > 1.0e15 {
+    let desired_center_f = istft_size as f64 / 2.0 + desired_center_baseband / bin_width_hz;
+    if !desired_center_f.is_finite() || desired_center_f.abs() > 1.0e15 {
         return None;
     }
+    let half_stft = (stft_size / 2) as i64;
     let min_start = 0i64;
     let max_start = (istft_size - stft_size) as i64;
-    let desired_start = desired_center as i64 - stft_size as i64 / 2;
-    let dest_start_bin = desired_start.clamp(min_start, max_start) as usize;
+    let desired_start_f = desired_center_f - half_stft as f64;
+    if !desired_start_f.is_finite() || desired_start_f.abs() > 1.0e15 {
+        return None;
+    }
+    let clamped_start = (desired_start_f.round() as i64).clamp(min_start, max_start);
+    let required_parity = half_stft.rem_euclid(2);
+    let dest_start_bin = if clamped_start.rem_euclid(2) == required_parity {
+        clamped_start
+    } else {
+        let lower = clamped_start - 1;
+        let upper = clamped_start + 1;
+        let valid = |candidate: i64| candidate >= min_start && candidate <= max_start;
+        match (valid(lower), valid(upper)) {
+            (true, true) => {
+                if (desired_start_f - lower as f64).abs() <= (desired_start_f - upper as f64).abs()
+                {
+                    lower
+                } else {
+                    upper
+                }
+            }
+            (true, false) => lower,
+            (false, true) => upper,
+            (false, false) => clamped_start,
+        }
+    } as usize;
     let slice_center_bin = dest_start_bin + stft_size / 2;
     let slice_center_frequency_hz =
         (slice_center_bin as f64 - istft_size as f64 / 2.0) * bin_width_hz;
@@ -616,5 +646,52 @@ mod tests {
         assert!(plan_tx_conversion(100e6, 0.0, 100e6, 2e6, 2500.0).is_none());
         assert!(plan_tx_conversion(100e6, 2e6, 100e6, 2e6, 0.0).is_none());
         assert!(plan_tx_conversion(f64::NAN, 2e6, 100e6, 2e6, 2500.0).is_none());
+    }
+
+    #[test]
+    fn plan_keeps_the_slice_center_on_an_even_bin_offset() {
+        for (clip_frequency, clip_rate, hardware_frequency, hardware_rate, target) in [
+            (
+                100_010_000.0,
+                257_812.5,
+                100_000_000.0,
+                4_000_000.0,
+                2_500.0,
+            ),
+            (100_001_562.5, 48_000.0, 100_000_000.0, 100_000.0, 2_500.0),
+            (99_996_093.75, 48_000.0, 100_000_000.0, 100_000.0, 2_500.0),
+            (
+                100_100_000.0,
+                2_400_000.0,
+                100_000_000.0,
+                20_000_000.0,
+                2_500.0,
+            ),
+        ] {
+            let plan = plan_tx_conversion(
+                clip_frequency,
+                clip_rate,
+                hardware_frequency,
+                hardware_rate,
+                target,
+            )
+            .expect("plan");
+            assert_eq!(
+                plan.slice_center_bin % 2,
+                0,
+                "odd slice center for {clip_frequency} Hz at {hardware_rate} S/s: {plan:?}"
+            );
+            assert_eq!(plan.stft_size % 2, 0);
+            assert!(plan.stft_size >= 4);
+            assert!(
+                plan.frequency_error_hz.abs() <= plan.bin_width_hz,
+                "mix residual {} exceeds one bin {} for {plan:?}",
+                plan.frequency_error_hz,
+                plan.bin_width_hz
+            );
+            let achieved =
+                hardware_frequency + plan.slice_center_frequency_hz + plan.frequency_error_hz;
+            assert!((achieved - clip_frequency).abs() < 1e-6);
+        }
     }
 }
