@@ -13,10 +13,12 @@ use crate::format::{
     parse_duration, parse_frequency_delta,
 };
 use crate::hardware::{
-    HardwareDeviceState, HardwareParams, HardwareRxStreamState, minimal_device_names,
+    HardwareDeviceState, HardwareParams, HardwareStreamState, StreamCapabilities, StreamDirection,
+    minimal_device_names,
 };
 use crate::processor_graphics::ProcessorGraphics;
 use crate::ui::{Viewport, paint_elided_text};
+use crate::ui_glyphs;
 use egui::epaint::MarginF32;
 use egui::vec2;
 
@@ -51,12 +53,14 @@ const RX_STREAM_LABEL_WIDTH: f32 = 16.;
 const RX_STREAM_RESPONSE_INSET: f32 = 6.;
 /// Distance from the figure's left edge to the RX-stream bar's left edge.
 const RX_STREAM_BAR_OFFSET: f32 = 160.;
+/// Distance from the figure's left edge to the TX-stream bar's left edge.
+const TX_STREAM_BAR_OFFSET: f32 = 256.;
 /// Distance from the figure's left edge to the band bars.
 const BAND_BAR_OFFSET: f32 = 198.;
 /// Distance from the figure's left edge to the allocation bars.
 const ALLOCATION_BAR_OFFSET: f32 = 180.;
-/// Left margin reserved for gridline labels, RX-stream bars, and band bars.
-pub const LEFT_MARGIN: f32 = 210.;
+/// Left margin reserved for gridline labels, hardware-stream bars, and band bars.
+pub const LEFT_MARGIN: f32 = 272.;
 /// Width of the frequency-axis label strip that starts a frequency-only
 /// selection when dragged.
 const FREQUENCY_AXIS_STRIP_WIDTH: f32 = 100.;
@@ -211,12 +215,26 @@ impl RxStreamHit {
 
 #[derive(Clone)]
 struct RxStreamDragState {
+    direction: StreamDirection,
     device_id: String,
     channel_idx: usize,
     kind: RxStreamDragKind,
     proposed_frequency: f64,
     proposed_sample_rate: f64,
     proposed_bandwidth: Option<f64>,
+}
+
+/// One active hardware stream ready to draw as a bar on the canvas.
+struct HardwareStreamView<'a> {
+    direction: StreamDirection,
+    device_id: &'a str,
+    device_name: &'a str,
+    stream_index: usize,
+    multiple_streams: bool,
+    capabilities: &'a StreamCapabilities,
+    frequency: f64,
+    sample_rate: f64,
+    bandwidth: Option<f64>,
 }
 
 /// Screen Y of a frequency, relative to the figure's top edge.
@@ -1788,35 +1806,40 @@ fn reveal_time_in_viewport(viewport: &mut Viewport, time: f64, width: f64) {
     }
 }
 
-/// Frequency extent of the hardware RX channels currently present, including
-/// their sample-rate/bandwidth span.
+/// Frequency extent of the hardware RX and TX channels currently present,
+/// including their sample-rate/bandwidth span.
 fn present_radio_channel_frequency_range(hardware_params: &HardwareParams) -> Option<(f64, f64)> {
     let mut low = f64::INFINITY;
     let mut high = f64::NEG_INFINITY;
+    let mut include = |frequency: Option<f64>, sample_rate: Option<f64>, bandwidth: Option<f64>| {
+        let Some(frequency) = frequency.filter(|value| value.is_finite()) else {
+            return;
+        };
+        let sample_rate_half = sample_rate
+            .filter(|value| value.is_finite())
+            .map(|value| 0.5 * value.abs())
+            .unwrap_or(0.0);
+        let bandwidth_half = bandwidth
+            .filter(|value| value.is_finite())
+            .map(|value| 0.5 * value.abs())
+            .unwrap_or(0.0);
+        let half_span = sample_rate_half.max(bandwidth_half);
+        low = low.min(frequency - half_span);
+        high = high.max(frequency + half_span);
+    };
     for device in hardware_params.devices.values() {
         if !matches!(device.state, HardwareDeviceState::Active) {
             continue;
         }
         for stream in &device.rx_streams {
-            if !matches!(stream.runtime.state, HardwareRxStreamState::Active) {
-                continue;
+            if matches!(stream.runtime.state, HardwareStreamState::Active) {
+                include(stream.frequency, stream.sample_rate, stream.bandwidth);
             }
-            let Some(frequency) = stream.frequency.filter(|value| value.is_finite()) else {
-                continue;
-            };
-            let sample_rate_half = stream
-                .sample_rate
-                .filter(|value| value.is_finite())
-                .map(|value| 0.5 * value.abs())
-                .unwrap_or(0.0);
-            let bandwidth_half = stream
-                .bandwidth
-                .filter(|value| value.is_finite())
-                .map(|value| 0.5 * value.abs())
-                .unwrap_or(0.0);
-            let half_span = sample_rate_half.max(bandwidth_half);
-            low = low.min(frequency - half_span);
-            high = high.max(frequency + half_span);
+        }
+        for stream in &device.tx_streams {
+            if matches!(stream.runtime.state, HardwareStreamState::Active) {
+                include(stream.frequency, stream.sample_rate, stream.bandwidth);
+            }
         }
     }
     (low.is_finite() && high.is_finite() && high >= low).then_some((low, high))
@@ -2426,8 +2449,9 @@ pub fn ui(
         }
     }
 
-    // RX Streams
+    // Hardware streams (RX and TX)
     let device_names = minimal_device_names(&hardware_params.devices);
+    let mut stream_views = Vec::new();
     for (device_id, device_params) in &hardware_params.devices {
         if !matches!(device_params.state, HardwareDeviceState::Active) {
             continue;
@@ -2436,331 +2460,388 @@ pub fn ui(
             .get(device_id)
             .map(String::as_str)
             .unwrap_or(device_id);
-        let multiple_streams = device_params.rx_streams.len() > 1;
-        for (channel_idx, rx_channel_params) in device_params.rx_streams.iter().enumerate() {
-            if !matches!(
-                rx_channel_params.runtime.state,
-                HardwareRxStreamState::Active
-            ) {
+        for (channel_idx, stream) in device_params.rx_streams.iter().enumerate() {
+            if !matches!(stream.runtime.state, HardwareStreamState::Active) {
                 continue;
             }
-            let Some(active_info) = rx_channel_params.capabilities() else {
+            let Some(active_info) = stream.capabilities() else {
                 continue;
             };
-            let (Some(current_freq), Some(sample_rate)) =
-                (rx_channel_params.frequency, rx_channel_params.sample_rate)
+            let (Some(frequency), Some(sample_rate)) = (stream.frequency, stream.sample_rate)
             else {
                 continue;
             };
-            let min_sample_rate = active_info.sample_rate_min;
-            let max_sample_rate = active_info.sample_rate_max;
-            let min_bandwidth = active_info.bandwidth_min;
-            let max_bandwidth = active_info.bandwidth_max;
-            // The visualization uses the configured bandwidth, which may be
-            // wider than the sample rate; the part outside the box is ghosted.
-            let display_bandwidth = rx_channel_params
+            let bandwidth = stream
                 .bandwidth
-                .map(|bw| clamp_to_range(bw, min_bandwidth, max_bandwidth));
+                .map(|bw| clamp_to_range(bw, active_info.bandwidth_min, active_info.bandwidth_max));
+            stream_views.push(HardwareStreamView {
+                direction: StreamDirection::Rx,
+                device_id,
+                device_name,
+                stream_index: channel_idx,
+                multiple_streams: device_params.rx_streams.len() > 1,
+                capabilities: active_info,
+                frequency,
+                sample_rate,
+                bandwidth,
+            });
+        }
+        for (channel_idx, stream) in device_params.tx_streams.iter().enumerate() {
+            if !matches!(stream.runtime.state, HardwareStreamState::Active) {
+                continue;
+            }
+            let Some(active_info) = stream.capabilities() else {
+                continue;
+            };
+            let (Some(frequency), Some(sample_rate)) = (stream.frequency, stream.sample_rate)
+            else {
+                continue;
+            };
+            let bandwidth = stream
+                .bandwidth
+                .map(|bw| clamp_to_range(bw, active_info.bandwidth_min, active_info.bandwidth_max));
+            stream_views.push(HardwareStreamView {
+                direction: StreamDirection::Tx,
+                device_id,
+                device_name,
+                stream_index: channel_idx,
+                multiple_streams: device_params.tx_streams.len() > 1,
+                capabilities: active_info,
+                frequency,
+                sample_rate,
+                bandwidth,
+            });
+        }
+    }
+    for view in &stream_views {
+        let direction = view.direction;
+        let device_id = view.device_id;
+        let device_name = view.device_name;
+        let channel_idx = view.stream_index;
+        let multiple_streams = view.multiple_streams;
+        let active_info = view.capabilities;
+        let current_freq = view.frequency;
+        let sample_rate = view.sample_rate;
+        let min_sample_rate = active_info.sample_rate_min;
+        let max_sample_rate = active_info.sample_rate_max;
+        let min_bandwidth = active_info.bandwidth_min;
+        let max_bandwidth = active_info.bandwidth_max;
+        // The visualization uses the configured bandwidth, which may be
+        // wider than the sample rate; the part outside the box is ghosted.
+        let display_bandwidth = view.bandwidth;
+        let direction_label = match direction {
+            StreamDirection::Rx => "RX",
+            StreamDirection::Tx => "TX",
+        };
+        let direction_icon = match direction {
+            StreamDirection::Rx => ui_glyphs::INBOX,
+            StreamDirection::Tx => ui_glyphs::OUTBOX,
+        };
+        let bar_offset = match direction {
+            StreamDirection::Rx => RX_STREAM_BAR_OFFSET,
+            StreamDirection::Tx => TX_STREAM_BAR_OFFSET,
+        };
+        let rect_left = figure_rect.left() - bar_offset;
+        let rect = rx_stream_bar_rect(
+            figure_rect.top(),
+            viewport,
+            current_freq,
+            sample_rate,
+            rect_left,
+            RX_STREAM_BAR_WIDTH,
+        );
+        let visible_rect = rx_stream_visible_bar_rect(rect, ui_rect);
+        if !visible_rect.is_positive() {
+            // No part of the sample-rate span is on-screen: nothing to
+            // draw or interact with.
+            continue;
+        }
+        // The response uses the full sample-rate box; the solid part is
+        // clipped to the visible intersection and the rest is ghosted.
+        let response_rect = rx_stream_response_rect(rect);
+        let filter = display_bandwidth
+            .and_then(|bw| rx_stream_passband_y(rect, sample_rate, bw))
+            .and_then(|(low, high)| RxStreamFilterGeometry::new(response_rect, low, high));
+        // The skirts may sit outside the sample-rate box. Include them in
+        // the widget so a press on a ghost skirt still starts a bandwidth
+        // drag.
+        let interaction_rect = filter.as_ref().map_or(visible_rect, |filter| {
+            let (top, bottom) = filter.passband_bounds();
+            egui::Rect::from_min_max(
+                egui::pos2(visible_rect.left(), visible_rect.top().min(top)),
+                egui::pos2(visible_rect.right(), visible_rect.bottom().max(bottom)),
+            )
+            .expand2(egui::vec2(0.0, RX_STREAM_HANDLE_TOLERANCE))
+            .intersect(ui_rect)
+        });
 
-            let rect_left = figure_rect.left() - RX_STREAM_BAR_OFFSET;
-            let rect = rx_stream_bar_rect(
+        let response = ui.allocate_rect(interaction_rect, egui::Sense::click_and_drag());
+        let visuals = ui.visuals().widgets.style(&response);
+
+        // Draw the bar frame.
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            visuals.bg_fill,
+            visuals.fg_stroke,
+            egui::StrokeKind::Outside,
+        );
+
+        // The label anchors to the visible part of the bar so it stays
+        // on-screen when the sample-rate span overflows the figure. The
+        // bar's own frequency mapping is unchanged. The label is vertical
+        // in the left column, reading bottom-to-top.
+        let label_rect = rx_stream_label_rect(visible_rect);
+        let stream_label = if multiple_streams {
+            format!("{direction_icon} {device_name} {direction_label} stream {channel_idx}")
+        } else {
+            format!("{direction_icon} {device_name}")
+        };
+        paint_elided_text(
+            &painter,
+            label_rect,
+            &stream_label,
+            egui::FontId::proportional(12.),
+            visuals.fg_stroke.color,
+            true,
+            true,
+        );
+
+        response.clone().on_hover_ui(|ui| {
+            let title =
+                format!("{direction_icon} {device_name} {direction_label} stream {channel_idx}");
+            ui.label(format!(
+                "{title}\n\
+                 Center: {}\n\
+                 Sample rate: {}\n\
+                 Bandwidth: {}\n\
+                 Drag the top/bottom edges to change sample rate, the slanted\n\
+                 response edges to change bandwidth, or the interior to retune.",
+                format_freq_fixed(current_freq, 3),
+                format_freq_fixed(sample_rate, 3),
+                display_bandwidth
+                    .map(|bw| format_freq_fixed(bw, 3))
+                    .unwrap_or_else(|| "n/a".to_string()),
+            ));
+        });
+
+        // Filter response: vertical line-art in the column right of the
+        // label, spanning the sample-rate box. This is a visualization of
+        // the configured bandwidth, not the DSP response. The solid stroke
+        // is clipped to the visible box; the wall and skirts outside it
+        // are dashed ghosts (the baseline ghosts nowhere).
+        let bar_painter = painter.with_clip_rect(visible_rect);
+        let ghost_painter = painter.with_clip_rect(ui_rect);
+
+        // Get stream drag state from egui memory
+        let drag_state_id = ui.scope_id().with("rx_stream_drag_state");
+        let mut drag_state: Option<RxStreamDragState> = ui.ctx().memory_mut(|m| {
+            m.data
+                .get_temp::<Option<RxStreamDragState>>(drag_state_id)
+                .flatten()
+                .clone()
+        });
+
+        let hover_hit = response.hover_pos().map(|pos| {
+            rx_stream_hit(
+                pos,
+                visible_rect,
+                filter.as_ref(),
+                RX_STREAM_HANDLE_TOLERANCE,
+            )
+        });
+        let active_kind = drag_state
+            .as_ref()
+            .filter(|state| {
+                state.direction == direction
+                    && state.device_id == device_id
+                    && state.channel_idx == channel_idx
+            })
+            .map(|state| state.kind);
+        let highlight_kind = active_kind.or(hover_hit.map(RxStreamHit::drag_kind));
+        if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
+            let cursor = match highlight_kind {
+                Some(RxStreamDragKind::Frequency) => egui::CursorIcon::Grab,
+                _ => egui::CursorIcon::ResizeVertical,
+            };
+            ui.ctx().set_cursor_icon(cursor);
+        }
+
+        // Outer edges resize the sample rate. The frame already draws the
+        // top and bottom edges; thicken the highlighted one rather than
+        // laying a second line over it.
+        if matches!(highlight_kind, Some(RxStreamDragKind::SampleRate { .. })) {
+            let outer_stroke = egui::Stroke::new(3.0, visuals.fg_stroke.color);
+            bar_painter.hline(rect.x_range(), rect.top(), outer_stroke);
+            bar_painter.hline(rect.x_range(), rect.bottom(), outer_stroke);
+        }
+
+        // The slanted skirts of the filter response resize the bandwidth.
+        let filter_width = if matches!(highlight_kind, Some(RxStreamDragKind::Bandwidth { .. })) {
+            2.5
+        } else {
+            1.5
+        };
+        let filter_color = ui.visuals().selection.stroke.color;
+        paint_rx_stream_response(
+            &ghost_painter,
+            &bar_painter,
+            filter.as_ref(),
+            egui::Stroke::new(filter_width, filter_color),
+        );
+
+        // Stream edits stay available during recording and playback, like
+        // the hardware sidebar controls. A committed change is applied by
+        // the next core tick; during recording the restarted stream starts
+        // a new clip, so the existing capture is preserved.
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            // Use the press origin: by the time egui reports the drag,
+            // the pointer may already have moved out of a narrow edge.
+            let hit = rx_stream_drag_hit(
+                ui.input(|i| i.pointer.press_origin()),
+                response.interact_pointer_pos(),
+                visible_rect,
+                filter.as_ref(),
+                RX_STREAM_HANDLE_TOLERANCE,
+            );
+            drag_state = Some(RxStreamDragState {
+                direction,
+                device_id: device_id.to_string(),
+                channel_idx,
+                kind: hit.drag_kind(),
+                proposed_frequency: current_freq,
+                proposed_sample_rate: sample_rate,
+                proposed_bandwidth: display_bandwidth,
+            });
+
+            // Store drag state back to egui memory
+            ui.ctx().memory_mut(|m| {
+                m.data.insert_temp(drag_state_id, drag_state.clone());
+            });
+        }
+
+        // Handle active drag
+        if let Some(ref mut state) = drag_state
+            && state.direction == direction
+            && state.device_id == device_id
+            && state.channel_idx == channel_idx
+        {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                // Y axis is flipped, so an upward drag is positive. The
+                // response's horizontal axis increases to the right.
+                let drag = response.drag_delta();
+                let freq_delta = -drag.y as f64 / viewport.scale_y;
+                match state.kind {
+                    RxStreamDragKind::Frequency => {
+                        state.proposed_frequency += freq_delta;
+                    }
+                    RxStreamDragKind::SampleRate { positive } => {
+                        // The filter keeps its configured bandwidth; it
+                        // may sit outside the new sample-rate box and is
+                        // shown as a ghost.
+                        state.proposed_sample_rate = resize_span_symmetrically(
+                            state.proposed_sample_rate,
+                            freq_delta,
+                            positive,
+                            min_sample_rate,
+                            max_sample_rate,
+                        );
+                    }
+                    RxStreamDragKind::Bandwidth { positive } => {
+                        let bandwidth = state.proposed_bandwidth;
+                        let sample_rate = state.proposed_sample_rate;
+                        let per_px = rx_stream_frequency_per_response_px(rect, sample_rate);
+                        // Upward movement is positive frequency, matching
+                        // the bar's bottom-up frequency axis.
+                        let bandwidth_delta = -drag.y as f64 * per_px;
+                        state.proposed_bandwidth = bandwidth.map(|bw| {
+                            let resized = resize_span_symmetrically(
+                                bw,
+                                bandwidth_delta,
+                                positive,
+                                min_bandwidth,
+                                max_bandwidth,
+                            );
+                            // Only the hardware range applies; exceeding
+                            // the sample rate is what produces the ghost.
+                            clamp_to_range(resized, min_bandwidth, max_bandwidth)
+                        });
+                    }
+                }
+            }
+
+            // Draw a preview of the proposed geometry.
+            let ghost_rect = rx_stream_bar_rect(
                 figure_rect.top(),
                 viewport,
-                current_freq,
-                sample_rate,
+                state.proposed_frequency,
+                state.proposed_sample_rate,
                 rect_left,
                 RX_STREAM_BAR_WIDTH,
             );
-            let visible_rect = rx_stream_visible_bar_rect(rect, ui_rect);
-            if !visible_rect.is_positive() {
-                // No part of the sample-rate span is on-screen: nothing to
-                // draw or interact with.
-                continue;
-            }
-            // The response uses the full sample-rate box; the solid part is
-            // clipped to the visible intersection and the rest is ghosted.
-            let response_rect = rx_stream_response_rect(rect);
-            let filter = display_bandwidth
-                .and_then(|bw| rx_stream_passband_y(rect, sample_rate, bw))
-                .and_then(|(low, high)| RxStreamFilterGeometry::new(response_rect, low, high));
-            // The skirts may sit outside the sample-rate box. Include them in
-            // the widget so a press on a ghost skirt still starts a bandwidth
-            // drag.
-            let interaction_rect = filter.as_ref().map_or(visible_rect, |filter| {
-                let (top, bottom) = filter.passband_bounds();
-                egui::Rect::from_min_max(
-                    egui::pos2(visible_rect.left(), visible_rect.top().min(top)),
-                    egui::pos2(visible_rect.right(), visible_rect.bottom().max(bottom)),
-                )
-                .expand2(egui::vec2(0.0, RX_STREAM_HANDLE_TOLERANCE))
-                .intersect(ui_rect)
-            });
-
-            let response = ui.allocate_rect(interaction_rect, egui::Sense::click_and_drag());
-            let visuals = ui.visuals().widgets.style(&response);
-
-            // Draw the bar frame.
-            painter.rect(
-                rect,
+            painter.rect_stroke(
+                ghost_rect,
                 visuals.corner_radius,
-                visuals.bg_fill,
-                visuals.fg_stroke,
+                egui::Stroke::new(1.5, egui::Color32::WHITE),
                 egui::StrokeKind::Outside,
             );
-
-            // The label anchors to the visible part of the bar so it stays
-            // on-screen when the sample-rate span overflows the figure. The
-            // bar's own frequency mapping is unchanged. The label is vertical
-            // in the left column, reading bottom-to-top.
-            let label_rect = rx_stream_label_rect(visible_rect);
-            let stream_label = if multiple_streams {
-                format!("{device_name} RX stream {channel_idx}")
-            } else {
-                device_name.to_string()
-            };
-            paint_elided_text(
-                &painter,
-                label_rect,
-                &stream_label,
-                egui::FontId::proportional(12.),
-                visuals.fg_stroke.color,
-                true,
-                true,
-            );
-
-            response.clone().on_hover_ui(|ui| {
-                let title = if multiple_streams {
-                    format!("{device_name} RX stream {channel_idx}")
-                } else {
-                    device_name.to_string()
-                };
-                ui.label(format!(
-                    "{title}\n\
-                     Center: {}\n\
-                     Sample rate: {}\n\
-                     Bandwidth: {}\n\
-                     Drag the top/bottom edges to change sample rate, the slanted\n\
-                     response edges to change bandwidth, or the interior to retune.",
-                    format_freq_fixed(current_freq, 3),
-                    format_freq_fixed(sample_rate, 3),
-                    display_bandwidth
-                        .map(|bw| format_freq_fixed(bw, 3))
-                        .unwrap_or_else(|| "n/a".to_string()),
-                ));
-            });
-
-            // Filter response: vertical line-art in the column right of the
-            // label, spanning the sample-rate box. This is a visualization of
-            // the configured bandwidth, not the DSP response. The solid stroke
-            // is clipped to the visible box; the wall and skirts outside it
-            // are dashed ghosts (the baseline ghosts nowhere).
-            let bar_painter = painter.with_clip_rect(visible_rect);
-            let ghost_painter = painter.with_clip_rect(ui_rect);
-
-            // Get RX stream drag state from egui memory
-            let drag_state_id = ui.scope_id().with("rx_stream_drag_state");
-            let mut drag_state: Option<RxStreamDragState> = ui.ctx().memory_mut(|m| {
-                m.data
-                    .get_temp::<Option<RxStreamDragState>>(drag_state_id)
-                    .flatten()
-                    .clone()
-            });
-
-            let hover_hit = response.hover_pos().map(|pos| {
-                rx_stream_hit(
-                    pos,
-                    visible_rect,
-                    filter.as_ref(),
-                    RX_STREAM_HANDLE_TOLERANCE,
-                )
-            });
-            let active_kind = drag_state
-                .as_ref()
-                .filter(|state| &state.device_id == device_id && state.channel_idx == channel_idx)
-                .map(|state| state.kind);
-            let highlight_kind = active_kind.or(hover_hit.map(RxStreamHit::drag_kind));
-            if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
-                let cursor = match highlight_kind {
-                    Some(RxStreamDragKind::Frequency) => egui::CursorIcon::Grab,
-                    _ => egui::CursorIcon::ResizeVertical,
-                };
-                ui.ctx().set_cursor_icon(cursor);
-            }
-
-            // Outer edges resize the sample rate. The frame already draws the
-            // top and bottom edges; thicken the highlighted one rather than
-            // laying a second line over it.
-            if matches!(highlight_kind, Some(RxStreamDragKind::SampleRate { .. })) {
-                let outer_stroke = egui::Stroke::new(3.0, visuals.fg_stroke.color);
-                bar_painter.hline(rect.x_range(), rect.top(), outer_stroke);
-                bar_painter.hline(rect.x_range(), rect.bottom(), outer_stroke);
-            }
-
-            // The slanted skirts of the filter response resize the bandwidth.
-            let filter_width = if matches!(highlight_kind, Some(RxStreamDragKind::Bandwidth { .. }))
-            {
-                2.5
-            } else {
-                1.5
-            };
-            let filter_color = ui.visuals().selection.stroke.color;
-            paint_rx_stream_response(
-                &ghost_painter,
-                &bar_painter,
-                filter.as_ref(),
-                egui::Stroke::new(filter_width, filter_color),
-            );
-
-            // Stream edits stay available during recording and playback, like
-            // the hardware sidebar controls. A committed change is applied by
-            // the next core tick; during recording the restarted stream starts
-            // a new clip, so the existing capture is preserved.
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                // Use the press origin: by the time egui reports the drag,
-                // the pointer may already have moved out of a narrow edge.
-                let hit = rx_stream_drag_hit(
-                    ui.input(|i| i.pointer.press_origin()),
-                    response.interact_pointer_pos(),
-                    visible_rect,
-                    filter.as_ref(),
-                    RX_STREAM_HANDLE_TOLERANCE,
-                );
-                drag_state = Some(RxStreamDragState {
-                    device_id: device_id.clone(),
-                    channel_idx,
-                    kind: hit.drag_kind(),
-                    proposed_frequency: current_freq,
-                    proposed_sample_rate: sample_rate,
-                    proposed_bandwidth: display_bandwidth,
-                });
-
-                // Store drag state back to egui memory
-                ui.ctx().memory_mut(|m| {
-                    m.data.insert_temp(drag_state_id, drag_state.clone());
-                });
-            }
-
-            // Handle active drag
-            if let Some(ref mut state) = drag_state
-                && &state.device_id == device_id
-                && state.channel_idx == channel_idx
-            {
-                if response.dragged_by(egui::PointerButton::Primary) {
-                    // Y axis is flipped, so an upward drag is positive. The
-                    // response's horizontal axis increases to the right.
-                    let drag = response.drag_delta();
-                    let freq_delta = -drag.y as f64 / viewport.scale_y;
-                    match state.kind {
-                        RxStreamDragKind::Frequency => {
-                            state.proposed_frequency += freq_delta;
-                        }
-                        RxStreamDragKind::SampleRate { positive } => {
-                            // The filter keeps its configured bandwidth; it
-                            // may sit outside the new sample-rate box and is
-                            // shown as a ghost.
-                            state.proposed_sample_rate = resize_span_symmetrically(
-                                state.proposed_sample_rate,
-                                freq_delta,
-                                positive,
-                                min_sample_rate,
-                                max_sample_rate,
-                            );
-                        }
-                        RxStreamDragKind::Bandwidth { positive } => {
-                            let bandwidth = state.proposed_bandwidth;
-                            let sample_rate = state.proposed_sample_rate;
-                            let per_px = rx_stream_frequency_per_response_px(rect, sample_rate);
-                            // Upward movement is positive frequency, matching
-                            // the bar's bottom-up frequency axis.
-                            let bandwidth_delta = -drag.y as f64 * per_px;
-                            state.proposed_bandwidth = bandwidth.map(|bw| {
-                                let resized = resize_span_symmetrically(
-                                    bw,
-                                    bandwidth_delta,
-                                    positive,
-                                    min_bandwidth,
-                                    max_bandwidth,
-                                );
-                                // Only the hardware range applies; exceeding
-                                // the sample rate is what produces the ghost.
-                                clamp_to_range(resized, min_bandwidth, max_bandwidth)
-                            });
-                        }
-                    }
-                }
-
-                // Draw a preview of the proposed geometry.
-                let ghost_rect = rx_stream_bar_rect(
-                    figure_rect.top(),
-                    viewport,
-                    state.proposed_frequency,
-                    state.proposed_sample_rate,
-                    rect_left,
-                    RX_STREAM_BAR_WIDTH,
-                );
-                painter.rect_stroke(
+            if let Some(proposed_bandwidth) = state.proposed_bandwidth {
+                // Draw the proposed response against its full sample-rate
+                // box so the part outside it is ghosted like the live bar.
+                let ghost_visible = rx_stream_visible_bar_rect(ghost_rect, ui_rect);
+                let ghost_response = rx_stream_response_rect(ghost_rect);
+                let ghost_filter = rx_stream_passband_y(
                     ghost_rect,
-                    visuals.corner_radius,
-                    egui::Stroke::new(1.5, egui::Color32::WHITE),
-                    egui::StrokeKind::Outside,
+                    state.proposed_sample_rate,
+                    proposed_bandwidth,
+                )
+                .and_then(|(low, high)| RxStreamFilterGeometry::new(ghost_response, low, high));
+                let ghost_bar_painter = painter.with_clip_rect(ghost_visible);
+                paint_rx_stream_response(
+                    &ghost_painter,
+                    &ghost_bar_painter,
+                    ghost_filter.as_ref(),
+                    egui::Stroke::new(1.0, egui::Color32::WHITE),
                 );
-                if let Some(proposed_bandwidth) = state.proposed_bandwidth {
-                    // Draw the proposed response against its full sample-rate
-                    // box so the part outside it is ghosted like the live bar.
-                    let ghost_visible = rx_stream_visible_bar_rect(ghost_rect, ui_rect);
-                    let ghost_response = rx_stream_response_rect(ghost_rect);
-                    let ghost_filter = rx_stream_passband_y(
-                        ghost_rect,
-                        state.proposed_sample_rate,
-                        proposed_bandwidth,
-                    )
-                    .and_then(|(low, high)| RxStreamFilterGeometry::new(ghost_response, low, high));
-                    let ghost_bar_painter = painter.with_clip_rect(ghost_visible);
-                    paint_rx_stream_response(
-                        &ghost_painter,
-                        &ghost_bar_painter,
-                        ghost_filter.as_ref(),
-                        egui::Stroke::new(1.0, egui::Color32::WHITE),
-                    );
-                }
-
-                if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    // Emit the proposed value. A sample-rate drag leaves the
-                    // configured filter unchanged.
-                    if let Some(ref state) = drag_state {
-                        let patch = match state.kind {
-                            RxStreamDragKind::Frequency => HardwareStreamPatch {
-                                frequency: Some(state.proposed_frequency),
-                                ..Default::default()
-                            },
-                            RxStreamDragKind::SampleRate { .. } => HardwareStreamPatch {
-                                sample_rate: Some(state.proposed_sample_rate),
-                                ..Default::default()
-                            },
-                            RxStreamDragKind::Bandwidth { .. } => state
-                                .proposed_bandwidth
-                                .map(|bandwidth| HardwareStreamPatch {
-                                    bandwidth: Some(bandwidth),
-                                    ..Default::default()
-                                })
-                                .unwrap_or_default(),
-                        };
-                        if !patch.is_empty() {
-                            hardware_edits.push(HardwareEditIntent::Configure {
-                                device_id: Some(device_id.clone()),
-                                stream_index: Some(channel_idx),
-                                patch,
-                            });
-                        }
-                    }
-                    drag_state = None;
-                }
-
-                // Store drag state back to egui memory
-                ui.ctx().memory_mut(|m| {
-                    m.data.insert_temp(drag_state_id, drag_state.clone());
-                });
             }
+
+            if response.drag_stopped_by(egui::PointerButton::Primary) {
+                // Emit the proposed value. A sample-rate drag leaves the
+                // configured filter unchanged.
+                if let Some(ref state) = drag_state {
+                    let patch = match state.kind {
+                        RxStreamDragKind::Frequency => HardwareStreamPatch {
+                            frequency: Some(state.proposed_frequency),
+                            ..Default::default()
+                        },
+                        RxStreamDragKind::SampleRate { .. } => HardwareStreamPatch {
+                            sample_rate: Some(state.proposed_sample_rate),
+                            ..Default::default()
+                        },
+                        RxStreamDragKind::Bandwidth { .. } => state
+                            .proposed_bandwidth
+                            .map(|bandwidth| HardwareStreamPatch {
+                                bandwidth: Some(bandwidth),
+                                ..Default::default()
+                            })
+                            .unwrap_or_default(),
+                    };
+                    if !patch.is_empty() {
+                        hardware_edits.push(HardwareEditIntent::Configure {
+                            direction,
+                            device_id: Some(device_id.to_string()),
+                            stream_index: Some(channel_idx),
+                            patch,
+                        });
+                    }
+                }
+                drag_state = None;
+            }
+
+            // Store drag state back to egui memory
+            ui.ctx().memory_mut(|m| {
+                m.data.insert_temp(drag_state_id, drag_state.clone());
+            });
         }
     }
 

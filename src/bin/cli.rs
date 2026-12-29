@@ -6,7 +6,7 @@
 //! each result is printed as one JSON line on stdout.
 
 use sdr::core::{AppMode, Core, CoreCommand, CoreReply};
-use sdr::hardware::{Hardware, IqSampleFormat, SignalSource, SyntheticSource};
+use sdr::hardware::{Hardware, IqSampleFormat, SignalSource, StreamDirection, SyntheticSource};
 use sdr::preferences::PreferencesStore;
 use sdr::spectrogram_render::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use sdr::state::StateStore;
@@ -30,11 +30,12 @@ Commands:
   hardware-enumerate
   hardware-list
   hardware-get-state
-  hardware-configure [--device-id ID] [--stream-index N]
+  hardware-configure [--device-id ID] [--direction rx|tx] [--stream-index N]
       [--frequency HZ] [--sample-rate HZ] [--bandwidth HZ]
       [--gain NAME=DB]... [--sample-format i8|i16|f32]
       [--full-scale N] [--dc-block true|false] [--active true|false]
-  hardware-set-active --active true|false [--device-id ID] [--stream-index N]
+  hardware-set-active --active true|false [--device-id ID]
+      [--direction rx|tx] [--stream-index N]
   preferences-get
   preferences-set [--target-bin-width-hz HZ] [--averaging-count N]
       [--processing-batch-target-ms MS]
@@ -97,6 +98,7 @@ enum Command {
     HardwareList,
     HardwareConfigure {
         device_id: Option<String>,
+        direction: StreamDirection,
         stream_index: Option<usize>,
         frequency: Option<f64>,
         sample_rate: Option<f64>,
@@ -109,6 +111,7 @@ enum Command {
     },
     HardwareSetActive {
         device_id: Option<String>,
+        direction: StreamDirection,
         stream_index: Option<usize>,
         active: bool,
     },
@@ -401,6 +404,11 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
         }
         "hardware-configure" => {
             let device_id = options.take("--device-id")?;
+            let direction = options
+                .optional_parsed("--direction", |value, flag| {
+                    StreamDirection::parse(value).ok_or_else(|| format!("{flag} must be rx or tx"))
+                })?
+                .unwrap_or(StreamDirection::Rx);
             let stream_index = options.optional_parsed("--stream-index", parse_usize)?;
             let frequency = options.optional_parsed("--frequency", parse_f64)?;
             let sample_rate = options.optional_parsed("--sample-rate", parse_f64)?;
@@ -416,6 +424,7 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
             options.finish()?;
             Command::HardwareConfigure {
                 device_id,
+                direction,
                 stream_index,
                 frequency,
                 sample_rate,
@@ -429,11 +438,17 @@ fn parse_command(command: String, values: Vec<(String, String)>) -> Result<Comma
         }
         "hardware-set-active" => {
             let device_id = options.take("--device-id")?;
+            let direction = options
+                .optional_parsed("--direction", |value, flag| {
+                    StreamDirection::parse(value).ok_or_else(|| format!("{flag} must be rx or tx"))
+                })?
+                .unwrap_or(StreamDirection::Rx);
             let stream_index = options.optional_parsed("--stream-index", parse_usize)?;
             let active = options.required_parsed("--active", parse_bool)?;
             options.finish()?;
             Command::HardwareSetActive {
                 device_id,
+                direction,
                 stream_index,
                 active,
             }
@@ -538,6 +553,7 @@ fn core_reply(reply: CoreReply, command: &str) -> Result<Value, String> {
 fn wait_for_hardware(
     core: &mut Core,
     device_id: Option<&str>,
+    direction: StreamDirection,
     stream_index: Option<usize>,
     timeout: Duration,
 ) {
@@ -546,9 +562,13 @@ fn wait_for_hardware(
     loop {
         core.tick();
         let ready = core.hardware_params.devices.iter().any(|(id, device)| {
+            let stream_count = match direction {
+                StreamDirection::Rx => device.rx_streams.len(),
+                StreamDirection::Tx => device.tx_streams.len(),
+            };
             device_id.is_none_or(|target| target == id)
-                && !device.rx_streams.is_empty()
-                && stream_index.is_none_or(|index| index < device.rx_streams.len())
+                && stream_count > 0
+                && stream_index.is_none_or(|index| index < stream_count)
         });
         if ready || Instant::now() >= deadline {
             return;
@@ -609,6 +629,7 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
         }
         Command::HardwareConfigure {
             device_id,
+            direction,
             stream_index,
             frequency,
             sample_rate,
@@ -631,12 +652,14 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
                 wait_for_hardware(
                     core,
                     device_id.as_deref(),
+                    *direction,
                     *stream_index,
                     Duration::from_secs(2),
                 );
             }
             core_reply(
                 core.execute(CoreCommand::HardwareConfigure {
+                    direction: *direction,
                     device_id: device_id.clone(),
                     stream_index: *stream_index,
                     frequency: *frequency,
@@ -657,17 +680,20 @@ fn execute_command(core: &mut Core, command: &Command) -> Result<Value, String> 
         }
         Command::HardwareSetActive {
             device_id,
+            direction,
             stream_index,
             active,
         } => {
             wait_for_hardware(
                 core,
                 device_id.as_deref(),
+                *direction,
                 *stream_index,
                 Duration::from_secs(2),
             );
             core_reply(
                 core.execute(CoreCommand::HardwareSetActive {
+                    direction: *direction,
                     device_id: device_id.clone(),
                     stream_index: *stream_index,
                     active: *active,

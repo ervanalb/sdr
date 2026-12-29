@@ -32,6 +32,10 @@ define_glyphs! {
     TAU_UP => "τ⬆",
     TAU_DOWN => "τ⬇",
     DEGREE => "°",
+    // Inbox tray: receive streams.
+    INBOX => "📥",
+    // Outbox tray: transmit streams.
+    OUTBOX => "📤",
     PANEL_HARDWARE => "📻",
     PANEL_PROCESSORS => "⚙",
     PANEL_MAP => "🗺",

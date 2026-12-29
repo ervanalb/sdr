@@ -92,6 +92,65 @@ impl RxStreamState {
     }
 }
 
+/// One saved transmit stream's user-configurable hardware settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TxStreamState {
+    #[serde(default)]
+    pub active: bool,
+    pub sample_rate: Option<f64>,
+    pub frequency: Option<f64>,
+    pub bandwidth: Option<f64>,
+    pub gains: BTreeMap<String, f64>,
+    pub sample_format: Option<crate::hardware::IqSampleFormat>,
+    pub full_scale: Option<f64>,
+}
+
+impl Default for TxStreamState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            sample_rate: None,
+            frequency: None,
+            bandwidth: None,
+            gains: BTreeMap::new(),
+            sample_format: None,
+            full_scale: None,
+        }
+    }
+}
+
+impl TxStreamState {
+    /// Capture the saved settings from live hardware parameters.
+    pub fn from_params(params: &HardwareDeviceTxStreamParams) -> Self {
+        Self {
+            active: params.active,
+            sample_rate: params.sample_rate,
+            frequency: params.frequency,
+            bandwidth: params.bandwidth,
+            gains: params.gains.clone(),
+            sample_format: params.sample_format,
+            full_scale: params.full_scale,
+        }
+    }
+
+    /// Convert saved settings back into hardware parameters. Hardware ranges,
+    /// native format details, and available formats are filled in by the
+    /// source on its next update.
+    pub fn to_params(&self) -> HardwareDeviceTxStreamParams {
+        HardwareDeviceTxStreamParams {
+            active: self.active,
+            sample_rate: self.sample_rate,
+            frequency: self.frequency,
+            bandwidth: self.bandwidth,
+            gains: self.gains.clone(),
+            sample_format: self.sample_format,
+            full_scale: self.full_scale,
+            ..Default::default()
+        }
+    }
+}
+
 /// One saved radio's settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -101,6 +160,7 @@ pub struct DeviceState {
     /// Device identity used for tiered matching and display naming.
     pub info: HardwareDeviceInfo,
     pub rx_streams: Vec<RxStreamState>,
+    pub tx_streams: Vec<TxStreamState>,
 }
 
 impl Default for DeviceState {
@@ -109,6 +169,7 @@ impl Default for DeviceState {
             active: true,
             info: HardwareDeviceInfo::default(),
             rx_streams: Vec::new(),
+            tx_streams: Vec::new(),
         }
     }
 }
@@ -123,6 +184,11 @@ impl DeviceState {
                 .iter()
                 .map(RxStreamState::from_params)
                 .collect(),
+            tx_streams: params
+                .tx_streams
+                .iter()
+                .map(TxStreamState::from_params)
+                .collect(),
         }
     }
 
@@ -136,7 +202,11 @@ impl DeviceState {
                 .iter()
                 .map(RxStreamState::to_params)
                 .collect(),
-            tx_streams: Vec::<HardwareDeviceTxStreamParams>::new(),
+            tx_streams: self
+                .tx_streams
+                .iter()
+                .map(TxStreamState::to_params)
+                .collect(),
         }
     }
 }
@@ -275,6 +345,54 @@ impl State {
                     if !valid {
                         log::warn!(
                             "invalid gain {name:?} for device {device_id:?} stream {index} \
+                             in state; dropping it"
+                        );
+                    }
+                    valid
+                });
+            }
+            for (index, stream) in device.tx_streams.iter_mut().enumerate() {
+                if let Some(value) = stream.sample_rate
+                    && (!value.is_finite() || value <= 0.0)
+                {
+                    log::warn!(
+                        "invalid sample_rate for device {device_id:?} TX stream {index} \
+                         in state; dropping it"
+                    );
+                    stream.sample_rate = None;
+                }
+                if let Some(value) = stream.frequency
+                    && !value.is_finite()
+                {
+                    log::warn!(
+                        "invalid frequency for device {device_id:?} TX stream {index} \
+                         in state; dropping it"
+                    );
+                    stream.frequency = None;
+                }
+                if let Some(value) = stream.bandwidth
+                    && (!value.is_finite() || value <= 0.0)
+                {
+                    log::warn!(
+                        "invalid bandwidth for device {device_id:?} TX stream {index} \
+                         in state; dropping it"
+                    );
+                    stream.bandwidth = None;
+                }
+                if let Some(value) = stream.full_scale
+                    && (!value.is_finite() || value <= 0.0)
+                {
+                    log::warn!(
+                        "invalid full_scale for device {device_id:?} TX stream {index} \
+                         in state; dropping it"
+                    );
+                    stream.full_scale = None;
+                }
+                stream.gains.retain(|name, value| {
+                    let valid = value.is_finite();
+                    if !valid {
+                        log::warn!(
+                            "invalid gain {name:?} for device {device_id:?} TX stream {index} \
                              in state; dropping it"
                         );
                     }
@@ -502,6 +620,15 @@ mod tests {
                     sample_format: Some(IqSampleFormat::I16),
                     full_scale: Some(2048.0),
                     dc_block: false,
+                }],
+                tx_streams: vec![TxStreamState {
+                    active: true,
+                    sample_rate: Some(2_400_000.0),
+                    frequency: Some(100_500_000.0),
+                    bandwidth: Some(2_000_000.0),
+                    gains: BTreeMap::from([("AMP".to_string(), 12.0)]),
+                    sample_format: Some(IqSampleFormat::I16),
+                    full_scale: Some(1.0),
                 }],
             },
         );

@@ -63,9 +63,9 @@ drawing). For one-shot commands without MCP, use [`sdr-cli`](cli.md).
 |---|---|---|
 | `hardware_enumerate` | none | Requests a fresh scan on the next core tick; returns `{ "enumerate_requested": true }`. |
 | `hardware_list` | none | Hardware state (alias of `hardware_get_state`). |
-| `hardware_get_state` | none | Devices, RX streams, active streams, and the last hardware error. Each device reports its `id`, a minimal unambiguous display `name`, identity fields (`device_type`, `product`, `serial`), a requested `active` flag, and a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Each RX stream reports requested parameters (including `active`, `frequency`, `sample_rate`, `bandwidth`, `gains`, `sample_format`, `full_scale`, and `dc_block`) plus a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Cached capabilities remain under `capabilities` (`sample_rate_min`/`max`, `frequency_min`/`max`, `bandwidth_min`/`max`, `native_sample_format`, `native_full_scale`, `available_sample_formats`, and gain ranges), and `reconfiguring` is true while a requested restart is being applied. |
-| `hardware_configure` | `device_id?`, `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `dc_block?`, `active?` | Validated hardware state. All values are checked before any field changes. A stream is initializing when `active` is true and `state` is `"inactive"`; cached capabilities are available under `capabilities` once the device has been opened, and `reconfiguring` marks an in-progress stream restart. |
-| `hardware_set_active` | `device_id?`, `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
+| `hardware_get_state` | none | Devices, RX and TX streams, active RX streams, and the last hardware error. Each device reports its `id`, a minimal unambiguous display `name`, identity fields (`device_type`, `product`, `serial`), a requested `active` flag, and a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Each RX stream reports requested parameters (including `active`, `frequency`, `sample_rate`, `bandwidth`, `gains`, `sample_format`, `full_scale`, and `dc_block`) plus a runtime `state`: `"inactive"`, `"active"`, or `{"error": "..."}`. Each TX stream reports the same requested parameters except `dc_block`, plus its runtime `state`; activating a TX stream tunes the device channel without opening a stream or sending samples. Cached capabilities remain under `capabilities` (`sample_rate_min`/`max`, `frequency_min`/`max`, `bandwidth_min`/`max`, `native_sample_format`, `native_full_scale`, `available_sample_formats`, and gain ranges), and `reconfiguring` is true while a requested restart is being applied. |
+| `hardware_configure` | `device_id?`, `direction?` (`rx` default, `tx`), `stream_index?`, `frequency?`, `sample_rate?`, `bandwidth?`, `gains?` (name to dB), `sample_format?` (`i8`/`i16`/`f32`), `full_scale?` (positive normalization value), `dc_block?` (RX only), `active?` | Validated hardware state. All values are checked before any field changes. A stream is initializing when `active` is true and `state` is `"inactive"`; cached capabilities are available under `capabilities` once the device has been opened, and `reconfiguring` marks an in-progress stream restart. `dc_block` is rejected for TX streams. |
+| `hardware_set_active` | `device_id?`, `direction?` (`rx` default, `tx`), `stream_index?`, `active` (required) | Hardware state. With no `stream_index`, targets the device. |
 
 Hardware settings for known radios and the user's preferences are persisted in
 `state.json` beside `preferences.json` in the user config directory and
@@ -230,15 +230,16 @@ picker).
 |---|---|---|---|
 | Enumerate Devices | hardware sidebar | `hardware_enumerate` | Covered |
 | Device Active checkbox | hardware sidebar | `hardware_set_active` (no `stream_index`) | Covered |
-| RX stream Active checkbox | hardware sidebar | `hardware_set_active` with `stream_index` | Covered |
+| RX stream Active checkbox (inbox icon) | hardware sidebar | `hardware_set_active` with `stream_index` | Covered |
+| TX stream Active checkbox (outbox icon) | hardware sidebar | `hardware_set_active` with `direction: "tx"` and `stream_index` | Covered |
 | Frequency slider and drag value | hardware sidebar | `hardware_configure.frequency` | Covered |
 | Sample rate slider and drag value | hardware sidebar | `hardware_configure.sample_rate` | Covered |
 | Bandwidth slider and drag value | hardware sidebar | `hardware_configure.bandwidth` | Covered |
 | Per-gain sliders | hardware sidebar | `hardware_configure.gains` | Covered |
-| RX stream Sample format selector (native marked) | hardware sidebar | `hardware_configure.sample_format`; active state reports `native_sample_format` | Covered |
-| RX stream Full scale value (i16, 10/12-bit) | hardware sidebar | `hardware_configure.full_scale` | Covered |
+| RX/TX stream Sample format selector (native marked) | hardware sidebar | `hardware_configure.sample_format`; active state reports `native_sample_format` | Covered |
+| RX/TX stream Full scale value (i16, 10/12-bit) | hardware sidebar | `hardware_configure.full_scale` | Covered |
 | RX stream Block DC checkbox (shows dither noise for the sample format) | hardware sidebar | `hardware_configure.dc_block` | Covered |
-| RX stream bar drags on canvas (retune, sample rate, bandwidth) | `src/ui/canvas.rs` | `hardware_configure.frequency`, `.sample_rate`, `.bandwidth` | Covered |
+| RX/TX stream bar drags on canvas (retune, sample rate, bandwidth) | `src/ui/canvas.rs` | `hardware_configure.frequency`, `.sample_rate`, `.bandwidth` | Covered |
 
 ### Transport and canvas
 

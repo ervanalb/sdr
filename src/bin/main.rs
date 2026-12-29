@@ -13,7 +13,8 @@ use sdr::core::{
 use sdr::document::{ClipData, ClipId};
 use sdr::document_graphics::DocumentGraphics;
 use sdr::hardware::{
-    Hardware, HardwareDeviceState, HardwareRxStreamState, IqSampleFormat, effective_full_scale,
+    Hardware, HardwareDeviceState, HardwareStreamState, IqSampleFormat, StreamCapabilities,
+    StreamDirection, effective_full_scale,
 };
 use sdr::map::{MapMemoryStatus, MapPanel, MapPanelAction};
 use sdr::preferences::PreferencesStore;
@@ -210,6 +211,287 @@ struct SdrApp {
 #[derive(Default)]
 struct ClipSettingsWindowState {
     error: Option<String>,
+}
+
+/// Borrowed view of one hardware stream's requested and reported state for
+/// the hardware sidebar controls.
+struct HardwareStreamUiState<'a> {
+    direction: StreamDirection,
+    device_id: &'a str,
+    stream_index: usize,
+    active: bool,
+    runtime_state: &'a HardwareStreamState,
+    reconfiguring: bool,
+    capabilities: Option<&'a StreamCapabilities>,
+    sample_format: Option<IqSampleFormat>,
+    full_scale: Option<f64>,
+    frequency: Option<f64>,
+    sample_rate: Option<f64>,
+    bandwidth: Option<f64>,
+    gains: &'a BTreeMap<String, f64>,
+    dc_block: Option<bool>,
+}
+
+/// Draw the active toggle and parameter controls for one RX or TX stream.
+/// Returns the requested active change, if any, and a config patch.
+fn hardware_stream_controls_ui(
+    ui: &mut egui::Ui,
+    state: &HardwareStreamUiState,
+) -> (Option<bool>, HardwareStreamPatch) {
+    let mut stream_patch = HardwareStreamPatch::default();
+    let mut active_change = None;
+    let mut stream_active = state.active;
+    let direction_label = match state.direction {
+        StreamDirection::Rx => "RX",
+        StreamDirection::Tx => "TX",
+    };
+    let direction_icon = match state.direction {
+        StreamDirection::Rx => ui_glyphs::INBOX,
+        StreamDirection::Tx => ui_glyphs::OUTBOX,
+    };
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut stream_active, "").changed() {
+            active_change = Some(stream_active);
+        }
+        ui.label(format!(
+            "{direction_icon} {direction_label} Stream {}",
+            state.stream_index
+        ));
+        if state.reconfiguring {
+            ui.small("Applying...");
+        }
+    });
+    ui.indent(
+        (
+            "hardware_stream",
+            state.direction,
+            state.device_id,
+            state.stream_index,
+        ),
+        |ui| {
+            match state.runtime_state {
+                HardwareStreamState::Error(message) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 90, 80),
+                        format!("Error: {message}"),
+                    );
+                }
+                HardwareStreamState::Inactive if stream_active => {
+                    ui.label("Initializing...");
+                }
+                _ => {}
+            }
+            let Some(active_info) = state.capabilities else {
+                return;
+            };
+
+            let native_format = active_info.native_sample_format;
+            let mut selected_format = state
+                .sample_format
+                .or(native_format)
+                .unwrap_or(IqSampleFormat::F32);
+            let original_format = selected_format;
+            let mut format_choices = if active_info.available_sample_formats.is_empty() {
+                vec![IqSampleFormat::I8, IqSampleFormat::I16, IqSampleFormat::F32]
+            } else {
+                active_info.available_sample_formats.clone()
+            };
+            if !format_choices.contains(&selected_format) {
+                format_choices.push(selected_format);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Sample format:");
+                egui::ComboBox::from_id_salt((
+                    "stream_sample_format",
+                    state.direction,
+                    state.device_id,
+                    state.stream_index,
+                ))
+                .selected_text(selected_format.as_str())
+                .show_ui(ui, |ui| {
+                    for format in &format_choices {
+                        let label = if Some(*format) == native_format {
+                            format!("{} (native)", format.as_str())
+                        } else {
+                            format.as_str().to_string()
+                        };
+                        ui.selectable_value(&mut selected_format, *format, label);
+                    }
+                });
+            });
+            if selected_format != original_format {
+                stream_patch.sample_format = Some(selected_format);
+            }
+            if selected_format == IqSampleFormat::I16 {
+                let mut full_scale = state.full_scale.unwrap_or_else(|| {
+                    effective_full_scale(
+                        selected_format,
+                        None,
+                        active_info.native_sample_format,
+                        active_info.native_full_scale,
+                    )
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Full scale:");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut full_scale)
+                                .speed(1.0)
+                                .range(1.0..=1.0e9),
+                        )
+                        .changed()
+                    {
+                        stream_patch.full_scale = Some(full_scale);
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Normalization full scale for i16 samples \
+                     (32768 for 16-bit, 2048 for 12-bit, \
+                     512 for 10-bit).",
+                );
+            }
+            if let Some(dc_block_value) = state.dc_block {
+                let dither_scale = stream_patch.full_scale.unwrap_or_else(|| {
+                    effective_full_scale(
+                        selected_format,
+                        state.full_scale,
+                        active_info.native_sample_format,
+                        active_info.native_full_scale,
+                    )
+                });
+                let dither_noise_db = selected_format.dc_block_dither_rms_dbfs(dither_scale);
+                let dc_block_label = match dither_noise_db {
+                    Some(db) => format!("Block DC (dither {db:.1} dBFS)"),
+                    None => "Block DC (no dither)".to_string(),
+                };
+                let mut dc_block = dc_block_value;
+                let hover = match dither_noise_db {
+                    Some(db) => format!(
+                        "Track and subtract this channel's DC offset \
+                         on the GPU with a leaky integrator. Integer \
+                         samples add 1 LSB peak-to-peak uniform dither \
+                         (+/-0.5 LSB per component), about {db:.1} dBFS RMS \
+                         per component."
+                    ),
+                    None => "Track and subtract this channel's \
+                             DC offset on the GPU with a leaky \
+                             integrator. f32 samples need no \
+                             dithering."
+                        .to_string(),
+                };
+                if ui
+                    .checkbox(&mut dc_block, dc_block_label)
+                    .on_hover_text(hover)
+                    .changed()
+                {
+                    stream_patch.dc_block = Some(dc_block);
+                }
+            }
+
+            let frequency_range = active_info.frequency_min..=active_info.frequency_max;
+            let sample_rate_range = active_info.sample_rate_min..=active_info.sample_rate_max;
+            let bandwidth_range = active_info.bandwidth_min..=active_info.bandwidth_max;
+
+            if let Some(frequency) = state.frequency {
+                let mut frequency = frequency;
+                ui.horizontal(|ui| {
+                    ui.label("Frequency");
+                    if ui
+                        .add(sdr::ui::frequency_drag_value(
+                            &mut frequency,
+                            frequency_range,
+                            None,
+                        ))
+                        .changed()
+                    {
+                        stream_patch.frequency = Some(frequency);
+                    }
+                });
+            }
+
+            if let Some(sample_rate) = state.sample_rate {
+                let mut sample_rate = sample_rate;
+                ui.horizontal(|ui| {
+                    ui.label("Sample Rate");
+                    let slider_changed = ui
+                        .add(
+                            egui::Slider::new(&mut sample_rate, sample_rate_range.clone())
+                                .logarithmic(true)
+                                .show_value(false),
+                        )
+                        .changed();
+                    let drag_changed = ui
+                        .add(sdr::ui::frequency_drag_value(
+                            &mut sample_rate,
+                            sample_rate_range,
+                            None,
+                        ))
+                        .changed();
+                    if slider_changed || drag_changed {
+                        stream_patch.sample_rate = Some(sample_rate);
+                    }
+                });
+            }
+
+            if let Some(bandwidth) = state.bandwidth {
+                let mut bandwidth = bandwidth;
+                ui.horizontal(|ui| {
+                    ui.label("Bandwidth");
+                    let slider_changed = ui
+                        .add(
+                            egui::Slider::new(&mut bandwidth, bandwidth_range.clone())
+                                .logarithmic(true)
+                                .show_value(false),
+                        )
+                        .changed();
+                    let drag_changed = ui
+                        .add(sdr::ui::frequency_drag_value(
+                            &mut bandwidth,
+                            bandwidth_range,
+                            None,
+                        ))
+                        .changed();
+                    if slider_changed || drag_changed {
+                        stream_patch.bandwidth = Some(bandwidth);
+                    }
+                });
+            }
+
+            if !state.gains.is_empty() {
+                ui.separator();
+                ui.label("Gains:");
+
+                let mut gain_names: Vec<String> = state.gains.keys().cloned().collect();
+                gain_names.sort();
+
+                for gain_name in gain_names {
+                    let Some(&gain_value) = state.gains.get(&gain_name) else {
+                        continue;
+                    };
+                    let Some(gain_range) = active_info.gains.get(&gain_name) else {
+                        continue;
+                    };
+                    let mut gain_value = gain_value;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut gain_value, gain_range.min..=gain_range.max)
+                                .text(&gain_name)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        stream_patch
+                            .gains
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(gain_name.clone(), gain_value);
+                    }
+                    ui.label(format!("{:.1} dB", gain_value));
+                }
+            }
+        },
+    );
+    (active_change, stream_patch)
 }
 
 /// Draw a horizontal VU meter for one receive stream from its filtered peak
@@ -2519,6 +2801,7 @@ impl eframe::App for SdrApp {
                                     ui.horizontal(|ui| {
                                         if ui.checkbox(&mut device_active, "").changed() {
                                             hardware_edits.push(HardwareEditIntent::SetActive {
+                                                direction: StreamDirection::Rx,
                                                 device_id: Some(device_id.clone()),
                                                 stream_index: None,
                                                 active: device_active,
@@ -2540,10 +2823,7 @@ impl eframe::App for SdrApp {
                                         _ => {}
                                     }
 
-                                    if matches!(
-                                        device_params.state,
-                                        HardwareDeviceState::Active
-                                    ) {
+                                    if matches!(device_params.state, HardwareDeviceState::Active) {
                                         ui.separator();
 
                                         for (stream_index, stream) in
@@ -2552,314 +2832,48 @@ impl eframe::App for SdrApp {
                                             if stream_index > 0 {
                                                 ui.separator();
                                             }
-                                            let mut stream_patch = HardwareStreamPatch::default();
-                                            let mut stream_active = stream.active;
-                                            ui.horizontal(|ui| {
-                                                if ui.checkbox(&mut stream_active, "").changed() {
-                                                    hardware_edits.push(
-                                                        HardwareEditIntent::SetActive {
-                                                            device_id: Some(device_id.clone()),
-                                                            stream_index: Some(stream_index),
-                                                            active: stream_active,
-                                                        },
-                                                    );
-                                                }
-                                                ui.label(format!("RX Stream {}", stream_index));
-                                                if stream.runtime.reconfiguring {
-                                                    ui.small("Applying...");
-                                                }
-                                            });
-                                            ui.indent(("rx_stream", stream_index), |ui| {
-                                                    match &stream.runtime.state {
-                                                        HardwareRxStreamState::Error(message) => {
-                                                            ui.colored_label(
-                                                                egui::Color32::from_rgb(230, 90, 80),
-                                                                format!("Error: {message}"),
-                                                            );
-                                                        }
-                                                        HardwareRxStreamState::Inactive
-                                                            if stream_active =>
-                                                        {
-                                                            ui.label("Initializing...");
-                                                        }
-                                                        _ => {}
-                                                    }
-                                                    let Some(active_info) = stream.capabilities()
-                                                    else {
-                                                        return;
-                                                    };
-
-                                                    let native_format =
-                                                        active_info.native_sample_format;
-                                                    let mut selected_format = stream
-                                                        .sample_format
-                                                        .or(native_format)
-                                                        .unwrap_or(IqSampleFormat::F32);
-                                                    let original_format = selected_format;
-                                                    let mut format_choices =
-                                                        if active_info
-                                                            .available_sample_formats
-                                                            .is_empty()
-                                                        {
-                                                            vec![
-                                                                IqSampleFormat::I8,
-                                                                IqSampleFormat::I16,
-                                                                IqSampleFormat::F32,
-                                                            ]
-                                                        } else {
-                                                            active_info
-                                                                .available_sample_formats
-                                                                .clone()
-                                                        };
-                                                    if !format_choices.contains(&selected_format) {
-                                                        format_choices.push(selected_format);
-                                                    }
-                                                    ui.horizontal(|ui| {
-                                                        ui.label("Sample format:");
-                                                        egui::ComboBox::from_id_salt((
-                                                            "rx_sample_format",
-                                                            device_id,
-                                                            stream_index,
-                                                        ))
-                                                        .selected_text(
-                                                            selected_format.as_str(),
-                                                        )
-                                                        .show_ui(ui, |ui| {
-                                                            for format in &format_choices {
-                                                                let label = if Some(*format)
-                                                                    == native_format
-                                                                {
-                                                                    format!("{} (native)", format.as_str())
-                                                                } else {
-                                                                    format.as_str().to_string()
-                                                                };
-                                                                ui.selectable_value(
-                                                                    &mut selected_format,
-                                                                    *format,
-                                                                    label,
-                                                                );
-                                                            }
-                                                        });
-                                                    });
-                                                    if selected_format != original_format {
-                                                        stream_patch.sample_format =
-                                                            Some(selected_format);
-                                                    }
-                                                    if selected_format == IqSampleFormat::I16 {
-                                                        let mut full_scale = stream
-                                                            .full_scale
-                                                            .unwrap_or_else(|| {
-                                                                effective_full_scale(
-                                                                    selected_format,
-                                                                    None,
-                                                                    active_info.native_sample_format,
-                                                                    active_info.native_full_scale,
-                                                                )
-                                                            });
-                                                        ui.horizontal(|ui| {
-                                                            ui.label("Full scale:");
-                                                            if ui
-                                                                .add(
-                                                                    egui::DragValue::new(
-                                                                        &mut full_scale,
-                                                                    )
-                                                                    .speed(1.0)
-                                                                    .range(1.0..=1.0e9),
-                                                                )
-                                                                .changed()
-                                                            {
-                                                                stream_patch.full_scale =
-                                                                    Some(full_scale);
-                                                            }
-                                                        })
-                                                        .response
-                                                        .on_hover_text(
-                                                            "Normalization full scale for i16 samples \
-                                                             (32768 for 16-bit, 2048 for 12-bit, \
-                                                             512 for 10-bit).",
-                                                        );
-                                                    }
-                                                    let dither_scale = stream_patch
-                                                        .full_scale
-                                                        .unwrap_or_else(|| {
-                                                            effective_full_scale(
-                                                                selected_format,
-                                                                stream.full_scale,
-                                                                active_info.native_sample_format,
-                                                                active_info.native_full_scale,
-                                                            )
-                                                        });
-                                                    let dither_noise_db = selected_format
-                                                        .dc_block_dither_rms_dbfs(
-                                                            dither_scale,
-                                                        );
-                                                    let dc_block_label = match dither_noise_db {
-                                                        Some(db) => format!(
-                                                            "Block DC (dither {db:.1} dBFS)"
-                                                        ),
-                                                        None => {
-                                                            "Block DC (no dither)".to_string()
-                                                        }
-                                                    };
-                                                    let mut dc_block = stream.dc_block;
-                                                    let hover = match dither_noise_db {
-                                                        Some(db) => format!(
-                                                            "Track and subtract this channel's DC offset \
-                                                             on the GPU with a leaky integrator. Integer \
-                                                             samples add 1 LSB peak-to-peak uniform dither \
-                                                             (+/-0.5 LSB per component), about {db:.1} dBFS RMS \
-                                                             per component."
-                                                        ),
-                                                        None => "Track and subtract this channel's \
-                                                                 DC offset on the GPU with a leaky \
-                                                                 integrator. f32 samples need no \
-                                                                 dithering."
-                                                            .to_string(),
-                                                    };
-                                                    if ui
-                                                        .checkbox(&mut dc_block, dc_block_label)
-                                                        .on_hover_text(hover)
-                                                        .changed()
-                                                    {
-                                                        stream_patch.dc_block =
-                                                            Some(dc_block);
-                                                    }
-
-                                                    let frequency_range = active_info
-                                                        .frequency_min
-                                                        ..=active_info.frequency_max;
-                                                    let sample_rate_range = active_info
-                                                        .sample_rate_min
-                                                        ..=active_info.sample_rate_max;
-                                                    let bandwidth_range = active_info
-                                                        .bandwidth_min
-                                                        ..=active_info.bandwidth_max;
-
-                                                    if let Some(frequency) = stream.frequency {
-                                                        let mut frequency = frequency;
-                                                        ui.horizontal(|ui| {
-                                                            ui.label("Frequency");
-                                                            if ui
-                                                                .add(sdr::ui::frequency_drag_value(
-                                                                    &mut frequency,
-                                                                    frequency_range,
-                                                                    None,
-                                                                ))
-                                                                .changed()
-                                                            {
-                                                                stream_patch.frequency =
-                                                                    Some(frequency);
-                                                            }
-                                                        });
-                                                    }
-
-                                                    if let Some(sample_rate) = stream.sample_rate {
-                                                        let mut sample_rate = sample_rate;
-                                                        ui.horizontal(|ui| {
-                                                            ui.label("Sample Rate");
-                                                            let slider_changed = ui
-                                                                .add(
-                                                                    egui::Slider::new(
-                                                                        &mut sample_rate,
-                                                                        sample_rate_range.clone(),
-                                                                    )
-                                                                    .logarithmic(true)
-                                                                    .show_value(false),
-                                                                )
-                                                                .changed();
-                                                            let drag_changed = ui
-                                                                .add(sdr::ui::frequency_drag_value(
-                                                                    &mut sample_rate,
-                                                                    sample_rate_range,
-                                                                    None,
-                                                                ))
-                                                                .changed();
-                                                            if slider_changed || drag_changed {
-                                                                stream_patch.sample_rate =
-                                                                    Some(sample_rate);
-                                                            }
-                                                        });
-                                                    }
-
-                                                    if let Some(bandwidth) = stream.bandwidth {
-                                                        let mut bandwidth = bandwidth;
-                                                        ui.horizontal(|ui| {
-                                                            ui.label("Bandwidth");
-                                                            let slider_changed = ui
-                                                                .add(
-                                                                    egui::Slider::new(
-                                                                        &mut bandwidth,
-                                                                        bandwidth_range.clone(),
-                                                                    )
-                                                                    .logarithmic(true)
-                                                                    .show_value(false),
-                                                                )
-                                                                .changed();
-                                                            let drag_changed = ui
-                                                                .add(sdr::ui::frequency_drag_value(
-                                                                    &mut bandwidth,
-                                                                    bandwidth_range,
-                                                                    None,
-                                                                ))
-                                                                .changed();
-                                                            if slider_changed || drag_changed {
-                                                                stream_patch.bandwidth =
-                                                                    Some(bandwidth);
-                                                            }
-                                                        });
-                                                    }
-
-                                                    // Gain controls
-                                                    if !stream.gains.is_empty() {
-                                                        ui.separator();
-                                                        ui.label("Gains:");
-
-                                                        let mut gain_names: Vec<String> =
-                                                            stream.gains.keys().cloned().collect();
-                                                        gain_names.sort();
-
-                                                        for gain_name in gain_names {
-                                                            let Some(&gain_value) =
-                                                                stream.gains.get(&gain_name)
-                                                            else {
-                                                                continue;
-                                                            };
-                                                            let Some(gain_range) =
-                                                                active_info.gains.get(&gain_name)
-                                                            else {
-                                                                continue;
-                                                            };
-                                                            let mut gain_value = gain_value;
-                                                            if ui
-                                                                .add(
-                                                                    egui::Slider::new(
-                                                                        &mut gain_value,
-                                                                        gain_range.min
-                                                                            ..=gain_range.max,
-                                                                    )
-                                                                    .text(&gain_name)
-                                                                    .show_value(false),
-                                                                )
-                                                                .changed()
-                                                            {
-                                                                stream_patch
-                                                                    .gains
-                                                                    .get_or_insert_with(
-                                                                        BTreeMap::new,
-                                                                    )
-                                                                    .insert(
-                                                                        gain_name.clone(),
-                                                                        gain_value,
-                                                                    );
-                                                            }
-                                                            ui.label(format!(
-                                                                "{:.1} dB",
-                                                                gain_value
-                                                            ));
-                                                        }
-                                                    }
-
-                                                    if stream_active {
+                                            let ui_state = HardwareStreamUiState {
+                                                direction: StreamDirection::Rx,
+                                                device_id,
+                                                stream_index,
+                                                active: stream.active,
+                                                runtime_state: &stream.runtime.state,
+                                                reconfiguring: stream.runtime.reconfiguring,
+                                                capabilities: stream.capabilities(),
+                                                sample_format: stream.sample_format,
+                                                full_scale: stream.full_scale,
+                                                frequency: stream.frequency,
+                                                sample_rate: stream.sample_rate,
+                                                bandwidth: stream.bandwidth,
+                                                gains: &stream.gains,
+                                                dc_block: Some(stream.dc_block),
+                                            };
+                                            let (active_change, stream_patch) =
+                                                hardware_stream_controls_ui(ui, &ui_state);
+                                            if let Some(active) = active_change {
+                                                hardware_edits.push(
+                                                    HardwareEditIntent::SetActive {
+                                                        direction: StreamDirection::Rx,
+                                                        device_id: Some(device_id.clone()),
+                                                        stream_index: Some(stream_index),
+                                                        active,
+                                                    },
+                                                );
+                                            }
+                                            if !stream_patch.is_empty() {
+                                                hardware_edits.push(
+                                                    HardwareEditIntent::Configure {
+                                                        direction: StreamDirection::Rx,
+                                                        device_id: Some(device_id.clone()),
+                                                        stream_index: Some(stream_index),
+                                                        patch: stream_patch,
+                                                    },
+                                                );
+                                            }
+                                            if stream.active {
+                                                ui.indent(
+                                                    ("rx_meter", device_id, stream_index),
+                                                    |ui| {
                                                         ui.separator();
                                                         let reading = stream_meter_readings
                                                             .iter()
@@ -2869,11 +2883,50 @@ impl eframe::App for SdrApp {
                                                             })
                                                             .and_then(|(_, _, reading)| *reading);
                                                         receive_meter_ui(ui, reading);
-                                                    }
-                                            });
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        for (stream_index, stream) in
+                                            device_params.tx_streams.iter().enumerate()
+                                        {
+                                            if stream_index > 0
+                                                || !device_params.rx_streams.is_empty()
+                                            {
+                                                ui.separator();
+                                            }
+                                            let ui_state = HardwareStreamUiState {
+                                                direction: StreamDirection::Tx,
+                                                device_id,
+                                                stream_index,
+                                                active: stream.active,
+                                                runtime_state: &stream.runtime.state,
+                                                reconfiguring: stream.runtime.reconfiguring,
+                                                capabilities: stream.capabilities(),
+                                                sample_format: stream.sample_format,
+                                                full_scale: stream.full_scale,
+                                                frequency: stream.frequency,
+                                                sample_rate: stream.sample_rate,
+                                                bandwidth: stream.bandwidth,
+                                                gains: &stream.gains,
+                                                dc_block: None,
+                                            };
+                                            let (active_change, stream_patch) =
+                                                hardware_stream_controls_ui(ui, &ui_state);
+                                            if let Some(active) = active_change {
+                                                hardware_edits.push(
+                                                    HardwareEditIntent::SetActive {
+                                                        direction: StreamDirection::Tx,
+                                                        device_id: Some(device_id.clone()),
+                                                        stream_index: Some(stream_index),
+                                                        active,
+                                                    },
+                                                );
+                                            }
                                             if !stream_patch.is_empty() {
                                                 hardware_edits.push(
                                                     HardwareEditIntent::Configure {
+                                                        direction: StreamDirection::Tx,
                                                         device_id: Some(device_id.clone()),
                                                         stream_index: Some(stream_index),
                                                         patch: stream_patch,

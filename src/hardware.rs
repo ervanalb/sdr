@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "hardware")]
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "hardware")]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "hardware")]
@@ -57,6 +58,31 @@ fn report_error(sink: &ErrorSink, message: impl Into<String>) {
 
 pub type StreamId = usize;
 pub type HardwareDeviceId = String;
+
+/// Direction of one hardware stream channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamDirection {
+    Rx,
+    Tx,
+}
+
+impl StreamDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamDirection::Rx => "rx",
+            StreamDirection::Tx => "tx",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "rx" | "receive" | "in" => Some(StreamDirection::Rx),
+            "tx" | "transmit" | "out" => Some(StreamDirection::Tx),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(feature = "hardware")]
 type Canary = Arc<()>;
@@ -357,23 +383,24 @@ pub enum HardwareDeviceState {
     Error(String),
 }
 
-/// Runtime-reported lifecycle state for one hardware receive stream.
+/// Runtime-reported lifecycle state for one hardware stream.
 ///
 /// The requested parameters live separately on
-/// [`HardwareDeviceRxStreamParams`]. A stream is initializing when `active` is
-/// true and `state` is [`HardwareRxStreamState::Inactive`].
+/// [`HardwareDeviceRxStreamParams`] and [`HardwareDeviceTxStreamParams`]. A
+/// stream is initializing when `active` is true and `state` is
+/// [`HardwareStreamState::Inactive`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HardwareRxStreamState {
+pub enum HardwareStreamState {
     #[default]
     Inactive,
     Active,
     Error(String),
 }
 
-/// Hardware capabilities and normalized metadata reported by a receive stream.
+/// Hardware capabilities and normalized metadata reported by a stream.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RxStreamCapabilities {
+pub struct StreamCapabilities {
     pub sample_rate_min: f64,
     pub sample_rate_max: f64,
     pub frequency_min: f64,
@@ -390,14 +417,14 @@ pub struct RxStreamCapabilities {
     pub gains: BTreeMap<String, GainRange>,
 }
 
-/// Runtime-reported status for one hardware receive stream.
+/// Runtime-reported status for one hardware stream.
 ///
 /// Capabilities are cached across reconfiguration so the UI can continue to
 /// render controls from the requested parameters while a change is applied.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct HardwareRxStreamRuntime {
-    pub state: HardwareRxStreamState,
-    pub capabilities: Option<RxStreamCapabilities>,
+pub struct HardwareStreamRuntime {
+    pub state: HardwareStreamState,
+    pub capabilities: Option<StreamCapabilities>,
     /// True while a requested stream restart is being applied.
     pub reconfiguring: bool,
 }
@@ -726,7 +753,7 @@ pub struct HardwareDeviceRxStreamParams {
     /// Whether captured chunks remove their tracked DC offset on the GPU.
     pub dc_block: bool,
     /// Runtime-reported lifecycle, capabilities, and reconfiguration status.
-    pub runtime: HardwareRxStreamRuntime,
+    pub runtime: HardwareStreamRuntime,
 }
 
 impl Default for HardwareDeviceRxStreamParams {
@@ -740,7 +767,7 @@ impl Default for HardwareDeviceRxStreamParams {
             sample_format: None,
             full_scale: None,
             dc_block: false,
-            runtime: HardwareRxStreamRuntime::default(),
+            runtime: HardwareStreamRuntime::default(),
         }
     }
 }
@@ -748,12 +775,12 @@ impl Default for HardwareDeviceRxStreamParams {
 impl HardwareDeviceRxStreamParams {
     /// Cached hardware capabilities reported by the stream, if the device has
     /// been opened.
-    pub fn capabilities(&self) -> Option<&RxStreamCapabilities> {
+    pub fn capabilities(&self) -> Option<&StreamCapabilities> {
         self.runtime.capabilities.as_ref()
     }
 }
 
-/// Full-scale normalization for a selected receive stream format.
+/// Full-scale normalization for a selected stream format.
 pub fn effective_full_scale(
     selected: IqSampleFormat,
     full_scale: Option<f64>,
@@ -776,12 +803,50 @@ pub fn effective_full_scale(
     selected.default_full_scale()
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Requested and runtime-reported parameters for one hardware transmit stream.
+///
+/// Transmit streams mirror receive stream configuration but are never opened
+/// for streaming: a stream reports `active` without a worker thread or sample
+/// transport.
+#[derive(Debug, Clone, PartialEq)]
 pub struct HardwareDeviceTxStreamParams {
+    /// Requested active state.
     pub active: bool,
-    pub sample_rate: f64,
-    pub frequency: f64,
-    pub bandwidth: f64,
+    /// Requested stream tuning and format settings.
+    pub sample_rate: Option<f64>,
+    pub frequency: Option<f64>,
+    pub bandwidth: Option<f64>,
+    /// Requested gain values by element name.
+    pub gains: BTreeMap<String, f64>,
+    /// Selected stream sample format.
+    pub sample_format: Option<IqSampleFormat>,
+    /// Full-scale normalization for the selected integer format.
+    pub full_scale: Option<f64>,
+    /// Runtime-reported lifecycle, capabilities, and reconfiguration status.
+    pub runtime: HardwareStreamRuntime,
+}
+
+impl Default for HardwareDeviceTxStreamParams {
+    fn default() -> Self {
+        Self {
+            active: false,
+            sample_rate: None,
+            frequency: None,
+            bandwidth: None,
+            gains: Default::default(),
+            sample_format: None,
+            full_scale: None,
+            runtime: HardwareStreamRuntime::default(),
+        }
+    }
+}
+
+impl HardwareDeviceTxStreamParams {
+    /// Cached hardware capabilities reported by the stream, if the device has
+    /// been opened.
+    pub fn capabilities(&self) -> Option<&StreamCapabilities> {
+        self.runtime.capabilities.as_ref()
+    }
 }
 
 // HARDWARE //
@@ -1349,10 +1414,25 @@ impl SyntheticSource {
             stream.active = true;
             device.rx_streams.push(stream);
         }
+        if device.tx_streams.is_empty() {
+            device.tx_streams.push(HardwareDeviceTxStreamParams {
+                sample_rate: Some(self.sample_rate),
+                frequency: Some(self.frequency),
+                bandwidth: Some(self.sample_rate),
+                sample_format: Some(IqSampleFormat::F32),
+                full_scale: Some(1.0),
+                gains: BTreeMap::from([
+                    ("AMP".to_string(), 0.0),
+                    ("LNA".to_string(), 16.0),
+                    ("VGA".to_string(), 20.0),
+                ]),
+                ..Default::default()
+            });
+        }
     }
 
-    fn active_info() -> RxStreamCapabilities {
-        RxStreamCapabilities {
+    fn active_info() -> StreamCapabilities {
+        StreamCapabilities {
             // Wide ranges so agents and tests can retune without a radio.
             sample_rate_min: 1.0,
             sample_rate_max: 100_000_000.0,
@@ -1410,6 +1490,17 @@ impl SyntheticSource {
         let requested_sample_rate = stream.sample_rate;
         let requested_format = stream.sample_format;
         let requested_full_scale = stream.full_scale;
+        let tx_request = device.tx_streams.first().map(|tx| {
+            (
+                tx.frequency,
+                tx.sample_rate,
+                tx.bandwidth,
+                tx.sample_format,
+                tx.full_scale,
+                tx.active,
+                tx.gains.clone(),
+            )
+        });
         let native_format = Some(IqSampleFormat::F32);
         let native_full_scale = Some(1.0);
         let available = Self::active_info().available_sample_formats;
@@ -1448,6 +1539,30 @@ impl SyntheticSource {
         let active = self.active;
         let selected_format = self.sample_format;
         let full_scale = self.full_scale;
+        let capabilities = Self::active_info();
+        let tx_computed = tx_request.map(
+            |(frequency, sample_rate, bandwidth, format, full_scale, tx_active, mut gains)| {
+                let selected_format = format
+                    .filter(|format| capabilities.available_sample_formats.contains(format))
+                    .or(native_format)
+                    .unwrap_or(IqSampleFormat::F32);
+                gains.retain(|name, _| capabilities.gains.contains_key(name));
+                (
+                    frequency.unwrap_or(self.frequency),
+                    sample_rate.unwrap_or(self.sample_rate).max(1.0),
+                    bandwidth.unwrap_or(self.sample_rate),
+                    selected_format,
+                    effective_full_scale(
+                        selected_format,
+                        full_scale,
+                        native_format,
+                        native_full_scale,
+                    ),
+                    tx_active,
+                    gains,
+                )
+            },
+        );
         if let Some(device) = params.devices.get_mut(Self::DEVICE_ID) {
             device.state = if device_active {
                 HardwareDeviceState::Active
@@ -1457,13 +1572,38 @@ impl SyntheticSource {
             if let Some(stream) = device.rx_streams.first_mut() {
                 stream.sample_format = Some(selected_format);
                 stream.full_scale = Some(full_scale);
-                stream.runtime.capabilities = Some(Self::active_info());
+                stream.runtime.capabilities = Some(capabilities.clone());
                 stream.runtime.state = if active {
-                    HardwareRxStreamState::Active
+                    HardwareStreamState::Active
                 } else {
-                    HardwareRxStreamState::Inactive
+                    HardwareStreamState::Inactive
                 };
                 stream.runtime.reconfiguring = false;
+            }
+            if let Some(tx) = device.tx_streams.first_mut()
+                && let Some((
+                    frequency,
+                    sample_rate,
+                    bandwidth,
+                    selected_format,
+                    full_scale,
+                    tx_active,
+                    gains,
+                )) = tx_computed
+            {
+                tx.frequency = Some(frequency);
+                tx.sample_rate = Some(sample_rate);
+                tx.bandwidth = Some(bandwidth);
+                tx.sample_format = Some(selected_format);
+                tx.full_scale = Some(full_scale);
+                tx.gains = gains;
+                tx.runtime.capabilities = Some(capabilities);
+                tx.runtime.state = if device_active && tx_active {
+                    HardwareStreamState::Active
+                } else {
+                    HardwareStreamState::Inactive
+                };
+                tx.runtime.reconfiguring = false;
             }
         }
     }
@@ -1646,9 +1786,18 @@ impl HardwareDevice {
             );
         }
 
-        let tx_streams = (0..num_tx)
-            .map(|i| HardwareDeviceTxStream::new(i, device.clone()))
-            .collect();
+        let mut tx_streams = Vec::with_capacity(num_tx);
+        for i in 0..num_tx {
+            tx_streams.push(
+                HardwareDeviceTxStream::new(
+                    self.device_id.clone(),
+                    device.clone(),
+                    i,
+                    self.error_sink.clone(),
+                )
+                .map_err(|error| format!("TX channel {i} setup failed: {error}"))?,
+            );
+        }
 
         Ok(ActiveHardwareDevice {
             rx_streams,
@@ -1771,19 +1920,41 @@ impl HardwareDevice {
             match &self.active {
                 HardwareState::Active(_) => {
                     if !self.initialized {
-                        let stream_error = params
+                        let rx_error = params
                             .rx_streams
                             .iter()
                             .filter(|stream| stream.active)
                             .find_map(|stream| match &stream.runtime.state {
-                                HardwareRxStreamState::Error(message) => Some(message.clone()),
+                                HardwareStreamState::Error(message) => Some(message.clone()),
                                 _ => None,
                             });
-                        if let Some(message) = stream_error {
+                        let tx_error = params
+                            .tx_streams
+                            .iter()
+                            .filter(|stream| stream.active)
+                            .find_map(|stream| match &stream.runtime.state {
+                                HardwareStreamState::Error(message) => Some(message.clone()),
+                                _ => None,
+                            });
+                        let rx_ready =
+                            params
+                                .rx_streams
+                                .iter()
+                                .filter(|stream| stream.active)
+                                .all(|stream| {
+                                    matches!(stream.runtime.state, HardwareStreamState::Active)
+                                });
+                        let tx_ready =
+                            params
+                                .tx_streams
+                                .iter()
+                                .filter(|stream| stream.active)
+                                .all(|stream| {
+                                    matches!(stream.runtime.state, HardwareStreamState::Active)
+                                });
+                        if let Some(message) = rx_error.or(tx_error) {
                             params.state = HardwareDeviceState::Error(message);
-                        } else if params.rx_streams.iter().filter(|stream| stream.active).all(
-                            |stream| matches!(stream.runtime.state, HardwareRxStreamState::Active),
-                        ) {
+                        } else if rx_ready && tx_ready {
                             self.initialized = true;
                             params.state = HardwareDeviceState::Active;
                         } else {
@@ -2023,7 +2194,7 @@ impl HardwareDeviceRxStream {
     }
 
     fn update(&mut self, params: &mut HardwareDeviceRxStreamParams) {
-        let was_active = matches!(params.runtime.state, HardwareRxStreamState::Active);
+        let was_active = matches!(params.runtime.state, HardwareStreamState::Active);
         // Resolve and snap the requested settings before starting or
         // reconfiguring the worker so a newly activated stream opens once with
         // its final configuration.
@@ -2102,8 +2273,7 @@ impl HardwareDeviceRxStream {
         match &mut self.active {
             // Handle state transitions
             HardwareState::Inactive => {
-                if params.active && !matches!(params.runtime.state, HardwareRxStreamState::Error(_))
-                {
+                if params.active && !matches!(params.runtime.state, HardwareStreamState::Error(_)) {
                     // Start new thread with the final normalized settings.
                     let device_id = self.device_id.clone();
                     let stream_index = self.stream_index;
@@ -2288,33 +2458,33 @@ impl HardwareDeviceRxStream {
         };
 
         if !params.active {
-            params.runtime.state = HardwareRxStreamState::Inactive;
+            params.runtime.state = HardwareStreamState::Inactive;
             params.runtime.reconfiguring = false;
         } else if let Some(message) = worker_error {
-            params.runtime.state = HardwareRxStreamState::Error(message);
+            params.runtime.state = HardwareStreamState::Error(message);
             params.runtime.reconfiguring = false;
-        } else if matches!(params.runtime.state, HardwareRxStreamState::Error(_)) {
+        } else if matches!(params.runtime.state, HardwareStreamState::Error(_)) {
             // Preserve an error until the request is lowered and raised again.
             params.runtime.reconfiguring = false;
         } else if matches!(self.active, HardwareState::Active(_)) {
             if self.reported_ready {
-                params.runtime.state = HardwareRxStreamState::Active;
+                params.runtime.state = HardwareStreamState::Active;
                 params.runtime.reconfiguring = false;
             } else if was_active {
-                params.runtime.state = HardwareRxStreamState::Active;
+                params.runtime.state = HardwareStreamState::Active;
                 params.runtime.reconfiguring = self.awaiting_restart;
             } else {
-                params.runtime.state = HardwareRxStreamState::Inactive;
+                params.runtime.state = HardwareStreamState::Inactive;
                 params.runtime.reconfiguring = false;
             }
         } else {
-            params.runtime.state = HardwareRxStreamState::Inactive;
+            params.runtime.state = HardwareStreamState::Inactive;
             params.runtime.reconfiguring = false;
         }
     }
 
-    fn active_info(&self) -> RxStreamCapabilities {
-        RxStreamCapabilities {
+    fn active_info(&self) -> StreamCapabilities {
+        StreamCapabilities {
             sample_rate_min: self.sample_rate_min,
             sample_rate_max: self.sample_rate_max,
             frequency_min: self.frequency_min,
@@ -2616,19 +2786,350 @@ impl HardwareDeviceRxStream {
 
 #[cfg(feature = "hardware")]
 struct HardwareDeviceTxStream {
-    _stream_index: usize,
-    _device: soapysdr::Device,
+    device_id: HardwareDeviceId,
+    stream_index: usize,
+    device: soapysdr::Device,
+    sample_rate_range: Vec<soapysdr::Range>,
+    frequency_range: Vec<soapysdr::Range>,
+    bandwidth_range: Vec<soapysdr::Range>,
+    gains: HashMap<String, HardwareGain>,
+    sample_rate_min: f64,
+    sample_rate_max: f64,
+    frequency_min: f64,
+    frequency_max: f64,
+    bandwidth_min: f64,
+    bandwidth_max: f64,
+    sample_rate: f64,
+    frequency: f64,
+    bandwidth: f64,
+    sample_format: IqSampleFormat,
+    full_scale: f64,
+    native_sample_format: Option<IqSampleFormat>,
+    native_full_scale: Option<f64>,
+    available_sample_formats: Vec<IqSampleFormat>,
+    active: bool,
+    error_sink: ErrorSink,
 }
 
 #[cfg(feature = "hardware")]
 impl HardwareDeviceTxStream {
-    fn new(stream_index: usize, device: soapysdr::Device) -> Self {
-        Self {
-            _stream_index: stream_index,
-            _device: device,
+    fn new(
+        device_id: HardwareDeviceId,
+        device: soapysdr::Device,
+        stream_index: usize,
+        error_sink: ErrorSink,
+    ) -> Result<Self, String> {
+        let sample_rate_range = device
+            .get_sample_rate_range(soapysdr::Direction::Tx, stream_index)
+            .map_err(|error| format!("sample rate range unavailable: {error}"))?;
+        let frequency_range = device
+            .frequency_range(soapysdr::Direction::Tx, stream_index)
+            .map_err(|error| format!("frequency range unavailable: {error}"))?;
+        let bandwidth_range = device
+            .bandwidth_range(soapysdr::Direction::Tx, stream_index)
+            .map_err(|error| format!("bandwidth range unavailable: {error}"))?;
+
+        let (sample_rate_min, sample_rate_max) =
+            compute_range_min_max(&sample_rate_range).ok_or("no sample rate ranges reported")?;
+        let (frequency_min, frequency_max) =
+            compute_range_min_max(&frequency_range).ok_or("no frequency ranges reported")?;
+        let (bandwidth_min, bandwidth_max) =
+            compute_range_min_max(&bandwidth_range).ok_or("no bandwidth ranges reported")?;
+
+        let gain_elements = device
+            .list_gains(soapysdr::Direction::Tx, stream_index)
+            .unwrap_or_default();
+        let mut gains = HashMap::new();
+        for gain_name in gain_elements {
+            let range = device
+                .gain_element_range(soapysdr::Direction::Tx, stream_index, gain_name.as_str())
+                .map_err(|error| format!("gain {gain_name:?} range unavailable: {error}"))?;
+            let value = device
+                .gain_element(soapysdr::Direction::Tx, stream_index, gain_name.as_str())
+                .map_err(|error| format!("gain {gain_name:?} value unavailable: {error}"))?;
+            gains.insert(gain_name, HardwareGain { value, range });
+        }
+
+        device
+            .set_sample_rate(soapysdr::Direction::Tx, stream_index, sample_rate_max)
+            .ok();
+        device
+            .set_bandwidth(soapysdr::Direction::Tx, stream_index, bandwidth_max)
+            .ok();
+
+        let sample_rate = device
+            .sample_rate(soapysdr::Direction::Tx, stream_index)
+            .map_err(|error| format!("sample rate readback failed: {error}"))?;
+        let frequency = device
+            .frequency(soapysdr::Direction::Tx, stream_index)
+            .map_err(|error| format!("frequency readback failed: {error}"))?;
+        let bandwidth = device
+            .bandwidth(soapysdr::Direction::Tx, stream_index)
+            .map_err(|error| format!("bandwidth readback failed: {error}"))?;
+
+        let (native_sample_format, native_full_scale) = match device
+            .native_stream_format(soapysdr::Direction::Tx, stream_index)
+        {
+            Ok((format, full_scale)) => {
+                let mapped = IqSampleFormat::from_soapy_format(format);
+                let full_scale = (full_scale.is_finite() && full_scale > 0.0).then_some(full_scale);
+                (mapped, full_scale)
+            }
+            Err(error) => {
+                warn!(
+                    "TX stream {stream_index} on device {device_id:?}: \
+                         native stream format unavailable: {error}"
+                );
+                (None, None)
+            }
+        };
+        let mut available_sample_formats: Vec<IqSampleFormat> = device
+            .stream_formats(soapysdr::Direction::Tx, stream_index)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(IqSampleFormat::from_soapy_format)
+            .collect();
+        available_sample_formats.sort_by_key(|format| match format {
+            IqSampleFormat::I8 => 0,
+            IqSampleFormat::I16 => 1,
+            IqSampleFormat::F32 => 2,
+        });
+        available_sample_formats.dedup();
+        if available_sample_formats.is_empty() {
+            if let Some(native) = native_sample_format {
+                available_sample_formats.push(native);
+            } else {
+                available_sample_formats =
+                    vec![IqSampleFormat::I8, IqSampleFormat::I16, IqSampleFormat::F32];
+            }
+        }
+        let sample_format = native_sample_format
+            .filter(|format| available_sample_formats.contains(format))
+            .unwrap_or_else(|| available_sample_formats[0]);
+        let full_scale =
+            effective_full_scale(sample_format, None, native_sample_format, native_full_scale);
+
+        Ok(Self {
+            device_id,
+            stream_index,
+            device,
+            sample_rate_range,
+            frequency_range,
+            bandwidth_range,
+            gains,
+            sample_rate_min,
+            sample_rate_max,
+            frequency_min,
+            frequency_max,
+            bandwidth_min,
+            bandwidth_max,
+            sample_rate,
+            frequency,
+            bandwidth,
+            sample_format,
+            full_scale,
+            native_sample_format,
+            native_full_scale,
+            available_sample_formats,
+            active: false,
+            error_sink,
+        })
+    }
+
+    fn active_info(&self) -> StreamCapabilities {
+        StreamCapabilities {
+            sample_rate_min: self.sample_rate_min,
+            sample_rate_max: self.sample_rate_max,
+            frequency_min: self.frequency_min,
+            frequency_max: self.frequency_max,
+            bandwidth_min: self.bandwidth_min,
+            bandwidth_max: self.bandwidth_max,
+            native_sample_format: self.native_sample_format,
+            native_full_scale: self.native_full_scale,
+            available_sample_formats: self.available_sample_formats.clone(),
+            gains: self
+                .gains
+                .iter()
+                .map(|(name, gain)| {
+                    (
+                        name.clone(),
+                        GainRange {
+                            min: gain.range.minimum,
+                            max: gain.range.maximum,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
-    fn update(&mut self, _params: &mut HardwareDeviceTxStreamParams) {}
+
+    fn apply_to_device(
+        &self,
+        sample_rate: bool,
+        frequency: bool,
+        bandwidth: bool,
+        gains: &[(String, f64)],
+    ) -> Result<(), String> {
+        let describe = |action: &str| {
+            format!(
+                "TX stream {} on device {:?} {action} failed",
+                self.stream_index, self.device_id
+            )
+        };
+        if sample_rate {
+            self.device
+                .set_sample_rate(soapysdr::Direction::Tx, self.stream_index, self.sample_rate)
+                .map_err(|error| format!("{}: {error}", describe("set sample rate")))?;
+        }
+        if frequency {
+            self.device
+                .set_frequency(
+                    soapysdr::Direction::Tx,
+                    self.stream_index,
+                    self.frequency,
+                    (),
+                )
+                .map_err(|error| format!("{}: {error}", describe("set frequency")))?;
+        }
+        if bandwidth {
+            self.device
+                .set_bandwidth(soapysdr::Direction::Tx, self.stream_index, self.bandwidth)
+                .map_err(|error| format!("{}: {error}", describe("set bandwidth")))?;
+        }
+        for (gain_name, gain_value) in gains {
+            self.device
+                .set_gain_element(
+                    soapysdr::Direction::Tx,
+                    self.stream_index,
+                    gain_name.as_str(),
+                    *gain_value,
+                )
+                .map_err(|error| format!("{} ({gain_name}): {error}", describe("set gain")))?;
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, params: &mut HardwareDeviceTxStreamParams) {
+        let selected = params
+            .sample_format
+            .filter(|format| {
+                self.available_sample_formats.is_empty()
+                    || self.available_sample_formats.contains(format)
+            })
+            .or(self.native_sample_format)
+            .or_else(|| self.available_sample_formats.first().copied())
+            .unwrap_or(IqSampleFormat::F32);
+        if selected != self.sample_format && params.full_scale == Some(self.full_scale) {
+            params.full_scale = Some(effective_full_scale(
+                selected,
+                None,
+                self.native_sample_format,
+                self.native_full_scale,
+            ));
+        }
+        let effective_scale = effective_full_scale(
+            selected,
+            params.full_scale,
+            self.native_sample_format,
+            self.native_full_scale,
+        );
+        params.sample_format = Some(selected);
+        params.full_scale = Some(effective_scale);
+
+        let desired_sample_rate = match params.sample_rate {
+            Some(value) => snap_to_ranges(&self.sample_rate_range, value),
+            None => self.sample_rate,
+        };
+        let desired_frequency = match params.frequency {
+            Some(value) => snap_to_ranges(&self.frequency_range, value),
+            None => self.frequency,
+        };
+        let desired_bandwidth = match params.bandwidth {
+            Some(value) => snap_to_ranges(&self.bandwidth_range, value),
+            None => self.bandwidth,
+        };
+        params.sample_rate = Some(desired_sample_rate);
+        params.frequency = Some(desired_frequency);
+        params.bandwidth = Some(desired_bandwidth);
+        let sample_rate_changed = desired_sample_rate != self.sample_rate;
+        let frequency_changed = desired_frequency != self.frequency;
+        let bandwidth_changed = desired_bandwidth != self.bandwidth;
+
+        params.gains.retain(|k, _| self.gains.contains_key(k));
+        let mut gain_changes = Vec::new();
+        for (gain_name, hw_gain) in &mut self.gains {
+            let requested = params
+                .gains
+                .get(gain_name)
+                .copied()
+                .unwrap_or(hw_gain.value);
+            let snapped = snap_to_range(&hw_gain.range, requested);
+            params.gains.insert(gain_name.clone(), snapped);
+            if snapped != hw_gain.value {
+                hw_gain.value = snapped;
+                gain_changes.push((gain_name.clone(), snapped));
+            }
+        }
+
+        self.sample_rate = desired_sample_rate;
+        self.frequency = desired_frequency;
+        self.bandwidth = desired_bandwidth;
+        self.sample_format = selected;
+        self.full_scale = effective_scale;
+        params.runtime.capabilities = Some(self.active_info());
+
+        let mut apply_error = None;
+        if !params.active {
+            self.active = false;
+        } else if !matches!(params.runtime.state, HardwareStreamState::Error(_)) {
+            let result = if !self.active {
+                let all_gains: Vec<_> = self
+                    .gains
+                    .iter()
+                    .map(|(name, gain)| (name.clone(), gain.value))
+                    .collect();
+                self.apply_to_device(true, true, true, &all_gains)
+            } else if sample_rate_changed
+                || frequency_changed
+                || bandwidth_changed
+                || !gain_changes.is_empty()
+            {
+                self.apply_to_device(
+                    sample_rate_changed,
+                    frequency_changed,
+                    bandwidth_changed,
+                    &gain_changes,
+                )
+            } else {
+                Ok(())
+            };
+            match result {
+                Ok(()) => self.active = true,
+                Err(message) => {
+                    report_error(&self.error_sink, message.clone());
+                    self.active = false;
+                    apply_error = Some(message);
+                }
+            }
+        }
+
+        if !params.active {
+            params.runtime.state = HardwareStreamState::Inactive;
+            params.runtime.reconfiguring = false;
+        } else if let Some(message) = apply_error {
+            params.runtime.state = HardwareStreamState::Error(message);
+            params.runtime.reconfiguring = false;
+        } else if matches!(params.runtime.state, HardwareStreamState::Error(_)) {
+            // Preserve an error until the request is lowered and raised again.
+            params.runtime.reconfiguring = false;
+        } else if self.active {
+            params.runtime.state = HardwareStreamState::Active;
+            params.runtime.reconfiguring = false;
+        } else {
+            params.runtime.state = HardwareStreamState::Inactive;
+            params.runtime.reconfiguring = false;
+        }
+    }
 }
 
 #[cfg(feature = "hardware")]

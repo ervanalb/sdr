@@ -101,6 +101,47 @@ fn commands_execute_in_argument_order() {
 }
 
 #[test]
+fn hardware_commands_address_transmit_streams_by_direction() {
+    let config_dir = unique_dir("tx");
+    let output = run_cli(
+        &args(&[
+            "--source",
+            "synthetic",
+            "hardware-list",
+            "hardware-configure",
+            "--direction",
+            "tx",
+            "--stream-index",
+            "0",
+            "--frequency",
+            "104900000",
+            "--active",
+            "true",
+            "hardware-list",
+        ]),
+        &config_dir,
+    );
+    assert!(
+        output.status.success(),
+        "sdr-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = json_lines(&output);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["devices"][0]["tx_streams"][0]["active"], false);
+    assert_eq!(
+        lines[1]["devices"][0]["tx_streams"][0]["frequency"],
+        104_900_000.0
+    );
+    let last = &lines[2]["devices"][0]["tx_streams"][0];
+    assert_eq!(last["frequency"], 104_900_000.0);
+    assert_eq!(last["active"], true);
+    assert_eq!(lines[2]["devices"][0]["rx_streams"][0]["active"], true);
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[test]
 fn records_saves_and_lists_clips_in_order() {
     let config_dir = unique_dir("record");
     if !gpu_available(&config_dir) {

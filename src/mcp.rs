@@ -1296,6 +1296,18 @@ fn wait_until_idle(
     }
 }
 
+fn optional_direction(arguments: &Value) -> Result<crate::hardware::StreamDirection, CoreError> {
+    use crate::hardware::StreamDirection;
+    match optional_string(arguments, "direction")? {
+        Some(text) => StreamDirection::parse(&text).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "direction must be one of \"rx\" or \"tx\" (got {text:?})"
+            ))
+        }),
+        None => Ok(StreamDirection::Rx),
+    }
+}
+
 fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreError> {
     let command = match name {
         "app_status" => CoreCommand::AppStatus,
@@ -1303,6 +1315,7 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
         "hardware_enumerate" => CoreCommand::HardwareEnumerate,
         "hardware_list" | "hardware_get_state" => CoreCommand::HardwareGetState,
         "hardware_configure" => CoreCommand::HardwareConfigure {
+            direction: optional_direction(arguments)?,
             device_id: optional_string(arguments, "device_id")?,
             stream_index: optional_usize(arguments, "stream_index")?,
             frequency: optional_f64(arguments, "frequency")?,
@@ -1324,6 +1337,7 @@ fn command_for_tool(name: &str, arguments: &Value) -> Result<CoreCommand, CoreEr
             active: optional_bool(arguments, "active")?,
         },
         "hardware_set_active" => CoreCommand::HardwareSetActive {
+            direction: optional_direction(arguments)?,
             device_id: optional_string(arguments, "device_id")?,
             stream_index: optional_usize(arguments, "stream_index")?,
             active: required_bool(arguments, "active")?,
@@ -1774,7 +1788,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "hardware_list",
-            "description": "List hardware devices and receive streams.",
+            "description": "List hardware devices and receive/transmit streams.",
             "inputSchema": schema_object(json!({}), json!([])),
         },
         {
@@ -1784,14 +1798,19 @@ pub fn tools() -> Value {
         },
         {
             "name": "hardware_configure",
-            "description": "Tune a receive stream (frequency, sample rate, bandwidth, gains, sample format and full scale, DC block) and optionally activate it. Returns the updated hardware state; invalid or out-of-range values leave it unchanged.",
+            "description": "Tune a receive or transmit stream (frequency, sample rate, bandwidth, gains, sample format and full scale; DC block for receive only) and optionally activate it. Returns the updated hardware state; invalid or out-of-range values leave it unchanged.",
             "inputSchema": schema_object(
                 json!({
                     "device_id": {
                         "type": "string",
                         "description": "Device ID; omit when exactly one device is present.",
                     },
-                    "stream_index": u64_property("RX stream index; omit when the device has one stream."),
+                    "direction": {
+                        "type": "string",
+                        "enum": ["rx", "tx"],
+                        "description": "Stream direction; defaults to rx.",
+                    },
+                    "stream_index": u64_property("RX or TX stream index; omit when the device has one stream."),
                     "frequency": { "type": "number", "description": "Center frequency in Hz." },
                     "sample_rate": { "type": "number", "description": "Sample rate in samples per second." },
                     "bandwidth": { "type": "number", "description": "Filter bandwidth in Hz." },
@@ -1803,7 +1822,7 @@ pub fn tools() -> Value {
                     "sample_format": {
                         "type": "string",
                         "enum": ["i8", "i16", "f32"],
-                        "description": "Receive sample format; must be one of the stream's available_sample_formats when that list is non-empty.",
+                        "description": "Stream sample format; must be one of the stream's available_sample_formats when that list is non-empty.",
                     },
                     "full_scale": {
                         "type": "number",
@@ -1812,7 +1831,7 @@ pub fn tools() -> Value {
                     },
                     "dc_block": {
                         "type": "boolean",
-                        "description": "Track and subtract the stream's DC offset on the GPU with a leaky integrator. Integer sample formats add 1 LSB peak-to-peak dithering before rounding; f32 is not dithered.",
+                        "description": "Receive-only. Track and subtract the stream's DC offset on the GPU with a leaky integrator. Integer sample formats add 1 LSB peak-to-peak dithering before rounding; f32 is not dithered.",
                     },
                     "active": {
                         "type": "boolean",
@@ -1824,14 +1843,19 @@ pub fn tools() -> Value {
         },
         {
             "name": "hardware_set_active",
-            "description": "Activate or deactivate a hardware device, or one receive stream when stream_index is given.",
+            "description": "Activate or deactivate a hardware device, or one receive/transmit stream when stream_index is given.",
             "inputSchema": schema_object(
                 json!({
                     "device_id": {
                         "type": "string",
                         "description": "Device ID; omit when exactly one device is present.",
                     },
-                    "stream_index": u64_property("RX stream index; omit to target the device."),
+                    "direction": {
+                        "type": "string",
+                        "enum": ["rx", "tx"],
+                        "description": "Stream direction when stream_index is given; defaults to rx.",
+                    },
+                    "stream_index": u64_property("RX or TX stream index; omit to target the device."),
                     "active": { "type": "boolean", "description": "Desired active state." },
                 }),
                 json!(["active"]),
@@ -2885,6 +2909,23 @@ mod tests {
             &json!({ "stream_index": 0, "active": false }),
         )
         .unwrap();
+        assert_eq!(state["devices"][0]["rx_streams"][0]["active"], false);
+
+        let error = execute_tool(
+            &mut core,
+            "hardware_configure",
+            &json!({ "direction": "tx", "dc_block": true }),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument { .. }));
+
+        let state = execute_tool(
+            &mut core,
+            "hardware_set_active",
+            &json!({ "direction": "tx", "stream_index": 0, "active": true }),
+        )
+        .unwrap();
+        assert_eq!(state["devices"][0]["tx_streams"][0]["active"], true);
         assert_eq!(state["devices"][0]["rx_streams"][0]["active"], false);
     }
 
